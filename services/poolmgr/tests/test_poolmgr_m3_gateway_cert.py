@@ -6,9 +6,9 @@ CA) every 24 h, or at start when the current one has under 6 days left, is missi
 fails to load or was not issued by the current CA (§6.13), into
 `LOOM_POOLMGR_GATEWAY_CERT_DIR`: one PEM file with key and certificate, written to a
 temporary name (mode `0400`, owned by the directory's owner, §6.12) and renamed into
-place (a reader never sees a key without its certificate). Runbook step 5 (§7,
-`docs/runbook-pod-ca.md`): after the switch to a new CA the manager issues the gateway's
-certificate from the new CA on start.
+place (a reader never sees a key without its certificate). Runbook step 2, the switch
+(§7, `docs/runbook-pod-ca.md`): after the switch to a new CA the manager issues the
+gateway's certificate from the new CA on start.
 
 Driven through `loom-poolmgr run` (`poolmgr_m3_kit.PoolmgrRun`): the file name inside the
 directory is the manager's choice, so the tests find the one file holding a key and a
@@ -143,7 +143,7 @@ def test_at_start_a_certificate_from_another_ca_is_replaced(
     poolmgr_run: PoolmgrRun,
     pg_url: str,  # noqa: F811
 ) -> None:
-    """Runbook step 5 (§7): after the manager is switched to a new CA, it issues the
+    """Runbook step 2, the switch (§7): after the manager is switched to a new CA, it issues the
     gateway's certificate from the new CA on start, even though the old CA's certificate
     still has more than 6 days left."""
     h = poolmgr_run

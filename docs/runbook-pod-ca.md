@@ -1,7 +1,8 @@
 # Runbook: the pod CA (rollover, expiry, the gateway's certificate)
 
 Spec: [phase1-m3-spec.md](phase1-m3-spec.md) §7 (alarm P3, and G3 for the gateway's
-certificate). Contracts: [phase1-contracts.md](phase1-contracts.md) §2, §9.
+certificate); the rollover: [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md).
+Contracts: [phase1-contracts.md](phase1-contracts.md) §2, §9.
 
 ## What there is
 
@@ -10,10 +11,12 @@ certificate). Contracts: [phase1-contracts.md](phase1-contracts.md) §2, §9.
   the gateway's client certificate. `loom-deploy secrets init` makes it with 2 years of
   validity. The manager exports `loom_poolmgr_ca_expiry_seconds` and refuses to start
   when the CA has less than `server_cert_renew_before_s` (2 days) left.
-- **The trust bundle** (`LOOM_POD_CA_CERT` in the gateway): the gateway can trust several
-  CA certificates, but in M3 `loom-deploy` renders it from `pod-ca` alone (one CA). A pod
-  trusts, for its clients, only the CA that signed its own certificate. Old + new bundles
-  (`pod-ca-next`) are M4's.
+- **The trust bundle** (M4-1): `pod-ca`'s certificate plus `pod-ca-next`'s (secret
+  `loom/platform/pod-ca-next`, `{"crt": "<PEM>"}`; empty, `{}` or no value, outside a
+  rollover). `loom-deploy` renders it as the gateway's `LOOM_POD_CA_CERT` (`pod-ca.crt`)
+  and the manager's `LOOM_POOLMGR_CA_BUNDLE` (`ca-bundle.crt`). The manager trusts it for
+  pods and sends it as every pod's `ca.crt`, the CAs a pod accepts client certificates
+  from. `docker exec "$PM" loom-poolmgr status` names it (`trust bundle: ...`).
 - **The gateway's client certificate**: issued by the manager from the CA in use, 7 days,
   into `LOOM_POOLMGR_GATEWAY_CERT_DIR/loom-gateway.pem` (key and certificate in one
   file), at start unless the file holds a current one and then every 24 h. The gateway
@@ -27,7 +30,7 @@ certificate). Contracts: [phase1-contracts.md](phase1-contracts.md) §2, §9.
   takes an afternoon, the refusal at 2 days takes serving down.
   (A manager that refuses to start publishes nothing, so the alarm treats missing data as
   breaching: a P3 in ALARM with the manager down means look at `docker logs "$PM"`
-  (`$PM` as in step 3) first.)
+  (`$PM` as in the rollover below) first.)
 - **G3** `loom_gateway_client_cert_expiry_seconds` below 2 days: the rotation is broken.
   Check, in this order: the manager is running (H1); its log has no `issuing the gateway's
   client certificate failed` (disk full, the directory not writable); the file in the
@@ -36,30 +39,47 @@ certificate). Contracts: [phase1-contracts.md](phase1-contracts.md) §2, §9.
   Restarting the manager issues a new certificate at once if the file is missing, broken,
   from another CA or has under 6 days left.
 
-## Rollover to a new CA (not zero downtime in M3)
+## Rollover to a new CA (M4-1: no request fails for a trust reason)
 
-**The rollover is not zero-downtime in M3** (accepted for M3, spec §7). A pod trusts, for
-its clients, only the CA that signed its own certificate. Once the manager has switched to
-the new CA and re-keyed a pod, that pod refuses the gateway's old-CA client certificate
-until the manager has issued one from the new CA (at its start) and the gateway's next
-check has loaded it. And after the deploy that switches `pod-ca` the gateway trusts only
-the new CA, so it refuses every pod still serving a certificate from the old one.
-**Expect requests to fail from that deploy until the manager has re-keyed every pod and
-the gateway has loaded its new client certificate: minutes, longer with more pods**, not
-one `LOOM_GATEWAY_CERT_CHECK_S` window. Roll over at low traffic; scaling the pool down
-first shortens the outage. The real fix is M4-1 (the pods' client-trust bundle holding the
-old and the new CA, `pod-ca-next`). Acceptance B20 records the outage's length, the number
-of pods and the failed requests.
+Spec: [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md). The gateway, the manager and
+every pod trust one bundle, `pod-ca`'s certificate plus `pod-ca-next`'s. The rollover is
+three deploys (add, switch, drop) with secret puts between them, and **no handshake fails
+in any step**: every party trusts both CAs while either is in use. What remains is the gap
+of any manager deploy: each of the three applies recreates the manager, and a recreated
+manager publishes no replica until adoption has re-keyed its pod, so models answer 503
+`model_unavailable` for seconds per pod (pods in parallel), three times. No step recreates
+the gateway (it reloads the bundle from its file). Roll over at low traffic all the same.
 
-M3 has no `pod-ca-next` secret, and `loom-deploy` renders `LOOM_POD_CA_CERT` from `pod-ca`
-alone, so there is no old + new bundle: the steps that put the new CA beside the old one
-in the bundle (make `pod-ca-next`, deploy the gateway with the bundle old + new, drop the
-old CA from the bundle) are M4's, together with the pods' client-trust bundle (spec §7,
-"M4 prerequisite: zero-downtime CA rollover"). The box runs the manager and the gateway in
-one compose project, so the switch is a deploy (`loom-deploy apply --release <sha>`,
-gateway first: P4).
+`loom-deploy apply` keeps the order. It records in `release.json` (`pod_ca`) the CAs the
+manager was brought up with and refuses (exit 2, nothing changed) a step that skips one, a
+switch while `pod-ca-next` is empty, a drop before the gateway's client certificate is from
+the new CA, and an `--only` without `poolmgr` while the CA secrets changed. Every apply
+prints the bundle (one line per CA: name, sha256 prefix, expiry, `signer` marked), a
+`CA rollover in progress` warning while it holds two CAs, and `poolmgr started at <time>`
+(the container's `StartedAt`), which the gates below use. `loom-deploy status` prints the
+recorded `pod_ca`.
 
-1. **Make the new CA** on the operator's machine (nothing here needs the box, Postgres or
+| Step | Secrets after it | Manager signs / trusts | Pods trust / serve | Gateway trusts / client |
+|---|---|---|---|---|
+| 0 normal | `pod-ca` A, `pod-ca-next` empty | A / A | A / A | A / A |
+| 1 add | `pod-ca-next` B | A / A,B | A,B / A | A,B / A |
+| 2 switch | `pod-ca-next` A, `pod-ca` B, `poolmgr-client` B | B / A,B | A,B / B | A,B / B (once the manager issued it) |
+| 3 drop | `pod-ca-next` empty | B / B | B / B | B / B |
+
+The box runs the manager and the gateway in one compose project; each step's deploy is
+`loom-deploy apply --release <the current release's sha>` (`loom-deploy status` shows it).
+The manager's container, for the commands below:
+
+```bash
+# On the box. The compose project is $LOOM_DEPLOY_PROJECT (default loom); the manager's
+# container is found by its compose labels, so no release sha or compose file is needed.
+PM=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" \
+     -f label=com.docker.compose.service=poolmgr)
+GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" \
+     -f label=com.docker.compose.service=gateway)
+```
+
+0. **Make the new CA** on the operator's machine (nothing here needs the box, Postgres or
    Redis):
 
    ```bash
@@ -68,92 +88,132 @@ gateway first: P4).
 
    It writes `ca.crt`, `ca.key` and the manager's client certificate from it
    (`loom-poolmgr.crt`, `loom-poolmgr.key`, valid as long as the CA), keys mode 0600, and
-   refuses to overwrite an existing CA. Check `openssl x509 -in pod-ca-new/ca.crt -noout
-   -dates`.
-2. **Switch `pod-ca` and `poolmgr-client` to the new values**: put them into Secrets
-   Manager as new versions of `loom/platform/pod-ca` and `loom/platform/poolmgr-client`.
-   Each value is a JSON object `{"crt": ..., "key": ...}` (the certificate and key PEMs
-   as strings). Build it with `jq` and use the same `put-secret-value` pattern as
-   `aws-setup.md` step 8, from `./pod-ca-new` (`ca.crt`, `ca.key` for `pod-ca`;
-   `loom-poolmgr.crt`, `loom-poolmgr.key` for `poolmgr-client`).
+   refuses to overwrite an existing CA. The CA is named `Loom pod CA <YYYY-MM-DD>` (UTC),
+   so `status` and `apply` tell it from the old one. Check `openssl x509 -in
+   pod-ca-new/ca.crt -noout -subject -dates`.
 
-   First note each secret's current version id (`aws secretsmanager list-secret-version-ids
-   --region us-east-1 --secret-id <id>`: the one with stage `AWSCURRENT`). It is the way
-   back, and the rollback below needs it:
+   Note the current version id of `loom/platform/pod-ca`, `loom/platform/poolmgr-client`
+   and `loom/platform/pod-ca-next` (`aws secretsmanager list-secret-version-ids --region
+   us-east-1 --secret-id <id>`: the one with stage `AWSCURRENT`; `pod-ca-next` may have
+   none). They are the way back. Each value below is a JSON object built with `jq` and put
+   with the same `put-secret-value` pattern as `aws-setup.md` step 8.
+
+1. **Add: trust the new CA beside the old one.** Put `pod-ca-next` = the new CA's
+   certificate (never its key), then deploy:
 
    ```bash
+   jq -n --rawfile crt pod-ca-new/ca.crt '{crt: $crt}' \
+     | aws secretsmanager put-secret-value --region us-east-1 \
+       --secret-id loom/platform/pod-ca-next --secret-string file:///dev/stdin
+   ```
+
+   `apply` renders the bundle {old, new} for the gateway (`pod-ca.crt`, reloaded within
+   `LOOM_GATEWAY_CERT_CHECK_S`, 60 s) and the manager (`ca-bundle.crt`), and recreates
+   the manager, whose adoption re-keys every pod with the bundle as its `ca.crt`. Pods
+   still serve certificates from the old CA. **Gate**: `apply` exited 0; `docker exec "$PM"
+   loom-poolmgr status` shows `trust bundle: 2 CAs, rollover in progress` and, under each
+   ready pod, `issued <time>Z` after the `poolmgr started at` time the apply printed (not
+   after the apply started: the old manager keeps issuing until it is recreated); the
+   manager's log has no `adopting pod ... failed`; `docker logs "$GW"` has `reloaded the
+   client certificate and pod CA bundle` after the apply's render.
+
+2. **Switch: sign with the new CA.** Put three secrets, in this order:
+
+   ```bash
+   # (a) pod-ca-next = the current (old) pod-ca's certificate, never its key
+   aws secretsmanager get-secret-value --region us-east-1 --secret-id loom/platform/pod-ca \
+       --query SecretString --output text | jq '{crt: .crt}' \
+     | aws secretsmanager put-secret-value --region us-east-1 \
+       --secret-id loom/platform/pod-ca-next --secret-string file:///dev/stdin
+   # (b) pod-ca = the new CA
    jq -n --rawfile crt pod-ca-new/ca.crt --rawfile key pod-ca-new/ca.key '{crt: $crt, key: $key}' \
      | aws secretsmanager put-secret-value --region us-east-1 \
        --secret-id loom/platform/pod-ca --secret-string file:///dev/stdin
+   # (c) poolmgr-client = the client certificate new-ca issued from it
    jq -n --rawfile crt pod-ca-new/loom-poolmgr.crt --rawfile key pod-ca-new/loom-poolmgr.key '{crt: $crt, key: $key}' \
      | aws secretsmanager put-secret-value --region us-east-1 \
        --secret-id loom/platform/poolmgr-client --secret-string file:///dev/stdin
    ```
 
-   Then delete the local directory (the key never stays on a laptop).
-3. **Deploy** (`loom-deploy apply --release <sha>`; the gateway first, then the manager:
-   P4). The outage begins here: requests can fail until the manager has re-keyed every pod
-   and the gateway has loaded its new client certificate (see above). On start the manager
-   issues the gateway's client certificate from the new CA (the file was from the old CA,
-   so it is replaced, whatever its age) and begins to issue pod certificates from the new
-   CA. Recreating the manager makes it adopt the running pods, and adoption already re-keys
-   each of them from the new CA. So `rekey` is not a required step: it re-issues every
-   ready pod's certificate again, which after the recreate is redundant and harmless (a
-   pod whose adoption fails is terminated and replaced with a certificate from the new
-   CA). Step 4 is the gate:
+   Then delete the local directory (the key never stays on a laptop), and deploy. An
+   interrupted put is safe: after (a) alone the bundle is the old CA alone, and an apply is
+   a trust-safe drop of the new one (back to step 0); after (a) and (b), `apply` refuses
+   (`poolmgr-client` is not signed by `pod-ca`). The bundle file does not change (it is
+   sorted), so the gateway keeps trusting both CAs. The recreated manager signs with the
+   new CA: adoption re-keys every pod from it, and once adoption is done it issues the
+   gateway's client certificate from the new CA (the old one is replaced, whatever its
+   age), which the gateway loads within 60 s. Pods trust both CAs, so the gateway's old
+   client certificate works until then. **Gate**: `apply` exited 0; under every ready pod
+   `status` shows `issued <time>Z` after the printed `poolmgr started at` time and
+   `(chains to the manager's CA)` (a pod that says `does NOT chain to the manager's CA` or
+   `certificate: not read (...)`: `docker exec "$PM" loom-poolmgr rekey`, then look at the
+   manager's log for `admin rekey of pod ... failed`); `docker logs "$GW"` has `reloaded
+   the client certificate and pod CA bundle` after the time of
+   `/var/lib/loom/gateway-cert/loom-gateway.pem` (`stat -c %y`), and
+   `loom_gateway_client_cert_expiry_seconds` shows about 7 days.
+
+3. **Drop: trust the new CA alone.** Put `pod-ca-next` = `{}` (a new version: the first
+   version of `pod-ca-next` has no predecessor to move back to), then deploy:
 
    ```bash
-   # On the box. The compose project is $LOOM_DEPLOY_PROJECT (default loom); the manager's
-   # container is found by its compose labels, so no release sha or compose file is needed.
-   PM=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" \
-        -f label=com.docker.compose.service=poolmgr)
-   docker exec "$PM" loom-poolmgr rekey                   # every ready pod
-   docker exec "$PM" loom-poolmgr rekey --model qwen3-8b  # or one model
+   echo '{}' | aws secretsmanager put-secret-value --region us-east-1 \
+     --secret-id loom/platform/pod-ca-next --secret-string file:///dev/stdin
    ```
 
-   The command queues the re-key; the manager applies it on its next tick (seconds). Pods
-   keep their tokens and stay in routing. Pods that are not ready get a certificate from
-   the new CA when they are created.
-4. **Check that every pod's certificate chains to the new CA** (this is the gate, not the
-   `rekey`):
+   `apply` refuses until the gateway's client certificate is issued by a CA in the new
+   bundle and is older than 2 x `LOOM_GATEWAY_CERT_CHECK_S` (120 s): wait, then apply
+   again. The gateway reloads the bundle {new}; every pod serves the new CA already. The
+   recreated manager re-keys every pod with {new}. **Gate**: `apply` exited 0 and printed
+   one CA (`signer`), no rollover warning; `status` shows `trust bundle: 1 CA`;
+   `loom_poolmgr_ca_expiry_seconds` shows the new CA's validity (P3 returns to OK within
+   its next 1-hour period). The old secret versions need no cleanup: Secrets Manager has no
+   per-version delete; the previous version keeps `AWSPREVIOUS` until the next put.
 
-   ```bash
-   docker exec "$PM" loom-poolmgr status     # $PM as in step 3
-   ```
+Gateway keep-alive connections authenticated with the old CA's client certificate survive
+the drop until they close (a pod's proxy keeps open connections on SIGHUP). That matters
+only for a compromised key (below).
 
-   Under each ready pod a line shows `certificate: issued by <CA name>, expires ...
-   (chains to the manager's CA)`. A pod whose line says `does NOT chain to the manager's
-   CA` still has an old certificate: run `rekey` again, and if it persists look at the
-   manager's log for `admin rekey of pod ... failed`. A pod whose line says `certificate:
-   not read (...)` blocks the next step too: its certificate could not be checked. Do not
-   go on until no pod says either.
-5. **The gateway's client certificate** is from the new CA already (step 3). Check
-   `loom_gateway_client_cert_expiry_seconds` (about 7 days) on the gateway's metrics, and
-   that the file in the `gateway-cert` volume was written after the switch; the gateway's
-   log says `reloaded the client certificate and pod CA bundle`, and requests succeed
-   again. Confirm `loom_poolmgr_ca_expiry_seconds` shows the new CA's validity (P3
-   returns to OK within its next 1-hour period). The old CA's secret versions need no
-   cleanup: Secrets Manager has no per-version delete. After the put the old version keeps
-   the `AWSPREVIOUS` label (the way back, still readable by the instance role) until the
-   next rollover's put; only then does it lose its label. It stays stored and retrievable
-   by its version id after that (there is no per-version delete).
+### Going back
 
-If a step fails, going back means moving the `AWSCURRENT` stage of each of the two
-secrets back to the version id you noted before the put, a deploy and a `rekey`. Roll
-back only a secret whose put succeeded, i.e. one whose `AWSCURRENT` is no longer the noted
-id: if the `pod-ca` put succeeded and the `poolmgr-client` put failed, `poolmgr-client`'s
-`AWSPREVIOUS` is an even older certificate, or none:
+- **From step 1 (rollback 1->0)**: put `pod-ca-next` = `{}` and deploy (not a stage move:
+  its first version has no predecessor). `apply` waits for the gateway's certificate as in
+  step 3 (it is from the old CA already).
+- **From step 2 (rollback 2->1)**: move `AWSCURRENT` back to the version noted in step 0
+  on `pod-ca` and `poolmgr-client`, and to the version that step 1 put on `pod-ca-next`
+  (it holds the new CA), then deploy. The manager signs with the old CA again and reissues
+  the gateway's certificate from it; every party still trusts both. Then step 1's way
+  back if wanted.
 
-```bash
-aws secretsmanager update-secret-version-stage --region us-east-1 \
-  --secret-id loom/platform/pod-ca --version-stage AWSCURRENT \
-  --move-to-version-id <the version id you noted before the put> \
-  --remove-from-version-id <the current (new) version id>
-```
+  ```bash
+  aws secretsmanager update-secret-version-stage --region us-east-1 \
+    --secret-id loom/platform/pod-ca --version-stage AWSCURRENT \
+    --move-to-version-id <the version id to go back to> \
+    --remove-from-version-id <the current version id>
+  ```
 
-(the same for `loom/platform/poolmgr-client`). Do not try to delete the new version. The
-same outage applies in that direction, because the pods again trust only the CA that
-signed them.
+  Move back only a secret whose put succeeded (its `AWSCURRENT` is no longer the noted
+  id). Do not try to delete a version.
+- **After step 3** going back is a new rollover (the old CA is the "new" one).
+
+`loom-deploy` refuses any other order (a skip from 0 to 2 or 1 to 3, a switch with
+`pod-ca-next` empty, a drop too early) and says which step comes first.
+
+### A compromised CA key
+
+Put the new CA into `pod-ca` and `poolmgr-client` as in step 2 (b) and (c), `pod-ca-next`
+= `{}`, and deploy with `loom-deploy apply --release <sha> --force-ca-switch`: it lifts the
+switch and drop guards (never the PEM, CA or pairing checks). The old CA is trusted by
+nobody at once, so this is the M3-style outage: requests fail from that deploy until the
+manager has re-keyed every pod and the gateway has loaded its new client certificate,
+minutes, longer with more pods. Close the gateway's old keep-alive connections by
+restarting it (`docker restart "$GW"`) once its new certificate is loaded.
+
+### Before a release rollback
+
+Finish or roll back a CA rollover before rolling the release back past M4-1: a manager
+from before M4-1 ignores `LOOM_POOLMGR_CA_BUNDLE` and sends pods the signer alone, and a
+`loom-deploy` from before M4-1 drops the `pod_ca` record (the next M4-1 apply falls back to
+the rendered `ca.crt`).
 
 ## With the mock backend (the M3 box)
 
@@ -161,15 +221,20 @@ The whole runbook runs on the box with the mock pods (`provider: local`,
 `LOOM_POOLMGR_MOCK_BACKEND=true`): the local pods' proxies take their certificates the
 same way (written as files instead of over SSH), `rekey` reaches them, and `status` reads
 their certificates over mTLS from inside the manager's container. Run it once with a
-load going (acceptance B20): requests may fail only during the outage described above
-(none before the deploy that switches the CA, none once every pod is re-keyed and the
-gateway has loaded its new client certificate). Record the outage's length, the number of
-pods and the failed requests.
+load going (acceptance B20): no request may fail for a trust reason (none of
+`CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`, `PEER_DID_NOT_RETURN_A_CERTIFICATE`
+or `certificate required` in the gateway's `upstream attempt failed` lines or the manager
+container's proxy `TLS handshake with ... failed` lines). Record the failures in the
+windows after each of the three manager recreates with their step and cause.
 
 With the mock backend the manager's local pods die when the manager is recreated, so no
-old pod is ever re-keyed there. The mock run's outage comes from the manager recreate plus
-the pods' cold start (new pods get certificates from the new CA when they are created),
-not from re-keying.
+old pod is ever re-keyed there: each step's window comes from the manager recreate plus
+the pods' cold start (new pods get their certificates and the bundle when they are
+created), not from adoption. Adoption keeping trust is shown by the test
+`test_poolmgr_m4_1_rollover.py` and, with real pods, in M4.
+
+m3-d's overhead probe (`loom-m3-acceptance`) trusts `/certs/ca.crt`, the signer alone: do
+not run it mid-rollover.
 
 ## Notes
 

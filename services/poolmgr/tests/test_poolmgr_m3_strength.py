@@ -15,7 +15,7 @@ contracts §2 `LOOM_POOLMGR_*`, §9).
   run as root, so the writer's euid, the directory's ownership and `os.chown` are faked
   (the fake `chown` refuses, as the kernel does, a non-root process giving a file away).
 - §7 `loom-poolmgr new-ca --out DIR`: `ca.key` (and the manager's client key) mode 0600
-  (docs/runbook-pod-ca.md step 1), and an existing CA in DIR (either file of it) is never
+  (docs/runbook-pod-ca.md step 0), and an existing CA in DIR (either file of it) is never
   overwritten.
 """
 

@@ -1,5 +1,5 @@
-"""A27, runbook step 4 (docs/phase1-m3-spec.md §7, `docs/runbook-pod-ca.md`): after the
-switch to a new CA and `rekey`, the operator checks that every pod's certificate chains
+"""A27, the gate of runbook step 2 (docs/phase1-m3-spec.md §7, `docs/runbook-pod-ca.md`):
+after the switch to a new CA, the operator checks that every pod's certificate chains
 to the new CA: `loom-poolmgr status` shows the issuer of each ready pod's certificate.
 
 A manager on the fakes of `poolmgr_fakes` runs with a pod CA whose common name is the

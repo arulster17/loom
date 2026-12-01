@@ -60,13 +60,13 @@ Admin commands act on the running manager's Postgres and Redis; `drain`, `stop`,
 | Command | Does |
 |---|---|
 | `loom-poolmgr run` | The service |
-| `loom-poolmgr status` | Per model: pool state, reason, pods with state, age, price, lease; month-to-date spend against the cap |
+| `loom-poolmgr status` | Per model: pool state, reason, pods with state, age, price, lease; month-to-date spend against the cap. With the CA set: the trust bundle (`trust bundle: 2 CAs, rollover in progress` during a rollover) and, under each ready pod, its certificate's issuer, issue time and expiry |
 | `loom-poolmgr warm <model>` | `request_wake` (pre-warm), as the gateway's 503 does |
 | `loom-poolmgr drain <pod id>` | Drain and terminate one pod |
 | `loom-poolmgr stop <model>` | Drain and terminate all of a model's pods; it stays `cold` (wakes still start it) |
 | `loom-poolmgr reset <model>` | Clear `crash_loop` / `spend_cap` / `price_too_high` holds (and the crash-loop count) |
 | `loom-poolmgr rekey [--model M]` | Re-issue every ready pod's server certificate now (all models, or one): the renewal path, run at once. Pods keep their tokens and stay in routing |
-| `loom-poolmgr new-ca --out DIR` | A new pod CA, any environment: `ca.crt`, `ca.key` and the manager's client certificate from it (`loom-poolmgr.crt`/`.key`, valid as long as the CA), keys 0600. Refuses to overwrite a CA. See [docs/runbook-pod-ca.md](../../docs/runbook-pod-ca.md) |
+| `loom-poolmgr new-ca --out DIR` | A new pod CA, any environment, named `Loom pod CA <YYYY-MM-DD>` (UTC): `ca.crt`, `ca.key` and the manager's client certificate from it (`loom-poolmgr.crt`/`.key`, valid as long as the CA), keys 0600. Refuses to overwrite a CA. See [docs/runbook-pod-ca.md](../../docs/runbook-pod-ca.md) |
 | `loom-poolmgr issue-ca --out DIR` | Dev only: a CA plus manager and gateway client certificates |
 | `loom-poolmgr local-capacity off\|on` | Dev only, `provider: local` only: `off` makes every create fail for capacity (the acceptance's no-capacity switch) |
 
@@ -79,6 +79,7 @@ Admin commands act on the running manager's Postgres and Redis; `drain`, `stop`,
 |---|---|---|
 | `LOOM_POOLMGR_SERVING_YAML` | `LOOM_SERVING_YAML`, else `config/serving.yaml` | The serving config |
 | `LOOM_POOLMGR_CA_CERT`, `LOOM_POOLMGR_CA_KEY` | none | The Loom pod CA: issues pod server certificates (SAN = pod id) |
+| `LOOM_POOLMGR_CA_BUNDLE` | none (the signing CA alone) | M4-1: the trust bundle, one or more CA certificates (PEM): the CAs the manager trusts for pods and sends as each pod's `ca.crt`. Must hold the signing CA and only CA certificates (else the manager exits 2); an expired CA is a warning. On the box `loom-deploy` renders it from `pod-ca` + `pod-ca-next` ([docs/runbook-pod-ca.md](../../docs/runbook-pod-ca.md)) |
 | `LOOM_POOLMGR_CLIENT_CERT`, `LOOM_POOLMGR_CLIENT_KEY` | none | The manager's client certificate (signed by that CA), for health checks and probes |
 | `LOOM_POOLMGR_SSH_KEY` | none | The private key serving pods authorize (`<key>.pub` next to it) |
 | `LOOM_POOLMGR_LEASE_BUCKET` | none | S3 bucket of the lease records (`serving/leases/<pod id>`), read by the reaper's serving rule |
@@ -131,8 +132,10 @@ still requires the CA, its client certificate and `LOOM_POOLMGR_STATE_DIR`.
 ## Certificates
 
 - **Pod server certificates** (`server_cert_days`) are renewed near expiry over SSH and
-  re-issued at once by `rekey`. `loom-poolmgr status` shows, under each ready pod, who issued
-  the certificate its proxy presents and whether that is the manager's CA (it connects with
+  re-issued at once by `rekey`. Each delivery (bootstrap, renewal, `rekey`, adoption) also
+  sends the pod's `ca.crt`: the trust bundle (`LOOM_POOLMGR_CA_BUNDLE`), else the signing
+  CA. `loom-poolmgr status` shows, under each ready pod, who issued the certificate its
+  proxy presents, when, and whether that is the manager's CA (it connects with
   the manager's client certificate, so run it where `LOOM_POOLMGR_CLIENT_CERT`/`_KEY` and
   `LOOM_POOLMGR_CA_CERT` are set and the pods are reachable).
 - **The gateway's client certificate** (`clientAuth`, 7 days) is written to

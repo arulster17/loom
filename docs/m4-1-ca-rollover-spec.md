@@ -1,8 +1,8 @@
 # M4-1: pod CA rollover without trust failures
 
 Plan `phase1-runpod-plan.md` §13 row M4-1; M3 spec §7 ("Rollover outage", "M4
-prerequisite"). Status: spec, 2026-11-30; review fixes the same day. One decision is the
-user's (scope of "zero downtime", below).
+prerequisite"). Status: spec, 2026-11-30; review fixes the same day; option A implemented
+the same day. One decision is the user's (scope of "zero downtime", below: B is not built).
 
 ## Goal and scope
 
