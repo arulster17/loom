@@ -3,8 +3,16 @@
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
 and §1-§8 follow them (cap $35, raised from $25 the same day; C19 on both models, C3 with
 a throwaway pod-CA certificate, abort billing by what the gateway received, the FP8 smoke
-before the 70B; §9 keeps the questions and the answers). Built so far: P2-P4 (§2); P15 is in progress on
-branch `m4-abort-billing`; nothing else here is built yet. M4 runs after
+before the 70B; §9 keeps the questions and the answers). Built so far, on `main`: P2-P4
+(§2); the Terraform prerequisites (P6, P7, P9's lease writer, P10's site keys, P11's
+switch; PR #34) and the deploy side of P6-P10 with the serving modes and P8's bundle (PR
+#36); P15, abort billing (PR #35); the $35 cap in CLAUDE.md and the serving files'
+`monthly_cap_usd` 32.5 (PR #37); P12's `loom-deploy acceptance --driver m4` and the Lab
+CSVs in the image, and P13's `loom-m4-requests` (PR #38). With PR #39 (branch
+`m4-driver`): P12's driver, `loom-m4-acceptance` (§7), and its local rehearsal on the dev
+stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it after M2's).
+Not done: P1 (M3 Stage B), P5 (the serving account), the apply and `images` dispatch under
+P14's yes, the box rehearsal (§3 step 1) and both sessions. M4 runs after
 M3 Stage B, from the AWS box (order decided 2026-12-01, [PLAN.md](PLAN.md), "Remaining
 Phase 1 order"). Background: [phase1-runpod-plan.md](phase1-runpod-plan.md) §3-§11 and
 §13 (row M4), [phase1-m3-spec.md](phase1-m3-spec.md) (the box, secrets, deploy, alarms),
@@ -60,7 +68,7 @@ all of them hold (C0 checks the ones it can see).
 | P9 | Lease records from the poolmgr container. IMDS hop limit 1 cuts it off from the instance role (`phase1-m3-spec.md` §5.6). Route (b), chosen 2026-12-01 (§9 Q2): a narrow IAM user (`s3:PutObject`, `GetObject`, `DeleteObject` on `serving/leases/*` only, `ListBucket` on that prefix), its access key created by the operator and stored in its own Secrets Manager container `poolmgr-lease-writer` (+$0.40 a month) like the SES SMTP user, rendered 0400 into the poolmgr's secrets with `AWS_SHARED_CREDENTIALS_FILE` pointing at it. The hop limit stays 1. The instance role keeps M3's put, get and delete on `serving/leases/*` (`iam.tf:97-107`, `phase1-m3-spec.md` §5.2, §5.6), unused after (b), so a lease check on the box host passes on the role's rights alone; C0 runs the check from the poolmgr container and first proves the caller is the lease writer (`infra/aws/platform/README.md`, "Live check") | This spec; Terraform (`iam.tf`, `secrets.tf`) and `deploy.py` |
 | P10 | **Serving modes.** `compose.prod.yml` hard-codes the mock backend today (`LOOM_POOLMGR_MOCK_BACKEND`, `LOOM_POOLMGR_LOCAL_HOST`, `LOOM_POOLMGR_ALLOW_CIDRS`, `compose.prod.yml:146,159-160`) and mounts `./serving.m3.yaml` into the gateway and poolmgr (`:93,162`). M4 adds a mode chosen per apply (`loom-deploy apply --serving m3\|m4-8b\|m4-70b`, recorded in `release.json`) that sets the serving file and the env set together through `compose.env`: `m3` = `serving.m3.yaml` plus the three mock variables (the M3 state, also the rehearsal and the resting mode after M4); `m4-*` = the M4 file (§3), no mock variables, `LOOM_POOLMGR_LEASE_BUCKET`, and the EIP rendered into `gateway_egress_cidrs`. The manager refuses provider local outside dev without the mock flag (`settings.py:166-168`) and refuses the flag with provider runpod (`settings.py:129-134`), so a mismatched pair does not start. Also `LOOM_CLOUD=runpod` on the gateway in `m4-*` (`loom_gateway/settings.py:25` defaults to `local`, and usage events carry it). Two new keys in `/loom/platform/site` (`site.tf:11-19` has neither): `elastic_ip` (output `elastic_ip`, `outputs.tf:16`) and `lease_bucket` | This spec; `compose.prod.yml`, `deploy.py`, `site.tf` |
 | P11 | The serving reaper live: `LOOM_RUNPOD_REAPER_DRY_RUN` follows a variable instead of the hard-coded `"true"` (`reaper_serving.tf:35`), `serving_reaper_enabled = true` (schedule, and P1a/P1b actions, `alarms.tf:37,55`). The operator puts the reaper's key into `loom/platform/serving-runpod-key`. `LOOM_RUNPOD_REAPER_PREFIX` stays at its default: the serving rule matches `loom-serve-` whatever the prefix (`runpod_reaper_lambda.py:21-23,61-64`); the stale note at `reaper_serving.tf:5-6` is fixed in the same change. A hard gate before the 70B session (§6, "Lost manager") | This spec; Terraform |
-| P12 | `loom-m4-acceptance` (§7); an open-loop mode for the load generator; the Lab CSVs (`reports/8b-config-sweep-v1/leaderboard.csv`, `reports/70b-h100-v2/leaderboard.csv`, `docs/img/data/70b-h100-9f0853d7-load-sweep.csv`) copied into the devstack image (`services/devstack/Dockerfile:34-40` copies neither `reports/` nor `docs/`); and `loom-deploy acceptance --driver m4`, which today hard-codes `loom-m3-acceptance` and its m3-only options and host check (`--p4-release`, `--domain`, `--release`, `--webhook-secret-file`, m3-p; `deploy.py:1968-2011`). The m4 path takes its own arguments, writes `m4-<phase>.json`, skips m3-p, and starts the container detached (§7). C3's signing tool (§4, C3), run in the poolmgr container | This spec; branch `m4-acceptance-plumbing`: `--driver m4` (`deploy.py` `cmd_acceptance_m4`: passes `--json`, `--release`, `--domain` and `--elastic-ip`, copies `release.json` into the acceptance directory, an `--only` run's report is `m4-<phase>-only-<items>.json` and an earlier report is moved aside; `docker stop` waits 12 min, `stop_grace_period` in `compose.prod.yml`) and the Lab CSVs at their repository paths under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default; `loom_devstack/m4_lab.py`) |
+| P12 | `loom-m4-acceptance` (§7); an open-loop mode for the load generator; the Lab CSVs (`reports/8b-config-sweep-v1/leaderboard.csv`, `reports/70b-h100-v2/leaderboard.csv`, `docs/img/data/70b-h100-9f0853d7-load-sweep.csv`) copied into the devstack image (`services/devstack/Dockerfile:34-40` copies neither `reports/` nor `docs/`); and `loom-deploy acceptance --driver m4`, which today hard-codes `loom-m3-acceptance` and its m3-only options and host check (`--p4-release`, `--domain`, `--release`, `--webhook-secret-file`, m3-p; `deploy.py:1968-2011`). The m4 path takes its own arguments, writes `m4-<phase>.json`, skips m3-p, and starts the container detached (§7). C3's signing tool (§4, C3), run in the poolmgr container | This spec; PR #38 (branch `m4-acceptance-plumbing`): `--driver m4` (`deploy.py` `cmd_acceptance_m4`: passes `--json`, `--release`, `--domain` and `--elastic-ip`, copies `release.json` into the acceptance directory, an `--only` run's report is `m4-<phase>-only-<items>.json` and an earlier report is moved aside; `docker stop` waits 12 min, `stop_grace_period` in `compose.prod.yml`) and the Lab CSVs at their repository paths under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default; `loom_devstack/m4_lab.py`) |
 | P13 | The prepared request sets: built off the box (the `images` workflow, which has the network) from the `chat-sharegpt` dataset (673 MB, pinned sha256) and `fixed-1k-1k` with both tokenizers at their registry revisions, each set a few MB with its own sha256, uploaded with the release and placed by `loom-deploy apply` under `/var/lib/loom/acceptance/requests/` (already mounted into `acceptance`, `compose.prod.yml:269`). The bench's ShareGPT reader `json.load`s the whole file (`sharegpt.py:36`), several GB of RAM on a 4 GiB box shared with every service, so the dataset never goes on the box | Branch `m4-acceptance-plumbing`: `loom-m4-requests` (`loom_devstack/m4_requests.py`; the Lab's seeds, arrivals and bodies; refuses a seed or workload profile hash other than the Lab's), the `images` step "Acceptance request sets", the manifest's `acceptance_requests`, placed by a full apply. Files: `chat-sharegpt-8b.jsonl`, `fixed-1k-1k-70b.jsonl`, `sets.json` (provenance) and `manifest.json` (`{file name: sha256}` of the others) |
 | P14 | The user's yes for the Terraform apply (P6, P7, P9's IAM user and `poolmgr-lease-writer`, P10's site keys, P11) and the `images` dispatch that builds the M4 release (CLAUDE.md: never without a yes). **Given 2026-12-01** (§9 Q1): one yes covers that apply and that dispatch; the reaper and P1 alarms stay live after M4. Any further apply or dispatch (a fix found in a session) asks again | §9 Q1 |
 | P15 | Abort billing by what the gateway received (§9 Q4): the gateway reads a stream's upstream independently of the client into a per-stream backlog of at most `LOOM_STREAM_BACKLOG_BYTES` (256 KiB); a stream whose backlog would overflow while the upstream is open is cut (`client_too_slow`); every end other than the client receiving `[DONE]` settles `aborted` for the prompt plus, per choice, the highest running count received (the engine's final usage when it was received), and closes the upstream at once. Metrics `loom_gateway_stream_aborts_total{reason}` and `loom_gateway_unforwarded_completion_tokens_total`. Contracts §9's "Per-chunk usage" sentence (`phase1-contracts.md:1059-1064`), `loom_platform`, the gateway, their tests and M1's abort checks (`acceptance.py:1076-1091`, and the slow reader, part 1b, `acceptance.py:1175-1328`) change together | Branch `m4-abort-billing` |
@@ -217,7 +225,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 
 | ID | Check | How | Pass | Recorded |
 |---|---|---|---|---|
-| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, and C5b is switched off for the session unless its C5b gate passed (§3 step 1; before the 70B, the 8B's C5b too); the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, get, delete and second delete of `serving/leases/m4-check` succeed. C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run, the failed one too (refused without; at most two, §3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms that CLAUDE.md's standing approval on `main` (`CLAUDE.md:62`) gives M4 a $35 cap (the user's change of 2026-12-01, §6; refused otherwise), and the RunPod balance ≤ M4's open cap (§3: $35 − M4-to-date − $1.25 × r, so before the 8B ≤ $32.50 − M4-to-date) with auto-pay and auto-reload off (refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer's ARN |
+| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, and C5b is switched off for the session unless its C5b gate passed (§3 step 1; before the 70B, the 8B's C5b too); the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, get, delete and second delete of `serving/leases/m4-check` succeed. C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run, the failed one too (refused without; at most two, §3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms that CLAUDE.md's standing approval on `main` (`CLAUDE.md:62`) gives M4 a $35 cap (the user's change of 2026-12-01, §6; refused otherwise), and the RunPod balance ≤ M4's open cap (§3: $35 − M4-to-date − $1.25 × r, so before the 8B ≤ $32.50 − M4-to-date) with auto-pay and auto-reload off (refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
 | C1 | mTLS path through the real gateway, per model | Wake with one request (503 `model_unavailable` + `Retry-After`), wait until ready, then the SDK's four calls (chat and completions, streamed and not) through `https://api.<domain>/v1` | All 200. Pool hash URL is `https://<public_ip>:<mapped 8443>` and `server_name` = pod id, equal to the `serving_pods` row. A TLS connection from the poolmgr container with SNI = pod id sees a certificate whose SAN is the pod id; one expecting another name fails. The proxy logs no peer for accepted connections (`proxy.py:240,262,266` are its only peer lines), so the source address is proven by C2's log lines (the proxy sees the EIP), C13's `allow` file (exactly `<EIP>/32`) and these calls passing that allowlist | Pod id, data center, URL |
 | C2 | Refused without our client certificate, per model | From the poolmgr container (the EIP passes the allowlist): TLS with no client certificate; with a certificate from a throwaway CA; with a valid client certificate but no `X-Loom-Pod-Token`. The first two send an HTTP request after the handshake and read until EOF or the alert (TLS 1.3 checks the client certificate after the client's Finished) | No HTTP response in the first two, and the proxy log has `TLS handshake with <EIP> failed` (WARNING, `proxy.py:266`) for each, not the DEBUG close (`:262`); the third gets 403 (`proxy.py:374`) | Log lines (counts only) |
 | C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the box run polls the proxy log | Laptop: TCP connects, zero bytes back, no ServerHello. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
@@ -328,8 +336,8 @@ user raised M4's standing approval from $20 on 2026-12-01: first by $5 for C19 o
 models (§9 Q5, $25), then to $35, the $5 for C19 and the rest retry headroom, with the
 plan kept to about $25 (the estimate below and the worst case, $23.22, are under $25).
 CLAUDE.md's standing approval (`CLAUDE.md:62`) says so from the user's change of
-2026-12-01 (branch `m4-cap-35`); agents run M4 under that text, so no paid session starts
-until it is on `main` (C0 checks it).
+2026-12-01 (PR #37, on `main`); agents run M4 under that text (C0's MANUAL half confirms
+it).
 Rates from plan §11: 8B $1.10/h, 70B $8.02/h, disk included. Plan
 estimate: 8B 1.5 h $1.65 + 70B 1.5 h $12.02 = **$13.67**. At the M4 files'
 `max_price_ratio` 1.05 the manager accepts up to about $1.16/h (8B) and $8.42/h (70B,
@@ -462,21 +470,21 @@ workload profiles and `summarize_run`.
 **Tests.** Offline, against fakes (`FakeRunpod`, a fake exec) and the local backend; fast
 and deterministic for CI's flake check. No test calls RunPod.
 
-**Layout (branch `m4-driver`).** `m4_acceptance.py` holds the CLI, `plan`, C0, the step
+**Layout (PR #39, branch `m4-driver`).** `m4_acceptance.py` holds the CLI, `plan`, C0, the step
 order (`STEPS`), `--only` (`select_items`, `DEPENDS`), the session runner, the signal
 handlers and the report. `m4_session.py` holds the contract the items follow:
 `SessionCtx` with the stop rules as methods (`checkpoint`, `sleep`, `wait_ready`,
 `stop_and_wait`, `require_budget`, `manual`), `PoolmgrExec` (the `loom-poolmgr` CLI and
 stdin-piped scripts, data in the program text, never in argv), `Trickle`, the budget
 arithmetic, and the cap: `M4_CAP_USD` is $35, CLAUDE.md's standing approval as the user
-raised it on 2026-12-01 (the plan stays about $25), and the open cap is the rule of branch
-`m4-cap-35`: $35 − M4-to-date − $1.25 × r, r the FP8 smoke runs still allowed (2 before
-the first, so $32.50; `MAX_SMOKE_RUNS`), with every run's cost in M4-to-date and the
-serving files' `monthly_cap_usd` at most 32.5 less earlier months. That branch carries
-the same change to §3, §6, C0's row and CLAUDE.md; it merges before this one, or with it.
+raised it on 2026-12-01 (the plan stays about $25), and the open cap is the rule of PR
+#37: $35 − M4-to-date − $1.25 × r, r the FP8 smoke runs still allowed (2 before the
+first, so $32.50; `MAX_SMOKE_RUNS`), with every run's cost in M4-to-date and the serving
+files' `monthly_cap_usd` at most 32.5 less earlier months (the committed files hold 32.5).
 `m4_pod_ops.py` is piped into the poolmgr container (`RunpodApi.list_pods`,
 `terminate_pod`, C0's prerequisite booleans, and `lease-check`, the lease writer check of
-`infra/aws/platform/README.md` on that branch). The items are in `m4_items_tls.py` (C1, C2,
+`infra/aws/platform/README.md`; it prints the caller as `user/loom-poolmgr-lease-writer`,
+never the account id). The items are in `m4_items_tls.py` (C1, C2,
 C3 and its `--external` side, C17), `m4_items_usage.py` (C4's window, C5a, C5b, C6, C15),
 `m4_items_pod.py` (C7, C9, C12, C13, C14 and its renewal half, C16, C18) and
 `m4_items_load.py` (C8, C10, C11, C19). Two more scripts are piped into the poolmgr
@@ -499,17 +507,19 @@ What `loom-deploy acceptance --driver m4` (P12) gives the driver: `--domain`,
 Lab CSVs at their repository paths under `/app` in the image; the request sets (P13) with
 `requests/manifest.json` mapping each file name to its sha256, `requests/sets.json`
 (`loom-m4-requests/1`, each phase's file, size, window and repetitions) and
-`<workload>-<phase>.jsonl`. For a local rehearsal on the dev stack, `--gateway-url
-http://gateway:8080/v1` replaces `https://api.<domain>/v1` (refused by `run`). Test fakes:
+`<workload>-<phase>.jsonl`. `--gateway-url` replaces `https://api.<domain>/v1` (refused by
+`run`); a rehearsal on the dev stack is `rehearse --local` (below). Test fakes:
 `services/devstack/tests/devstack_m4_driver_kit.py`.
 
 **As built, beyond §3 and §4's text** (review of branch `m4-driver`):
 
 - C0 of a paid session also refuses: no `m4-rehearse.json` for this release, or one that
-  did not pass or stopped; before the 70B, no `m4-8b.json` of this release that passed,
+  did not pass, stopped or was a local one (below); before the 70B, no `m4-8b.json` of this release that passed,
   or no `started_at` in `m4-start.json`; a request set C10 would refuse (its workload, the
   Lab's 3 repetitions, §5's window, the Lab row's rate: `m4_items_load.check_load_inputs`,
-  free, so it fails before a pod exists, not after ~30 min of one); no `--elastic-ip`.
+  free, so it fails before a pod exists, not after ~30 min of one); request sets built
+  from another commit than the release (`sets.json`'s `source_commit`; C0 checks the sets
+  with `m4_requests.verify`, C10 reads them with `m4_requests.load_set`); no `--elastic-ip`.
   `run` refuses `--manual-timeout-s` over 300 (the steps' planned lengths assume it).
 - One driver at a time: `run` and `teardown` take an exclusive, non-blocking `flock` on
   `/var/lib/loom/acceptance/m4.lock`. A second `run` after a dropped SSM session would
@@ -527,13 +537,31 @@ http://gateway:8080/v1` replaces `https://api.<domain>/v1` (refused by `run`). T
   terminates every `loom-serve-` pod RunPod lists as not TERMINATED and every live row's
   pod id, so a row with no pod id yet is covered.
 - **Stop grace.** `loom-deploy acceptance --driver m4` stops the container with a 720 s
-  grace (`M4_STOP_TIMEOUT_S`, branch `m4-acceptance-plumbing`). On a signal stop the
+  grace (`M4_STOP_TIMEOUT_S`, PR #38). On a signal stop the
   driver's exit path fits it: at most `drain_max_s` + 2 × `reconcile_every_s` (630 s)
   to the fallback terminate, then `SIGNAL_SETTLE_S` (45 s) for the rows, the report saved,
   the tenant revoked; C18 is recorded NOT RUN and left to `loom-m4-acceptance teardown`.
   Only the first signal raises; later ones are recorded and never interrupt a cleanup.
 - C7 not PASS with no ready replica ends the session (`error`): every later item's
   requests would wake the model outside `wait_ready`'s rules.
+- C5's arithmetic and the cut's log line are M1's helpers from PR #35
+  (`acceptance.residual_bound`, `mean_interval`, `engine_prompt_tokens`, `cut_log_fields`),
+  not copies.
+- **Local rehearsal** (`loom-m4-acceptance rehearse --local`, `loom_devstack/m4_local.py`):
+  the rehearsal's items (C0, C7, C1, C4, C5a, C5b, C10 at its low rate, C18's mock half)
+  through the same runner on the dev compose stack, run from a checkout like
+  `loom-m1-acceptance`: its URLs and database from the `LOOM_*_PORT` variables and
+  `COMPOSE_PROJECT_NAME`, the published gateway port for C5 and C10 (Docker's NAT, no
+  Caddy), no `release.json`, the local provider under `LOOM_ENV=dev` accepted for the mock
+  backend, other orgs' keys noted, mock pods an earlier run left stopped first, and a
+  stand-in 8B request set built with `m4_requests.build` from the repository on a
+  generated ShareGPT-format file and the bench's `SimpleTokenizer` when `--requests-dir`
+  holds none. Reports go to `results/m4-acceptance/` (or `--json`) and say
+  `session.local: true`; a paid C0 refuses them, so only the box's rehearsal (§3 step 1)
+  gates C5b. First run 2026-12-01 (WSL, a second dev stack next to the user's): passed in
+  232 s, the slow reader cut at 3.15-3.32 MB received (gateway log; billed × mean chunk
+  bytes within 2%), so under the 6 MB gate; the driver's peak RSS 246 MB. `run` has no
+  `--local`. CI's `acceptance` job runs it after `loom-m2-acceptance`.
 
 ## 8. What stays manual
 
@@ -556,8 +584,7 @@ http://gateway:8080/v1` replaces `https://api.<domain>/v1` (refused by `run`). T
   `serve_start` lines), noted in the report.
 - Acknowledging H1 during C15.
 - C19's runbook steps in both sessions, step 0 (a new CA) before each.
-- Before any of it: the user's change of `CLAUDE.md:62` to M4's $35 cap (§6, made
-  2026-12-01 on branch `m4-cap-35`) merged into `main`, running the apply and the
+- Before any of it (the cap's change of `CLAUDE.md:62`, §6, is on `main`: PR #37): running the apply and the
   `images` dispatch under the user's yes (Q1, given 2026-12-01), creating the lease writer's key (P9), creating and funding the serving
   account and its two keys (P5).
 

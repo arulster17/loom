@@ -257,8 +257,8 @@ def test_verify_refuses_a_manifest_that_is_not_a_flat_map(copy_of: Path) -> None
         mr.verify(copy_of)
 
 
-# The driver's C0 check of the request sets (branch m4-driver, m4_acceptance.py
-# `check_request_sets`, `WORKLOAD`), restated: what `loom-m4-acceptance` relies on.
+# What `loom-m4-acceptance` relies on (its C0's `check_request_sets` is `verify` plus the
+# phase's set and `source_commit`; C10 reads with `load_set`), restated.
 DRIVER_WORKLOAD = {"8b": "chat-sharegpt", "70b": "fixed-1k-1k", "rehearse": "chat-sharegpt"}
 
 
