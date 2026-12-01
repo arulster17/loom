@@ -467,7 +467,7 @@ the variables the gateway and the poolmgr run with, together
 ([phase1-m4-spec.md](phase1-m4-spec.md) §2 P6-P10, §3). `release.json` records the mode
 and `loom_deploy status` prints it; an apply without `--serving`, and a rollback, keep
 the recorded one. A box deployed before M4 is in `m3`. Running real pods costs money: the
-m4 modes only within M4's approval and cap ($25, spec §9 Q5).
+m4 modes only within M4's approval and cap ($35, spec §6).
 
 | Mode | `/run/loom/serving/` (gateway and poolmgr, read-only) | compose.env sets | Secrets read |
 |---|---|---|---|

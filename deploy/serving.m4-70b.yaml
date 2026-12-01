@@ -8,7 +8,7 @@
 version: 1
 provider: runpod
 spend:
-  monthly_cap_usd: 25              # M4's cap, $20 + $5 for C19 on both models (spec §9 Q5)
+  monthly_cap_usd: 32.5            # M4's $35 cap less two FP8 smoke caps of $1.25 (spec §3, §6)
   alert_fractions: [0.5, 0.8, 1.0]
   max_price_ratio: 1.05            # the default 1.25 admits a 2x H100 SXM at $9.98/h
 placement:

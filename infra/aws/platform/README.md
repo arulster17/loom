@@ -163,23 +163,63 @@ to a future caller of `get` (a get of a missing key answers 404 `NoSuchKey` to a
 with `s3:ListBucket`, else 403 `AccessDenied`). The serving reaper, the one reader that
 needs the 404, has unconditional `s3:ListBucket` on the bucket (`iam.tf:240-245`).
 
-Live check, in the free rehearsal before any paid pod: on the box, as the lease writer
-(the rendered credentials file), put a record, get it, delete it, and delete it again.
-All four must succeed:
+The instance role holds the same `s3:PutObject`, `GetObject` and `DeleteObject` on
+`serving/leases/*` (`iam.tf:97-107`): M3 granted them when the manager was to write as the
+role (`docs/phase1-m3-spec.md` §5.2's iam row, §5.6's `s3:DeleteObject` row, which A6's
+test pins exactly). Q2 (b) made them unused: the poolmgr container cannot reach the role
+(IMDS hop limit 1, `ec2.tf:22`, and `AWS_EC2_METADATA_DISABLED=true` in its m4
+environment, `services/devstack/src/loom_devstack/deploy.py:1119-1129`), and nothing on
+the host reads or writes a lease (`loom-deploy` never touches the bucket). They stay
+until a change drops them from `iam.tf`, its test and M3 §5.2/§5.6 together. Until then
+a lease check run on the box host proves nothing about the lease writer: the host's
+`aws` reaches the role through IMDS and passes with the role's rights, whatever the
+writer's key is.
+
+Live check (free; spec C0 runs it again before each session): in an m4 serving mode, so
+after `loom_deploy apply --release $SHA --serving m4-8b` and before the 8B session's first
+wake (no pod runs; in mode `m3` the credentials file is not rendered, `deploy.py:1557-1560`).
+It runs **inside the poolmgr container**, with the environment the manager has, and first
+proves whose key it holds. Every line must pass:
 
 ```sh
-export AWS_SHARED_CREDENTIALS_FILE=<file>
-B=<lease bucket>; K=serving/leases/m4-check
-aws s3api put-object --bucket $B --key $K   # no --body: an empty object
-aws s3api get-object --bucket $B --key $K /dev/null
-aws s3api delete-object --bucket $B --key $K
-aws s3api delete-object --bucket $B --key $K   # missing now: 204 all the same
+sudo docker compose -p loom -f /var/lib/loom/releases/$SHA/compose.prod.yml \
+  --env-file /run/loom/compose.env exec -T poolmgr python - <<'EOF'
+import os
+import boto3
+from botocore.exceptions import ClientError
+
+# The manager's environment: the writer's file, no instance metadata, no key variables.
+assert os.environ["AWS_EC2_METADATA_DISABLED"] == "true"
+assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == "/run/loom/secrets/poolmgr/aws-credentials"
+assert "AWS_ACCESS_KEY_ID" not in os.environ and "AWS_PROFILE" not in os.environ
+session = boto3.session.Session()
+print("credentials from:", session.get_credentials().method)  # shared-credentials-file
+arn = session.client("sts").get_caller_identity()["Arn"]  # needs no IAM grant
+print("caller:", arn)
+assert arn.endswith(":user/loom-poolmgr-lease-writer"), arn
+s3 = session.client("s3")
+bucket, key = os.environ["LOOM_POOLMGR_LEASE_BUCKET"], "serving/leases/m4-check"
+s3.put_object(Bucket=bucket, Key=key, Body=b"")
+s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+s3.delete_object(Bucket=bucket, Key=key)
+s3.delete_object(Bucket=bucket, Key=key)  # missing now: 204 all the same
+try:  # nothing outside the prefix
+    s3.put_object(Bucket=bucket, Key="m4-check-outside", Body=b"")
+    raise SystemExit("FAIL: the writer can put outside serving/leases/ (delete m4-check-outside)")
+except ClientError as e:
+    assert e.response["Error"]["Code"] == "AccessDenied", e
+try:  # information only, below
+    s3.get_object(Bucket=bucket, Key=key)
+except ClientError as e:
+    print("get of a missing record:", e.response["Error"]["Code"])
+print("lease writer check passed")
+EOF
 ```
 
-Then, for information only (not a gate; the manager makes no such call), a get of the
-missing key: `aws s3api get-object --bucket $B --key $K /dev/null`. Note whether it
-answers `NoSuchKey` or `AccessDenied`: that says whether the prefix-conditioned grant is
-enough for a future caller of `S3LeaseRecords.get`.
+The caller line is the proof: the ARN of `loom-poolmgr-lease-writer`, never the instance
+role's `assumed-role/...`. The last get is for information only (not a gate; the manager
+makes no such call): `NoSuchKey` or `AccessDenied` says whether the prefix-conditioned
+grant is enough for a future caller of `S3LeaseRecords.get`.
 
 Monthly cost of the M4 additions (us-east-1 list prices):
 
