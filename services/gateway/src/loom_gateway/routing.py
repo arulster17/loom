@@ -90,7 +90,9 @@ class TlsSource:
     most every `LOOM_GATEWAY_CERT_CHECK_S`; it is called before each upstream request
     and at each metrics scrape, so a changed file is in use for the next new connection
     and the gauge stays current without traffic. A file that fails to load keeps the
-    old context and logs an error (once per change of the file)."""
+    old context and logs an error (once per change of the file); each check retries it
+    until it loads (M4-1: a file may become readable without its signature changing,
+    e.g. a chown after the rename)."""
 
     def __init__(self, s: GatewaySettings) -> None:
         self.cert = s.gateway_client_cert
@@ -99,6 +101,7 @@ class TlsSource:
         self.check_s = s.gateway_cert_check_s
         self._lock = threading.Lock()
         self._sig = self._signature()
+        self._failed = False  # the last load of the files at `_sig` failed
         # (version, context, client certificate's notAfter): replaced as a whole. The
         # context is None until the files first load: on a fresh box the manager writes
         # the client certificate only after the gateway is up (P4), so a missing or broken
@@ -108,6 +111,7 @@ class TlsSource:
         try:
             self.state = (0, *self._build())
         except Exception as e:
+            self._failed = True
             self._log_load_error(e, "no TLS context yet; upstream requests fail until it loads")
         self._next_check = time.monotonic() + self.check_s
 
@@ -154,14 +158,15 @@ class TlsSource:
             self._next_check = now + self.check_s
             sig = self._signature()
             loaded = self.state[1] is not None
-            if sig == self._sig and loaded:
+            if sig == self._sig and loaded and not self._failed:
                 return
             changed, self._sig = sig != self._sig, sig
             try:
                 ctx, not_after = self._build()
             except Exception as e:
-                # Once per change of the files; with no context yet the check retries
-                # each time (a file may be completed without its signature changing).
+                # Logged once per change of the files; the check retries each time (a
+                # file may be completed or made readable without its signature changing).
+                self._failed = True
                 if changed:
                     self._log_load_error(
                         e,
@@ -170,6 +175,7 @@ class TlsSource:
                         else "no TLS context yet; upstream requests fail until it loads",
                     )
                 return
+            self._failed = False
             self.state = (self.state[0] + 1, ctx, not_after)
             log.info("reloaded the client certificate and pod CA bundle")
         finally:

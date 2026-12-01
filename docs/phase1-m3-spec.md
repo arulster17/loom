@@ -391,15 +391,16 @@ init`) may go through Run Command (`aws ssm send-command`, polled; the runbook w
 
 *(M4-1, `docs/m4-1-ca-rollover-spec.md`.)* Step 2 builds and checks everything in memory
 before it writes a file: the pod CA bundle (`pod-ca` plus `pod-ca-next`, rendered as the
-gateway's `pod-ca.crt` and the manager's `ca-bundle.crt`), each a v3 CA, the key pairs, and
-`poolmgr-client` signed by `pod-ca`; a problem is a refusal (exit 2, nothing changed).
+gateway's `pod-ca.crt` and the manager's `ca-bundle.crt`), each a v3 CA, the key pairs,
+and `poolmgr-client` signed by `pod-ca`; a problem is a refusal (exit 2, nothing changed).
 `release.json` gains `pod_ca` (`signer`, `bundle`, `client`: sha256 of each DER), written
 by an apply that brought the poolmgr up; `apply` refuses a CA step out of the runbook's
-order (a new signer not yet in the recorded bundle and the gateway's file; a bundle that
-drops the recorded signer; a drop before the gateway's client certificate is from the new
-bundle and 120 s old; `--only` without `poolmgr` while the CA material changed).
-`apply --force-ca-switch` lifts the order checks only (a compromised key). A change to the
-gateway's `pod-ca.crt` alone does not recreate the gateway (it reloads the file).
+order (a new signer not yet in the recorded bundle, or not in the gateway's file or that
+file written less than 120 s ago; a bundle that drops the recorded signer; a drop before
+the gateway's client certificate is from the new bundle and 120 s old; `--only` without
+`poolmgr` while the CA material changed). `apply --force-ca-switch` lifts the order checks
+only (a compromised key). A change to the gateway's `pod-ca.crt` alone does not recreate
+the gateway (it reloads the file).
 
 **P4 rule.** The gateway is updated before the pool manager in every release, and
 `loom-deploy` refuses any plan that would run a `poolmgr` image from a newer release than
@@ -868,8 +869,8 @@ order, runs m3-0, m3-b and m3-d in the `acceptance` service, and removes the pro
   `--force-ca-switch` (a compromised key). With the mock backend the whole runbook runs on
   the box (B20).
 - **Rollover outage (accepted for M3; user, 2026-11-19). Superseded by M4-1
-  (`docs/m4-1-ca-rollover-spec.md`): no request fails for a trust reason; each of the
-  three deploys has the usual manager-restart gap. Kept as the M3 record.** The rollover is **not**
+  (`docs/m4-1-ca-rollover-spec.md`): no request fails for a trust reason; the three
+  deploys keep the manager-restart gap; the M3 record follows.** The rollover is **not**
   zero-downtime in M3, and the runbook says so instead of "zero downtime". M3 has no
   `pod-ca-next` secret, and `loom-deploy` renders `LOOM_POD_CA_CERT` from `pod-ca` alone,
   so once the deploy that switches `pod-ca` has run, the gateway trusts only the new CA
@@ -887,11 +888,11 @@ order, runs m3-0, m3-b and m3-d in the `acceptance` service, and removes the pro
   scaling the pool down first shortens it. B20 records it. M4-1 (below) is the real fix.
 - **M4 prerequisite: zero-downtime CA rollover** (plan §13, "M4 prerequisites from M3";
   **done in M4-1**, `docs/m4-1-ca-rollover-spec.md`: trust-safe, with the manager-restart
-  gap of each deploy):
-  the pods' client-trust bundle holds the old and the new CA during a rollover (a pod
-  setting the manager passes at bootstrap and re-key); `loom-deploy` renders the gateway's
-  and the pods' bundles from `pod-ca` and `pod-ca-next`; a `pod-ca-next` secret container
-  in §5.2 with the instance role's read (§5.6). Required before real pods serve customers.
+  gap of each deploy): the pods' client-trust bundle holds the old and the new CA during a
+  rollover (a pod setting the manager passes at bootstrap and re-key); `loom-deploy`
+  renders the gateway's and the pods' bundles from `pod-ca` and `pod-ca-next`; a
+  `pod-ca-next` secret container in §5.2 with the instance role's read (§5.6). Required
+  before real pods serve customers.
 
 ## 8. Stripe test mode: webhooks
 
@@ -1793,10 +1794,12 @@ Endpoint health check
 
 Monthly at us-east-1 list prices (check at apply): EC2 t4g.medium $24.53, 30 + 20 GB gp3
 $4.00, public IPv4 $3.65, RDS db.t4g.micro $11.68 + 20 GB $2.30, Secrets Manager 13
-secrets $5.20 (12 and $4.80 before M4-1's `pod-ca-next`), CloudWatch ~15 custom metrics $4.50 + ~20 alarms $2.00 + logs ~$1, Route 53
-zone $0.50 + the `hooks.` health check with HTTPS and string matching $2.50 (AWS-endpoint
-prices; $4.75 if Route 53 bills it as a non-AWS endpoint) + its alarm H3 $0.10, ECR ~4 GB
-$0.40, S3/DLM snapshots ~$1, SES ~$0. **About $63 a month**, ~$0.087 an hour. The domain registration is the user's (~$10-15 a year).
+secrets $5.20 (12 and $4.80 before M4-1's `pod-ca-next`), CloudWatch ~15 custom metrics
+$4.50 + ~20 alarms $2.00 + logs ~$1, Route 53 zone $0.50 + the `hooks.` health check with
+HTTPS and string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53 bills it as a
+non-AWS endpoint) + its alarm H3 $0.10, ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0.
+**About $63 a month**, ~$0.087 an hour. The domain registration is the user's (~$10-15 a
+year).
 
 The plan (§15): a **$75 a month** AWS budget (D12) and a Stage B cap of **$25** for a
 14-day window (apply, acceptance, fixes, teardown or the keep decision), about $15

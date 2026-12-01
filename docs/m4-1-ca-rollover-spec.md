@@ -102,7 +102,9 @@ Gates (runbook; `loom-deploy` enforces the parts marked *):
   adoption and every ready pod `issued` after the new manager's start (`loom-deploy`
   prints the poolmgr container's `State.StartedAt`; not "after the apply started": the old
   manager keeps issuing until its recreate); the gateway logged `reloaded the client
-  certificate and pod CA bundle` after the apply's render.
+  certificate and pod CA bundle` after the apply's render. The step-2 apply refuses until
+  the gateway's `pod-ca.crt` holds the new CA and is older than 2 x
+  `LOOM_GATEWAY_CERT_CHECK_S`*.
 - After step 2: `apply` exited 0*; every pod `chains to the manager's CA` and is
   `issued` after the new manager's start; the gateway logged `reloaded the client
   certificate and pod CA bundle` after `loom-gateway.pem`'s mtime. The step-3 apply
@@ -156,8 +158,12 @@ value):
   or not the apply finishes. On a box upgraded from M3 (no record) the guards use the
   rendered poolmgr `ca.crt` as signer and bundle; a first deploy (neither) passes.
 - **Switch guard**: when the new signer differs from the recorded one, refuse unless the
-  new signer is in the recorded bundle and in the gateway's current `pod-ca.crt` ("put the
-  new CA in pod-ca-next and apply first").
+  new signer is in the recorded bundle ("put the new CA in pod-ca-next and apply first")
+  and the gateway's current `pod-ca.crt` holds it and its mtime is older than 2 x
+  `LOOM_GATEWAY_CERT_CHECK_S` (the gateway has loaded it; the file is rewritten only when
+  its bytes change, so its mtime is when the gateway's trust last changed). With no
+  gateway file (a reboot emptied the /run tmpfs) the recorded bundle alone guards: the
+  gateway loads this render's bundle when it starts. The refusal says which part failed.
 - **Drop guard**: refuse when the recorded signer is not in the new bundle. When the new
   bundle drops any recorded CA, also refuse unless `gateway-cert/loom-gateway.pem` verifies
   against a CA in the new bundle and its mtime is older than 2 x
@@ -182,6 +188,11 @@ Rendering and recreate:
   stays in it. The gateway hot-reloads the bundle, and no step needs a gateway restart for
   trust: in step 1 pods still serve A, in step 3 pods already serve B. Without this, steps
   1 and 3 would each restart the single gateway, every model down for the restart.
+  Because the gateway may re-read the file at any moment, `write_render` places it already
+  owned by the gateway's uid (`os.fchown` on the temp file before the rename; a root-owned
+  0400 file would fail to load), and leaves it as it is when its bytes are unchanged.
+  The gateway's `TlsSource.refresh` retries a file that failed to load at each check,
+  even when its signature (inode, mtime, size) is unchanged.
 - Every apply prints the rendered bundle, one line per CA (CN, sha256 prefix, notAfter,
   `signer` marked), the poolmgr's `State.StartedAt` after its update, and a warning while
   the bundle holds more than the signer ("CA rollover in progress"). `loom-deploy status`
@@ -245,16 +256,21 @@ Rendering and recreate:
   written only after a successful apply with poolmgr; guards: steps 1-3 and rollbacks
   2->1, 1->0 pass, skips 0->2, 1->3 and step 2 with `pod-ca-next` empty refused; a step-1
   apply that fails after render (pull fails) leaves the record, and a following step 2 is
-  refused; the drop refused while `loom-gateway.pem` is an A certificate or too new;
-  `--only gateway` with changed CA material refused; pairing refusals (pod-ca=B with
-  poolmgr-client=A; key not matching); `--force-ca-switch` passes the guards but not a
-  PEM or pairing refusal; the M3 fallback (no record); a refusal writes nothing; the
-  `pod-ca-next` value is in no argv, output, log or temp file. Fails today.
-  `devstack_m3_kit.full_store` gets real certificates for `pod-ca` and `poolmgr-client`
-  (a CA and a client certificate it signed, made once per session with `cryptography`):
-  its fake PEMs would fail the checks. This affects every apply, acceptance and marker test
-  that uses `full_store`; with real certificates `bootstrap_gateway_cert` now really runs
-  openssl and writes the gateway's certificate.
+  refused; the switch refused while the gateway's `pod-ca.crt` lacks B or is too new, and
+  passed with no gateway file (after a reboot); the drop refused while `loom-gateway.pem`
+  is an A certificate or too new; the gateway's `pod-ca.crt` chowned before its rename and
+  left as it is when unchanged; `--only gateway` with changed CA material refused; pairing
+  refusals (pod-ca=B with poolmgr-client=A; key not matching); `--force-ca-switch` passes
+  the guards but not a PEM or pairing refusal; the M3 fallback (no record); a refusal
+  writes nothing; the `pod-ca-next` value is in no argv, output, log or temp file. Fails
+  today. `devstack_m3_kit.full_store` gets real certificates for `pod-ca` and
+  `poolmgr-client` (a CA and a client certificate it signed, made once per session with
+  `cryptography`): its fake PEMs would fail the checks. This affects every apply,
+  acceptance and marker test that uses `full_store`; with real certificates
+  `bootstrap_gateway_cert` now really runs openssl and writes the gateway's certificate.
+- **T7b** `services/gateway/tests/test_gateway_m4_1_tls_retry.py` (review round 1): a
+  bundle that failed to load (unreadable) is retried at the next check although its
+  signature is unchanged (made readable by a chmod), and the failure is logged once.
 - **T8** `services/devstack/tests/test_devstack_m3_deploy_secrets.py`: `pod-ca-next` in
   CONTAINERS, not GENERATED; `secrets init` leaves it empty. Fails today.
 - **T9** `services/poolmgr/tests/test_poolmgr_m4_1_status_issued.py`: `status` prints

@@ -35,6 +35,7 @@ import re
 import secrets as pysecrets
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -765,8 +766,10 @@ def env_text(values: dict[str, str]) -> str:
     return "".join(f"{k}={quote_env(v)}\n" for k, v in values.items())
 
 
-def write_file(path: Path, data: str, mode: int) -> None:
-    """Replace `path` atomically with `data` at `mode` (no moment with another mode)."""
+def write_file(path: Path, data: str, mode: int, owner: int | None = None) -> None:
+    """Replace `path` atomically with `data` at `mode` (no moment with another mode) and,
+    with `owner`, owned by that uid before it is placed (a file a running service may
+    re-read at any moment, `HOT_RELOADED`)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name("." + path.name + ".tmp")
     with contextlib.suppress(FileNotFoundError):
@@ -775,9 +778,22 @@ def write_file(path: Path, data: str, mode: int) -> None:
     try:
         os.fchmod(fd, mode)
         os.write(fd, data.encode())
+        if owner is not None:
+            try:
+                os.fchown(fd, owner, owner)
+            except PermissionError:  # not root (a test box): the chown tool, as for the rest
+                chown(f"{owner}:{owner}", tmp)
     finally:
         os.close(fd)
     os.replace(tmp, path)
+
+
+def same_file(path: Path, data: str, mode: int) -> bool:
+    """`path` already holds `data` at `mode`."""
+    try:
+        return stat.S_IMODE(path.lstat().st_mode) == mode and path.read_bytes() == data.encode()
+    except OSError:
+        return False
 
 
 def chown(owner: str, path: Path, *, recursive: bool = False) -> None:
@@ -1183,7 +1199,9 @@ def bootstrap_gateway_cert(paths: Paths, ca_crt: str, ca_key: str) -> None:
 # its client certificate at least this often. The drop step waits for twice that.
 GATEWAY_CERT_CHECK_S = 60
 # Files a service hot-reloads: a change to them alone does not recreate it (M4-1: the
-# gateway re-reads its trust bundle, so no rollover step restarts it).
+# gateway re-reads its trust bundle, so no rollover step restarts it). `write_render`
+# places them owned by the service's uid (never unreadable to it) and leaves them as they
+# are when unchanged, so their mtime is when they last changed (the switch guard's clock).
 HOT_RELOADED = {"gateway": frozenset({"pod-ca.crt"})}
 
 
@@ -1300,6 +1318,32 @@ def _gateway_cert_ok(paths: Paths, bundle: Sequence[bytes]) -> str | None:
     return None
 
 
+def _gateway_bundle_ok(paths: Paths, signer: str) -> str | None:
+    """None when the gateway's rendered `pod-ca.crt` holds the CA `signer` (sha256 of its
+    DER) and is older than 2 x LOOM_GATEWAY_CERT_CHECK_S (the gateway has loaded it; the
+    file is rewritten only when it changes, `HOT_RELOADED`), or is missing (nothing
+    rendered since boot: /run/loom is a tmpfs, and the gateway loads this render's bundle
+    when it starts); else why not."""
+    path = paths.run_loom / "secrets" / "gateway" / "pod-ca.crt"
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        say(f"note: no {path} (nothing rendered since boot): the recorded bundle alone guards")
+        return None
+    except OSError as e:
+        return f"{path}: {e}"
+    if signer not in {sha256_hex(d) for d in _file_ders(path)}:
+        return f"{path} does not hold it: put its certificate in pod-ca-next and apply first"
+    age = time.time() - st.st_mtime
+    wait = 2 * GATEWAY_CERT_CHECK_S
+    if age < wait:
+        return (
+            f"{path} was written {age:.0f} s ago; the gateway may not have loaded it yet "
+            f"(wait {wait} s)"
+        )
+    return None
+
+
 def check_pod_ca_guards(
     paths: Paths,
     old: dict[str, Any] | None,
@@ -1328,14 +1372,17 @@ def check_pod_ca_guards(
             say("warning: --force-ca-switch: the CA rollover guards are lifted")
         return
     if new["signer"] != old["signer"]:
-        gateway = {
-            sha256_hex(d) for d in _file_ders(paths.run_loom / "secrets" / "gateway" / "pod-ca.crt")
-        }
-        if new["signer"] not in old["bundle"] or new["signer"] not in gateway:
+        if new["signer"] not in old["bundle"]:
             raise Refused(
-                "pod-ca is a new CA that the manager and the gateway do not trust yet: put its "
+                "pod-ca is a new CA that the manager and the pods do not trust yet: put its "
                 "certificate in pod-ca-next and apply first (docs/runbook-pod-ca.md, step 1); "
                 "for a compromised key see --force-ca-switch"
+            )
+        problem = _gateway_bundle_ok(paths, new["signer"])
+        if problem:
+            raise Refused(
+                f"pod-ca is a new CA that the gateway may not trust yet: {problem} "
+                "(docs/runbook-pod-ca.md, step 1); for a compromised key see --force-ca-switch"
             )
     if old["signer"] not in new["bundle"]:
         raise Refused(
@@ -1379,7 +1426,8 @@ def write_render(paths: Paths, rendered: Rendered) -> set[str]:
     files 0400, secret directories 0500 with 0400 files owned by the service's uid), and
     create the volume directories. Returns the services whose secret files changed (they
     are recreated even with an unchanged image), leaving out files a service hot-reloads
-    (`HOT_RELOADED`)."""
+    (`HOT_RELOADED`: owned by the service before they are placed, left as they are when
+    unchanged)."""
     compose_env, envs, secret_files = rendered.compose_env, rendered.envs, rendered.secret_files
     run = paths.run_loom
     run.mkdir(parents=True, exist_ok=True)
@@ -1404,7 +1452,10 @@ def write_render(paths: Paths, rendered: Rendered) -> set[str]:
             else:
                 stale.unlink()
         for fname, text in files.items():
-            write_file(d / fname, text, 0o400)
+            if fname not in skip:
+                write_file(d / fname, text, 0o400)
+            elif not same_file(d / fname, text, 0o400):
+                write_file(d / fname, text, 0o400, owner=UIDS[svc])
         owner = f"{UIDS[svc]}:{UIDS[svc]}"
         chown(owner, d, recursive=True)
         d.chmod(0o500)

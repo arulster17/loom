@@ -115,7 +115,9 @@ GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-lo
    ready pod, `issued <time>Z` after the `poolmgr started at` time the apply printed (not
    after the apply started: the old manager keeps issuing until it is recreated); the
    manager's log has no `adopting pod ... failed`; `docker logs "$GW"` has `reloaded the
-   client certificate and pod CA bundle` after the apply's render.
+   client certificate and pod CA bundle` after the apply's render. The step-2 apply checks
+   the timing part itself: it refuses until the gateway's `pod-ca.crt` holds the new CA
+   and is older than 2 x `LOOM_GATEWAY_CERT_CHECK_S` (120 s).
 
 2. **Switch: sign with the new CA.** Put three secrets, in this order:
 
@@ -194,6 +196,11 @@ only for a compromised key (below).
   Move back only a secret whose put succeeded (its `AWSCURRENT` is no longer the noted
   id). Do not try to delete a version.
 - **After step 3** going back is a new rollover (the old CA is the "new" one).
+- **After a reboot mid-rollover**: a reboot empties `/run/loom`, and the recovery is a
+  same-release apply (`docs/runbook-platform.md` section 7). Apply with the secrets of the
+  step you last finished; if you have already put the next step's secrets, that apply
+  is that step. Without a rendered gateway file the switch guard relies on the recorded
+  bundle alone (the gateway loads the new render's bundle when it starts), and says so.
 
 `loom-deploy` refuses any other order (a skip from 0 to 2 or 1 to 3, a switch with
 `pod-ca-next` empty, a drop too early) and says which step comes first.

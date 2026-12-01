@@ -23,11 +23,16 @@ What is checked:
   certificate's DER) is written only by a successful apply that brought the poolmgr up;
 - the guards: steps 1-3 and both rollbacks pass; the skips 0->2 and 1->3 and a step 2 with
   `pod-ca-next` left empty are refused; a step-1 apply that failed after render leaves the
-  record, so a following step 2 is refused; the drop is refused while the gateway's
-  `loom-gateway.pem` is not from a CA in the new bundle or is younger than 2 x
-  `LOOM_GATEWAY_CERT_CHECK_S` (120 s); an `--only` without the poolmgr is refused when the
-  poolmgr's CA material changed; on a box upgraded from M3 (no `pod_ca` record) the
-  rendered poolmgr `ca.crt` stands for the signer and the bundle;
+  record, so a following step 2 is refused; the switch is refused while the gateway's
+  `pod-ca.crt` lacks the new signer or is younger than 2 x `LOOM_GATEWAY_CERT_CHECK_S`
+  (120 s), and passes with no gateway file (a reboot emptied /run/loom); the drop is
+  refused while the gateway's `loom-gateway.pem` is not from a CA in the new bundle or is
+  younger than 120 s; an `--only` without the poolmgr is refused when the poolmgr's CA
+  material changed; on a box upgraded from M3 (no `pod_ca` record) the rendered poolmgr
+  `ca.crt` stands for the signer and the bundle;
+- the gateway's `pod-ca.crt` (hot-reloaded) is owned by the gateway's uid before it is
+  renamed into place, and an apply that renders the same bundle leaves the file (and its
+  mtime, the switch guard's clock) as it is;
 - refusals (exit 2) on CA and pairing problems: a certificate without BasicConstraints
   CA:TRUE, a `pod-ca` key that is not the certificate's, a `poolmgr-client` not signed by
   `pod-ca` or with another key; `--force-ca-switch` lifts the switch and drop guards only;
@@ -45,6 +50,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import ssl
 import sys
 import time
@@ -58,6 +64,7 @@ from devstack_m3_kit import (
     PROD,
     Box,
     PodCa,
+    chowns,
     compose_calls,
     deploy_root_base,
     make_pod_ca,
@@ -68,8 +75,9 @@ from devstack_m3_kit import (
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the box is Linux")
 
 SHA = "c3" * 20
-MIN_AGE_S = 120  # 2 x LOOM_GATEWAY_CERT_CHECK_S (60 s): the drop guard's minimum age
-OLD_S = 600  # a gateway certificate written this long ago is old enough for the drop
+MIN_AGE_S = 120  # 2 x LOOM_GATEWAY_CERT_CHECK_S (60 s): the switch and drop guards' minimum age
+OLD_S = 600  # a gateway file written this long ago is old enough for the switch or the drop
+GATEWAY_UID = 10001  # the gateway image's user (deploy.UIDS)
 
 
 @pytest.fixture(scope="module")
@@ -220,6 +228,16 @@ def put_gateway_cert(box: Box, ca: PodCa | None, *, age_s: float) -> None:
     os.utime(path, (t, t))
 
 
+def gateway_bundle(box: Box) -> Path:
+    return secret_file(box, "gateway", "pod-ca.crt")
+
+
+def age_gateway_bundle(box: Box, age_s: float) -> None:
+    """The gateway's rendered `pod-ca.crt` written `age_s` ago (it has had time to load it)."""
+    t = time.time() - age_s
+    os.utime(gateway_bundle(box), (t, t))
+
+
 def snapshot(box: Box) -> dict[str, Any]:
     """Every file under the deploy root (content and mtime), for "nothing changed"; not
     the deploy log (a refusal is logged) nor the fetched release (fetched before render)."""
@@ -252,6 +270,7 @@ def walk_to_1(box: Box, a: PodCa, b: PodCa) -> None:
 
 def walk_to_2(box: Box, a: PodCa, b: PodCa) -> None:
     walk_to_1(box, a, b)
+    age_gateway_bundle(box, OLD_S)  # the gateway has loaded {A,B}
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
     ok(box)
 
@@ -281,6 +300,7 @@ def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     assert "poolmgr" in forced_since(box, mark), "step 1 did not recreate the manager"
     step1 = secret_file(box, "gateway", "pod-ca.crt").read_bytes()
 
+    age_gateway_bundle(box, OLD_S)  # the gateway has loaded {A,B}
     mark = len(box.timeline())
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
     ok(box)
@@ -411,6 +431,89 @@ def test_a_switch_with_pod_ca_next_empty_is_refused(
     put_gateway_cert(box, None, age_s=OLD_S)
     put(box, pod_ca=b, client=b, nxt=None if empty == "absent" else "{}")
     refused(box)
+
+
+def test_the_switch_waits_for_the_gateway_to_load_the_bundle(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    """Steps 1 and 2 back to back: the gateway may not have reloaded {A,B} yet."""
+    a, b = ab
+    walk_to_1(box, a, b)
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    proc = refused(box)
+    assert "pod-ca.crt" in proc.stdout + proc.stderr, ran(proc)
+    age_gateway_bundle(box, MIN_AGE_S + 60)
+    ok(box)
+    assert_record(box, b, a, b)
+
+
+def test_the_switch_is_refused_while_the_gateways_bundle_lacks_the_new_ca(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    a, b = ab
+    walk_to_1(box, a, b)
+    path = gateway_bundle(box)
+    path.parent.chmod(0o700)
+    path.chmod(0o600)
+    path.write_text(a.crt)  # not this release's render: the gateway trusts A alone
+    path.chmod(0o400)
+    path.parent.chmod(0o500)
+    age_gateway_bundle(box, OLD_S)
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    proc = refused(box)
+    out = proc.stdout + proc.stderr
+    assert "gateway" in out and "does not hold" in out, ran(proc)
+
+
+def test_after_a_reboot_the_switch_relies_on_the_record(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    """A reboot empties /run/loom (a tmpfs): no gateway file, so the gateway loads this
+    render's bundle when it starts; the recorded bundle alone guards the switch."""
+    a, b = ab
+    walk_to_1(box, a, b)
+    for p in box.run_loom.rglob("*"):
+        if p.is_dir() and not p.is_symlink():
+            p.chmod(0o700)
+    for p in list(box.run_loom.iterdir()):
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    ok(box)
+    assert_rendered(box, b, a, b)
+    assert_record(box, b, a, b)
+
+
+def test_an_unchanged_bundle_file_is_left_in_place(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    """Its mtime is when the gateway's trust last changed (the switch guard's clock)."""
+    a, b = ab
+    walk_to_1(box, a, b)
+    age_gateway_bundle(box, OLD_S)
+    before = gateway_bundle(box).stat()
+    ok(box)
+    after = gateway_bundle(box).stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns), (
+        "an apply with the same bundle rewrote the gateway's pod-ca.crt"
+    )
+
+
+def test_the_gateway_bundle_is_owned_before_it_is_placed(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    """The gateway may re-read `pod-ca.crt` at any moment: it must never see the file
+    owned by root (EACCES). The temp file is chowned (the test box is not root, so with
+    the chown tool) before the rename."""
+    _, b = ab
+    ok(box)
+    put(box, nxt=b.next_secret())
+    mark = len(box.timeline())
+    ok(box)
+    d = box.run_loom / "secrets" / "gateway"
+    want = f"{GATEWAY_UID}:{GATEWAY_UID}"
+    tmp = [
+        (owner, rec)
+        for owner, p, rec in chowns(box.timeline()[mark:])
+        if p.parent == d and p.name.startswith(".pod-ca.crt") and p.name.endswith(".tmp")
+    ]
+    assert tmp == [(want, False)], f"the temp file was not chowned {want} first: {tmp}"
 
 
 def test_the_drop_waits_for_the_gateways_new_certificate(box: Box, ab: tuple[PodCa, PodCa]) -> None:

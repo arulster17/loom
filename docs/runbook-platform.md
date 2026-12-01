@@ -273,8 +273,8 @@ production certificates (they are kept on the data volume, per CA).
 
 Exit codes: 0 done, 2 refused (the reason on stderr, nothing changed: not on a tmpfs, the
 site parameter lacks a key, the P4 rule, `--only` while the marker is set, a pod CA problem
-or rollover step out of order), 1 any other
-failure. Rendered files stay after a failed step; the next apply renders them again.
+or rollover step out of order), 1 any other failure. Rendered files stay after a failed
+step; the next apply renders them again.
 
 **After a failed apply.** An apply that stops during step 5 (or is cut off during it: a
 dropped session, a reboot) leaves the marker, and `release.json` still names the release

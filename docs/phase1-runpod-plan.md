@@ -466,8 +466,8 @@ reads the new gauge `loom_poolmgr_pool_reason`); P3 by the gauge
 and `docs/runbook-pod-ca.md`; P4 by `loom-deploy`, which deploys the gateway before the
 manager and refuses a manager newer than the gateway (also with `--only poolmgr`), and
 the runbook. The CA rollover in M3 is not zero downtime: requests can fail for minutes
-while the pool manager re-keys the pods. M4-1 (below, done) removes the trust failures. What Stripe live mode needs on top
-of M3 is listed under "Live-mode prerequisites" below.
+while the pool manager re-keys the pods. M4-1 (below, done) removes the trust failures.
+What Stripe live mode needs on top of M3 is listed under "Live-mode prerequisites" below.
 
 ### Follow-ups from the M1 pre-merge review (2026-11-15)
 
