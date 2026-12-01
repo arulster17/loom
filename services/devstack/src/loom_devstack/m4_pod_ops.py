@@ -7,10 +7,19 @@ there and prints only what is not secret: counts, pod ids and names, booleans.
     python - list-pods               # RunPod's pods: [{"id", "name", "desiredStatus"}]
     python - terminate <pod id>      # RunpodApi.terminate_pod (§3's fallback, C6, C15)
     python - preflight               # C0: P3, P6-P10 as booleans
+    python - lease-check             # C0: the lease writer check (P9), as below
 
 `M4_DATA` is defined by the driver at the top of the program text (stdin), so data never
-travels in argv. Standard library only, except `loom_bench`'s `RunpodApi` and `pydantic`,
-which the poolmgr image has (the manager uses them).
+travels in argv. Standard library only, except `loom_bench`'s `RunpodApi`, `pydantic` and
+`boto3`, which the poolmgr image has (the manager uses them).
+
+`lease-check` is `infra/aws/platform/README.md`'s "Live check" (branch m4-cap-35, spec §4
+C0): with the manager's own environment (the writer's credentials file, no instance
+metadata, no key variables), STS `GetCallerIdentity` must name the IAM user
+`loom-poolmgr-lease-writer` (the instance role keeps M3's lease rights, so only the caller
+proves whose key it is), a put, get, delete and second delete of `serving/leases/m4-check`
+succeed, and a put outside the prefix is refused. It prints the caller's ARN, the steps
+and the problems; never a key.
 """
 
 from __future__ import annotations
@@ -63,6 +72,81 @@ def preflight() -> dict[str, Any]:
     }
 
 
+LEASE_WRITER = ":user/loom-poolmgr-lease-writer"
+LEASE_CHECK_KEY = "serving/leases/m4-check"
+LEASE_CHECK_OUTSIDE = "m4-check-outside"
+CREDENTIALS_FILE = "/run/loom/secrets/poolmgr/aws-credentials"
+
+
+def lease_check() -> dict[str, Any]:
+    problems: list[str] = []
+    out: dict[str, Any] = {"caller_arn": None, "steps": {}, "problems": problems}
+    env = os.environ
+    if env.get("AWS_EC2_METADATA_DISABLED") != "true":
+        problems.append("AWS_EC2_METADATA_DISABLED is not true in the poolmgr container")
+    if env.get("AWS_SHARED_CREDENTIALS_FILE") != CREDENTIALS_FILE:
+        problems.append(f"AWS_SHARED_CREDENTIALS_FILE is not {CREDENTIALS_FILE}")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_PROFILE"):
+        if name in env:
+            problems.append(f"{name} is set in the poolmgr container")
+    bucket = env.get("LOOM_POOLMGR_LEASE_BUCKET") or ""
+    if not bucket:
+        problems.append("LOOM_POOLMGR_LEASE_BUCKET is not set")
+        return out
+    try:
+        import boto3  # type: ignore[import-untyped]
+        from botocore.exceptions import (  # type: ignore[import-untyped]
+            BotoCoreError,
+            ClientError,
+        )
+    except ImportError as e:
+        problems.append(f"boto3: {e}")
+        return out
+    session = boto3.session.Session()
+    creds = session.get_credentials()
+    out["credentials_method"] = None if creds is None else creds.method
+    try:
+        arn = str(session.client("sts").get_caller_identity()["Arn"])
+    except (BotoCoreError, ClientError) as e:
+        problems.append(f"sts get-caller-identity: {type(e).__name__}")
+        return out
+    out["caller_arn"] = arn
+    if not arn.endswith(LEASE_WRITER):
+        problems.append(f"the caller is {arn}, not the IAM user loom-poolmgr-lease-writer")
+        return out
+    s3 = session.client("s3")
+    steps = (
+        ("put", lambda: s3.put_object(Bucket=bucket, Key=LEASE_CHECK_KEY, Body=b"")),
+        ("get", lambda: s3.get_object(Bucket=bucket, Key=LEASE_CHECK_KEY)["Body"].read()),
+        ("delete", lambda: s3.delete_object(Bucket=bucket, Key=LEASE_CHECK_KEY)),
+        ("delete_again", lambda: s3.delete_object(Bucket=bucket, Key=LEASE_CHECK_KEY)),
+    )
+    for name, call in steps:
+        try:
+            call()
+            out["steps"][name] = "ok"
+        except (BotoCoreError, ClientError) as e:
+            code = e.response["Error"].get("Code") if isinstance(e, ClientError) else None
+            out["steps"][name] = code or type(e).__name__
+            problems.append(f"{name} of {LEASE_CHECK_KEY}: {out['steps'][name]}")
+            return out
+    try:
+        s3.put_object(Bucket=bucket, Key=LEASE_CHECK_OUTSIDE, Body=b"")
+    except ClientError as e:
+        code = e.response["Error"].get("Code")
+        out["steps"]["put_outside"] = code
+        if code != "AccessDenied":
+            problems.append(f"a put outside serving/leases/ answered {code}, not AccessDenied")
+    else:
+        out["steps"]["put_outside"] = "ok"
+        problems.append("the lease writer can put outside serving/leases/")
+        try:
+            s3.delete_object(Bucket=bucket, Key=LEASE_CHECK_OUTSIDE)
+        except ClientError:
+            problems.append(f"delete {LEASE_CHECK_OUTSIDE} by hand")
+    return out
+
+
 def main(argv: list[str]) -> None:
     cmd = argv[0] if argv else ""
     if cmd == "env-set":
@@ -90,6 +174,8 @@ def main(argv: list[str]) -> None:
         print(json.dumps({"terminated": pod_id}))
     elif cmd == "preflight":
         print(json.dumps(preflight()))
+    elif cmd == "lease-check":
+        print(json.dumps(lease_check()))
     else:
         raise SystemExit(f"m4_pod_ops: unknown command {cmd!r}")
 
