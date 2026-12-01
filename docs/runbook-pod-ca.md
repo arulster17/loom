@@ -27,7 +27,9 @@ Contracts: [phase1-contracts.md](phase1-contracts.md) §2, §9.
 ## Alarms
 
 - **P3** `loom_poolmgr_ca_expiry_seconds` below 30 days. Do the rollover below now: it
-  takes an afternoon, the refusal at 2 days takes serving down.
+  takes an afternoon, the refusal at 2 days takes serving down. With 2 days or less left
+  `loom-deploy` refuses step 1 too (the recreated manager would not start): switch at
+  once as for a compromised key (below), to a CA `new-ca` made.
   (A manager that refuses to start publishes nothing, so the alarm treats missing data as
   breaching: a P3 in ALARM with the manager down means look at `docker logs "$PM"`
   (`$PM` as in the rollover below) first.)
@@ -206,10 +208,15 @@ only for a compromised key (below).
   may already run the new step. The apply-in-progress marker
   (`/var/lib/loom/apply-in-progress.json`, `pod_ca_pending`) records it, and the next apply
   must be legal from the recorded step and from each pending one: retry the step, or roll
-  it back one step. A jump further back (a failed step 2, then step 0) is refused.
+  it back one step. A jump further back (a failed step 2, then step 0) is refused. An
+  apply that failed earlier (pull, migrate) has already rendered the new files; the retry
+  still recreates the manager whenever the CA secrets differ from what any manager since
+  the record was started with, so check the new `poolmgr started at` line as usual.
 
 `loom-deploy` refuses any other order (a skip from 0 to 2 or 1 to 3, a switch with
-`pod-ca-next` empty, a drop too early) and says which step comes first.
+`pod-ca-next` empty, a drop too early) and says which step comes first. It also refuses
+an apply that brings the manager up while `pod-ca` has 2 days or less left (the manager
+would refuse to start); an expired CA in `pod-ca-next` is only a warning.
 
 ### A compromised CA key
 

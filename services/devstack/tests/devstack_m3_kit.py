@@ -662,14 +662,32 @@ if argv[:1] == ["compose"]:
     if sub == "version":
         print("Docker Compose version v2.30.0"); sys.exit(0)
     if sub == "pull":
-        sys.exit(0)
+        sys.exit(int(cfg.get("pull_exit", 0)))
     if sub == "run":
         names = positional(rest, RUN_VALUED)
         svc = names[0] if names else ""
         sys.exit(int(cfg.get("run_exit", {}).get(svc, 0)))
     if sub == "up":
+        # Compose leaves a running container as it is unless `--force-recreate` (or a new
+        # image or config, which this fake does not model): a changed bind-mounted file
+        # alone does not restart it. A (re)start records what the service loaded: the
+        # sha256 of each file in its secret directory (M4-1 review round 3).
+        import hashlib
+        started = cfg.setdefault("started", {})
         for svc in positional(rest, UP_VALUED):
-            cfg.setdefault("started", {})[svc] = cfg.get("started", {}).get(svc, 0) + 1
+            if started.get(svc) and "--force-recreate" not in rest:
+                continue
+            started[svc] = started.get(svc, 0) + 1
+            loaded = {}
+            d = os.path.join(os.environ.get("LOOM_DEPLOY_ROOT", "/"), "run", "loom",
+                             "secrets", svc)
+            if os.path.isdir(d):
+                for name in sorted(os.listdir(d)):
+                    if not os.path.isfile(os.path.join(d, name)):
+                        continue
+                    with open(os.path.join(d, name), "rb") as f:
+                        loaded[name] = hashlib.sha256(f.read()).hexdigest()
+            cfg.setdefault("loaded", {})[svc] = loaded
         save(); sys.exit(0)
     if sub == "ps":
         for svc in positional(rest, PS_VALUED):

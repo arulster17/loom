@@ -18,7 +18,12 @@ What is checked:
   `ca.crt` stays the signer; `deploy/compose.prod.yml` gives the manager
   `LOOM_POOLMGR_CA_BUNDLE`;
 - recreates: the gateway is never `--force-recreate`d by a CA change (it hot-reloads the
-  bundle), but still is for a changed `redis-ca.crt`; the manager is, at each CA step;
+  bundle), but still is for a changed `redis-ca.crt`; the manager is, at each CA step,
+  and also on a retry whose render matches an earlier failed apply's (failed at pull,
+  migrate or Redis, a forced switch included), but not by an apply with no CA change; the
+  fake docker restarts a service only on its first `up` or `--force-recreate` (as
+  compose does for bind-mounted files) and records the files it loaded, which must match
+  the render after each successful step;
 - the record: `release.json`'s `pod_ca` (`signer`, `bundle`, `client`: sha256 of each
   certificate's DER) is written only by a successful apply that brought the poolmgr up;
 - the guards: steps 1-3 and both rollbacks pass; the skips 0->2 and 1->3 and a step 2 with
@@ -37,7 +42,9 @@ What is checked:
   mtime, the switch guard's clock) as it is;
 - refusals (exit 2) on CA and pairing problems: a certificate without BasicConstraints
   CA:TRUE, a `pod-ca` key that is not the certificate's, a `poolmgr-client` not signed by
-  `pod-ca` or with another key; `--force-ca-switch` lifts the switch and drop guards only;
+  `pod-ca` or with another key, a switch to a signer with 2 days or less left (the
+  manager's `server_cert_renew_before_s`); an expired CA in `pod-ca-next` is a warning;
+  `--force-ca-switch` lifts the switch and drop guards only;
 - a refusal changes nothing (no file under the deploy root, no `up`), and `pod-ca-next`'s
   value is on no command line, in no output, log or temporary file;
 - every apply prints the bundle, one line per CA (common name, sha256 prefix, `signer`
@@ -49,6 +56,7 @@ Linux only (a tmpfs deploy root under /dev/shm, POSIX modes, openssl).
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -215,6 +223,22 @@ def forced_since(box: Box, mark: int) -> set[str]:
     return {svc for svc, rest in ups_since(box, mark).items() if "--force-recreate" in rest}
 
 
+def assert_manager_loaded_render(box: Box) -> None:
+    """The running manager (the fake docker's last start of poolmgr, which records the
+    sha256 of each file in its secret directory) loaded the rendered CA files: the record
+    describes a manager that really runs (review round 3)."""
+    loaded = box.load_docker().get("loaded", {}).get("poolmgr", {})
+    for name in ("ca.crt", "ca-bundle.crt", "client.crt"):
+        want = hashlib.sha256(secret_file(box, "poolmgr", name).read_bytes()).hexdigest()
+        assert loaded.get(name) == want, f"the running manager did not load this {name}"
+
+
+def set_docker(box: Box, **values: Any) -> None:
+    box.docker_cfg = box.load_docker()  # the fake docker rewrites docker.json
+    box.docker_cfg.update(values)
+    box.save_docker()
+
+
 def gateway_pem(box: Box) -> Path:
     return box.var_lib / "gateway-cert" / "loom-gateway.pem"
 
@@ -292,6 +316,7 @@ def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     ok(box)
     assert_rendered(box, a, a)
     assert_record(box, a, a)
+    assert_manager_loaded_render(box)
 
     mark = len(box.timeline())
     put(box, nxt=b.next_secret())
@@ -300,6 +325,7 @@ def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     assert_record(box, a, a, b)
     assert "gateway" not in forced_since(box, mark), "step 1 recreated the gateway"
     assert "poolmgr" in forced_since(box, mark), "step 1 did not recreate the manager"
+    assert_manager_loaded_render(box)
     step1 = secret_file(box, "gateway", "pod-ca.crt").read_bytes()
 
     age_gateway_bundle(box, OLD_S)  # the gateway has loaded {A,B}
@@ -313,6 +339,7 @@ def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     )
     assert "gateway" not in forced_since(box, mark), "step 2 recreated the gateway"
     assert "poolmgr" in forced_since(box, mark), "step 2 did not recreate the manager"
+    assert_manager_loaded_render(box)
 
     put_gateway_cert(box, b, age_s=OLD_S)  # the new manager issued it from B
     mark = len(box.timeline())
@@ -322,6 +349,10 @@ def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     assert_record(box, b, b)
     assert "gateway" not in forced_since(box, mark), "step 3 recreated the gateway"
     assert "poolmgr" in forced_since(box, mark), "step 3 did not recreate the manager"
+    assert_manager_loaded_render(box)
+    mark = len(box.timeline())
+    ok(box)  # nothing changed: the manager keeps running
+    assert "poolmgr" not in forced_since(box, mark), "an unchanged apply recreated the manager"
 
 
 def test_a_changed_redis_ca_still_recreates_the_gateway(box: Box) -> None:
@@ -434,6 +465,7 @@ def test_a_failed_step_2_can_be_retried_or_rolled_back(box: Box, ab: tuple[PodCa
     failed_step_2(box, a, b)
     ok(box)  # the retry
     assert_record(box, b, a, b)
+    assert_manager_loaded_render(box)
     put_gateway_cert(box, b, age_s=OLD_S)
     put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
     ok(box)
@@ -454,11 +486,64 @@ def test_the_managers_that_may_run_add_up_over_failed_applies(
     put(box, nxt="{}")
     refused(box)
     put(box, nxt=b.next_secret())
-    ok(box)  # the rollback, finished
+    mark = len(box.timeline())
+    ok(box)  # the rollback, finished: its render is the failed one's, unchanged on disk
+    assert "poolmgr" in forced_since(box, mark), "the finished rollback left the B manager"
     assert_record(box, a, a, b)
+    assert_manager_loaded_render(box)
     put(box, nxt="{}")
     ok(box)  # then step 0
     assert_record(box, a, a)
+
+
+@pytest.mark.parametrize("fails_at", ["pull", "migrate", "redis"])
+def test_a_retried_step_1_recreates_the_manager(
+    box: Box, ab: tuple[PodCa, PodCa], fails_at: str
+) -> None:
+    """A step-1 apply that rendered and then failed before the manager's update leaves the
+    poolmgr directory as the retry renders it; the retry must still recreate the manager
+    (compose keeps a container whose bind-mounted files changed), or the record claims CA
+    material the manager never loaded."""
+    a, b = ab
+    ok(box)
+    put(box, nxt=b.next_secret())
+    if fails_at == "redis":
+        fail_after(box, "redis")
+    else:
+        set_docker(
+            box, **({"pull_exit": 1} if fails_at == "pull" else {"run_exit": {"migrate": 1}})
+        )
+        failed = apply(box)
+        assert failed.returncode == 1, ran(failed)
+        set_docker(box, pull_exit=0, run_exit={})
+    assert_record(box, a, a)
+    mark = len(box.timeline())
+    ok(box)  # the retry
+    assert "poolmgr" in forced_since(box, mark), "the retry did not recreate the manager"
+    assert_rendered(box, a, a, b)
+    assert_record(box, a, a, b)
+    assert_manager_loaded_render(box)
+
+
+def test_a_forced_switch_retried_after_a_failed_pull_recreates_the_manager(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    """Compromised key: `--force-ca-switch` straight to {B}. The first apply rendered {B}
+    (the gateway hot-reloads it) and failed at pull; the retry must bring up a manager
+    that signs with B, or every request fails until someone restarts it."""
+    _, b = ab
+    ok(box)
+    put(box, pod_ca=b, client=b, nxt="{}")
+    set_docker(box, pull_exit=1)
+    failed = apply(box, "--force-ca-switch")
+    assert failed.returncode == 1, ran(failed)
+    set_docker(box, pull_exit=0)
+    mark = len(box.timeline())
+    ok(box, "--force-ca-switch")
+    assert "poolmgr" in forced_since(box, mark), "the retry did not recreate the manager"
+    assert_rendered(box, b, b)
+    assert_record(box, b, b)
+    assert_manager_loaded_render(box)
 
 
 # ---------------------------------------------------------------- the guards
@@ -697,6 +782,39 @@ def test_force_ca_switch_does_not_lift_ca_or_pairing_refusals(
     ok(box)
     put_bad(box, bad_secrets(case, a, b))
     refused(box, "--force-ca-switch")
+
+
+# ---------------------------------------------------------------- the signer's lifetime
+
+
+def test_a_switch_to_a_signer_with_2_days_or_less_is_refused(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    """The recreated manager would refuse to start (server_cert_renew_before_s, 2 days):
+    refused before anything is written, `--force-ca-switch` included."""
+    a, _ = ab
+    short = make_pod_ca("Loom pod CA 1 day m41", days=1)
+    walk_to_1(box, a, short)
+    age_gateway_bundle(box, OLD_S)
+    put(box, nxt=a.next_secret(), pod_ca=short, client=short)
+    for extra in ((), ("--force-ca-switch",)):
+        proc = refused(box, *extra)
+        out = proc.stdout + proc.stderr
+        assert "loom/platform/pod-ca" in out and "2 days" in out, ran(proc)
+
+
+def test_an_expired_ca_in_pod_ca_next_is_a_warning(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, _ = ab
+    old = make_pod_ca(
+        "Loom pod CA expired m41",
+        days=30,
+        start=dt.datetime.now(dt.UTC) - dt.timedelta(days=60),
+    )
+    ok(box)
+    put(box, nxt=old.next_secret())
+    proc = ok(box)
+    assert "expired" in (proc.stdout + proc.stderr).lower(), ran(proc)
+    assert_record(box, a, a, old)
 
 
 # ---------------------------------------------------------------- secrecy

@@ -44,7 +44,10 @@ import time
 import urllib.parse
 from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # TypeGuard is Python 3.10+; the box's system python3 is 3.9
+    from typing import TypeGuard
 
 SITE_PARAMETER = "/loom/platform/site"
 SECRET_PREFIX = "loom/platform/"
@@ -934,12 +937,36 @@ def _warn_expired(ders: Sequence[bytes], name: str) -> None:
             )
 
 
+def check_signer_left(signer: bytes, manager_starts: bool) -> None:
+    """The manager refuses to start when its signing CA has `server_cert_renew_before_s`
+    or less left (`Manager.start`; `SIGNER_MIN_LEFT_S`). An apply that brings the poolmgr
+    up refuses such a `pod-ca` (it would leave the box without a manager mid-deploy),
+    `--force-ca-switch` included; one that does not (`--only` without the poolmgr) warns."""
+    info = ca_infos([signer]).get(signer, {})
+    not_after = info.get("notAfter")
+    if not not_after:
+        return
+    left = ssl.cert_time_to_seconds(not_after) - time.time()
+    if left > SIGNER_MIN_LEFT_S:
+        return
+    state = "expired" if left <= 0 else f"has {left / 86400:.1f} days left"
+    text = (
+        f"secret {secret_id('pod-ca')}: the signing CA {ca_name(info)!r} {state} "
+        f"({not_after}); the manager refuses to start with 2 days or less left "
+        "(server_cert_renew_before_s): put a new CA (docs/runbook-pod-ca.md)"
+    )
+    if manager_starts:
+        raise Refused(text)
+    say(f"warning: {text}")
+
+
 def ca_bundle(pod_ca_crt: str, pod_ca_next_raw: str | None) -> str:
     """The trust bundle (M4-1): `pod-ca`'s `crt` (exactly one CA certificate) plus the
     `crt` of `pod-ca-next` (`pod_ca_next_raw`: the raw value; None, `{}` or a blank `crt`
     is empty), each certificate once (by DER), sorted by sha256 of the DER, each re-encoded
     as PEM. So the switch (A,B becoming B,A) renders the same bytes. Anything else is
-    `Refused`, naming the secret and never its value; an expired CA is a warning."""
+    `Refused`, naming the secret and never its value; an expired CA in `pod-ca-next` is
+    a warning."""
     own = pem_ders(pod_ca_crt, "pod-ca")
     if len(own) != 1:
         raise Refused(
@@ -964,8 +991,7 @@ def ca_bundle(pod_ca_crt: str, pod_ca_next_raw: str | None) -> str:
         if crt.strip():
             extra = pem_ders(crt, "pod-ca-next")
             _ca_store(extra, "pod-ca-next")
-    _warn_expired(own, "pod-ca")
-    _warn_expired(extra, "pod-ca-next")
+    _warn_expired(extra, "pod-ca-next")  # the signer's lifetime: `check_signer_left`
     unique = sorted(set(own + extra), key=sha256_hex)
     return "".join(ssl.DER_cert_to_PEM_cert(d) for d in unique)
 
@@ -1202,6 +1228,9 @@ def bootstrap_gateway_cert(paths: Paths, ca_crt: str, ca_key: str) -> None:
 # The gateway's LOOM_GATEWAY_CERT_CHECK_S (compose.prod.yml keeps its default): it re-reads
 # its client certificate at least this often. The drop step waits for twice that.
 GATEWAY_CERT_CHECK_S = 60
+# config/serving.yaml lifecycle.server_cert_renew_before_s (a test keeps them equal): the
+# manager refuses to start when its signing CA has this long or less left.
+SIGNER_MIN_LEFT_S = 172800
 # Files a service hot-reloads: a change to them alone does not recreate it (M4-1: the
 # gateway re-reads its trust bundle, so no rollover step restarts it). `write_render`
 # places them owned by the service's uid (never unreadable to it) and leaves them as they
@@ -1688,15 +1717,18 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
         log.record("render", "start")
         rendered = prepare_render(paths, site, manifest)
         pod_ca_pending = pending_pod_cas(pending)
+        recorded_ca = recorded_pod_ca(paths, previous)  # before the render replaces the files
+        new_ca = rendered.pod_ca_record()
         check_pod_ca_guards(
             paths,
-            recorded_pod_ca(paths, previous),
+            recorded_ca,
             pod_ca_pending,
-            rendered.pod_ca_record(),
+            new_ca,
             rendered.bundle,
             only,
             force_ca_switch,
         )
+        check_signer_left(rendered.signer, ("up", "poolmgr") in steps)
         print_bundle(rendered)
         changed = write_render(paths, rendered)
         log.record("render", "ok")
@@ -1717,6 +1749,14 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
 
         names = [s[1] for s in steps if s[0] == "up"]
         forced = set(changed)
+        # The manager may run other CA material than this render: compose keeps a running
+        # container whose bind-mounted files changed, and an earlier apply may have
+        # rendered these files and failed before the manager's update. Recreate it, so
+        # the record only ever names material a manager was started with (M4-1).
+        if "poolmgr" in names and any(
+            _ca_changed(old, new_ca) for old in [recorded_ca, *pod_ca_pending] if old is not None
+        ):
+            forced.add("poolmgr")
         # A same-release apply after a reboot (the secret files were gone) must bring every
         # service back: a redis that is not healthy, or whose secret files changed, is
         # recreated too.
@@ -1731,10 +1771,10 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
             names.insert(0, "redis")  # an unfinished apply may have changed Redis's image
         timeout = health_timeout()
         step = "update"
-        if "poolmgr" in names and rendered.pod_ca_record() not in pod_ca_pending:
+        if "poolmgr" in names and new_ca not in pod_ca_pending:
             # Before `up` can recreate the manager: if the apply fails after that, the next
             # one checks its step against this manager too (M4-1).
-            pod_ca_pending.append(rendered.pod_ca_record())
+            pod_ca_pending.append(new_ca)
         write_marker(paths, sha, only, pod_ca_pending)
         for svc in names:
             log.record("update", "start", service=svc)
@@ -1758,7 +1798,7 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
 
         step = "record"
         log.record("record", "start")
-        pod_ca = rendered.pod_ca_record() if "poolmgr" in names else None
+        pod_ca = new_ca if "poolmgr" in names else None
         write_release(paths, manifest, previous, names, full=only is None, pod_ca=pod_ca)
         paths.apply_marker.unlink(missing_ok=True)
         log.record("record", "ok")

@@ -140,8 +140,13 @@ value):
   holding more or fewer than one certificate; bad DER: the re-encoded DER certificates are
   loaded as `cadata` bytes into `ssl.SSLContext(PROTOCOL_TLS_CLIENT)` (in memory), which
   raises on junk (`ssl.PEM_cert_to_DER_cert` alone is lenient base64); and
-  `cert_store_stats()["x509_ca"]` must equal the distinct count. Expired CAs
-  (`get_ca_certs()` `notAfter`) print a warning.
+  `cert_store_stats()["x509_ca"]` must equal the distinct count. An expired CA in
+  `pod-ca-next` (`get_ca_certs()` `notAfter`) prints a warning.
+- **The signer's lifetime (review round 3)**: the manager refuses to start when its
+  signing CA has `server_cert_renew_before_s` (2 days, `config/serving.yaml`) or less left
+  (`Manager.start`). An apply that brings the poolmgr up refuses such a `pod-ca` (expired
+  included), `--force-ca-switch` too; one that does not (`--only` without the poolmgr)
+  warns. `deploy.SIGNER_MIN_LEFT_S` holds the value; a test keeps it equal to the config.
 - **CA and pairing (openssl in `_crypto_dir`, tmpfs, removed afterwards, as `issue_cert`
   does)**: every bundle certificate is v3 with `basicConstraints` `CA:TRUE`
   (`openssl x509 -noout -ext basicConstraints`; `X509_check_ca` above also counts
@@ -168,6 +173,12 @@ value):
   and refuse if either refuses. A retry of the step and a one-step rollback pass; a failed
   step 2 followed by step 0 is refused (B, the pending signer, is not in {A}). A marker
   that cannot be read gives no entries (a warning; the record alone guards).
+- **Recreate on CA change (review round 3)**: compose keeps a running container whose
+  bind-mounted files changed, and an apply can render and then fail before the manager's
+  update (pull, migrate, an earlier service). So the poolmgr is `--force-recreate`d
+  whenever the rendered CA material differs from the record or from any pending entry,
+  not only when its secret directory changed in this render. The record then only names
+  material a manager was started with. An apply with no CA change does not restart it.
 - **Switch guard**: when the new signer differs from the recorded one, refuse unless the
   new signer is in the recorded bundle ("put the new CA in pod-ca-next and apply first")
   and the gateway's current `pod-ca.crt` holds it and its mtime is older than 2 x

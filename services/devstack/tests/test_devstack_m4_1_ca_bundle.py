@@ -14,7 +14,13 @@ with `deploy.Refused` (exit 2) naming the secret and never its value: text outsi
 CERTIFICATE blocks (a pasted private key, junk), a key other than `crt`, not a JSON
 object, a CERTIFICATE block that is not a certificate (bad base64, or base64 that is not
 DER), a certificate that is not a CA; and `pod-ca`'s `crt` holding more or fewer than one
-certificate. An expired CA is kept, with a warning (stderr).
+certificate. An expired CA in `pod-ca-next` is kept, with a warning (stderr).
+
+`deploy.check_signer_left(signer_der, manager_starts)` (review round 3): the manager
+refuses to start when its signing CA has `server_cert_renew_before_s` (2 days,
+`config/serving.yaml`) or less left (`manager.py`, `Manager.start`). So an apply that
+brings the poolmgr up refuses (naming `pod-ca`) a signer with 2 days or less left, expired
+included; an apply that does not (`--only` without the poolmgr) only warns.
 
 Pure: no openssl, no files; runs on Windows too. The CA checks that need openssl (v3
 BasicConstraints, key pairs, the client certificate's chain) are T7's.
@@ -31,7 +37,8 @@ import ssl
 from collections.abc import Callable
 
 import pytest
-from devstack_m3_kit import PodCa, make_pod_ca
+import yaml
+from devstack_m3_kit import ROOT, PodCa, make_pod_ca
 
 from loom_devstack import deploy
 
@@ -48,6 +55,8 @@ def cas() -> dict[str, PodCa]:
         "expired": make_pod_ca(
             "Loom pod CA expired", days=30, start=dt.datetime.now(dt.UTC) - 60 * DAY
         ),
+        "1-day": make_pod_ca("Loom pod CA 1 day", days=1),
+        "3-days": make_pod_ca("Loom pod CA 3 days", days=3),
     }
 
 
@@ -220,3 +229,40 @@ def test_pod_ca_must_hold_exactly_one_ca_certificate(cas: dict[str, PodCa], case
     assert "pod-ca" in message, message
     for part in value_parts(crt):
         assert part not in message, f"the refusal shows part of the value: {message}"
+
+
+# ---------------------------------------------------------------- the signer's lifetime
+
+
+def test_the_signer_minimum_matches_the_managers_renew_before() -> None:
+    doc = yaml.safe_load((ROOT / "config" / "serving.yaml").read_text(encoding="utf-8"))
+    assert doc["lifecycle"]["server_cert_renew_before_s"] == deploy.SIGNER_MIN_LEFT_S
+
+
+@pytest.mark.parametrize("name", ["expired", "1-day"])
+def test_a_signer_with_2_days_or_less_is_refused_when_the_manager_starts(
+    cas: dict[str, PodCa], name: str
+) -> None:
+    with pytest.raises(deploy.Refused) as e:
+        deploy.check_signer_left(cas[name].der, manager_starts=True)
+    assert deploy.secret_id("pod-ca") in str(e.value), e.value
+    assert cas[name].crt.splitlines()[1] not in str(e.value)
+
+
+@pytest.mark.parametrize("name", ["expired", "1-day"])
+def test_a_signer_with_2_days_or_less_is_a_warning_when_the_manager_does_not_start(
+    cas: dict[str, PodCa], name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    deploy.check_signer_left(cas[name].der, manager_starts=False)
+    said = capsys.readouterr()
+    assert "warning" in (said.out + said.err).lower(), said
+    assert deploy.secret_id("pod-ca") in said.out + said.err, said
+
+
+@pytest.mark.parametrize("name", ["a", "3-days"])
+def test_a_signer_with_more_than_2_days_passes_quietly(
+    cas: dict[str, PodCa], name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    deploy.check_signer_left(cas[name].der, manager_starts=True)
+    said = capsys.readouterr()
+    assert "warning" not in (said.out + said.err).lower(), said
