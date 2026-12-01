@@ -413,6 +413,8 @@ whether M4 can run against a gateway on the user's machine comes first. If it ca
 runs before M3 Stage B; if not, the order stays M3 → M4 → M5. The site stays up after
 M3 Stage B (no teardown). M4 and M5 have the user's standing approval within their caps
 (CLAUDE.md, "Spending money: ask first").
+The check's result: [m4-local-gateway-check.md](m4-local-gateway-check.md) (works with
+changes; the order is the user's decision).
 
 | # | What | Paid? | Acceptance (§8.4 item in brackets) |
 |---|---|---|---|
