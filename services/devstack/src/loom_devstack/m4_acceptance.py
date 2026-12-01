@@ -47,7 +47,6 @@ import base64
 import binascii
 import contextlib
 import datetime as dt
-import hashlib
 import ipaddress
 import json
 import os
@@ -62,7 +61,14 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from loom_devstack import m4_items_load, m4_items_pod, m4_items_tls, m4_items_usage
+from loom_devstack import (
+    m4_items_load,
+    m4_items_pod,
+    m4_items_tls,
+    m4_items_usage,
+    m4_lab,
+    m4_requests,
+)
 from loom_devstack.acceptance import AcceptanceError, ItemResult, say
 from loom_devstack.m4_session import (
     ACCEPTANCE_DIR,
@@ -574,42 +580,36 @@ def check_gateway_metrics(text: str) -> list[str]:
     return [f"the gateway has no {name} (P4/P15)" for name in GATEWAY_METRICS if name not in text]
 
 
-# P12: the Lab CSVs, copied into the devstack image at their repository paths under /app.
-LAB_FILES = (
-    "reports/8b-config-sweep-v1/leaderboard.csv",
-    "reports/70b-h100-v2/leaderboard.csv",
-    "docs/img/data/70b-h100-9f0853d7-load-sweep.csv",
-)
-WORKLOAD = {"8b": "chat-sharegpt", "70b": "fixed-1k-1k", "rehearse": "chat-sharegpt"}
-
-
 def check_lab_files(root: Path) -> list[str]:
+    """P12: the Lab CSVs (`m4_lab.LAB_FILES`), in the image at their repository paths."""
     return [
-        f"the Lab file {p} is not in the image (P12)" for p in LAB_FILES if not (root / p).is_file()
+        f"the Lab file {p} is not in the image (P12)"
+        for p in m4_lab.LAB_FILES
+        if not (root / p).is_file()
     ]
 
 
-def check_request_sets(requests_dir: Path, phase: str) -> list[str]:
-    """P13: `<requests>/manifest.json` maps each prepared set's file name to its sha256;
-    every listed file matches and the phase's workload has a set."""
-    manifest = requests_dir / "manifest.json"
-    if not manifest.is_file():
-        return [f"{manifest} is missing (P13)"]
+def check_request_sets(requests_dir: Path, phase: str, release: str | None) -> list[str]:
+    """P13 (§4 C0, "the request sets match their sha256"): `m4_requests.verify` checks
+    every file `manifest.json` names against its sha256 and each set against `sets.json`;
+    the phase's set must be there (the rehearsal sends the 8B's, `m4_items_load
+    .REHEARSAL_SET`), and the sets must be built from the release itself (`sets.json`'s
+    `source_commit`: the `images` workflow passes `--source-commit $GITHUB_SHA`). With no
+    release (a local rehearsal on the dev stack) the commit is not compared."""
+    set_phase = m4_items_load.REHEARSAL_SET if phase == "rehearse" else phase
     try:
-        sets = json.loads(manifest.read_text())
-    except json.JSONDecodeError as e:
-        return [f"{manifest} is not JSON: {e}"]
+        doc = m4_requests.verify(requests_dir)
+    except m4_requests.RequestSetError as e:
+        return [f"request sets (P13): {e}"]
     out = []
-    for name, want in sorted(dict(sets).items()):
-        path = requests_dir / name
-        if not path.is_file():
-            out.append(f"request set {name} is missing (P13)")
-            continue
-        got = hashlib.sha256(path.read_bytes()).hexdigest()
-        if got != want:
-            out.append(f"request set {name}: sha256 {got[:12]} != {str(want)[:12]} (P13)")
-    if not any(n.startswith(WORKLOAD[phase]) for n in dict(sets)):
-        out.append(f"no {WORKLOAD[phase]} request set (P13)")
+    if set_phase not in doc["sets"]:
+        out.append(f"no {m4_requests.set_file(set_phase)} request set (P13)")
+    commit = doc.get("source_commit")
+    if release and commit != release:
+        out.append(
+            f"the request sets were built from {str(commit)[:12]}, not the release"
+            f" {release[:12]} (P13)"
+        )
     return out
 
 
@@ -752,7 +752,7 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
     except Exception as e:
         problems.append(f"gateway metrics: {type(e).__name__}: {e}"[:300])
     problems += check_lab_files(Path(args.lab_root))
-    problems += check_request_sets(Path(args.requests_dir), phase)
+    problems += check_request_sets(Path(args.requests_dir), phase, ctx.report.release)
     if paid:
         problems += m4_items_load.check_load_inputs(
             Path(args.requests_dir), phase, m4_items_load.lab_roots(args)
@@ -1505,7 +1505,7 @@ def _box_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gateway-metrics", default="http://gateway:9100/metrics")
     p.add_argument("--acceptance-dir", default=str(ACCEPTANCE_DIR))
     p.add_argument("--requests-dir", default=str(ACCEPTANCE_DIR / "requests"))
-    p.add_argument("--lab-root", default="/app", help="where the Lab CSVs are (P12)")
+    p.add_argument("--lab-root", default=m4_lab.IN_IMAGE_DIR, help="where the Lab CSVs are (P12)")
     p.add_argument("--json", help="the report (default: <acceptance dir>/m4-<phase>.json)")
     p.add_argument(
         "--manual-timeout-s",

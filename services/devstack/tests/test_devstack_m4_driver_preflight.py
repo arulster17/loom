@@ -28,6 +28,7 @@ from devstack_m4_driver_kit import T0, Kit, answer_manual, make_ctx
 
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_items_load as load
+from loom_devstack import m4_lab, m4_requests
 from loom_devstack.acceptance import AcceptanceError
 from loom_devstack.m4_session import START_FILE, M4Start, SessionCtx, SmokeRun
 from loom_platform.serving import ServingConfig
@@ -178,10 +179,11 @@ def write_lab_set(
     window: tuple[float, float, float] | None = None,
     rate: float | None = None,
     workload: str | None = None,
+    source_commit: str | None = RELEASE,
 ) -> None:
-    """A `loom-m4-requests/1` set for `phase` as C10 reads it: the Lab row's rate, §5's
-    window and 3 repetitions unless overridden (two requests a repetition: C0 reads the
-    layout, not the load)."""
+    """A `loom-m4-requests/1` set for `phase` as C10 reads it (`m4_requests.load_set`): the
+    Lab row's rate, §5's window and 3 repetitions unless overridden (two requests a
+    repetition: C0 reads the layout, not the load), built from `source_commit`."""
     d.mkdir(parents=True, exist_ok=True)
     duration, warmup, drain = window or load.LAB_WINDOW[phase]
     lines, meta = [], []
@@ -194,12 +196,15 @@ def write_lab_set(
                 "arrival_s": 50.0 + i,
                 "warmup": False,
                 "endpoint": "chat",
+                "expected_prompt_tokens": 1,
+                "max_tokens": 16,
+                "meta": {},
                 "body": {"model": "m", "messages": [{"role": "user", "content": "x"}]},
             }
             lines.append(json.dumps(row))
         meta.append({"rep": rep, "seed": 100 + rep, "requests": 2})
     data = ("\n".join(lines) + "\n").encode()
-    name = f"{load.LAB[phase].workload}-{phase}.jsonl"
+    name = m4_requests.set_file(phase)
     (d / name).write_bytes(data)
     info = {
         "file": name,
@@ -213,7 +218,9 @@ def write_lab_set(
         "repetitions": reps,
         "reps": meta,
     }
-    doc = json.dumps({"format": "loom-m4-requests/1", "sets": {phase: info}}).encode()
+    doc = json.dumps(
+        {"format": m4_requests.FORMAT, "source_commit": source_commit, "sets": {phase: info}}
+    ).encode()
     (d / "sets.json").write_bytes(doc)
     manifest = {name: info["sha256"], "sets.json": hashlib.sha256(doc).hexdigest()}
     (d / "manifest.json").write_text(json.dumps(manifest))
@@ -245,26 +252,31 @@ def test_check_load_inputs_refuses_what_c10_would(
 def test_check_load_inputs_refuses_a_missing_set_or_lab_row(tmp_path: Path) -> None:
     write_lab_set(tmp_path, "8b")
     got = load.check_load_inputs(tmp_path, "70b", [REPO])  # no 70B set in sets.json
-    assert any("has no set for 70b" in p for p in got), got
+    assert any("has no set for phase '70b'" in p for p in got), got
     got = load.check_load_inputs(tmp_path, "8b", [tmp_path / "nowhere"])
     assert any("Lab row 8b" in p and "P12" in p for p in got), got
 
 
-def write_requests(d: Path, name: str = "chat-sharegpt-qwen3-8b.jsonl") -> None:
-    d.mkdir(parents=True, exist_ok=True)
-    (d / name).write_text('{"prompt": "x"}\n')
-    sha = hashlib.sha256((d / name).read_bytes()).hexdigest()
-    (d / "manifest.json").write_text(json.dumps({name: sha}))
-
-
 def test_check_request_sets(tmp_path: Path) -> None:
+    """C0's P13 check is `m4_requests.verify` (every file's sha256), the phase's set (the
+    rehearsal's is the 8B's) and the sets' `source_commit` against the release."""
     d = tmp_path / "requests"
-    assert m4.check_request_sets(d, "8b") == [f"{d / 'manifest.json'} is missing (P13)"]
-    write_requests(d)
-    assert m4.check_request_sets(d, "8b") == []
-    assert m4.check_request_sets(d, "70b") == ["no fixed-1k-1k request set (P13)"]
-    (d / "chat-sharegpt-qwen3-8b.jsonl").write_text("changed\n")
-    assert "sha256" in m4.check_request_sets(d, "8b")[0]
+    got = m4.check_request_sets(d, "8b", RELEASE)
+    assert len(got) == 1 and "manifest.json" in got[0] and "(P13)" in got[0]
+    write_lab_set(d, "8b")
+    assert m4.check_request_sets(d, "8b", RELEASE) == []
+    assert m4.check_request_sets(d, "rehearse", RELEASE) == []
+    assert m4.check_request_sets(d, "rehearse", None) == []  # a local rehearsal: no release
+    assert m4.check_request_sets(d, "70b", RELEASE) == [
+        "no fixed-1k-1k-70b.jsonl request set (P13)"
+    ]
+    got = m4.check_request_sets(d, "8b", "b" * 40)
+    assert got == [
+        f"the request sets were built from {RELEASE[:12]}, not the release {'b' * 12} (P13)"
+    ]
+    (d / "chat-sharegpt-8b.jsonl").write_text("changed" + chr(10))
+    got = m4.check_request_sets(d, "8b", RELEASE)
+    assert len(got) == 1 and "sha256" in got[0], got
 
 
 @pytest.mark.parametrize(
@@ -321,14 +333,11 @@ def box_ready(
     (acc / "m4-8b.json").write_text(
         json.dumps({"release": RELEASE, "passed": True, "session": {"c5b": gate}})
     )
-    for rel in m4.LAB_FILES:
+    for rel in m4_lab.LAB_FILES:
         f = Path(ctx.args.lab_root) / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes((REPO / rel).read_bytes())
-    if phase == "rehearse":
-        write_requests(Path(ctx.args.requests_dir), "chat-sharegpt-set.jsonl")
-    else:
-        write_lab_set(Path(ctx.args.requests_dir), phase)
+    write_lab_set(Path(ctx.args.requests_dir), "8b" if phase == "rehearse" else phase)
     ctx.serving = serving(phase)
     k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(GOOD_FLAGS)
     k.runner.scripts["list-pods"] = lambda args, stdin: "[]"

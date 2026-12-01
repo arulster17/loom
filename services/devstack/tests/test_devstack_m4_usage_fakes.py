@@ -251,13 +251,20 @@ def assert_no_secret_in_docker(env: Env) -> None:
 # ---------------------------------------------------------------------------- the helpers
 
 
-def test_residual_bound_and_mean_interval() -> None:
-    assert usage.residual_bound(0.006) == 85  # ceil(0.5 / 0.006) + 1
+def test_the_abort_arithmetic_is_m1s() -> None:
+    """C5's arithmetic and the cut's log line are M1's helpers (PR #35, tested in
+    test_devstack_m4_abort_helpers.py), not copies: the same objects."""
+    from loom_devstack import acceptance as acc
+
+    for name in (
+        "residual_bound",
+        "mean_interval",
+        "engine_prompt_tokens",
+        "cut_log_fields",
+        "CUT_LOG_MSG",
+    ):
+        assert getattr(usage, name) is getattr(acc, name), name
     assert usage.residual_bound(0.033) == 17  # a 70B at about 30 tokens/s
-    assert usage.residual_bound(0.0) == 501  # floored at 1 ms
-    assert usage.residual_bound(0.006, 4) == 4 * 84 + 1
-    assert usage.mean_interval([]) == 0.0
-    assert usage.mean_interval([1.0, 1.01, 1.02, 1.03]) == pytest.approx(0.01)
 
 
 def test_metric_sample_matches_the_exact_label_set() -> None:
@@ -274,36 +281,9 @@ def test_metric_sample_matches_the_exact_label_set() -> None:
     assert usage.metric_sample(text, usage.UNFORWARDED, {"model": "qwen3-8b"}) == 4321
 
 
-def test_cut_log_fields_finds_only_this_request_s_cut() -> None:
-    rid, other = "req-1", "req-2"
-
-    def line(r: str, received: int) -> str:
-        return json.dumps(
-            {
-                "msg": usage.CUT_LOG_MSG,
-                "request_id": r,
-                "received_bytes": received,
-                "backlog_bytes": 262_000,
-                "completion_tokens_received": 150,
-            }
-        )
-
-    logs = "\n".join(
-        [
-            f"not json {usage.CUT_LOG_MSG} {rid}",
-            line(other, 1),
-            json.dumps({"msg": "request done", "request_id": rid}),
-            line(rid, 270_000),
-        ]
-    )
-    got = usage.cut_log_fields(logs, rid)
-    assert got is not None and got["received_bytes"] == 270_000
-    assert usage.cut_log_fields(logs.replace(line(rid, 270_000), ""), rid) is None
-
-
 def test_cut_log_message_matches_the_gateway_s() -> None:
-    """The gateway logs this message at each cut (branch m4-abort-billing). Read as text:
-    importing loom_gateway.proxy needs fcntl. Skipped until that branch is in."""
+    """The gateway logs this message, with these fields, at each cut (PR #35). Read as
+    text: importing loom_gateway.proxy needs fcntl."""
     import importlib.util
 
     spec = importlib.util.find_spec("loom_gateway")
@@ -311,8 +291,7 @@ def test_cut_log_message_matches_the_gateway_s() -> None:
     source = (Path(next(iter(spec.submodule_search_locations))) / "proxy.py").read_text(
         encoding="utf-8"
     )
-    if "client_too_slow" not in source:
-        pytest.skip("the gateway has no client_too_slow cut yet (branch m4-abort-billing)")
+    assert "client_too_slow" in source
     assert f'"{usage.CUT_LOG_MSG}"' in source
     for name in ("received_bytes", "backlog_bytes", "completion_tokens_received"):
         assert f'"{name}"' in source

@@ -13,13 +13,14 @@ lease record is read the same way (`lease-record`). RunPod calls go through
 `m4_pod_ops` (`terminate`, `list-pods`). The driver's side never holds a pod token, and
 the tenant's key travels only in the `Authorization` header of its own requests.
 
-Abort billing (§9 Q4, P15, branch `m4-abort-billing`): a stream that ends early is
-billed what the gateway received from the engine. The unbilled residual (generation delta
-− billed) may be at most `R = n × ceil(0.5 s / TPOT) + 1`, TPOT being the driver's mean
-time between the first 10 content chunks, floored at 1 ms (`residual_bound`, as M1's on
-that branch). A slow reader is cut (`client_too_slow`, `loom_gateway_stream_aborts_total
-{reason="client_too_slow"}`) and the gateway logs `stream cut: client too slow` with
-`received_bytes` (contracts §9 "Stream reading").
+Abort billing (§9 Q4, P15, PR #35): a stream that ends early is billed what the gateway
+received from the engine. The unbilled residual (generation delta − billed) may be at most
+`R = n × ceil(0.5 s / TPOT) + 1`, TPOT being the driver's mean time between the first 10
+content chunks, floored at 1 ms. A slow reader is cut (`client_too_slow`,
+`loom_gateway_stream_aborts_total{reason="client_too_slow"}`) and the gateway logs
+`stream cut: client too slow` with `received_bytes` (contracts §9 "Stream reading"). The
+arithmetic and the cut's log line are M1's (`acceptance.residual_bound`, `mean_interval`,
+`engine_prompt_tokens`, `cut_log_fields`, `CUT_LOG_MSG`), used here as they are.
 
 Two choices made here that the spec's text does not spell out:
 
@@ -39,7 +40,6 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
-import math
 import os
 import re
 import socket
@@ -50,7 +50,19 @@ from typing import Any
 
 import httpx
 
-from loom_devstack.acceptance import AcceptanceError, Call, ItemResult, check, check_rows, say
+from loom_devstack.acceptance import (
+    CUT_LOG_MSG,
+    AcceptanceError,
+    Call,
+    ItemResult,
+    check,
+    check_rows,
+    cut_log_fields,
+    engine_prompt_tokens,
+    mean_interval,
+    residual_bound,
+    say,
+)
 from loom_devstack.m4_session import NotRun, PodRow, PoolmgrExec, SessionCtx
 
 # ---------------------------------------------------------------------------- constants
@@ -61,10 +73,8 @@ RUNNING = "vllm:num_requests_running"
 ENGINE_NAMES = (PROMPT_TOTAL, GENERATION_TOTAL, RUNNING)
 ABORTS = "loom_gateway_stream_aborts_total"
 UNFORWARDED = "loom_gateway_unforwarded_completion_tokens_total"
-CUT_LOG_MSG = "stream cut: client too slow"  # the gateway's warning at each cut (P15)
 
 CONTENT_CHUNKS = 10  # C5a, C5b, C6: content chunks read before the abort, stall or kill
-RESIDUAL_BUDGET_S = 0.5  # §4 C5: the RunPod-to-AWS RTT plus vLLM's abort
 C5A_MIN_TOKENS, C5A_MAX_TOKENS = 100, 400  # M1 item a part 1a
 C5B_TOKENS = 8000  # min_tokens = max_tokens: about 12 MB of stream at ~1.5 KB per token
 C5B_TOP_LOGPROBS = 20
@@ -410,26 +420,6 @@ def wait_metric(
         ctx.sleep(0.5)
 
 
-def cut_log_fields(logs: str, request_id: str) -> dict[str, Any] | None:
-    """The fields of the gateway's `stream cut: client too slow` JSON line for this
-    request (`received_bytes`, `backlog_bytes`, `completion_tokens_received`); None if
-    there is none. As M1's helper on branch `m4-abort-billing`."""
-    for line in logs.splitlines():
-        if CUT_LOG_MSG not in line or request_id not in line:
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if (
-            isinstance(obj, dict)
-            and obj.get("msg") == CUT_LOG_MSG
-            and obj.get("request_id") == request_id
-        ):
-            return obj
-    return None
-
-
 def gateway_logs(ctx: SessionCtx, since: dt.datetime) -> str:
     """The gateway container's log since `since` (it holds request ids and sizes, never
     prompt text: C12 checks that). Read here, never printed."""
@@ -441,22 +431,6 @@ def gateway_logs(ctx: SessionCtx, since: dt.datetime) -> str:
     if code != 0:
         raise AcceptanceError(f"docker logs of the gateway: exit {code}")
     return out + "\n" + err
-
-
-# ---------------------------------------------------------------------------- abort arithmetic
-
-
-def mean_interval(times: list[float]) -> float:
-    """Mean time between consecutive entries; 0 with fewer than two."""
-    if len(times) < 2:
-        return 0.0
-    return (times[-1] - times[0]) / (len(times) - 1)
-
-
-def residual_bound(tpot: float, n: int = 1) -> int:
-    """§4 C5: R = n x ceil(0.5 s / TPOT) + 1, TPOT floored at 1 ms (chunks that arrived
-    together say nothing about the engine's pace)."""
-    return n * math.ceil(RESIDUAL_BUDGET_S / max(tpot, 0.001)) + 1
 
 
 # ---------------------------------------------------------------------------- requests
@@ -697,9 +671,10 @@ def _abort_checks(
     }
     res.numbers.update(nums)
     check(row["status"] == "aborted", f"{name}: status {row['status']}, not aborted")
+    want_dp = engine_prompt_tokens(int(row["prompt_tokens"]))  # one choice (§4 C5)
     check(
-        int(row["prompt_tokens"]) == dp,
-        f"{name}: billed prompt {row['prompt_tokens']} != engine prompt delta {dp}",
+        dp == want_dp,
+        f"{name}: engine prompt delta {dp} != {want_dp} for billed prompt {row['prompt_tokens']}",
     )
     check(billed >= client_saw, f"{name}: billed {billed} < the client saw {client_saw}")
     if upper:

@@ -25,6 +25,7 @@ from loom_bench.loadgen.base import RunResult
 from loom_bench.records import LoadMode, RequestRecord, RequestStatus
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_items_load as load
+from loom_devstack import m4_requests
 from loom_devstack.acceptance import AcceptanceError, ItemResult
 from loom_devstack.m4_session import MODEL_OF, M4Start, SessionCtx, SessionStop, Tenant
 
@@ -290,37 +291,25 @@ def test_lab_files_are_found_under_lab_root_or_the_image_setting(
 # ---------------------------------------------------------------------------- the request set
 
 
-def test_request_set_is_read_and_checked(tmp_path: Path) -> None:
+def test_request_set_is_read_with_m4_requests(tmp_path: Path) -> None:
+    """C10 reads the set with `m4_requests.load_set` (tested with the builder in
+    test_devstack_m4_plumbing_requests.py); C0 accepts the same directory."""
     write_set(tmp_path, "8b")
-    rset = load.load_request_set(tmp_path, "8b")
+    rset = m4_requests.load_set(tmp_path, "8b")
     assert [r.rep for r in rset.reps] == [0, 1, 2]
     assert all(len(r.arrivals) == len(r.requests) > 10 for r in rset.reps)
     assert rset.reps[0].requests[0].payload["messages"][0]["content"] == prompt(0, 0)
-    with pytest.raises(AcceptanceError, match="no set for 70b"):
-        load.load_request_set(tmp_path, "70b")
-    # The driver's C0 accepts the same directory.
-    assert m4.check_request_sets(tmp_path, "8b") == []
+    assert m4.check_request_sets(tmp_path, "8b", None) == []
+    assert load.check_load_inputs(tmp_path, "8b", [REPO]) != []  # not the Lab's window
     path = tmp_path / "chat-sharegpt-8b.jsonl"
-    good = path.read_bytes()
-    path.write_bytes(good.replace(b"Question", b"Questiom"))
-    with pytest.raises(AcceptanceError, match="sha256"):
-        load.load_request_set(tmp_path, "8b")
-    path.write_bytes(good)
-    sets = tmp_path / "sets.json"
-    sets.write_bytes(sets.read_bytes() + b" ")
-    with pytest.raises(AcceptanceError, match="does not match the manifest"):
-        load.load_request_set(tmp_path, "8b")
-    (tmp_path / "sets.json").write_text(json.dumps({"x": "y"}))
-    manifest = json.loads((tmp_path / "manifest.json").read_text())
-    manifest["sets.json"] = hashlib.sha256(sets.read_bytes()).hexdigest()
-    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(AcceptanceError, match="loom-m4-requests/1"):
-        load.load_request_set(tmp_path, "8b")
+    path.write_bytes(path.read_bytes().replace(b"Question", b"Questiom"))
+    with pytest.raises(m4_requests.RequestSetError, match="sha256"):
+        m4_requests.load_set(tmp_path, "8b")
 
 
 def test_substrings_are_distinctive_lines_and_deterministic(tmp_path: Path) -> None:
     write_set(tmp_path, "8b")
-    reqs = load.load_request_set(tmp_path, "8b").reps[0].requests
+    reqs = m4_requests.load_set(tmp_path, "8b").reps[0].requests
     subs = load.sample_substrings(reqs)
     assert subs == load.sample_substrings(reqs)
     assert len(subs) == 20 and len(set(subs)) == 20

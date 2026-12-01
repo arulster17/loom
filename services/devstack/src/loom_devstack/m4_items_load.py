@@ -18,14 +18,12 @@ C19 (docs/phase1-m4-spec.md §4, §5).
   certificate issuer before and after the switch, and the trust-failure lines (B20's list)
   in the gateway's and the manager's logs, counted, never printed.
 
-The prepared request sets are read in the layout `loom-m4-requests build` writes (branch
-`m4-acceptance-plumbing`, `loom_devstack.m4_requests`): `manifest.json`, a flat
-`{<file name>: <sha256>}` (what C0's `check_request_sets` checks), `sets.json`
-(`loom-m4-requests/1`: `sets.<phase>` naming `<workload>-<phase>.jsonl`, its sha256, size,
-window and repetitions), one JSON line per request. `load_request_set` is a minimal reader
-of that layout, kept here until `m4_requests.load_set` is on this branch. The Lab CSVs are
-found under `--lab-root` (`ctx.args.lab_root`, default `/app`, where the image puts them),
-else under `LOOM_M4_LAB_DIR`.
+The prepared request sets (P13) are read with `loom_devstack.m4_requests.load_set`, the
+reader of the layout `loom-m4-requests build` writes: it verifies `manifest.json` (a flat
+`{<file name>: <sha256>}`), `sets.json` (`loom-m4-requests/1`) and the phase's
+`<workload>-<phase>.jsonl` before it reads the repetitions. The Lab CSVs are found under
+`--lab-root` (`ctx.args.lab_root`, default `/app`, where the image puts them), else under
+`LOOM_M4_LAB_DIR`.
 
 Every number goes to `res.numbers`; nothing here prints or records a key, a token, the
 pool hash or log text. Scripts piped into the poolmgr container print counts, times,
@@ -38,7 +36,6 @@ import asyncio
 import contextlib
 import csv
 import datetime as dt
-import hashlib
 import json
 import math
 import os
@@ -58,16 +55,16 @@ from loom_bench.loadgen.arrivals import poisson
 from loom_bench.loadgen.base import RunResult
 from loom_bench.metrics.summary import RunSummary, summarize_run
 from loom_bench.stats import log_mean_ci, percentile
+from loom_devstack import m4_lab
 from loom_devstack.acceptance import AcceptanceError, ItemResult, check, say
+from loom_devstack.m4_requests import RequestSet, RequestSetError, load_set
 from loom_devstack.m4_session import SERVING_MODE, Lead, NotRun, PodRow, SessionCtx
 
 # ---------------------------------------------------------------------------- constants
 
 # §5: the generator runs in the compose network, past Caddy (m3-d measures that hop).
 GATEWAY_INTERNAL = "http://gateway:8080/v1"
-LAB_DIR_ENV = "LOOM_M4_LAB_DIR"
-REQUESTS_FORMAT = "loom-m4-requests/1"
-SETS_FILE = "sets.json"  # the sets' provenance; manifest.json names it with its sha256
+LAB_DIR_ENV = m4_lab.LAB_DIR_ENV
 
 
 @dataclass(frozen=True)
@@ -82,13 +79,9 @@ class LabTarget:
 
 
 LAB: dict[str, LabTarget] = {
-    "8b": LabTarget("reports/8b-config-sweep-v1/leaderboard.csv", "chat-sharegpt", "bf16", 1),
+    "8b": LabTarget(m4_lab.LEADERBOARD_8B, "chat-sharegpt", "bf16", 1),
     "70b": LabTarget(
-        "reports/70b-h100-v2/leaderboard.csv",
-        "fixed-1k-1k",
-        "vllm-tp2-fp8",
-        2,
-        sweep="docs/img/data/70b-h100-9f0853d7-load-sweep.csv",
+        m4_lab.LEADERBOARD_70B, "fixed-1k-1k", "vllm-tp2-fp8", 2, sweep=m4_lab.LOAD_SWEEP_70B
     ),
 }
 # §3 step 1: the rehearsal runs the open-loop generator at a low rate on the mock backend,
@@ -302,93 +295,6 @@ def lab_figures(phase: str, roots: Sequence[Path]) -> LabFigures:
 # ---------------------------------------------------------------------------- request sets (P13)
 
 
-class RequestSetError(AcceptanceError):
-    pass
-
-
-@dataclass(frozen=True)
-class Repetition:
-    rep: int
-    seed: int
-    arrivals: list[float]  # seconds from the run's start, one per request
-    requests: list[PreparedRequest]
-    warmup: list[bool]
-
-
-@dataclass(frozen=True)
-class RequestSet:
-    phase: str
-    info: dict[str, Any]  # the manifest's entry: window, rate, repetitions, sources
-    reps: list[Repetition]
-
-
-def _read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise RequestSetError(f"{path}: {e}") from None
-
-
-def load_request_set(d: Path, phase: str) -> RequestSet:
-    """The phase's set: `<d>/manifest.json` (`{file name: sha256}`), `<d>/sets.json`
-    (`loom-m4-requests/1`) checked against it, and the phase's JSONL checked against both
-    (sha256) and `sets.json` (size)."""
-    manifest = _read_json(d / "manifest.json")
-    if not isinstance(manifest, dict) or not all(isinstance(v, str) for v in manifest.values()):
-        raise RequestSetError(f"{d / 'manifest.json'} is not a {{file name: sha256}} map")
-    sets_raw = (d / SETS_FILE).read_bytes() if (d / SETS_FILE).is_file() else None
-    if sets_raw is None or manifest.get(SETS_FILE) != hashlib.sha256(sets_raw).hexdigest():
-        raise RequestSetError(f"{d / SETS_FILE} is missing or does not match the manifest")
-    doc = _read_json(d / SETS_FILE)
-    if not isinstance(doc, dict) or doc.get("format") != REQUESTS_FORMAT:
-        raise RequestSetError(f"{d / SETS_FILE} is not a {REQUESTS_FORMAT} document")
-    info = (doc.get("sets") or {}).get(phase)
-    if not isinstance(info, dict):
-        raise RequestSetError(f"{d / SETS_FILE} has no set for {phase}")
-    name = str(info.get("file"))
-    path = d / name
-    if not path.is_file():
-        raise RequestSetError(f"{path} is missing")
-    data = path.read_bytes()
-    sha = hashlib.sha256(data).hexdigest()
-    if len(data) != info.get("bytes") or sha != info.get("sha256") or manifest.get(name) != sha:
-        raise RequestSetError(f"{path} does not match the manifest's sha256 and size")
-    rows: dict[int, list[dict[str, Any]]] = {}
-    for line in data.decode("utf-8").splitlines():
-        if line.strip():
-            row = json.loads(line)
-            rows.setdefault(int(row["rep"]), []).append(row)
-    reps = []
-    for meta in info.get("reps") or []:
-        got = rows.get(int(meta["rep"]), [])
-        if len(got) != int(meta["requests"]):
-            raise RequestSetError(
-                f"set {phase} rep {meta['rep']}: {len(got)} requests, manifest {meta['requests']}"
-            )
-        reps.append(
-            Repetition(
-                rep=int(meta["rep"]),
-                seed=int(meta["seed"]),
-                arrivals=[float(r["arrival_s"]) for r in got],
-                requests=[
-                    PreparedRequest(
-                        request_id=str(r["request_id"]),
-                        endpoint=r["endpoint"],
-                        payload=dict(r["body"]),
-                        expected_prompt_tokens=r.get("expected_prompt_tokens"),
-                        max_tokens=r.get("max_tokens"),
-                        meta=dict(r.get("meta") or {}),
-                    )
-                    for r in got
-                ],
-                warmup=[bool(r["warmup"]) for r in got],
-            )
-        )
-    if not reps:
-        raise RequestSetError(f"set {phase} has no repetitions")
-    return RequestSet(phase, info, reps)
-
-
 @dataclass(frozen=True)
 class RepPlan:
     """One repetition as C10 sends it."""
@@ -417,8 +323,8 @@ def check_load_inputs(requests_dir: Path, phase: str, roots: Sequence[Path]) -> 
     CSV row parses, and the set's rate is the row's goodput load."""
     out: list[str] = []
     try:
-        rset = load_request_set(requests_dir, phase)
-    except (AcceptanceError, OSError, ValueError, KeyError, TypeError) as e:
+        rset = load_set(requests_dir, phase)
+    except (RequestSetError, OSError, ValueError, KeyError, TypeError) as e:
         out.append(f"request set {phase}: {e}"[:300])
         rset = None
     try:
@@ -433,6 +339,9 @@ def check_load_inputs(requests_dir: Path, phase: str, roots: Sequence[Path]) -> 
         out.append(
             f"request set {phase}: workload {rset.info.get('workload')!r}, not {target.workload}"
         )
+    if not rset.reps:
+        out.append(f"request set {phase}: no repetitions")
+        return out
     if len(rset.reps) != LAB_REPETITIONS:
         out.append(
             f"request set {phase}: {len(rset.reps)} repetitions, not the Lab's {LAB_REPETITIONS}"
@@ -1177,7 +1086,10 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     assert ctx.tenant is not None
     set_phase = REHEARSAL_SET if ctx.rehearsal else ctx.phase
     lab = None if ctx.rehearsal else lab_figures(ctx.phase, lab_roots(ctx.args))
-    rset = load_request_set(Path(ctx.args.requests_dir), set_phase)
+    try:
+        rset = load_set(Path(ctx.args.requests_dir), set_phase)
+    except RequestSetError as e:
+        raise AcceptanceError(f"request set {set_phase} (P13): {e}") from None
     plans = plan_reps(rset, rehearsal=ctx.rehearsal)
     first = plans[0]
     measured = [
