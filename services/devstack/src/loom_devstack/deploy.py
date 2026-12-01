@@ -3,6 +3,7 @@
     loom-deploy secrets init              generate the secrets Loom makes (once; never overwrites)
     loom-deploy ses-smtp-password         derive the SES SMTP password from an IAM access key
     loom-deploy apply --release <sha>     fetch the release, render secrets, migrate, update
+                [--only SVC] [--force-ca-switch]
     loom-deploy status                    the current release and the compose services
     loom-deploy rollback                  apply the previous release
     loom-deploy acceptance --p4-release <sha> [-- <loom-m3-acceptance options>]
@@ -33,6 +34,7 @@ import os
 import re
 import secrets as pysecrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -782,11 +784,11 @@ def chown(owner: str, path: Path, *, recursive: bool = False) -> None:
     run_cmd(["chown", *(["-R"] if recursive else []), owner, str(path)])
 
 
-def dir_digest(d: Path) -> str:
+def dir_digest(d: Path, skip: Collection[str] = ()) -> str:
     h = hashlib.sha256()
     if d.is_dir():
         for p in sorted(d.iterdir()):
-            if p.is_file():
+            if p.is_file() and p.name not in skip:
                 h.update(p.name.encode() + b"\0" + p.read_bytes() + b"\0")
     return h.hexdigest()
 
@@ -833,6 +835,187 @@ def plain_secret(store: dict[str, str | None], name: str) -> str:
     return raw.rstrip("\r\n")
 
 
+# ---------------------------------------------------------------------------- the pod CA bundle
+#
+# M4-1 (docs/m4-1-ca-rollover-spec.md): the gateway (`pod-ca.crt`), the manager
+# (`ca-bundle.crt`) and, through the manager, every pod trust one bundle: `pod-ca`'s
+# certificate plus `pod-ca-next`'s (the other CA during a rollover; empty otherwise).
+
+_CERT_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def pem_ders(text: str, name: str) -> list[bytes]:
+    """The DER of each CERTIFICATE block in `text`, in order. Refused (naming the secret,
+    never its value): text outside the blocks (a pasted key, junk) or a block that is not
+    base64."""
+    ders: list[bytes] = []
+    pos = 0
+    for m in _CERT_BLOCK.finditer(text):
+        if text[pos : m.start()].strip():
+            break
+        try:
+            ders.append(base64.b64decode("".join(m.group(1).split()), validate=True))
+        except ValueError:  # binascii.Error
+            raise Refused(f"secret {secret_id(name)}: a CERTIFICATE block is not base64") from None
+        pos = m.end()
+    if text[pos:].strip():
+        raise Refused(
+            f"secret {secret_id(name)}: text outside CERTIFICATE blocks (certificates only; "
+            "never a key)"
+        )
+    return ders
+
+
+def _ca_store(ders: Sequence[bytes], name: str) -> ssl.SSLContext:
+    """The certificates loaded as trust roots (in memory): each must be a certificate
+    (OpenSSL parses the DER) and count as a CA (X509_check_ca). The stricter v3
+    BasicConstraints check needs openssl (`check_ca_material`)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        ctx.load_verify_locations(cadata=b"".join(ders))
+    except (ssl.SSLError, ValueError):
+        raise Refused(
+            f"secret {secret_id(name)}: a CERTIFICATE block is not a certificate"
+        ) from None
+    if ctx.cert_store_stats()["x509_ca"] != len(set(ders)):
+        raise Refused(f"secret {secret_id(name)}: a certificate is not a CA certificate")
+    return ctx
+
+
+def ca_infos(ders: Sequence[bytes]) -> dict[bytes, dict[str, Any]]:
+    """Each certificate's decoded fields (`subject`, `notAfter`, ...), by DER."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if ders:
+        ctx.load_verify_locations(cadata=b"".join(ders))
+    # The same store, in the same order (zip's strict= is 3.10+; the box may run 3.9).
+    decoded = ctx.get_ca_certs()
+    return {der: decoded[n] for n, der in enumerate(ctx.get_ca_certs(binary_form=True))}
+
+
+def ca_name(info: dict[str, Any]) -> str:
+    for rdn in info.get("subject", ()):
+        for key, value in rdn:
+            if key == "commonName":
+                return str(value)
+    return "(no common name)"
+
+
+def _warn_expired(ders: Sequence[bytes], name: str) -> None:
+    for info in ca_infos(ders).values():
+        not_after = info.get("notAfter")
+        if not_after and ssl.cert_time_to_seconds(not_after) <= time.time():
+            say(
+                f"warning: secret {secret_id(name)}: the CA {ca_name(info)!r} expired "
+                f"({not_after}); it stays trusted until a later step drops it"
+            )
+
+
+def ca_bundle(pod_ca_crt: str, pod_ca_next_raw: str | None) -> str:
+    """The trust bundle (M4-1): `pod-ca`'s `crt` (exactly one CA certificate) plus the
+    `crt` of `pod-ca-next` (`pod_ca_next_raw`: the raw value; None, `{}` or a blank `crt`
+    is empty), each certificate once (by DER), sorted by sha256 of the DER, each re-encoded
+    as PEM. So the switch (A,B becoming B,A) renders the same bytes. Anything else is
+    `Refused`, naming the secret and never its value; an expired CA is a warning."""
+    own = pem_ders(pod_ca_crt, "pod-ca")
+    if len(own) != 1:
+        raise Refused(
+            f"secret {secret_id('pod-ca')}: crt must hold exactly one CA certificate, not "
+            f"{len(own)}"
+        )
+    _ca_store(own, "pod-ca")
+    extra: list[bytes] = []
+    if pod_ca_next_raw is not None:
+        nxt = secret_id("pod-ca-next")
+        try:
+            doc = json.loads(pod_ca_next_raw)
+        except ValueError:
+            raise Refused(f'secret {nxt} is not JSON (want {{"crt": "<PEM>"}})') from None
+        if not isinstance(doc, dict):
+            raise Refused(f'secret {nxt} is not a JSON object (want {{"crt": "<PEM>"}})')
+        if set(doc) - {"crt"}:
+            raise Refused(f"secret {nxt} may hold only `crt` (CA certificates, never a key)")
+        crt = doc.get("crt", "")
+        if not isinstance(crt, str):
+            raise Refused(f"secret {nxt}: crt is not a string")
+        if crt.strip():
+            extra = pem_ders(crt, "pod-ca-next")
+            _ca_store(extra, "pod-ca-next")
+    _warn_expired(own, "pod-ca")
+    _warn_expired(extra, "pod-ca-next")
+    unique = sorted(set(own + extra), key=sha256_hex)
+    return "".join(ssl.DER_cert_to_PEM_cert(d) for d in unique)
+
+
+def _put(work: Path, name: str, text: str) -> Path:
+    path = work / name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
+def _pubkey(work: Path, *args: str) -> str:
+    r = run_cmd(["openssl", *args], check=False, cwd=work)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def check_ca_material(
+    work: Path,
+    bundle: Sequence[bytes],
+    signer: bytes,
+    pod_ca: dict[str, str],
+    client: dict[str, str],
+) -> None:
+    """With openssl in `work` (a tmpfs directory the caller removes): every bundle
+    certificate is a v3 CA (BasicConstraints CA:TRUE; X509_check_ca also counts v1 and
+    keyUsage-only certificates), `pod-ca`'s key is its certificate's, `poolmgr-client`'s
+    key is its certificate's, and that certificate is a client certificate `pod-ca`
+    signed. Without these the manager would exit at start, mid-deploy."""
+    infos = ca_infos(bundle)
+    for n, der in enumerate(bundle):
+        f = _put(work, f"bundle-{n}.crt", ssl.DER_cert_to_PEM_cert(der)).name
+        r = run_cmd(
+            ["openssl", "x509", "-noout", "-ext", "basicConstraints", "-in", f],
+            check=False,
+            cwd=work,
+        )
+        if r.returncode != 0 or "CA:TRUE" not in r.stdout:
+            which = "pod-ca" if der == signer else "pod-ca-next"
+            raise Refused(
+                f"secret {secret_id(which)}: {ca_name(infos.get(der, {}))!r} is not a CA "
+                "certificate (no BasicConstraints CA:TRUE)"
+            )
+    for name, doc in (("pod-ca", pod_ca), ("poolmgr-client", client)):
+        crt = _put(work, f"{name}.crt", doc["crt"]).name
+        key = _put(work, f"{name}.key", doc["key"]).name
+        from_key = _pubkey(work, "pkey", "-in", key, "-pubout")
+        from_crt = _pubkey(work, "x509", "-in", crt, "-noout", "-pubkey")
+        if not from_key or from_key != from_crt:
+            raise Refused(f"secret {secret_id(name)}: key is not the private key of crt")
+    r = run_cmd(
+        [
+            "openssl",
+            "verify",
+            "-purpose",
+            "sslclient",
+            "-CAfile",
+            "pod-ca.crt",
+            "poolmgr-client.crt",
+        ],
+        check=False,
+        cwd=work,
+    )
+    if r.returncode != 0:
+        raise Refused(
+            f"secret {secret_id('poolmgr-client')}: crt is not a client certificate signed by "
+            f"{secret_id('pod-ca')}'s CA (put the client certificate `new-ca` issued with that CA)"
+        )
+
+
 def read_secrets(site: dict[str, Any]) -> dict[str, str | None]:
     names = (
         "stripe",
@@ -842,6 +1025,7 @@ def read_secrets(site: dict[str, Any]) -> dict[str, str | None]:
         "redis",
         "pod-ca",
         "poolmgr-client",
+        "pod-ca-next",  # M4-1: no value (None) in normal operation
         "ses-smtp",
         "grafana",
     )
@@ -925,13 +1109,16 @@ def build_render(
             "LOOM_ACCEPT_REDIS_URL": redis_url(rpw, "acceptance"),
         },
     }
+    # M4-1: the gateway and the manager trust the bundle; the manager signs with pod-ca.
+    bundle = ca_bundle(pod_ca["crt"], store.get("pod-ca-next"))
     ca = redis["ca_crt"]
     secret_files: dict[str, dict[str, str]] = {svc: {"redis-ca.crt": ca} for svc in REDIS_CLIENTS}
-    secret_files["gateway"]["pod-ca.crt"] = pod_ca["crt"]
+    secret_files["gateway"]["pod-ca.crt"] = bundle
     secret_files["poolmgr"].update(
         {
             "ca.crt": pod_ca["crt"],
             "ca.key": pod_ca["key"],
+            "ca-bundle.crt": bundle,
             "client.crt": client["crt"],
             "client.key": client["key"],
             # M1's overhead probe (loom-m3-acceptance m3-d runs it in this container) takes
@@ -992,13 +1179,208 @@ def bootstrap_gateway_cert(paths: Paths, ca_crt: str, ca_key: str) -> None:
             tmp.unlink()
 
 
-def render(paths: Paths, site: dict[str, Any], manifest: dict[str, Any]) -> set[str]:
-    """§6.3, §6.12: read the secrets with the instance role and render everything the
-    compose file reads under <root>/run/loom (env files 0400, secret directories 0500 with
-    0400 files owned by the service's uid), and create the volume directories. Returns the
-    services whose secret files changed (they are recreated even with an unchanged image)."""
+# The gateway's LOOM_GATEWAY_CERT_CHECK_S (compose.prod.yml keeps its default): it re-reads
+# its client certificate at least this often. The drop step waits for twice that.
+GATEWAY_CERT_CHECK_S = 60
+# Files a service hot-reloads: a change to them alone does not recreate it (M4-1: the
+# gateway re-reads its trust bundle, so no rollover step restarts it).
+HOT_RELOADED = {"gateway": frozenset({"pod-ca.crt"})}
+
+
+class Rendered:
+    """What `apply` renders, built and checked in memory before anything is written."""
+
+    def __init__(
+        self,
+        compose_env: dict[str, str],
+        envs: dict[str, dict[str, str]],
+        secret_files: dict[str, dict[str, str]],
+    ) -> None:
+        self.compose_env, self.envs, self.secret_files = compose_env, envs, secret_files
+        poolmgr = secret_files["poolmgr"]
+        self.bundle = pem_ders(poolmgr["ca-bundle.crt"], "pod-ca-next")
+        (self.signer,) = pem_ders(poolmgr["ca.crt"], "pod-ca")
+        self.client = pem_ders(poolmgr["client.crt"], "poolmgr-client")
+
+    def pod_ca_record(self) -> dict[str, Any]:
+        """`release.json`'s `pod_ca`: what the poolmgr is brought up with (sha256 of DER)."""
+        return {
+            "signer": sha256_hex(self.signer),
+            "bundle": [sha256_hex(d) for d in self.bundle],
+            "client": sha256_hex(self.client[0]) if self.client else None,
+        }
+
+
+def prepare_render(paths: Paths, site: dict[str, Any], manifest: dict[str, Any]) -> Rendered:
+    """Read the secrets with the instance role and build what `write_render` writes, with
+    the pod CA checks (M4-1): the bundle (pure, `ca_bundle`), then the CAs and key pairs
+    with openssl in a tmpfs directory removed afterwards. Writes nothing under the root."""
     store = read_secrets(site)
-    compose_env, envs, secret_files = build_render(paths, site, manifest, store)
+    rendered = Rendered(*build_render(paths, site, manifest, store))
+    pod_ca = json_secret(store, "pod-ca", "crt", "key")
+    client = json_secret(store, "poolmgr-client", "crt", "key")
+    work = _crypto_dir()
+    try:
+        check_ca_material(work, rendered.bundle, rendered.signer, pod_ca, client)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return rendered
+
+
+def recorded_pod_ca(paths: Paths, rec: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The pod CA the poolmgr was last brought up with: `release.json`'s `pod_ca`. A box
+    upgraded from M3 has none: the rendered poolmgr `ca.crt` stands for the signer and the
+    bundle (and `client.crt` for the client). None on a first deploy."""
+    value = (rec or {}).get("pod_ca")
+    if (
+        isinstance(value, dict)
+        and isinstance(value.get("signer"), str)
+        and isinstance(value.get("bundle"), list)
+        and all(isinstance(x, str) for x in value["bundle"])
+    ):
+        return value
+    d = paths.run_loom / "secrets" / "poolmgr"
+    try:
+        signer = pem_ders((d / "ca.crt").read_text(), "pod-ca")
+    except (OSError, ValueError, Refused):
+        return None
+    if len(signer) != 1:
+        return None
+    client: str | None = None
+    with contextlib.suppress(OSError, ValueError, Refused):
+        ders = pem_ders((d / "client.crt").read_text(), "poolmgr-client")
+        client = sha256_hex(ders[0]) if ders else None
+    return {"signer": sha256_hex(signer[0]), "bundle": [sha256_hex(signer[0])], "client": client}
+
+
+def _file_ders(path: Path) -> list[bytes]:
+    """The certificates in a rendered or written PEM file; none when unreadable."""
+    try:
+        text = path.read_text()
+    except (OSError, ValueError):
+        return []
+    out: list[bytes] = []
+    for m in _CERT_BLOCK.finditer(text):
+        with contextlib.suppress(ValueError):
+            out.append(base64.b64decode("".join(m.group(1).split()), validate=True))
+    return out
+
+
+def _gateway_cert_ok(paths: Paths, bundle: Sequence[bytes]) -> str | None:
+    """None when the gateway's client certificate (`loom-gateway.pem`, the manager's) is
+    issued by a CA in `bundle` and older than 2 x LOOM_GATEWAY_CERT_CHECK_S (the gateway
+    has loaded it); else why not."""
+    path = paths.var_lib / "gateway-cert" / GATEWAY_CERT_FILE
+    certs = _file_ders(path)
+    if not certs:
+        return f"{path} holds no certificate"
+    work = _crypto_dir()
+    try:
+        _put(work, "bundle.crt", "".join(ssl.DER_cert_to_PEM_cert(d) for d in bundle))
+        _put(work, "gateway.crt", ssl.DER_cert_to_PEM_cert(certs[0]))
+        r = run_cmd(
+            ["openssl", "verify", "-purpose", "sslclient", "-CAfile", "bundle.crt", "gateway.crt"],
+            check=False,
+            cwd=work,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if r.returncode != 0:
+        return f"{path} is not issued by a CA in the new bundle (the manager has not reissued it)"
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError as e:
+        return f"{path}: {e}"
+    wait = 2 * GATEWAY_CERT_CHECK_S
+    if age < wait:
+        return (
+            f"{path} was written {age:.0f} s ago; the gateway may not have loaded it yet "
+            f"(wait {wait} s)"
+        )
+    return None
+
+
+def check_pod_ca_guards(
+    paths: Paths,
+    old: dict[str, Any] | None,
+    new: dict[str, Any],
+    bundle: Sequence[bytes],
+    only: Collection[str] | None,
+    force: bool,
+) -> None:
+    """M4-1's order of a CA rollover (docs/runbook-pod-ca.md): refuse a step that would
+    make the gateway, the manager or a pod meet a certificate it does not trust.
+    `--force-ca-switch` lifts the switch and drop guards, never the `--only` one."""
+    if old is None:  # a first deploy
+        return
+    changed = (
+        new["signer"] != old["signer"]
+        or set(new["bundle"]) != set(old["bundle"])
+        or (old.get("client") is not None and new["client"] != old.get("client"))
+    )
+    if changed and only is not None and "poolmgr" not in only:
+        raise Refused(
+            "the poolmgr's CA material (pod-ca, pod-ca-next, poolmgr-client) changed: include "
+            "poolmgr in --only (a later restart of the manager would pick it up unannounced)"
+        )
+    if force:
+        if changed:
+            say("warning: --force-ca-switch: the CA rollover guards are lifted")
+        return
+    if new["signer"] != old["signer"]:
+        gateway = {
+            sha256_hex(d) for d in _file_ders(paths.run_loom / "secrets" / "gateway" / "pod-ca.crt")
+        }
+        if new["signer"] not in old["bundle"] or new["signer"] not in gateway:
+            raise Refused(
+                "pod-ca is a new CA that the manager and the gateway do not trust yet: put its "
+                "certificate in pod-ca-next and apply first (docs/runbook-pod-ca.md, step 1); "
+                "for a compromised key see --force-ca-switch"
+            )
+    if old["signer"] not in new["bundle"]:
+        raise Refused(
+            "the new bundle drops the CA the manager signs pods with now: during a switch, "
+            "pod-ca-next must hold the previous pod-ca's certificate (docs/runbook-pod-ca.md, "
+            "step 2)"
+        )
+    if set(old["bundle"]) - set(new["bundle"]):
+        problem = _gateway_cert_ok(paths, bundle)
+        if problem:
+            raise Refused(
+                f"the new bundle drops a CA, but the gateway's client certificate is not ready: "
+                f"{problem} (docs/runbook-pod-ca.md, step 3)"
+            )
+
+
+def print_bundle(rendered: Rendered) -> None:
+    """The rendered bundle, one line per CA (the signer marked), and a warning while it
+    holds more than the signer."""
+    infos = ca_infos(rendered.bundle)
+    say(
+        f"pod CA trust bundle ({len(rendered.bundle)} CA(s); the gateway's pod-ca.crt, the "
+        "poolmgr's ca-bundle.crt):"
+    )
+    for der in rendered.bundle:
+        info = infos.get(der, {})
+        mark = "  signer" if der == rendered.signer else ""
+        say(
+            f"  {ca_name(info)}  sha256 {sha256_hex(der)[:16]}  expires "
+            f"{info.get('notAfter', '?')}{mark}"
+        )
+    if len(rendered.bundle) > 1:
+        say(
+            "warning: CA rollover in progress: the bundle holds more than the signing CA; "
+            "finish it with the next step of docs/runbook-pod-ca.md"
+        )
+
+
+def write_render(paths: Paths, rendered: Rendered) -> set[str]:
+    """§6.3, §6.12: write everything the compose file reads under <root>/run/loom (env
+    files 0400, secret directories 0500 with 0400 files owned by the service's uid), and
+    create the volume directories. Returns the services whose secret files changed (they
+    are recreated even with an unchanged image), leaving out files a service hot-reloads
+    (`HOT_RELOADED`)."""
+    compose_env, envs, secret_files = rendered.compose_env, rendered.envs, rendered.secret_files
     run = paths.run_loom
     run.mkdir(parents=True, exist_ok=True)
     (run / "env").mkdir(exist_ok=True)
@@ -1010,7 +1392,8 @@ def render(paths: Paths, site: dict[str, Any], manifest: dict[str, Any]) -> set[
     (run / "secrets").mkdir(exist_ok=True)
     for svc, files in secret_files.items():
         d = run / "secrets" / svc
-        before = dir_digest(d)
+        skip = HOT_RELOADED.get(svc, frozenset())
+        before = dir_digest(d, skip)
         d.mkdir(exist_ok=True)
         d.chmod(0o700)
         for stale in list(d.iterdir()):
@@ -1025,7 +1408,7 @@ def render(paths: Paths, site: dict[str, Any], manifest: dict[str, Any]) -> set[
         owner = f"{UIDS[svc]}:{UIDS[svc]}"
         chown(owner, d, recursive=True)
         d.chmod(0o500)
-        if before != dir_digest(d):
+        if before != dir_digest(d, skip):
             changed.add(svc)
     for sub, uid in VOLUMES.items():
         v = paths.var_lib / sub
@@ -1129,9 +1512,12 @@ def write_release(
     previous: dict[str, Any] | None,
     names: Iterable[str],
     full: bool,
+    pod_ca: dict[str, Any] | None = None,
 ) -> None:
     """`release.json`: the current release (a full apply's; an `--only` apply keeps it), the
-    one before it (for rollback), the release each service runs, and the release's manifest."""
+    one before it (for rollback), the release each service runs, the release's manifest,
+    and (M4-1) `pod_ca`, the pod CA the poolmgr was brought up with: `pod_ca` when given
+    (the apply brought the poolmgr up), else the one recorded before."""
     sha = manifest["sha"]
     old = previous or {}
     services = dict(old.get("services") or {})
@@ -1148,11 +1534,15 @@ def write_release(
         "applied_at": now(),
         "manifest": release_manifest,
     }
+    kept = pod_ca if pod_ca is not None else old.get("pod_ca")
+    if kept is not None:
+        rec["pod_ca"] = kept
     write_file(paths.release_json, json.dumps(rec, indent=2) + "\n", 0o644)
 
 
-def apply_release(sha: str, only: list[str] | None) -> int:
-    """`loom-deploy apply` (§6.6, §6.12). Returns the exit code."""
+def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = False) -> int:
+    """`loom-deploy apply` (§6.6, §6.12). Returns the exit code. `force_ca_switch` lifts the
+    pod CA rollover guards (M4-1; a compromised key)."""
     paths = Paths()
     log = DeployLog(paths, sha)
     try:
@@ -1193,7 +1583,17 @@ def apply_release(sha: str, only: list[str] | None) -> int:
 
         step = "render"
         log.record("render", "start")
-        changed = render(paths, site, manifest)
+        rendered = prepare_render(paths, site, manifest)
+        check_pod_ca_guards(
+            paths,
+            recorded_pod_ca(paths, previous),
+            rendered.pod_ca_record(),
+            rendered.bundle,
+            only,
+            force_ca_switch,
+        )
+        print_bundle(rendered)
+        changed = write_render(paths, rendered)
         log.record("render", "ok")
 
         compose = Compose(paths, sha)
@@ -1243,10 +1643,14 @@ def apply_release(sha: str, only: list[str] | None) -> int:
                 log.record("update", "failed", service=svc, detail=str(e))
                 raise
             log.record("update", "ok", service=svc)
+            if svc == "poolmgr":
+                # The rollover's gates: every pod re-keyed after this (runbook-pod-ca.md).
+                say(f"poolmgr started at {compose.started_at('poolmgr') or 'unknown'} (StartedAt)")
 
         step = "record"
         log.record("record", "start")
-        write_release(paths, manifest, previous, names, full=only is None)
+        pod_ca = rendered.pod_ca_record() if "poolmgr" in names else None
+        write_release(paths, manifest, previous, names, full=only is None, pod_ca=pod_ca)
         paths.apply_marker.unlink(missing_ok=True)
         log.record("record", "ok")
     except (DeployError, OSError) as e:  # OSError: render's mkdir/chmod/write, the record
@@ -1255,7 +1659,7 @@ def apply_release(sha: str, only: list[str] | None) -> int:
         log.record("apply", "failed", detail=str(e))
         say(f"failed: {e}")
         return 1
-    except Refused as e:  # a check inside a step (D10): nothing was rendered yet
+    except Refused as e:  # a check inside a step (D10, the pod CA): nothing was written yet
         log.record("apply", "refused", detail=str(e))
         say(f"refused: {e}")
         return 2
@@ -1294,6 +1698,15 @@ def cmd_status() -> int:
     print(f"release {rec.get('release')} (previous {rec.get('previous')})")
     for svc, sha in sorted((rec.get("services") or {}).items()):
         print(f"  {svc}: {sha}")
+    pod_ca = rec.get("pod_ca")
+    if isinstance(pod_ca, dict):
+        bundle = pod_ca.get("bundle") or []
+        print(
+            f"pod CA (the poolmgr's last apply): signer {str(pod_ca.get('signer'))[:16]}, "
+            f"bundle {', '.join(str(b)[:16] for b in bundle)}, client "
+            f"{str(pod_ca.get('client'))[:16]}"
+            + ("; CA rollover in progress" if len(bundle) > 1 else "")
+        )
     compose = Compose(paths, str(rec.get("release")))
     r = compose.run("ps", check=False)
     print(r.stdout)
@@ -1446,6 +1859,12 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--only", action="append", metavar="SERVICE", help="update only these services (repeatable)"
     )
+    ap.add_argument(
+        "--force-ca-switch",
+        action="store_true",
+        help="lift the pod CA rollover guards (a compromised CA key: pods fail until re-keyed; "
+        "docs/runbook-pod-ca.md)",
+    )
     sub.add_parser("status", help="the current release and the compose services")
     sub.add_parser("rollback", help="apply the previous release")
     cp = sub.add_parser(
@@ -1476,7 +1895,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "apply":
             if not SHA.fullmatch(args.release):
                 parser().error("--release must be a 40-character git sha")
-            return apply_release(args.release, parse_only(args.only))
+            return apply_release(
+                args.release, parse_only(args.only), force_ca_switch=args.force_ca_switch
+            )
         if args.command == "status":
             return cmd_status()
         if args.command == "rollback":

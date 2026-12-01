@@ -147,6 +147,8 @@ services:
       LOOM_POOLMGR_SERVING_YAML: /etc/loom/serving.yaml
       LOOM_POOLMGR_CA_CERT: /run/loom/secrets/poolmgr/ca.crt
       LOOM_POOLMGR_CA_KEY: /run/loom/secrets/poolmgr/ca.key
+      # M4-1: the trust bundle (pod-ca plus pod-ca-next), each pod's ca.crt.
+      LOOM_POOLMGR_CA_BUNDLE: /run/loom/secrets/poolmgr/ca-bundle.crt
       LOOM_POOLMGR_CLIENT_CERT: /run/loom/secrets/poolmgr/client.crt
       LOOM_POOLMGR_CLIENT_KEY: /run/loom/secrets/poolmgr/client.key
       LOOM_POOLMGR_STATE_DIR: /var/lib/loom-poolmgr
