@@ -315,8 +315,8 @@ The C1-C17 block grew from ~15 to ~18 min for C5b (§4): the engine stops at the
 about 4-5k tokens at most, about 2-3 min at the 70B's ~30 tok/s for one stream, and less on
 the 8B. The 70B's box grew from 80 to 100 min to hold C19 and C5b with its two re-runs
 (70 + 2 × 15 min); the 8B's 120 min already held its C19 (98 + 18 min with one re-run).
-C19 on the 70B is the one 70B-only step the $5 pays for; P11's gate and the lost-manager
-case below are unchanged by it.
+The 8B's C19 already fit under $20; the $5 is what C19 on the 70B needs. P11's gate and
+the lost-manager case below are unchanged by it.
 
 **FP8 smoke** (§3 step 3, §9 Q7): `runpod-smoke-fp8`, estimate $0.93, worst case $1.19,
 cap $1.25 (`runbook-runpod.md:111`), enforced by `bench plan` and the bench's budget guard.
