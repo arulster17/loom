@@ -44,8 +44,10 @@ arm64). With `provider: runpod` the manager bootstraps each pod over SSH: `OpenS
 runs `ssh` (`bench/src/loom_bench/providers/runpod_ssh.py:136`). That is the only program
 it starts besides its own Python. Its dev key comes from `cryptography`
 (`manager.py:213`), not `ssh-keygen`. It runs as root, so ssh finds its passwd entry, and
-accepts a key file of mode `0600` or `0400`. `tests/test_poolmgr_image_ssh.py` pins all of
-this: a new program on that path fails it until the Dockerfile installs it.
+accepts a key file of mode `0600` or `0400`. `tests/test_poolmgr_image_ssh.py` pins this.
+It scans `loom_poolmgr` and the `loom_bench` and `loom_platform` modules it imports by name:
+a new process start there fails it until the Dockerfile installs the program and the test
+lists it. Its `ssh -G` option check runs the host's ssh (9.6 on CI), not the image's.
 
 ### The local backend (`provider: local`, compose, dev only)
 

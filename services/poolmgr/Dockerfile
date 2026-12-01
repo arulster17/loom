@@ -9,9 +9,10 @@ FROM python:3.12-slim-bookworm
 
 # provider runpod: `OpenSshExec` runs `ssh` to bootstrap each pod (bench
 # providers/runpod_ssh.py); the slim image has no SSH client. The only program the manager
-# runs besides its own Python (test_poolmgr_image_ssh.py). Client only, no server; bookworm's
-# OpenSSH 9.2 has every option `ssh_argv` sets (accept-new needs 7.6). First, so code and
-# lock changes reuse this layer.
+# runs besides its own Python (test_poolmgr_image_ssh.py). Client only, no server. Bookworm's
+# OpenSSH 9.2 has every option `ssh_argv` sets (IdentityAgent needs 7.3, accept-new 7.6);
+# the test's `ssh -G` check runs the host's ssh, not this one. First, so code and lock
+# changes reuse this layer.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-client \
     && rm -rf /var/lib/apt/lists/*
