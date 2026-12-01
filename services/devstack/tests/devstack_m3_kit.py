@@ -5,7 +5,8 @@ Not a test module (no `test_` prefix): imported by `test_devstack_m3_deploy_appl
 `test_devstack_m3_deploy_secrets.py` (the `aws` option parser) and
 `test_devstack_m3_fakes.py` (the fakes' own checks) and M4-1's
 `test_devstack_m4_1_ca_bundle.py` / `test_devstack_m4_1_render.py` (`PodCa`, `make_pod_ca`:
-real pod CAs), which pytest loads with their own directory on `sys.path`.
+real pod CAs) and M4's `test_devstack_m4_deploy_*.py` (with `devstack_m4_kit.py`), which
+pytest loads with their own directory on `sys.path`.
 
 `Box` is a scratch `LOOM_DEPLOY_ROOT` (under `/dev/shm`, a tmpfs, as §6.12 asks) plus a
 directory of fake tools put first on `PATH`:
@@ -18,7 +19,8 @@ directory of fake tools put first on `PATH`:
   the one fake that is not Python: it runs most often);
 - `docker`: either a fake (`fake_docker=True`: answers `login`, `compose pull`, `compose run
   --rm <svc>`, `compose up -d --no-deps <svc>`, `compose ps -q <svc>` and `inspect` as
-  §6.12 describes, from a small config) or a wrapper around the real docker that records
+  §6.12 describes, and M4's `compose exec <svc>`, from a small config) or a wrapper
+  around the real docker that records
   and answers only `login` and `compose pull` (A15's harness).
 
 Every call of every tool is appended to one `timeline.jsonl` (`{"tool", "argv", ...}`), so
@@ -415,6 +417,14 @@ RUN_VALUED = frozenset(
      "--volume", "-l", "--label", "-p", "--publish", "--pull", "--cap-add", "--cap-drop"}
 )  # fmt: skip
 PS_VALUED = frozenset({"--format", "--filter", "--status"})
+# M4 (docs/phase1-m4-spec.md §2 P10): the variables compose.prod.yml takes from compose.env
+# by name; loom-deploy must run compose without them (the fake docker records any it sees).
+SERVING_NAMES = frozenset(
+    {"LOOM_CLOUD", "LOOM_POOLMGR_MOCK_BACKEND", "LOOM_POOLMGR_LOCAL_HOST",
+     "LOOM_POOLMGR_ALLOW_CIDRS", "LOOM_POOLMGR_LEASE_BUCKET", "LOOM_POOLMGR_PROXY_BUNDLE",
+     "LOOM_POOLMGR_SSH_KEY", "AWS_SHARED_CREDENTIALS_FILE", "AWS_DEFAULT_REGION",
+     "AWS_EC2_METADATA_DISABLED"}
+)  # fmt: skip
 
 
 def parse_aws_argv(argv: list[str]) -> tuple[dict[str, Any], list[str]]:
@@ -455,6 +465,7 @@ AWS_PARSER_SRC = (
 )
 
 _DOCKER_SETS = (
+    f"SERVING_NAMES = frozenset({sorted(SERVING_NAMES)!r})\n"
     f"COMPOSE_VALUED = frozenset({sorted(COMPOSE_VALUED)!r})\n"
     f"UP_VALUED = frozenset({sorted(UP_VALUED)!r})\n"
     f"RUN_VALUED = frozenset({sorted(RUN_VALUED)!r})\n"
@@ -627,8 +638,11 @@ argv = sys.argv[1:]
 cfg = json.load(open(os.path.join(D, "docker.json")))
 # Where and with which compose variables it ran: a compose project and files may be given
 # as `-p`/`-f` or as COMPOSE_PROJECT_NAME/COMPOSE_FILE, with `-f` relative to the cwd.
+# `serving_env`: the M4 serving variables in its environment (compose would prefer them to
+# compose.env's), by name only.
 CTX = {"cwd": os.getcwd(), "env": {k: os.environ[k] for k in
-       ("COMPOSE_PROJECT_NAME", "COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR") if k in os.environ}}
+       ("COMPOSE_PROJECT_NAME", "COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR") if k in os.environ},
+       "serving_env": sorted(k for k in SERVING_NAMES if k in os.environ)}
 
 def save():
     json.dump(cfg, open(os.path.join(D, "docker.json"), "w"))
@@ -698,6 +712,13 @@ if argv[:1] == ["compose"]:
         for svc in positional(rest, PS_VALUED):
             print(f"cid-{svc}")
         sys.exit(0)
+    if sub == "exec":
+        # M4: what the service's command prints (`exec_stdout`) and its exit code
+        # (`exec_exit`), by service; nothing and 0 when not configured.
+        names = positional(rest, RUN_VALUED)
+        svc = names[0] if names else ""
+        sys.stdout.write(cfg.get("exec_stdout", {}).get(svc, ""))
+        sys.exit(int(cfg.get("exec_exit", {}).get(svc, 0)))
     sys.exit(0)
 
 if argv[:1] == ["inspect"] or argv[:2] == ["container", "inspect"]:

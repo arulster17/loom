@@ -4,6 +4,7 @@
     loom-deploy ses-smtp-password         derive the SES SMTP password from an IAM access key
     loom-deploy apply --release <sha>     fetch the release, render secrets, migrate, update
                 [--only SVC] [--force-ca-switch]
+                [--serving m3|m4-8b|m4-70b] [--force-serving-switch]
     loom-deploy status                    the current release and the compose services
     loom-deploy rollback                  apply the previous release
     loom-deploy acceptance --p4-release <sha> [-- <loom-m3-acceptance options>]
@@ -19,6 +20,12 @@ secrets and env files; must be a tmpfs) and `<root>/var/lib/loom/` (the release 
 deploy log, the extracted releases, the data volumes). The compose project is
 `LOOM_DEPLOY_PROJECT` (default `loom`), always passed as `-p`. Exit codes: 0 done, 2 refused
 (the reason on stderr, nothing changed), 1 any other failure.
+
+The serving mode (M4, docs/phase1-m4-spec.md §2 P10): `--serving` picks the serving file
+and the variables the gateway and the manager run with: `m3`, the mock backend (M3's state,
+the default before any mode is recorded), or `m4-8b` / `m4-70b`, real RunPod pods of one
+model. Omitted, an apply keeps the mode `release.json` records. A switch is refused while
+`serving_pods` shows a live pod.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -36,6 +44,7 @@ import secrets as pysecrets
 import shutil
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -109,6 +118,43 @@ EMAIL = re.compile(r"^[^@\s<>\"',;]+@[^@\s<>\"',;]+$")
 HEALTH_FORMAT = "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}"
 STARTED_FORMAT = "{{.State.StartedAt}}"
 
+# M4 (docs/phase1-m4-spec.md §2 P10, §3): the serving modes. Each is the release's
+# `serving.<mode>.yaml` and a set of variables, rendered together.
+SERVING_MODES = ("m3", "m4-8b", "m4-70b")
+DEFAULT_SERVING = "m3"  # a box with no recorded mode runs M3's
+# The slot an m4 template has for the box's address (`gateway_egress_cidrs`).
+ELASTIC_IP_SLOT = "__LOOM_ELASTIC_IP__"
+# <root>/run/loom/serving, mounted read-only at /etc/loom/serving into gateway and poolmgr.
+SERVING_DIR_IN_CONTAINER = "/etc/loom/serving"
+SERVING_FILE = "serving.yaml"
+PROXY_BUNDLE_FILE = "podproxy-bundle.tar"
+# The manager's M4 secret files, in its secrets directory (P7, P9).
+POOLMGR_SECRETS_IN_CONTAINER = "/run/loom/secrets/poolmgr"
+SSH_KEY_FILE = "id_ed25519"  # the manager reads `<key>.pub` next to it (SshIdentity.load)
+AWS_CREDENTIALS_FILE = "aws-credentials"
+# Serving mode m3: the mock backend (provider local, the pods inside the poolmgr
+# container), reached over the compose network (compose.prod.yml's fixed subnet).
+MOCK_ENV = {
+    "LOOM_POOLMGR_MOCK_BACKEND": "true",
+    "LOOM_POOLMGR_LOCAL_HOST": "poolmgr",
+    "LOOM_POOLMGR_ALLOW_CIDRS": "10.214.0.0/24",
+}
+# Every variable compose.prod.yml takes from compose.env by name (`NAME:`, no value): set
+# in a container only when compose.env sets it. Compose prefers its own environment to the
+# env file, so `Compose` runs it without these names.
+SERVING_ENV = (
+    "LOOM_CLOUD",
+    *MOCK_ENV,
+    "LOOM_POOLMGR_LEASE_BUCKET",
+    "LOOM_POOLMGR_PROXY_BUNDLE",
+    "LOOM_POOLMGR_SSH_KEY",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_DEFAULT_REGION",
+    "AWS_EC2_METADATA_DISABLED",
+)
+S3_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
+
 
 class Refused(Exception):
     """The apply (or acceptance) is refused: exit 2, nothing changed."""
@@ -168,9 +214,11 @@ def run_cmd(
     check: bool = True,
     inherit: bool = False,
     cwd: Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a tool. Nothing secret is ever an argument; secrets go in `input_text`. A failure
-    names the tool and its first words only, with the tail of its stderr (never its input)."""
+    names the tool and its first words only, with the tail of its stderr (never its input).
+    `env`: the tool's whole environment (default: this process's)."""
     try:
         r = subprocess.run(
             list(cmd),
@@ -178,6 +226,7 @@ def run_cmd(
             capture_output=not inherit,
             text=True,
             cwd=cwd,
+            env=env,
         )
     except OSError as e:
         raise DeployError(f"{cmd[0]}: cannot run: {e}") from None
@@ -382,8 +431,14 @@ def get_secret(secret: str) -> str | None:
 
 
 def has_value(name: str) -> bool:
+    return bool(_has_value(name, missing_ok=False))
+
+
+def _has_value(name: str, *, missing_ok: bool) -> bool | None:
     r = aws("secretsmanager", "describe-secret", "--secret-id", secret_id(name), check=False)
     if r.returncode != 0:
+        if missing_ok and "ResourceNotFoundException" in (r.stderr or ""):
+            return None
         raise DeployError(
             f"secret {secret_id(name)} cannot be read (is the Terraform applied?): "
             f"{(r.stderr or '').strip()[-300:]}"
@@ -494,9 +549,118 @@ def token() -> str:
     return pysecrets.token_urlsafe(32)
 
 
+# RFC 8410 DER prefixes of an ed25519 key as `openssl pkey -outform DER` writes it: the
+# PKCS#8 private key (version 0, the 32-byte seed in an OCTET STRING) and the
+# SubjectPublicKeyInfo (the 32-byte public key in a BIT STRING).
+ED25519_PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+OPENSSH_MAGIC = b"openssh-key-v1\0"
+_OPENSSH_BLOCK = re.compile(
+    r"-----BEGIN OPENSSH PRIVATE KEY-----(.*?)-----END OPENSSH PRIVATE KEY-----", re.S
+)
+
+
+def _ssh_string(data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + data
+
+
+def make_ssh_key(comment: str = "loom-poolmgr") -> tuple[str, str]:
+    """A new ed25519 SSH key (M4 P7, the manager's key for serving pods): (the private key
+    in OpenSSH's format, unencrypted; the public key line). openssl makes the key, as it
+    makes the CAs; the OpenSSH encoding (OpenSSH's PROTOCOL.key) is written here, so the
+    box needs neither ssh-keygen nor a package."""
+    work = _crypto_dir()
+    try:
+        _openssl(work, "genpkey", "-algorithm", "ed25519", "-out", "ssh.pem")
+        (work / "ssh.pem").chmod(0o600)
+        _openssl(work, "pkey", "-in", "ssh.pem", "-outform", "DER", "-out", "ssh.der")
+        _openssl(
+            work, "pkey", "-in", "ssh.pem", "-pubout", "-outform", "DER", "-out", "ssh.pub.der"
+        )
+        private_der = (work / "ssh.der").read_bytes()
+        public_der = (work / "ssh.pub.der").read_bytes()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if not (
+        len(private_der) == len(ED25519_PKCS8_PREFIX) + 32
+        and private_der.startswith(ED25519_PKCS8_PREFIX)
+        and len(public_der) == len(ED25519_SPKI_PREFIX) + 32
+        and public_der.startswith(ED25519_SPKI_PREFIX)
+    ):
+        raise DeployError("openssl did not write an ed25519 key in the expected DER form")
+    seed, public = private_der[-32:], public_der[-32:]
+    key_type = b"ssh-ed25519"
+    public_blob = _ssh_string(key_type) + _ssh_string(public)
+    check = os.urandom(4)
+    body = check + check + public_blob + _ssh_string(seed + public) + _ssh_string(comment.encode())
+    pad = 1
+    while len(body) % 8:
+        body += bytes([pad])
+        pad += 1
+    blob = (
+        OPENSSH_MAGIC
+        + _ssh_string(b"none")  # cipher
+        + _ssh_string(b"none")  # kdf
+        + _ssh_string(b"")  # kdf options
+        + struct.pack(">I", 1)
+        + _ssh_string(public_blob)
+        + _ssh_string(body)
+    )
+    text = base64.b64encode(blob).decode()
+    lines = [text[i : i + 70] for i in range(0, len(text), 70)]
+    private_pem = (
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        + "\n".join(lines)
+        + "\n-----END OPENSSH PRIVATE KEY-----\n"
+    )
+    public_line = f"ssh-ed25519 {base64.b64encode(public_blob).decode()} {comment}"
+    return private_pem, public_line
+
+
+def openssh_public_blob(private_pem: str) -> bytes | None:
+    """The public key blob an unencrypted OpenSSH private key holds; None when the text is
+    not one (or is encrypted: the manager has no passphrase)."""
+    m = _OPENSSH_BLOCK.search(private_pem)
+    if not m:
+        return None
+    try:
+        blob = base64.b64decode("".join(m.group(1).split()), validate=True)
+    except ValueError:
+        return None
+    if not blob.startswith(OPENSSH_MAGIC):
+        return None
+    pos = len(OPENSSH_MAGIC)
+    fields: list[bytes] = []
+    for n in range(5):  # cipher, kdf, kdf options, the key count, the first public key
+        if pos + 4 > len(blob):
+            return None
+        (size,) = struct.unpack(">I", blob[pos : pos + 4])
+        pos += 4
+        if n == 3:
+            if size != 1:
+                return None
+            continue
+        if pos + size > len(blob):
+            return None
+        fields.append(blob[pos : pos + size])
+        pos += size
+    cipher, kdf, _, public = fields
+    if cipher != b"none" or kdf != b"none":
+        return None
+    return public
+
+
+def has_value_if_exists(name: str) -> bool | None:
+    """`has_value`, or None when the container does not exist (the M4 containers, before
+    the Terraform that adds them is applied)."""
+    return _has_value(name, missing_ok=True)
+
+
 def cmd_secrets_init() -> int:
     """§6.3: generate and store the values Loom makes, without echoing them; never overwrite a
-    secret that has a value; never touch the user's (stripe, ses-smtp) or `serving-runpod-key`."""
+    secret that has a value; never touch the user's (stripe, ses-smtp) or `serving-runpod-key`.
+    M4 (P7): also the manager's SSH key, `poolmgr-ssh`, once: a running pod authorizes the
+    key it was created with, so adoption after a restart needs the same key."""
     generated = (
         "internal-token",
         "app-db-password",
@@ -553,10 +717,20 @@ def cmd_secrets_init() -> int:
         new["poolmgr-client"] = json.dumps({"crt": crt, "key": key})
     if not present["grafana"]:
         new["grafana"] = json.dumps({"admin_password": pysecrets.token_urlsafe(24)})
-    for name in generated:
+    # M4 (P7). Never regenerated: running pods authorize the key they were created with.
+    ssh_present = has_value_if_exists("poolmgr-ssh")
+    if ssh_present is False:
+        private_key, public_key = make_ssh_key()
+        new["poolmgr-ssh"] = json.dumps({"private_key": private_key, "public_key": public_key})
+    for name in (*generated, "poolmgr-ssh"):
         if name in new:
             put_secret(name, new[name])
             print(f"secrets init: generated {secret_id(name)}")
+        elif name == "poolmgr-ssh" and ssh_present is None:
+            print(
+                f"secrets init: {secret_id(name)} does not exist (the M4 Terraform is not "
+                "applied yet), skipped"
+            )
         else:
             print(f"secrets init: {secret_id(name)} already has a value, left as it is")
     return 0
@@ -743,12 +917,23 @@ def marker_reason(
 
 
 def write_marker(
-    paths: Paths, sha: str, only: list[str] | None, pod_ca_pending: list[dict[str, Any]]
+    paths: Paths,
+    sha: str,
+    only: list[str] | None,
+    pod_ca_pending: list[dict[str, Any]],
+    serving: str = DEFAULT_SERVING,
 ) -> None:
     """§6.12: written before the first `up`, removed by the record step. M4-1:
     `pod_ca_pending` is the pod CA material (as `release.json`'s `pod_ca`) of every manager
-    an unfinished apply may have brought up since the record."""
-    doc = {"release": sha, "only": only, "started_at": now(), "pod_ca_pending": pod_ca_pending}
+    an unfinished apply may have brought up since the record. M4: `serving`, the mode the
+    unfinished apply may have brought the gateway and the manager up in."""
+    doc = {
+        "release": sha,
+        "only": only,
+        "started_at": now(),
+        "pod_ca_pending": pod_ca_pending,
+        "serving": serving,
+    }
     try:
         write_file(paths.apply_marker, json.dumps(doc) + "\n", 0o644)
     except OSError as e:
@@ -773,7 +958,7 @@ def env_text(values: dict[str, str]) -> str:
     return "".join(f"{k}={quote_env(v)}\n" for k, v in values.items())
 
 
-def write_file(path: Path, data: str, mode: int, owner: int | None = None) -> None:
+def write_file(path: Path, data: str | bytes, mode: int, owner: int | None = None) -> None:
     """Replace `path` atomically with `data` at `mode` (no moment with another mode) and,
     with `owner`, owned by that uid before it is placed (a file a running service may
     re-read at any moment, `HOT_RELOADED`)."""
@@ -784,7 +969,10 @@ def write_file(path: Path, data: str, mode: int, owner: int | None = None) -> No
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         os.fchmod(fd, mode)
-        os.write(fd, data.encode())
+        raw = data if isinstance(data, bytes) else data.encode()
+        view = memoryview(raw)
+        while view:  # os.write may write less than asked (a large file)
+            view = view[os.write(fd, view) :]
         if owner is not None:
             try:
                 os.fchown(fd, owner, owner)
@@ -795,10 +983,16 @@ def write_file(path: Path, data: str, mode: int, owner: int | None = None) -> No
     os.replace(tmp, path)
 
 
-def same_file(path: Path, data: str, mode: int) -> bool:
+def same_file(path: Path, data: str | bytes, mode: int) -> bool:
     """`path` already holds `data` at `mode`."""
+    raw = data if isinstance(data, bytes) else data.encode()
     try:
-        return stat.S_IMODE(path.lstat().st_mode) == mode and path.read_bytes() == data.encode()
+        st = path.lstat()
+        return (
+            stat.S_ISREG(st.st_mode)
+            and stat.S_IMODE(st.st_mode) == mode
+            and (path.read_bytes() == raw)
+        )
     except OSError:
         return False
 
@@ -856,6 +1050,181 @@ def plain_secret(store: dict[str, str | None], name: str) -> str:
         if isinstance(doc, dict) and len(doc) == 1:
             raw = str(next(iter(doc.values())))
     return raw.rstrip("\r\n")
+
+
+# ---------------------------------------------------------------------------- serving modes
+#
+# M4 (docs/phase1-m4-spec.md §2 P6-P10, §3). `m3`: the release's serving.m3.yaml as it is
+# and MOCK_ENV. `m4-8b`, `m4-70b`: the release's serving.<mode>.yaml with the Elastic IP
+# in its slot, the pod proxy bundle the manifest names (P8), the manager's RunPod key (P6),
+# SSH key (P7) and lease writer's credentials (P9), and LOOM_CLOUD=runpod on the gateway.
+
+
+def recorded_serving(rec: dict[str, Any] | None) -> str | None:
+    """The serving mode `release.json` records: None before the first deploy; m3 for a
+    release recorded before M4 (no `serving`)."""
+    if not rec:
+        return None
+    value = rec.get("serving")
+    return value if isinstance(value, str) else DEFAULT_SERVING
+
+
+def choose_serving(
+    serving: str | None, rec: dict[str, Any] | None, only: Collection[str] | None
+) -> str:
+    """The apply's mode: `--serving`, else the recorded one, else m3. A switch is a full
+    apply: the gateway and the manager take the serving file and the variables together."""
+    current = recorded_serving(rec)
+    mode = serving or current or DEFAULT_SERVING
+    if mode not in SERVING_MODES:
+        raise Refused(
+            f"release.json records the serving mode {mode!r}, which this loom-deploy does not "
+            f"know: pass --serving ({', '.join(SERVING_MODES)})"
+        )
+    if only is not None and current is not None and mode != current:
+        raise Refused(
+            f"--only cannot switch the serving mode ({current} to {mode}): a switch is a full "
+            "apply (the gateway and the poolmgr change together)"
+        )
+    return mode
+
+
+def serving_site(site: dict[str, Any], mode: str) -> dict[str, str]:
+    """The site keys an m4 mode needs (site.tf, M4): `elastic_ip`, a public IPv4 address,
+    and `lease_bucket`, an S3 bucket name. m3 needs neither."""
+    if mode == "m3":
+        return {}
+    problems: list[str] = []
+    ip = site.get("elastic_ip")
+    addr: ipaddress.IPv4Address | None = None
+    if isinstance(ip, str):
+        with contextlib.suppress(ValueError):
+            addr = ipaddress.IPv4Address(ip)
+    if addr is None or not addr.is_global:
+        problems.append("`elastic_ip` is missing or not a public IPv4 address")
+    bucket = site.get("lease_bucket")
+    if not isinstance(bucket, str) or not S3_BUCKET.match(bucket) or ".." in bucket:
+        problems.append("`lease_bucket` is missing or not an S3 bucket name")
+    if problems:
+        raise Refused(
+            f"the serving mode {mode} needs the M4 site keys (infra/aws/platform site.tf): "
+            f"the site parameter {SITE_PARAMETER}: " + "; ".join(problems)
+        )
+    return {"elastic_ip": str(addr), "lease_bucket": str(bucket)}
+
+
+def serving_env(mode: str, keys: dict[str, str]) -> dict[str, str]:
+    """compose.env's serving variables (`SERVING_ENV`) for `mode`; the names left out are
+    not set in any container."""
+    if mode == "m3":
+        return dict(MOCK_ENV)
+    return {
+        "LOOM_CLOUD": "runpod",
+        "LOOM_POOLMGR_LEASE_BUCKET": keys["lease_bucket"],
+        "LOOM_POOLMGR_PROXY_BUNDLE": f"{SERVING_DIR_IN_CONTAINER}/{PROXY_BUNDLE_FILE}",
+        "LOOM_POOLMGR_SSH_KEY": f"{POOLMGR_SECRETS_IN_CONTAINER}/{SSH_KEY_FILE}",
+        "AWS_SHARED_CREDENTIALS_FILE": f"{POOLMGR_SECRETS_IN_CONTAINER}/{AWS_CREDENTIALS_FILE}",
+        "AWS_DEFAULT_REGION": region(),
+        "AWS_EC2_METADATA_DISABLED": "true",
+    }
+
+
+def serving_files(
+    paths: Paths, manifest: dict[str, Any], mode: str, keys: dict[str, str]
+) -> dict[str, bytes]:
+    """The serving directory's files for `mode`, from the extracted release: `serving.yaml`
+    (serving.m3.yaml as it is; an m4 template with the Elastic IP in its one slot) and, in
+    m4, the pod proxy bundle the manifest's `podproxy_bundle` names (P8), checked against
+    its sha256 (the images workflow checked that against config/serving-artifacts.lock,
+    and the manager checks it again at start). Refused when the release lacks one."""
+    sha = str(manifest["sha"])
+    release = paths.var_lib / "releases" / sha
+    name = f"serving.{mode}.yaml"
+    try:
+        raw = (release / name).read_bytes()
+        text = raw.decode()  # as it is: no newline translation
+    except (OSError, ValueError):
+        raise Refused(f"release {sha[:12]} has no {name} (serving mode {mode})") from None
+    if mode == "m3":
+        return {SERVING_FILE: raw}
+    if text.count(ELASTIC_IP_SLOT) != 1:
+        raise Refused(
+            f"{name} of release {sha[:12]} does not name {ELASTIC_IP_SLOT} exactly once "
+            "(the gateway_egress_cidrs slot for the Elastic IP)"
+        )
+    files = {SERVING_FILE: text.replace(ELASTIC_IP_SLOT, keys["elastic_ip"]).encode()}
+    entry = manifest.get("podproxy_bundle")
+    if not (
+        isinstance(entry, dict)
+        and isinstance(entry.get("path"), str)
+        and isinstance(entry.get("sha256"), str)
+    ):
+        raise Refused(
+            f"release {sha[:12]} carries no pod proxy bundle (no podproxy_bundle in its "
+            f"manifest, P8): the serving mode {mode} needs a release built by the M4 images "
+            "workflow"
+        )
+    rel = entry["path"]
+    if rel.startswith("/") or ".." in Path(rel).parts:
+        raise Refused(f"the manifest's podproxy_bundle path {rel!r} is not a release path")
+    try:
+        data = (release / rel).read_bytes()
+    except OSError:
+        raise Refused(f"release {sha[:12]} has no pod proxy bundle at {rel}") from None
+    if sha256_hex(data) != entry["sha256"].lower():
+        raise Refused(f"the pod proxy bundle {rel} does not match the manifest's sha256")
+    files[PROXY_BUNDLE_FILE] = data
+    return files
+
+
+# Where each M4 secret comes from, for a refusal that names what to do (never a value).
+M4_SECRET_HINTS = {
+    "poolmgr-runpod-key": "the manager's RunPod API key for the serving account, put by "
+    "the operator (P6)",
+    "poolmgr-ssh": "the manager's SSH key: run `loom-deploy secrets init` (P7)",
+    "poolmgr-lease-writer": "the access key of the IAM user loom-poolmgr-lease-writer, put "
+    "by the operator (P9; infra/aws/platform/README.md)",
+}
+
+
+def m4_secrets(store: dict[str, str | None], mode: str) -> tuple[dict[str, str], dict[str, str]]:
+    """The manager's M4 values: (poolmgr.env additions, poolmgr secret files). Refused,
+    naming the secret and never its value, when one is missing or malformed."""
+    for name, hint in M4_SECRET_HINTS.items():
+        if not store.get(name):
+            raise Refused(f"the serving mode {mode} needs secret {secret_id(name)}: {hint}")
+    key = plain_secret(store, "poolmgr-runpod-key")
+    if not key or any(c.isspace() for c in key):
+        raise Refused(f"secret {secret_id('poolmgr-runpod-key')} is not one RunPod API key")
+    try:
+        ssh = json_secret(store, "poolmgr-ssh", "private_key", "public_key")
+        lease = json_secret(store, "poolmgr-lease-writer", "access_key_id", "secret_access_key")
+    except DeployError as e:
+        raise Refused(str(e)) from None
+    public = ssh["public_key"].strip().split()
+    try:
+        public_blob = base64.b64decode(public[1], validate=True) if len(public) >= 2 else b""
+    except ValueError:
+        public_blob = b""
+    if public[:1] != ["ssh-ed25519"] or openssh_public_blob(ssh["private_key"]) != public_blob:
+        raise Refused(
+            f"secret {secret_id('poolmgr-ssh')}: private_key is not an unencrypted OpenSSH "
+            "key whose public key is public_key (an ed25519 key, as secrets init makes)"
+        )
+    key_id, secret = lease["access_key_id"], lease["secret_access_key"]
+    if not AWS_KEY_ID.match(key_id) or len(secret) < 16 or any(c.isspace() for c in secret):
+        raise Refused(
+            f"secret {secret_id('poolmgr-lease-writer')}: access_key_id or secret_access_key "
+            "is not an AWS access key"
+        )
+    files = {
+        SSH_KEY_FILE: ssh["private_key"].rstrip("\n") + "\n",
+        SSH_KEY_FILE + ".pub": ssh["public_key"].strip() + "\n",
+        AWS_CREDENTIALS_FILE: (
+            f"[default]\naws_access_key_id = {key_id}\naws_secret_access_key = {secret}\n"
+        ),
+    }
+    return {"RUNPOD_API_KEY": key}, files
 
 
 # ---------------------------------------------------------------------------- the pod CA bundle
@@ -1062,8 +1431,10 @@ def check_ca_material(
         )
 
 
-def read_secrets(site: dict[str, Any]) -> dict[str, str | None]:
-    names = (
+def read_secrets(site: dict[str, Any], mode: str = DEFAULT_SERVING) -> dict[str, str | None]:
+    """The secrets the render needs; the manager's M4 ones only in an m4 mode (m3 never
+    reads them, so M3's box needs no M4 container)."""
+    names: tuple[str, ...] = (
         "stripe",
         "auth",
         "internal-token",
@@ -1075,15 +1446,23 @@ def read_secrets(site: dict[str, Any]) -> dict[str, str | None]:
         "ses-smtp",
         "grafana",
     )
+    if mode != "m3":
+        names += tuple(M4_SECRET_HINTS)
     store: dict[str, str | None] = {n: get_secret(secret_id(n)) for n in names}
     store["master"] = get_secret(site["db_master_secret_arn"])
     return store
 
 
 def build_render(
-    paths: Paths, site: dict[str, Any], manifest: dict[str, Any], store: dict[str, str | None]
+    paths: Paths,
+    site: dict[str, Any],
+    manifest: dict[str, Any],
+    store: dict[str, str | None],
+    mode: str = DEFAULT_SERVING,
 ) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
-    """(compose.env values, env files by service, secret files by service), all in memory."""
+    """(compose.env values, env files by service, secret files by service), all in memory,
+    for the serving mode `mode` (its variables in compose.env; in m4, the manager's M4
+    secrets)."""
     domain, name = site["domain"], site["brand_name"]
     master = json_secret(store, "master", "username", "password")
     app_pw = plain_secret(store, "app-db-password")
@@ -1107,6 +1486,7 @@ def build_render(
     compose_env = {"LOOM_DEPLOY_ROOT": paths.root_text}
     for var, svc in IMAGE_VARS.items():
         compose_env[var] = manifest["images"][svc]
+    compose_env.update(serving_env(mode, serving_site(site, mode)))
 
     caddy_env = {"LOOM_DOMAIN": domain, "LOOM_CADDY_TLS": site["ops_email"]}
     if os.environ.get("LOOM_DEPLOY_ACME_STAGING", "").lower() in ("1", "true", "yes"):
@@ -1174,6 +1554,10 @@ def build_render(
             "gateway.key": client["key"],
         }
     )
+    if mode != "m3":
+        m4_env, m4_files = m4_secrets(store, mode)
+        envs["poolmgr"].update(m4_env)
+        secret_files["poolmgr"].update(m4_files)
     secret_files["acceptance"]["webhook_secret"] = stripe["webhook_secret"]
     secret_files["redis"] = {
         "ca.crt": ca,
@@ -1246,8 +1630,13 @@ class Rendered:
         compose_env: dict[str, str],
         envs: dict[str, dict[str, str]],
         secret_files: dict[str, dict[str, str]],
+        serving: str = DEFAULT_SERVING,
+        serving_files: dict[str, bytes] | None = None,
     ) -> None:
         self.compose_env, self.envs, self.secret_files = compose_env, envs, secret_files
+        # M4: the mode and the serving directory's files (`serving_files`).
+        self.serving = serving
+        self.serving_files = serving_files or {}
         poolmgr = secret_files["poolmgr"]
         self.bundle = pem_ders(poolmgr["ca-bundle.crt"], "pod-ca-next")
         (self.signer,) = pem_ders(poolmgr["ca.crt"], "pod-ca")
@@ -1262,12 +1651,17 @@ class Rendered:
         }
 
 
-def prepare_render(paths: Paths, site: dict[str, Any], manifest: dict[str, Any]) -> Rendered:
+def prepare_render(
+    paths: Paths, site: dict[str, Any], manifest: dict[str, Any], mode: str = DEFAULT_SERVING
+) -> Rendered:
     """Read the secrets with the instance role and build what `write_render` writes, with
     the pod CA checks (M4-1): the bundle (pure, `ca_bundle`), then the CAs and key pairs
-    with openssl in a tmpfs directory removed afterwards. Writes nothing under the root."""
-    store = read_secrets(site)
-    rendered = Rendered(*build_render(paths, site, manifest, store))
+    with openssl in a tmpfs directory removed afterwards; and the serving mode's files
+    (M4, `serving_files`). Writes nothing under the root."""
+    keys = serving_site(site, mode)  # before any secret is read
+    files = serving_files(paths, manifest, mode, keys)
+    store = read_secrets(site, mode)
+    rendered = Rendered(*build_render(paths, site, manifest, store, mode), mode, files)
     pod_ca = json_secret(store, "pod-ca", "crt", "key")
     client = json_secret(store, "poolmgr-client", "crt", "key")
     work = _crypto_dir()
@@ -1526,22 +1920,70 @@ def print_bundle(rendered: Rendered) -> None:
         )
 
 
+def _serving_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.split("=", 1)[0] in SERVING_ENV]
+
+
+def serving_changed(paths: Paths, rendered: Rendered) -> bool:
+    """The serving directory or compose.env's serving variables would change: the gateway
+    and the manager must be recreated (compose keeps a running container whose mounted
+    file changed)."""
+    d = paths.run_loom / "serving"
+    on_disk: dict[str, bytes] = {}
+    with contextlib.suppress(OSError):
+        for p in d.iterdir():
+            on_disk[p.name] = p.read_bytes() if p.is_file() else b"\0(not a file)"
+    if on_disk != rendered.serving_files:
+        return True
+    try:
+        old = paths.compose_env.read_text()
+    except (OSError, ValueError):
+        return True
+    return _serving_lines(old) != _serving_lines(env_text(rendered.compose_env))
+
+
+def write_serving(paths: Paths, rendered: Rendered) -> None:
+    """<root>/run/loom/serving (M4, P10): the mode's files, world-readable (the gateway
+    runs as 10001; nothing in it is secret), each rewritten only when it changed; anything
+    else there removed (the bundle when switching to m3, a directory Docker made for a
+    missing mount source after a reboot)."""
+    d = paths.run_loom / "serving"
+    if d.is_symlink() or (d.exists() and not d.is_dir()):
+        d.unlink()
+    d.mkdir(exist_ok=True)
+    d.chmod(0o755)
+    for stale in list(d.iterdir()):
+        if stale.name in rendered.serving_files and stale.is_file() and not stale.is_symlink():
+            continue
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
+        else:
+            stale.unlink()
+    for name, data in rendered.serving_files.items():
+        if not same_file(d / name, data, 0o444):
+            write_file(d / name, data, 0o444)
+
+
 def write_render(paths: Paths, rendered: Rendered) -> set[str]:
     """§6.3, §6.12: write everything the compose file reads under <root>/run/loom (env
-    files 0400, secret directories 0500 with 0400 files owned by the service's uid), and
-    create the volume directories. Returns the services whose secret files changed (they
-    are recreated even with an unchanged image), leaving out files a service hot-reloads
-    (`HOT_RELOADED`: owned by the service before they are placed, left as they are when
-    unchanged)."""
+    files 0400, secret directories 0500 with 0400 files owned by the service's uid, the
+    serving directory), and create the volume directories. Returns the services whose
+    secret files changed (they are recreated even with an unchanged image), leaving out
+    files a service hot-reloads (`HOT_RELOADED`: owned by the service before they are
+    placed, left as they are when unchanged), and gateway and poolmgr when the serving
+    files or variables changed (M4)."""
     compose_env, envs, secret_files = rendered.compose_env, rendered.envs, rendered.secret_files
     run = paths.run_loom
     run.mkdir(parents=True, exist_ok=True)
+    changed: set[str] = set()
+    if serving_changed(paths, rendered):
+        changed |= {"gateway", "poolmgr"}  # they read the serving file only at start
+    write_serving(paths, rendered)
     (run / "env").mkdir(exist_ok=True)
     (run / "env").chmod(0o700)
     write_file(paths.compose_env, env_text(compose_env), 0o400)
     for svc, values in envs.items():
         write_file(run / "env" / f"{svc}.env", env_text(values), 0o400)
-    changed: set[str] = set()
     (run / "secrets").mkdir(exist_ok=True)
     for svc, files in secret_files.items():
         d = run / "secrets" / svc
@@ -1583,7 +2025,9 @@ def write_render(paths: Paths, rendered: Rendered) -> set[str]:
 
 class Compose:
     """`docker compose` for the release: always `-p <project>`, the release's file (and
-    LOOM_DEPLOY_COMPOSE_OVERRIDE, tests only), compose.env, run from the release directory."""
+    LOOM_DEPLOY_COMPOSE_OVERRIDE, tests only), compose.env, run from the release directory,
+    without the serving variables (`SERVING_ENV`) in its environment: compose.env alone
+    sets them."""
 
     def __init__(self, paths: Paths, sha: str) -> None:
         self.dir = paths.var_lib / "releases" / sha
@@ -1595,11 +2039,14 @@ class Compose:
         for f in files:
             self.base += ["-f", str(f)]
         self.base += ["--env-file", str(paths.compose_env)]
+        self.env = {k: v for k, v in os.environ.items() if k not in SERVING_ENV}
 
     def run(
         self, *args: str, check: bool = True, inherit: bool = False
     ) -> subprocess.CompletedProcess[str]:
-        return run_cmd([*self.base, *args], check=check, inherit=inherit, cwd=self.dir)
+        return run_cmd(
+            [*self.base, *args], check=check, inherit=inherit, cwd=self.dir, env=self.env
+        )
 
     def container(self, service: str) -> str | None:
         r = self.run("ps", "-q", service, check=False)
@@ -1662,6 +2109,89 @@ def parse_only(values: Sequence[str] | None) -> list[str] | None:
     return names
 
 
+# Run inside the running poolmgr container (its LOOM_DATABASE_URL, the app role, which
+# reads serving_pods): the live rows, on one marked line. No secret is in it.
+LIVE_PODS_MARK = "loom-live-pods "
+LIVE_PODS_PY = (
+    "import json, os, psycopg\n"
+    "from loom_platform.db import libpq_url\n"
+    "with psycopg.connect(libpq_url(os.environ['LOOM_DATABASE_URL'])) as c:\n"
+    '    rows = c.execute("SELECT model_id, coalesce(pod_id, pod_name), state FROM '
+    "serving_pods WHERE state <> 'terminated' ORDER BY created_at\").fetchall()\n"
+    f"print({LIVE_PODS_MARK!r} + json.dumps([[str(x) for x in r] for r in rows]))\n"
+)
+
+
+def live_pods(paths: Paths, rec: dict[str, Any]) -> list[list[str]]:
+    """`serving_pods` rows not terminated (model, pod, state), read through the running
+    poolmgr (the current release's compose). Refused when that cannot be done."""
+    sha = recorded(rec)
+    how = (
+        "check `loom-poolmgr status` in the poolmgr container by hand and pass "
+        "--force-serving-switch, or bring the poolmgr up in its current mode first "
+        f"(`loom-deploy apply --release {sha or '<the current release>'}`)"
+    )
+    if sha is None:
+        raise Refused(f"cannot check serving_pods for live pods: no release recorded; {how}")
+    r = Compose(paths, sha).run("exec", "-T", "poolmgr", "python", "-c", LIVE_PODS_PY, check=False)
+    for line in reversed((r.stdout or "").splitlines()):
+        if line.startswith(LIVE_PODS_MARK):
+            try:
+                rows = json.loads(line[len(LIVE_PODS_MARK) :])
+            except ValueError:
+                break
+            if isinstance(rows, list) and all(
+                isinstance(x, list) and all(isinstance(v, str) for v in x) for x in rows
+            ):
+                return rows
+            break
+    tail = (r.stderr or "").strip()[-300:]
+    raise Refused(
+        "cannot check serving_pods for live pods through the running poolmgr (docker "
+        f"compose exec exited {r.returncode}{': ' + tail if tail else ''}); {how}"
+    )
+
+
+def check_serving_switch(
+    paths: Paths,
+    rec: dict[str, Any],
+    marker: dict[str, Any] | None,
+    mode: str,
+    force: bool,
+) -> None:
+    """Spec §3: a mode switch only after `serving_pods` shows no live pod (a pod of one
+    mode must never meet a manager of another). The box may run release.json's mode or an
+    unfinished apply's (the marker's `serving`). A marker that cannot be read, or one from
+    before M4, names none: the record alone guards then, as for the pod CA guards."""
+    olds = {recorded_serving(rec)}
+    if marker:
+        value = marker.get("serving")
+        if isinstance(value, str):
+            olds.add(value)
+    elif marker is not None:
+        say(
+            "warning: the apply-in-progress marker cannot be read: the serving mode switch "
+            "check goes by release.json's mode alone"
+        )
+    olds.discard(None)
+    if olds <= {mode}:
+        return
+    if force:
+        say(
+            f"warning: --force-serving-switch: switching to the serving mode {mode} without "
+            "checking serving_pods for live pods"
+        )
+        return
+    live = live_pods(paths, rec)
+    if live:
+        listed = ", ".join(" ".join(row) for row in live)
+        raise Refused(
+            f"switching the serving mode to {mode} while serving_pods shows {len(live)} live "
+            f"pod(s): {listed}; stop each model first (`loom-poolmgr stop <model>` in the "
+            "poolmgr container) and wait until `loom-poolmgr status` shows none"
+        )
+
+
 def write_release(
     paths: Paths,
     manifest: dict[str, Any],
@@ -1669,11 +2199,13 @@ def write_release(
     names: Iterable[str],
     full: bool,
     pod_ca: dict[str, Any] | None = None,
+    serving: str | None = None,
 ) -> None:
     """`release.json`: the current release (a full apply's; an `--only` apply keeps it), the
     one before it (for rollback), the release each service runs, the release's manifest,
-    and (M4-1) `pod_ca`, the pod CA the poolmgr was brought up with: `pod_ca` when given
-    (the apply brought the poolmgr up), else the one recorded before."""
+    (M4-1) `pod_ca`, the pod CA the poolmgr was brought up with: `pod_ca` when given (the
+    apply brought the poolmgr up), else the one recorded before, and (M4) `serving`, the
+    serving mode: `serving` when given, else the one recorded before."""
     sha = manifest["sha"]
     old = previous or {}
     services = dict(old.get("services") or {})
@@ -1693,12 +2225,24 @@ def write_release(
     kept = pod_ca if pod_ca is not None else old.get("pod_ca")
     if kept is not None:
         rec["pod_ca"] = kept
+    mode = serving if serving is not None else old.get("serving")
+    if mode is not None:
+        rec["serving"] = mode
     write_file(paths.release_json, json.dumps(rec, indent=2) + "\n", 0o644)
 
 
-def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = False) -> int:
+def apply_release(
+    sha: str,
+    only: list[str] | None,
+    *,
+    force_ca_switch: bool = False,
+    serving: str | None = None,
+    force_serving_switch: bool = False,
+) -> int:
     """`loom-deploy apply` (§6.6, §6.12). Returns the exit code. `force_ca_switch` lifts the
-    pod CA rollover guards (M4-1; a compromised key)."""
+    pod CA rollover guards (M4-1; a compromised key). `serving` is the serving mode (M4;
+    None: the recorded one, else m3); `force_serving_switch` skips the live-pod check of a
+    switch (the operator checked `serving_pods` by hand)."""
     paths = Paths()
     log = DeployLog(paths, sha)
     try:
@@ -1713,6 +2257,12 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
             # P4 needs only the release's sha, not its manifest: refuse before any fetch,
             # extract or write (§6.12: a refused apply logs one record and changes nothing).
             plan_steps(current_view(load_release(paths)), {"sha": sha}, only)
+        # M4 (P10): the mode, its site keys, and a switch only with no live pod.
+        before = load_release(paths)
+        mode = choose_serving(serving, before, only)
+        serving_site(site, mode)
+        if before is not None:
+            check_serving_switch(paths, before, pending, mode, force_serving_switch)
     except Refused as e:
         log.record("apply", "refused", detail=str(e))
         say(f"refused: {e}")
@@ -1722,6 +2272,7 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
         say(f"failed: {e}")
         return 1
     log.record("apply", "start", only=only)
+    say(f"serving mode {mode}")
     step = "manifest"
     try:
         log.record("manifest", "start")
@@ -1739,7 +2290,18 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
 
         step = "render"
         log.record("render", "start")
-        rendered = prepare_render(paths, site, manifest)
+        rendered = prepare_render(paths, site, manifest, mode)
+        if (
+            only is not None
+            and not {"gateway", "poolmgr"} <= set(only)
+            and paths.compose_env.exists()
+            and serving_changed(paths, rendered)
+        ):
+            raise Refused(
+                "the serving file or the serving variables changed (a new release's "
+                "template, or the site keys): include gateway and poolmgr in --only, or run "
+                "a full apply"
+            )
         pod_ca_pending = pending_pod_cas(pending)
         recorded_ca = recorded_pod_ca(paths, previous)  # before the render replaces the files
         # An apply that rendered and failed before the marker (pull, migrate) leaves its
@@ -1804,7 +2366,7 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
             # Before `up` can recreate the manager: if the apply fails after that, the next
             # one checks its step against this manager too (M4-1).
             pod_ca_pending.append(new_ca)
-        write_marker(paths, sha, only, pod_ca_pending)
+        write_marker(paths, sha, only, pod_ca_pending, mode)
         for svc in names:
             log.record("update", "start", service=svc)
             try:
@@ -1828,7 +2390,9 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
         step = "record"
         log.record("record", "start")
         pod_ca = new_ca if "poolmgr" in names else None
-        write_release(paths, manifest, previous, names, full=only is None, pod_ca=pod_ca)
+        write_release(
+            paths, manifest, previous, names, full=only is None, pod_ca=pod_ca, serving=mode
+        )
         paths.apply_marker.unlink(missing_ok=True)
         log.record("record", "ok")
     except (DeployError, OSError) as e:  # OSError: render's mkdir/chmod/write, the record
@@ -1852,7 +2416,7 @@ def cmd_rollback() -> int:
     if not isinstance(previous, str) or not SHA.fullmatch(previous):
         say("refused: no previous release recorded (release.json)")
         return 2
-    return apply_release(previous, None)
+    return apply_release(previous, None)  # in the recorded serving mode
 
 
 def cmd_status() -> int:
@@ -1874,6 +2438,7 @@ def cmd_status() -> int:
         print("no release recorded")
         return 0
     print(f"release {rec.get('release')} (previous {rec.get('previous')})")
+    print(f"serving mode {recorded_serving(rec)}")
     for svc, sha in sorted((rec.get("services") or {}).items()):
         print(f"  {svc}: {sha}")
     pod_ca = rec.get("pod_ca")
@@ -1988,6 +2553,14 @@ def cmd_acceptance(p4_release: str, extra: list[str]) -> int:
     if not rec or not SHA.fullmatch(str(rec.get("release"))):
         say("failed: no current release recorded (release.json): apply one first")
         return 1
+    mode = recorded_serving(rec)
+    if mode != "m3":
+        # docs/phase1-m4-spec.md §3: from the switch on, nothing else calls a model.
+        say(
+            f"refused: the box runs the serving mode {mode}: loom-m3-acceptance calls both "
+            "models and would wake a paid RunPod pod; apply --serving m3 first"
+        )
+        return 2
     current = str(rec["release"])
     site = validate_site(read_site())
     compose = Compose(paths, current)
@@ -2043,6 +2616,19 @@ def parser() -> argparse.ArgumentParser:
         help="lift the pod CA rollover guards (a compromised CA key: pods fail until re-keyed; "
         "docs/runbook-pod-ca.md)",
     )
+    ap.add_argument(
+        "--serving",
+        choices=SERVING_MODES,
+        default=None,
+        help="the serving mode: m3 (the mock backend), m4-8b or m4-70b (RunPod, one model; "
+        "docs/phase1-m4-spec.md §2 P10); default: the mode release.json records, else m3",
+    )
+    ap.add_argument(
+        "--force-serving-switch",
+        action="store_true",
+        help="switch the serving mode without reading serving_pods for live pods (only "
+        "after checking `loom-poolmgr status` by hand)",
+    )
     sub.add_parser("status", help="the current release and the compose services")
     sub.add_parser("rollback", help="apply the previous release")
     cp = sub.add_parser(
@@ -2074,7 +2660,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not SHA.fullmatch(args.release):
                 parser().error("--release must be a 40-character git sha")
             return apply_release(
-                args.release, parse_only(args.only), force_ca_switch=args.force_ca_switch
+                args.release,
+                parse_only(args.only),
+                force_ca_switch=args.force_ca_switch,
+                serving=args.serving,
+                force_serving_switch=args.force_serving_switch,
             )
         if args.command == "status":
             return cmd_status()

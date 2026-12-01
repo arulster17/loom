@@ -58,8 +58,9 @@ STEPS = ("apply", "manifest", "render", "pull", "migrate", "update", "record")
 STATUSES = ("start", "ok", "failed", "refused")
 FAST = {"LOOM_DEPLOY_HEALTH_TIMEOUT_S": "1"}  # loom-deploy's minimum
 # M4-1 adds `pod_ca_pending` (the pod CA material of each manager an unfinished apply may
-# have brought up; docs/m4-1-ca-rollover-spec.md, "loom-deploy rules").
-MARKER_KEYS = {"release", "only", "started_at", "pod_ca_pending"}
+# have brought up; docs/m4-1-ca-rollover-spec.md, "loom-deploy rules"). M4 adds `serving`
+# (the serving mode it may have brought the gateway and the manager up in; P10).
+MARKER_KEYS = {"release", "only", "started_at", "pod_ca_pending", "serving"}
 TS = "2026-11-20T00:00:00+00:00"
 
 

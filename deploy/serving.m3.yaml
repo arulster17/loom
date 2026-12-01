@@ -1,11 +1,12 @@
 # The box's serving file (docs/phase1-m3-spec.md §6.8): the committed config/serving.yaml's
 # models and timings with provider `local`, the mock backend. Each "pod" is the bench mock
 # engine behind loom-podproxy inside the poolmgr container; the manager outside dev
-# refuses `local` unless LOOM_POOLMGR_MOCK_BACKEND=true (compose.prod.yml sets it). M4
-# replaces the provider and puts the Elastic IP in network.gateway_egress_cidrs (an output
-# of infra/aws/platform: it is not known when this file is committed); until then the list
-# holds the compose network's subnet, which the manager needs non-empty outside dev.
-# Keep the models and timings in step with config/serving.yaml.
+# refuses `local` unless LOOM_POOLMGR_MOCK_BACKEND=true (the serving mode m3 sets it,
+# loom-deploy's MOCK_ENV through compose.env). The serving mode m3 (`loom-deploy apply
+# --serving m3`, the default) renders this file as it is to /run/loom/serving/serving.yaml;
+# M4's modes use serving.m4-8b.yaml and serving.m4-70b.yaml (docs/phase1-m4-spec.md §2
+# P10, §3). The egress list holds the compose network's subnet, which the manager needs
+# non-empty outside dev. Keep the models and timings in step with config/serving.yaml.
 version: 1
 provider: local                    # runpod | local (compose) | fake (tests)
 spend:
