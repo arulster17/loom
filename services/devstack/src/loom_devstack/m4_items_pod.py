@@ -1156,7 +1156,8 @@ def c18(ctx: SessionCtx, res: ItemResult) -> None:
         live_rows=[r.pod_id or r.pod_name for r in live],
         rows_without_termination=[r.pod_id or r.pod_name for r in unmarked],
         session_spend_usd=usd(spend),
-        serving_mode="m3" if mock else "m4",
+        # the dev stack's local provider (`rehearse --local`) is mock pods too
+        serving_mode="m3" if mock else ("dev" if flags.get("dev_env") else "m4"),
         serving_yaml=flags.get("serving_yaml"),
     )
     problems: list[str] = []

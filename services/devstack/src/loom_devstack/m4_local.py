@@ -42,7 +42,7 @@ from typing import Any
 
 from loom_devstack import m4_lab, m4_requests
 
-DEFAULT_ACCEPTANCE_DIR = ".dev/m4-acceptance"
+DEFAULT_ACCEPTANCE_DIR = "results/m4-acceptance"  # gitignored; .dev/ may be root-owned (devcerts)
 STANDIN_CONVERSATIONS = 800  # the 8B needs about 600 a repetition (2.213 req/s x 255 s)
 
 
@@ -69,13 +69,19 @@ def apply_defaults(args: Any) -> None:
         args.lab_root = str(m4_lab.REPO_ROOT)
 
 
+def _words(k: int, n: int) -> str:
+    """`n` made-up words for conversation `k`, distinct between conversations (C12 samples
+    40-character substrings of the prompts and needs them distinctive)."""
+    return " ".join(hashlib.sha256(f"{k}-{j}".encode()).hexdigest()[:7] for j in range(n))
+
+
 def standin_sharegpt(n: int = STANDIN_CONVERSATIONS) -> bytes:
     """A ShareGPT-format file of `n` conversations of varied lengths (no real text)."""
     convs = [
         {
             "conversations": [
-                {"from": "human", "value": f"question {k} " + "word " * (5 + k % 40)},
-                {"from": "gpt", "value": "answer " * (10 + k % 30)},
+                {"from": "human", "value": f"question {k}: {_words(k, 8 + k % 40)}"},
+                {"from": "gpt", "value": _words(n + k, 10 + k % 30)},
             ]
         }
         for k in range(n)

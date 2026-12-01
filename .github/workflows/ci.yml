@@ -226,7 +226,8 @@ jobs:
   # backend, gateway, billing, web, Stripe stub, Mailpit) built from this commit, driven
   # from outside by `loom-m1-acceptance` (docs/phase1-m1-acceptance.md), then
   # `loom-m2-acceptance` (the manager: cold start, pod kill, no capacity, spend cap, idle
-  # stop). The pytest twins of these runs are marker-deselected in the `bench` job; this
+  # stop), then M4's local rehearsal (`loom-m4-acceptance rehearse --local`). The pytest
+  # twins of these runs are marker-deselected in the `bench` job; this
   # job is where they run. Free: no cloud, no accounts. Ports are moved off the defaults
   # so nothing else on the runner collides.
   acceptance:
@@ -268,6 +269,16 @@ jobs:
         run: |
           set -o pipefail
           uv run loom-m2-acceptance --json m2-acceptance.json 2>&1 | tee m2-acceptance.log
+      # M4's free rehearsal (docs/phase1-m4-spec.md §3 step 1) on this stack: the driver's
+      # wake, C1, C4, C5a, C5b (the slow reader's cut), C10 at a low rate and the stop and
+      # teardown paths, with a stand-in request set built from the repository (~4 min).
+      # `--local` reports never count as the box's rehearsal.
+      - name: M4 rehearsal (local)
+        if: always()
+        run: |
+          set -o pipefail
+          uv run loom-m4-acceptance rehearse --local --json m4-rehearse.json 2>&1 \
+            | tee m4-rehearse.log
       - name: Stack state and logs
         if: always()
         run: |
@@ -282,6 +293,8 @@ jobs:
             m1-acceptance.log
             m2-acceptance.json
             m2-acceptance.log
+            m4-rehearse.json
+            m4-rehearse.log
             compose.log
           if-no-files-found: ignore
       - name: Tear down

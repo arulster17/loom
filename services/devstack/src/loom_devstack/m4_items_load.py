@@ -819,6 +819,14 @@ async def _observe(
     obs.end = await asyncio.to_thread(_snapshot, ctx, rep, obs)
 
 
+def load_url(ctx: SessionCtx) -> str:
+    """Where the generator sends: past Caddy in the compose network on the box (§5); on the
+    dev stack (`rehearse --local`, run from the host) the gateway's published port."""
+    if getattr(ctx.args, "local", False) and ctx.stack is not None:
+        return ctx.stack.gateway
+    return GATEWAY_INTERNAL
+
+
 def run_rep(
     ctx: SessionCtx, rp: RepPlan, key: str, rep: dict[str, Any] | None
 ) -> tuple[RunResult, Observation, dt.datetime]:
@@ -832,7 +840,7 @@ def run_rep(
         t0 = loop.time()
         run = asyncio.create_task(
             DEPS.run_open_loop(
-                GATEWAY_INTERNAL,
+                load_url(ctx),
                 rp.requests,
                 rp.arrivals,
                 duration_s=rp.duration_s,

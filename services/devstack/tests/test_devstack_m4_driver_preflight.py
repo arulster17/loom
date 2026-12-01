@@ -690,8 +690,8 @@ def test_local_is_the_rehearsals_only_and_takes_the_dev_stacks_defaults(
     assert args.gateway_metrics == "http://localhost:19100/metrics"
     assert args.database_url == "postgresql://loom:loom@localhost:25432/loom_platform"
     assert args.project == "loom-ci"
-    assert args.acceptance_dir == ".dev/m4-acceptance"
-    assert Path(args.requests_dir) == Path(".dev/m4-acceptance/requests")
+    assert args.acceptance_dir == "results/m4-acceptance"
+    assert Path(args.requests_dir) == Path("results/m4-acceptance/requests")
     assert Path(args.lab_root) == m4_lab.REPO_ROOT
     box = m4.parser().parse_args(["rehearse", "--domain", "example.org"])
     m4.resolve_defaults(box)
@@ -714,6 +714,7 @@ def test_the_standin_request_set_is_built_once_and_reads_as_the_8bs(tmp_path: Pa
     assert m4.check_request_sets(d, "rehearse", None) == []
     rset = m4_requests.load_set(d, "8b")
     assert len(rset.reps) == 3 and load.plan_reps(rset, rehearsal=True)[0].requests
+    assert len(load.sample_substrings(rset.reps[0].requests)) == load.SUBSTRINGS  # for C12
     before = (d / "manifest.json").read_bytes()
     assert m4_local.ensure_request_set(d, m4_lab.REPO_ROOT) == {"standin": False, "dir": str(d)}
     assert (d / "manifest.json").read_bytes() == before
@@ -729,3 +730,15 @@ def test_local_prepare_stops_an_earlier_runs_mock_pods(tmp_path: Path) -> None:
     assert ctx.report.session["request_set"]["standin"] is True
     assert not ctx.live_rows()
     assert k.runner.cli_count("stop") == 1
+
+
+def test_the_local_load_goes_to_the_published_port(tmp_path: Path) -> None:
+    """On the box C10 sends past Caddy inside the compose network (§5); run from the host
+    against the dev stack, that name does not resolve: the gateway's published port."""
+    from loom_devstack.acceptance import Stack
+
+    ctx, _ = make_ctx(tmp_path, phase="rehearse")
+    ctx.stack = Stack("", "http://localhost:18080/v1", "", "", "", "loom-ci", "", "")
+    assert load.load_url(ctx) == "http://gateway:8080/v1"
+    ctx.args.local = True
+    assert load.load_url(ctx) == "http://localhost:18080/v1"
