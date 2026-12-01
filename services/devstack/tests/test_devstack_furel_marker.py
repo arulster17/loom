@@ -8,7 +8,8 @@ setting the fake docker's health of a service to `starting` with a 2 s health ti
 What these tests take from the spec:
 - every apply (full, `--only`, rollback) writes `<root>/var/lib/loom/apply-in-progress.json`
   after migrate's exit 0 and before its first `up`, and removes it in the `record` step;
-- a failed apply leaves it: `0644`, JSON with exactly `release`, `only`, `started_at`;
+- a failed apply leaves it: `0644`, JSON with exactly `release`, `only`, `started_at` and
+  (M4-1) `pod_ca_pending`;
 - while anything exists at that path, every `apply --only` is refused (exit 2, one
   `apply`/`refused` record, before any fetch), naming the marker's path and the full apply to
   run, never the gateway, never the marker's `only`; `acceptance` is refused too (exit 2,
@@ -55,6 +56,9 @@ SHA_C = "3c" * 20
 STEPS = ("apply", "manifest", "render", "pull", "migrate", "update", "record")
 STATUSES = ("start", "ok", "failed", "refused")
 FAST = {"LOOM_DEPLOY_HEALTH_TIMEOUT_S": "2"}
+# M4-1 adds `pod_ca_pending` (the pod CA material of each manager an unfinished apply may
+# have brought up; docs/m4-1-ca-rollover-spec.md, "loom-deploy rules").
+MARKER_KEYS = {"release", "only", "started_at", "pod_ca_pending"}
 TS = "2026-11-20T00:00:00+00:00"
 
 
@@ -242,7 +246,7 @@ def test_a_failed_full_apply_leaves_the_marker(box: Box) -> None:
     assert mode(p) == 0o644, f"marker mode {oct(mode(p))}, not 0o644"
     text = p.read_text()
     doc = json.loads(text)
-    assert isinstance(doc, dict) and set(doc) == {"release", "only", "started_at"}, doc
+    assert isinstance(doc, dict) and set(doc) == MARKER_KEYS, doc
     assert doc["release"] == SHA_B and doc["only"] is None, doc
     started = dt.datetime.fromisoformat(str(doc["started_at"]).replace("Z", "+00:00"))
     assert started.utcoffset() == dt.timedelta(0), f"started_at not UTC: {doc['started_at']}"
@@ -509,7 +513,7 @@ def test_a_failed_rollback_keeps_the_marker(box: Box) -> None:
     set_health(box, {})
     assert_exit(proc, 1)
     doc = read_marker(box)
-    assert set(doc) == {"release", "only", "started_at"}, doc
+    assert set(doc) == MARKER_KEYS, doc
     assert doc["release"] == SHA_A and doc["only"] is None, doc
     assert isinstance(doc["started_at"], str), doc
     n_log, n_tl = len(box.log_records()), len(box.timeline())

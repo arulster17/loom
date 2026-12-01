@@ -44,7 +44,7 @@ import time
 import urllib.parse
 from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 SITE_PARAMETER = "/loom/platform/site"
 SECRET_PREFIX = "loom/platform/"
@@ -739,9 +739,13 @@ def marker_reason(
     )
 
 
-def write_marker(paths: Paths, sha: str, only: list[str] | None) -> None:
-    """§6.12: written before the first `up`, removed by the record step."""
-    doc = {"release": sha, "only": only, "started_at": now()}
+def write_marker(
+    paths: Paths, sha: str, only: list[str] | None, pod_ca_pending: list[dict[str, Any]]
+) -> None:
+    """§6.12: written before the first `up`, removed by the record step. M4-1:
+    `pod_ca_pending` is the pod CA material (as `release.json`'s `pod_ca`) of every manager
+    an unfinished apply may have brought up since the record."""
+    doc = {"release": sha, "only": only, "started_at": now(), "pod_ca_pending": pod_ca_pending}
     try:
         write_file(paths.apply_marker, json.dumps(doc) + "\n", 0o644)
     except OSError as e:
@@ -1245,17 +1249,38 @@ def prepare_render(paths: Paths, site: dict[str, Any], manifest: dict[str, Any])
     return rendered
 
 
+def _is_pod_ca(value: Any) -> TypeGuard[dict[str, Any]]:
+    """A `pod_ca` record: `signer` a string, `bundle` a list of strings."""
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("signer"), str)
+        and isinstance(value.get("bundle"), list)
+        and all(isinstance(x, str) for x in value["bundle"])
+    )
+
+
+def pending_pod_cas(marker: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The pod CA material of every manager a failed apply may have brought up since the
+    record (the marker's `pod_ca_pending`; M4-1). A marker that cannot be read, or one
+    from before M4-1, gives none: the record alone guards then."""
+    if marker is None:
+        return []
+    if not marker:
+        say(
+            "warning: the apply-in-progress marker cannot be read: the pod CA guards check "
+            "against release.json's pod_ca alone"
+        )
+        return []
+    value = marker.get("pod_ca_pending")
+    return [x for x in value if _is_pod_ca(x)] if isinstance(value, list) else []
+
+
 def recorded_pod_ca(paths: Paths, rec: dict[str, Any] | None) -> dict[str, Any] | None:
     """The pod CA the poolmgr was last brought up with: `release.json`'s `pod_ca`. A box
     upgraded from M3 has none: the rendered poolmgr `ca.crt` stands for the signer and the
     bundle (and `client.crt` for the client). None on a first deploy."""
     value = (rec or {}).get("pod_ca")
-    if (
-        isinstance(value, dict)
-        and isinstance(value.get("signer"), str)
-        and isinstance(value.get("bundle"), list)
-        and all(isinstance(x, str) for x in value["bundle"])
-    ):
+    if _is_pod_ca(value):
         return value
     d = paths.run_loom / "secrets" / "poolmgr"
     try:
@@ -1346,22 +1371,24 @@ def _gateway_bundle_ok(paths: Paths, signer: str) -> str | None:
 
 def check_pod_ca_guards(
     paths: Paths,
-    old: dict[str, Any] | None,
+    recorded_ca: dict[str, Any] | None,
+    pending: Sequence[dict[str, Any]],
     new: dict[str, Any],
     bundle: Sequence[bytes],
     only: Collection[str] | None,
     force: bool,
 ) -> None:
     """M4-1's order of a CA rollover (docs/runbook-pod-ca.md): refuse a step that would
-    make the gateway, the manager or a pod meet a certificate it does not trust.
-    `--force-ca-switch` lifts the switch and drop guards, never the `--only` one."""
-    if old is None:  # a first deploy
-        return
-    changed = (
-        new["signer"] != old["signer"]
-        or set(new["bundle"]) != set(old["bundle"])
-        or (old.get("client") is not None and new["client"] != old.get("client"))
-    )
+    make the gateway, the manager or a pod meet a certificate it does not trust. The
+    running manager has the recorded CA material (`recorded_pod_ca`; None and no `pending`:
+    a first deploy) or that of a manager an unfinished apply brought up since
+    (`pending`, `pending_pod_cas`): the step must be legal from each. `--force-ca-switch`
+    lifts the switch and drop guards, never the `--only` one."""
+    olds: list[tuple[dict[str, Any], bool]] = []
+    for old, unfinished in [(recorded_ca, False), *((x, True) for x in pending)]:
+        if old is not None and old not in [o for o, _ in olds]:
+            olds.append((old, unfinished))
+    changed = any(_ca_changed(old, new) for old, _ in olds)
     if changed and only is not None and "poolmgr" not in only:
         raise Refused(
             "the poolmgr's CA material (pod-ca, pod-ca-next, poolmgr-client) changed: include "
@@ -1371,6 +1398,31 @@ def check_pod_ca_guards(
         if changed:
             say("warning: --force-ca-switch: the CA rollover guards are lifted")
         return
+    for old, unfinished in olds:
+        try:
+            _check_step(paths, old, new, bundle)
+        except Refused as e:
+            if not unfinished:
+                raise
+            raise Refused(
+                f"{e}; the manager may run the CA material of an apply that did not finish "
+                f"(apply-in-progress.json's pod_ca_pending), not release.json's: finish or "
+                "roll back that step first"
+            ) from None
+
+
+def _ca_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    return bool(
+        new["signer"] != old["signer"]
+        or set(new["bundle"]) != set(old["bundle"])
+        or (old.get("client") is not None and new["client"] != old.get("client"))
+    )
+
+
+def _check_step(
+    paths: Paths, old: dict[str, Any], new: dict[str, Any], bundle: Sequence[bytes]
+) -> None:
+    """The switch and drop guards for the step from `old` to `new`."""
     if new["signer"] != old["signer"]:
         if new["signer"] not in old["bundle"]:
             raise Refused(
@@ -1635,9 +1687,11 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
         step = "render"
         log.record("render", "start")
         rendered = prepare_render(paths, site, manifest)
+        pod_ca_pending = pending_pod_cas(pending)
         check_pod_ca_guards(
             paths,
             recorded_pod_ca(paths, previous),
+            pod_ca_pending,
             rendered.pod_ca_record(),
             rendered.bundle,
             only,
@@ -1677,7 +1731,11 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
             names.insert(0, "redis")  # an unfinished apply may have changed Redis's image
         timeout = health_timeout()
         step = "update"
-        write_marker(paths, sha, only)
+        if "poolmgr" in names and rendered.pod_ca_record() not in pod_ca_pending:
+            # Before `up` can recreate the manager: if the apply fails after that, the next
+            # one checks its step against this manager too (M4-1).
+            pod_ca_pending.append(rendered.pod_ca_record())
+        write_marker(paths, sha, only, pod_ca_pending)
         for svc in names:
             log.record("update", "start", service=svc)
             try:

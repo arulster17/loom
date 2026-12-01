@@ -201,6 +201,12 @@ only for a compromised key (below).
   step you last finished; if you have already put the next step's secrets, that apply
   is that step. Without a rendered gateway file the switch guard relies on the recorded
   bundle alone (the gateway loads the new render's bundle when it starts), and says so.
+- **After a failed apply**: an apply that brought the manager up and then failed (a later
+  service's health timed out) leaves `release.json` at the step before, while the manager
+  may already run the new step. The apply-in-progress marker
+  (`/var/lib/loom/apply-in-progress.json`, `pod_ca_pending`) records it, and the next apply
+  must be legal from the recorded step and from each pending one: retry the step, or roll
+  it back one step. A jump further back (a failed step 2, then step 0) is refused.
 
 `loom-deploy` refuses any other order (a skip from 0 to 2 or 1 to 3, a switch with
 `pod-ca-next` empty, a drop too early) and says which step comes first.

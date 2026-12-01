@@ -165,7 +165,12 @@ def test_a_reload_to_one_ca_refuses_the_dropped_ca_and_keeps_open_connections(
 ) -> None:
     url = f"https://127.0.0.1:{pod.port}/v1/models"
     headers = {"X-Loom-Pod-Token": pod.token}
-    with httpx.Client(verify=pod.client_ctx("b"), timeout=10, trust_env=False) as kept:
+    # keepalive_expiry above the reload wait (15 s; httpx's default is 5 s), below the
+    # proxy's idle_timeout_s (75 s): the pooled connection must outlive the wait.
+    limits = httpx.Limits(keepalive_expiry=60)
+    with httpx.Client(
+        verify=pod.client_ctx("b"), timeout=10, trust_env=False, limits=limits
+    ) as kept:
         first = kept.get(url, headers=headers, extensions=pod_ext())
         assert first.status_code == 200
 

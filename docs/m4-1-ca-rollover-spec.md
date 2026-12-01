@@ -157,6 +157,17 @@ value):
   and the gateway hot-reloads its file from the bind mount (`compose.prod.yml:94`) whether
   or not the apply finishes. On a box upgraded from M3 (no record) the guards use the
   rendered poolmgr `ca.crt` as signer and bundle; a first deploy (neither) passes.
+- **Unfinished applies (review round 2)**: an apply can recreate the manager and still
+  fail (a later service's `wait_healthy`, ORDER puts poolmgr before web, caddy,
+  prometheus, grafana), so the record no longer describes the running manager. The
+  apply-in-progress marker (M3 spec §6.12) gains `pod_ca_pending`: a list of `pod_ca`
+  records, one per manager an unfinished apply may have brought up since the record. Each
+  apply that brings poolmgr up adds its `pod_ca` before the first `up`, keeping the
+  pending marker's entries (two failed applies in a row add up); the record step removes
+  the marker. The switch and drop guards run from the record and from each pending entry,
+  and refuse if either refuses. A retry of the step and a one-step rollback pass; a failed
+  step 2 followed by step 0 is refused (B, the pending signer, is not in {A}). A marker
+  that cannot be read gives no entries (a warning; the record alone guards).
 - **Switch guard**: when the new signer differs from the recorded one, refuse unless the
   new signer is in the recorded bundle ("put the new CA in pod-ca-next and apply first")
   and the gateway's current `pod-ca.crt` holds it and its mtime is older than 2 x
@@ -256,7 +267,9 @@ Rendering and recreate:
   written only after a successful apply with poolmgr; guards: steps 1-3 and rollbacks
   2->1, 1->0 pass, skips 0->2, 1->3 and step 2 with `pod-ca-next` empty refused; a step-1
   apply that fails after render (pull fails) leaves the record, and a following step 2 is
-  refused; the switch refused while the gateway's `pod-ca.crt` lacks B or is too new, and
+  refused; a step-2 apply that fails after the manager's update (web's health times out)
+  can be retried or rolled back to step 1, but step 0 is refused, also after a rollback
+  that failed before the manager's update (review round 2); the switch refused while the gateway's `pod-ca.crt` lacks B or is too new, and
   passed with no gateway file (after a reboot); the drop refused while `loom-gateway.pem`
   is an A certificate or too new; the gateway's `pod-ca.crt` chowned before its rename and
   left as it is when unchanged; `--only gateway` with changed CA material refused; pairing

@@ -625,7 +625,9 @@ release but the current one.
 - `<root>/var/lib/loom/apply-in-progress.json` (on the data volume, so it outlives a
   reboot), `0644`, written like `release.json` (a temporary file, then a rename), JSON
   `{"release": <the apply's sha>, "only": [<service>, ...] or null, "started_at": <UTC ISO
-  8601>}`. `only` is stored as given, like the deploy log's `only` in the apply's
+  8601>}`. (M4-1 adds `"pod_ca_pending": [...]`, the pod CA record of each manager an
+  unfinished apply may have brought up: `docs/m4-1-ca-rollover-spec.md`, "loom-deploy
+  rules".) `only` is stored as given, like the deploy log's `only` in the apply's
   `apply`/`start` record (null for a full apply and for `rollback`). It holds no secret and
   no failing service (the deploy log has that). Its content is advice for the operator:
   `loom-deploy` acts only on whether something exists at the path (a dangling symbolic link

@@ -302,7 +302,7 @@ def _age(now: dt.datetime, then: dt.datetime | None) -> str:
 
 async def _issuer_line(settings: PoolmgrSettings, replica: Replica) -> str | None:
     """`status` for a ready pod: who issued the certificate its proxy presents, and
-    whether that is the manager's CA (runbook-pod-ca.md, step 4). It connects as the
+    whether that is the manager's CA (runbook-pod-ca.md, the gate of step 2). It connects as the
     manager does (its client certificate) but does not verify the pod: it reads the
     certificate. None without the manager's client certificate in the environment."""
     if not (settings.poolmgr_client_cert and settings.poolmgr_client_key):

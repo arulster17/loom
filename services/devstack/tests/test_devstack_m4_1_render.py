@@ -23,13 +23,15 @@ What is checked:
   certificate's DER) is written only by a successful apply that brought the poolmgr up;
 - the guards: steps 1-3 and both rollbacks pass; the skips 0->2 and 1->3 and a step 2 with
   `pod-ca-next` left empty are refused; a step-1 apply that failed after render leaves the
-  record, so a following step 2 is refused; the switch is refused while the gateway's
-  `pod-ca.crt` lacks the new signer or is younger than 2 x `LOOM_GATEWAY_CERT_CHECK_S`
-  (120 s), and passes with no gateway file (a reboot emptied /run/loom); the drop is
-  refused while the gateway's `loom-gateway.pem` is not from a CA in the new bundle or is
-  younger than 120 s; an `--only` without the poolmgr is refused when the poolmgr's CA
-  material changed; on a box upgraded from M3 (no `pod_ca` record) the rendered poolmgr
-  `ca.crt` stands for the signer and the bundle;
+  record, so a following step 2 is refused; a step-2 apply that brought the manager up and
+  then failed can be retried or rolled back to step 1, but step 0 is refused (the marker's
+  `pod_ca_pending`), also after a rollback that failed before the manager's update; the
+  switch is refused while the gateway's `pod-ca.crt` lacks the new signer or is younger
+  than 2 x `LOOM_GATEWAY_CERT_CHECK_S` (120 s), and passes with no gateway file (a reboot
+  emptied /run/loom); the drop is refused while the gateway's `loom-gateway.pem` is not
+  from a CA in the new bundle or is younger than 120 s; an `--only` without the poolmgr is
+  refused when the poolmgr's CA material changed; on a box upgraded from M3 (no `pod_ca`
+  record) the rendered poolmgr `ca.crt` stands for the signer and the bundle;
 - the gateway's `pod-ca.crt` (hot-reloaded) is owned by the gateway's uid before it is
   renamed into place, and an apply that renders the same bundle leaves the file (and its
   mtime, the switch guard's clock) as it is;
@@ -387,6 +389,76 @@ def test_a_failed_step_1_leaves_the_record_and_step_2_is_refused(
     box.save_docker()
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
     refused(box)
+
+
+def set_health(box: Box, health: dict[str, str]) -> None:
+    box.docker_cfg = box.load_docker()  # the fake docker rewrites docker.json
+    box.docker_cfg["health"] = health
+    box.save_docker()
+
+
+def fail_after(box: Box, svc: str) -> None:
+    """A full apply whose update of `svc` times out (exit 1): ORDER brings up every
+    service before it (the poolmgr before web; with a pending marker Redis comes first)."""
+    set_health(box, {svc: "starting"})
+    proc = box.deploy("apply", "--release", SHA, LOOM_DEPLOY_HEALTH_TIMEOUT_S="2")
+    set_health(box, {})
+    assert proc.returncode == 1, ran(proc)
+
+
+def failed_step_2(box: Box, a: PodCa, b: PodCa) -> None:
+    """Step 1 done; a step-2 apply recreated the manager (signer B) and then failed (web's
+    update timed out): the record stays at step 1, the manager runs step 2."""
+    walk_to_1(box, a, b)
+    age_gateway_bundle(box, OLD_S)
+    put_gateway_cert(box, a, age_s=OLD_S)  # the step-2 manager has not rewritten it yet
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    mark = len(box.timeline())
+    fail_after(box, "web")
+    assert "poolmgr" in ups_since(box, mark), "the failed step 2 did not bring the manager up"
+    assert_record(box, a, a, b)
+
+
+def test_a_failed_step_2_then_a_revert_to_step_0_is_refused(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    """The record says step 1, but the manager may sign with B: dropping B is refused."""
+    a, b = ab
+    failed_step_2(box, a, b)
+    put(box, pod_ca=a, client=a, nxt="{}")
+    refused(box)
+
+
+def test_a_failed_step_2_can_be_retried_or_rolled_back(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    failed_step_2(box, a, b)
+    ok(box)  # the retry
+    assert_record(box, b, a, b)
+    put_gateway_cert(box, b, age_s=OLD_S)
+    put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
+    ok(box)
+    assert_record(box, a, a, b)
+
+
+def test_the_managers_that_may_run_add_up_over_failed_applies(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    """A failed step 2, then a rollback to step 1 that fails before the manager is
+    recreated (Redis first): the manager still signs with B, so step 0 stays refused."""
+    a, b = ab
+    failed_step_2(box, a, b)
+    put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
+    mark = len(box.timeline())
+    fail_after(box, "redis")
+    assert "poolmgr" not in ups_since(box, mark), "the failed rollback brought the manager up"
+    put(box, nxt="{}")
+    refused(box)
+    put(box, nxt=b.next_secret())
+    ok(box)  # the rollback, finished
+    assert_record(box, a, a, b)
+    put(box, nxt="{}")
+    ok(box)  # then step 0
+    assert_record(box, a, a)
 
 
 # ---------------------------------------------------------------- the guards
