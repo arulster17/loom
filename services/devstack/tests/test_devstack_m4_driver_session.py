@@ -7,6 +7,7 @@ failure, and the JSON report.
 
 from __future__ import annotations
 
+import inspect
 import json
 import signal
 import threading
@@ -235,6 +236,12 @@ def test_a_signal_stops_the_model_and_waits(tmp_path: Path, name: str) -> None:
     assert ctx.report.stopping is not None and ctx.report.stopping["still_live"] == []
 
 
+def is_stub(fn: Any) -> bool:
+    """An item function not built yet (its body raises NotImplementedError); the item
+    modules replace their stubs one by one."""
+    return "raise NotImplementedError(" in inspect.getsource(fn)
+
+
 def test_the_stubs_fail_with_their_item_id(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
     ready_box(ctx, k)
@@ -242,9 +249,13 @@ def test_the_stubs_fail_with_their_item_id(tmp_path: Path) -> None:
     table.items["c0"] = lambda ctx, res: None
     m4.run_session(ctx, m4.select_items("8b", "c13,c1,c4"), table)
     got = {i.item: i for i in ctx.report.items}
+    fns = {**table.items, "c4": table.c4_open}
     for item in ("c7", "c13", "c1", "c4", "c18"):
-        assert got[item].status == "FAIL"
-        assert any(f"NotImplementedError: {item}" in n for n in got[item].notes), got[item].notes
+        assert got[item].status == "FAIL"  # built or not, nothing answers on this fake box
+        if is_stub(fns[item]):
+            assert any(f"NotImplementedError: {item}" in n for n in got[item].notes), got[
+                item
+            ].notes
     assert ctx.report.stop is None and not ctx.report.passed
 
 
@@ -254,19 +265,23 @@ def test_every_stub_raises_not_implemented_with_its_id(tmp_path: Path) -> None:
     ctx, _ = make_ctx(tmp_path)
     table = m4.default_table()
     for item, fn in table.items.items():
-        if item == "c0":
+        if item == "c0" or not is_stub(fn):
             continue
         with pytest.raises(NotImplementedError, match=item):
             fn(ctx, ItemResult(item, ""))
     for item, comp in table.companions.items():
+        if not is_stub(comp):
+            continue
         with pytest.raises(NotImplementedError, match=item):
             comp(ctx, ItemResult(item, ""), m4.Lead("c10"))
-    with pytest.raises(NotImplementedError, match="c4"):
-        table.c4_open(ctx, ItemResult("c4", ""))
-    with pytest.raises(NotImplementedError, match="c3"):
-        m4_items_tls.external_prepare(
-            m4.external_parser().parse_args(["--external", "--c3-dir", "d"])
-        )
+    if is_stub(table.c4_open):
+        with pytest.raises(NotImplementedError, match="c4"):
+            table.c4_open(ctx, ItemResult("c4", ""))
+    if is_stub(m4_items_tls.external_prepare):
+        with pytest.raises(NotImplementedError, match="c3"):
+            m4_items_tls.external_prepare(
+                m4.external_parser().parse_args(["--external", "--c3-dir", "d"])
+            )
 
 
 def test_the_report_is_json_without_the_tenants_key(tmp_path: Path) -> None:
