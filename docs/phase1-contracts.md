@@ -33,7 +33,7 @@ handling, §13 milestones).
 | `bench/` | Benchmark Lab; its mock backend is M1's engine | `loom-bench` |
 | `infra/aws/platform` | *(M3)* Terraform for the control plane: VPC, EC2 instance, RDS, Secrets Manager containers (no values), IAM, ECR, S3 lease bucket, DNS and SES, the site parameter `/loom/platform/site`, the serving reaper Lambda (disabled), CloudWatch alarms and their SNS topic, the AWS budget; `terraform test` with mock providers in `tests/` (no credentials) | Terraform |
 | `infra/aws/state` | *(M3)* The remote-state bucket of `infra/aws/platform` (bootstrap; its own local state, kept by the user) | Terraform |
-| `deploy/` | *(M3)* The production deploy: `compose.prod.yml`, the Caddyfile, the CloudWatch agent config, Prometheus and Grafana config, the box's serving file `serving.m3.yaml`. The deploy tool `loom-deploy` (secrets to files, migrations, ordered rollout) is in `services/devstack` | files |
+| `deploy/` | *(M3)* The production deploy: `compose.prod.yml`, the Caddyfile, the CloudWatch agent config, Prometheus and Grafana config, the box's serving files `serving.m3.yaml` and *(M4)* `serving.m4-8b.yaml`, `serving.m4-70b.yaml` (one per serving mode, `loom-deploy apply --serving`). The deploy tool `loom-deploy` (secrets to files, migrations, ordered rollout) is in `services/devstack` | files |
 
 All Python packages are uv workspace members with their dependencies already locked;
 add a dependency only to your own package's `pyproject.toml`. Tests live in
@@ -1152,7 +1152,9 @@ reset` (services/poolmgr/README.md).
 local` (the bench mock behind `loom-podproxy`, as in compose) and
 `LOOM_POOLMGR_MOCK_BACKEND=true` (§2), with `LOOM_ENV` unset, so every other production
 check stays on. Its serving file is `deploy/serving.m3.yaml` (`provider: local`, the
-committed models and timings, `gateway_egress_cidrs` = the compose subnet `10.214.0.0/24`).
+committed models and timings, `gateway_egress_cidrs` = the compose subnet `10.214.0.0/24`):
+the serving mode `m3`. *(M4)* The modes `m4-8b` and `m4-70b` run `provider: runpod`
+without the flag (docs/phase1-m4-spec.md §2 P10; docs/runbook-platform.md §13).
 Gauges *(M3)*: `loom_poolmgr_ca_expiry_seconds` (seconds until the pod CA's `notAfter`,
 set at start and each tick; alarm P3 at 30 days; the refusal at
 `server_cert_renew_before_s` stays); `loom_poolmgr_pool_reason{model,reason}`, 1 for each

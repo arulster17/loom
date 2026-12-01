@@ -9,7 +9,8 @@ The design is [phase1-m3-spec.md](phase1-m3-spec.md) (§4, §6, §10); the inter
 
 **Spending money.** Everything from section 2 on starts or keeps paid AWS resources. Do it
 only after the user's separate yes and cap for Stage B (spec §14). Nothing here runs RunPod
-(M4): the backend on the box is the mock.
+but §13's m4 serving modes (M4): in the default mode, `m3`, the backend on the box is the
+mock.
 
 Variables used below (set them in your shell; none is a secret):
 
@@ -444,15 +445,74 @@ get-resources`).
 
 - Containers have no AWS credentials (IMDSv2 hop limit 1): only host processes
   (`loom-deploy`, the Docker `awslogs` driver, the CloudWatch and SSM agents) use the
-  instance role.
+  instance role. In the m4 serving modes the poolmgr has one key of its own, the lease
+  writer's (§13).
 - `LOOM_ENV` is unset everywhere, so every service runs its production checks. The
   services' own checks are not extended; `loom-deploy` adds the `verify-full` and the
   domain and name checks.
-- The poolmgr runs the **mock** backend (`LOOM_POOLMGR_MOCK_BACKEND=true`,
-  `deploy/serving.m3.yaml`): no RunPod call is made in M3.
+- In the serving mode `m3` (the default) the poolmgr runs the **mock** backend
+  (`LOOM_POOLMGR_MOCK_BACKEND=true`, `deploy/serving.m3.yaml`): no RunPod call is made.
+  The m4 modes run real pods (§13).
 - The gateway's client certificate is issued by the pool manager into
   `/var/lib/loom/gateway-cert` (shared read-only with the gateway) and rotated daily.
 - Redis is TLS only with a password; the services' URLs are `rediss://` with
   `ssl_ca_certs` naming the CA file `loom-deploy` renders.
 - The compose project is `LOOM_DEPLOY_PROJECT` (default `loom`), always passed with `-p`;
   there is no top-level `name:` in `deploy/compose.prod.yml`.
+
+## 13. Serving modes (M4)
+
+`loom_deploy apply --release $SHA --serving m3|m4-8b|m4-70b` picks the serving file and
+the variables the gateway and the poolmgr run with, together
+([phase1-m4-spec.md](phase1-m4-spec.md) §2 P6-P10, §3). `release.json` records the mode
+and `loom_deploy status` prints it; an apply without `--serving`, and a rollback, keep
+the recorded one. A box deployed before M4 is in `m3`. Running real pods costs money: the
+m4 modes only within M4's approval and cap ($25, spec §9 Q5).
+
+| Mode | `/run/loom/serving/` (gateway and poolmgr, read-only) | compose.env sets | Secrets read |
+|---|---|---|---|
+| `m3` | `serving.yaml`: the release's `serving.m3.yaml` as it is (provider local) | `LOOM_POOLMGR_MOCK_BACKEND=true`, `LOOM_POOLMGR_LOCAL_HOST`, `LOOM_POOLMGR_ALLOW_CIDRS` | none of M4's |
+| `m4-8b`, `m4-70b` | `serving.yaml`: `serving.m4-8b.yaml` or `serving.m4-70b.yaml` (provider runpod, one model) with the site key `elastic_ip` in `gateway_egress_cidrs`; `podproxy-bundle.tar` | gateway `LOOM_CLOUD=runpod`; poolmgr `LOOM_POOLMGR_LEASE_BUCKET` (site key `lease_bucket`), `LOOM_POOLMGR_PROXY_BUNDLE`, `LOOM_POOLMGR_SSH_KEY`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_DEFAULT_REGION`, `AWS_EC2_METADATA_DISABLED=true` | `poolmgr-runpod-key` (`RUNPOD_API_KEY` in `poolmgr.env`), `poolmgr-ssh` (`id_ed25519`, `id_ed25519.pub`), `poolmgr-lease-writer` (`aws-credentials`, an AWS shared credentials file), each 0400 in `/run/loom/secrets/poolmgr` |
+
+A name compose.env does not set is not set in the container (`deploy/compose.prod.yml`
+lists them without a value). `loom-deploy` runs `docker compose` without them in its own
+environment, so a shell variable cannot override compose.env.
+
+**Before the first m4 apply.** M4's Terraform apply and the operator steps in
+`infra/aws/platform/README.md` ("M4": the two RunPod keys, the lease writer's key) are
+done, and the release was built by the M4 `images` workflow: its deploy bundle carries
+the pod proxy bundle at `podproxy/<file>`, built with `loom-podproxy-bundle --check`
+against `config/serving-artifacts.lock`, and its manifest's `podproxy_bundle` names it
+with its sha256, which `loom-deploy` checks. Then make the manager's SSH key (once; a
+second run leaves it as it is, so pods created with it stay reachable after a restart):
+
+```sh
+loom_deploy secrets init
+```
+
+An m4 apply is refused (exit 2, nothing written) when a site key or an M4 secret is
+missing or malformed (the message names it, never its value), when the release has no
+pod proxy bundle or it does not match its sha256, or when the template does not hold its
+one `__LOOM_ELASTIC_IP__` slot.
+
+**Switching.** Only with no live pod (spec §3). A switch reads `serving_pods` through the
+running poolmgr (`docker compose exec poolmgr python -c ...`) and is refused while a row
+is not `terminated`, naming each. Stop each model first:
+
+```sh
+sudo docker compose -p loom ... exec poolmgr loom-poolmgr stop <model>   # or wait for idle_stop_s
+sudo docker compose -p loom ... exec poolmgr loom-poolmgr status         # until no pod is listed
+loom_deploy apply --release $SHA --serving m4-8b
+```
+
+(`...` is `-f /var/lib/loom/releases/$SHA/compose.prod.yml --env-file
+/run/loom/compose.env`.) If the read cannot be made (the poolmgr is not running, or
+`/run/loom` was emptied by a reboot), the switch is refused too: apply the current mode
+first (`loom_deploy apply --release $SHA`, which starts the poolmgr), or check
+`loom-poolmgr status` by hand and add `--force-serving-switch`. A switch is a full apply
+(`--only` cannot switch) and recreates the gateway and the poolmgr. Switching to `m3`
+removes the pod proxy bundle and the manager's M4 files.
+
+**After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
+--serving m3`. `loom_deploy acceptance` (loom-m3-acceptance, which calls both models) is
+refused in an m4 mode: it would wake a paid pod.
