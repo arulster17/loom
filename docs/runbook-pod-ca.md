@@ -213,7 +213,14 @@ only for a compromised key (below).
   restarts a crashed manager on them, so they count as a step that may be running too:
   retry the step or roll it back one step, as above. The retry still recreates the
   manager whenever the CA secrets differ from what any manager since the record may have
-  been started with, so check the new `poolmgr started at` line as usual.
+  been started with, so check the new `poolmgr started at` line as usual. Not covered:
+  two applies in a row that both fail before the marker (at pull or migrate). Only the
+  second one's files stay on disk, so a manager that Docker restarted between them, on
+  the first one's files, is invisible to the guards (spec, "Rendered but not recorded").
+  After two failed applies in a row, compare the poolmgr's start time
+  (`sudo docker inspect -f '{{.State.StartedAt}}' $(sudo docker ps -q --filter
+  label=com.docker.compose.service=poolmgr)`) with both apply times. If it restarted in
+  between, finish or roll back the first apply's step before stepping back further.
 
 `loom-deploy` refuses any other order (a skip from 0 to 2 or 1 to 3, a switch with
 `pod-ca-next` empty, a drop too early) and says which step comes first. It also refuses
