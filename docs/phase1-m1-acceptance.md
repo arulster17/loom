@@ -166,6 +166,10 @@ How each was checked:
   generated 10. The gateway bills the usage of the last chunk it forwarded
   (contracts §9), so tokens the engine generates after that are not billed; here there
   were none: the proxy cancelled the engine request before its next step.
+  *Changed 2026-12-01 (the user's M4 decision Q4):* streams are now billed what the
+  gateway received from the engine, not what it forwarded, and a client that stops
+  reading is cut (`client_too_slow`; contracts §9 "Stream reading"). The item now also
+  bounds the unbilled residual and adds part 1b, a slow reader; this run predates both.
 - **Pod killed mid-stream.** The client asked for `continuous_usage_stats`, so it saw the
   engine's own running usage on each chunk. The killed pod's counters die with it, so
   the reference is the last engine usage the client received: 12, billed 12. The client
@@ -173,7 +177,9 @@ How each was checked:
   again and healthy after 5.6 s, and the next request to the 70B succeeded and was billed
   exactly.
 
-Code: `Acceptance.item_a`. Tests: `services/gateway/tests/test_gateway_billing.py::test_client_abort_bills_exactly_the_streamed_tokens`,
+Code: `Acceptance.item_a`, `Acceptance.slow_reader`. Tests: `services/gateway/tests/test_gateway_billing.py::test_client_abort_bills_the_tokens_the_engine_sent`,
+`services/gateway/tests/test_gateway_m4_abort_received.py`,
+`services/gateway/tests/test_gateway_m4_slow_reader_cut.py`,
 `services/podproxy/tests/test_podproxy_proxy.py::test_client_abort_cancels_the_engine_request`,
 `::test_engine_lost_mid_stream_is_not_a_clean_end`.
 
@@ -413,7 +419,8 @@ lint clean, typecheck clean, 51 unit and 32 integration tests passed.
 3. **Aborted streams bill the tokens forwarded, not the tokens generated.** The brief
    says "bill tokens actually generated"; the contracts bill the last chunk forwarded. In
    this run the two were equal; on a real GPU, tokens generated after the last forwarded
-   chunk (one engine step at most) would go unbilled.
+   chunk (one engine step at most) would go unbilled. *Decided 2026-12-01 (M4 Q4):* bill
+   what the gateway received from the engine (contracts §9 "Stream reading").
 4. **The balance is shown in cents** ($5.00 while the exact balance is $4.999885), next to
    the exact "used" figure. Clear enough, or show the exact balance?
 5. **The cold-start `Retry-After`** in M1 is poolsim's 20 s; the gateway's production
