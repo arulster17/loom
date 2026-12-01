@@ -63,8 +63,8 @@ CONTAINERS = (
     "ses-smtp",
     "grafana",
     "serving-runpod-key",
-    # M4 (phase1-m4-spec.md §2 P6, P7, P9). `secrets init` does not touch them yet; P7's
-    # deploy change makes it generate poolmgr-ssh.
+    # M4 (phase1-m4-spec.md §2 P6, P7, P9): `secrets init` generates poolmgr-ssh (P7; its
+    # own checks: test_devstack_m4_deploy_ssh_key.py); the other two are the operator's.
     "poolmgr-runpod-key",
     "poolmgr-ssh",
     "poolmgr-lease-writer",
@@ -77,6 +77,7 @@ GENERATED = (
     "pod-ca",
     "poolmgr-client",
     "grafana",
+    "poolmgr-ssh",
 )
 USERS = ("stripe", "ses-smtp", "serving-runpod-key", "poolmgr-runpod-key", "poolmgr-lease-writer")
 

@@ -1,6 +1,7 @@
 # Builds the Loom images (arm64: the box is a Graviton instance), pushes them to ECR by
-# digest and uploads the release manifest and the deploy bundle to the releases bucket
-# (docs/phase1-m3-spec.md §6.1, §6.12, §15 D1).
+# digest and uploads the release manifest and the deploy bundle (with the pinned pod proxy
+# bundle, docs/phase1-m4-spec.md §2 P8) to the releases bucket (docs/phase1-m3-spec.md
+# §6.1, §6.12, §15 D1).
 #
 # Manual dispatch only, on a commit of `main`: the AWS role trusts the GitHub environment
 # `platform-images` (deployment branches: main only, set in the repository's settings, see
@@ -103,6 +104,22 @@ jobs:
           build caddy deploy/caddy/Dockerfile deploy/caddy
           cat out/images.txt
 
+      # M4 P8 (docs/phase1-m4-spec.md §2): the pinned pod proxy bundle the manager ships to
+      # serving pods, built from this commit (stdlib only: the runner's python3, 3.12) and
+      # checked against config/serving-artifacts.lock (--check exits 1 on a mismatch). It
+      # goes into the deploy bundle at podproxy/<file>; the manifest's podproxy_bundle names
+      # it, and loom-deploy renders it for the m4-* serving modes (LOOM_POOLMGR_PROXY_BUNDLE).
+      - name: Pod proxy bundle
+        run: |
+          set -euo pipefail
+          PYTHONPATH=services/podproxy/src python3 -m loom_podproxy.bundle --check --out out/podproxy
+          read -r file want < <(python3 -c 'import tomllib; d = tomllib.load(open("config/serving-artifacts.lock", "rb"))["podproxy-bundle"]; print(d["file"], d["sha256"])')
+          echo "$want  out/podproxy/$file" | sha256sum --check
+          mkdir -p deploy/podproxy
+          cp "out/podproxy/$file" "deploy/podproxy/$file"
+          echo "PODPROXY_PATH=podproxy/$file" >> "$GITHUB_ENV"
+          echo "PODPROXY_SHA256=$want" >> "$GITHUB_ENV"
+
       - name: Release manifest and bundle
         env:
           RELEASES_BUCKET: ${{ vars.LOOM_RELEASES_BUCKET }}
@@ -120,6 +137,7 @@ jobs:
           (cd deploy && find . -type f -printf '%P\n' | sort \
             | tar --no-recursion --mtime=@0 --owner=0 --group=0 --numeric-owner -czf ../out/deploy.tar.gz -T -)
           tar -tzf out/deploy.tar.gz | grep -qx compose.prod.yml
+          tar -tzf out/deploy.tar.gz | grep -qx "$PODPROXY_PATH"
           migrations=$(find services/platform_common/src/loom_platform/migrations -name '*.sql' | wc -l)
           jq -n \
             --arg sha "$sha" \
@@ -129,13 +147,15 @@ jobs:
             --argjson migrations "$migrations" \
             --arg compose_sha "$(sha256sum deploy/compose.prod.yml | cut -d' ' -f1)" \
             --arg bundle_sha "$(sha256sum out/deploy.tar.gz | cut -d' ' -f1)" \
+            --arg podproxy_path "$PODPROXY_PATH" --arg podproxy_sha "$PODPROXY_SHA256" \
             '{sha: $sha,
               images: {gateway: $gateway, billing: $billing, web: $web, poolmgr: $poolmgr,
                        migrate: $devstack, caddy: $caddy,
                        redis: $redis, prometheus: $prometheus, grafana: $grafana},
               migrations: $migrations,
               compose: {path: "releases/\($sha)/compose.prod.yml", sha256: $compose_sha},
-              bundle: {path: "releases/\($sha)/deploy.tar.gz", sha256: $bundle_sha}}' \
+              bundle: {path: "releases/\($sha)/deploy.tar.gz", sha256: $bundle_sha},
+              podproxy_bundle: {path: $podproxy_path, sha256: $podproxy_sha}}' \
             > out/manifest.json
           cat out/manifest.json
           # The files first, the manifest last: a manifest names only files that exist.

@@ -89,17 +89,20 @@ needs neither: its defaults (dry run on, disabled) keep the M3 behaviour.
   `PlatformSecrets` grant on `loom/platform/*`, `iam.tf:56-66`; the resource policy denies
   `GetSecretValue` to every other principal, `secrets.tf`):
   `loom/platform/poolmgr-runpod-key` (the manager's RunPod key for the serving account,
-  plain string), `poolmgr-ssh` (the manager's SSH key; `secrets init` makes it once P7's
-  `deploy.py` change lands) and `poolmgr-lease-writer` (the lease writer's access key,
-  JSON `access_key_id`, `secret_access_key`). The reaper's `serving-runpod-key` stays the
-  serving reaper's alone and denied to the instance role (`iam.tf:76-80`).
+  plain string), `poolmgr-ssh` (the manager's SSH key; `loom-deploy secrets init` makes
+  it once and never replaces it) and `poolmgr-lease-writer` (the lease writer's access
+  key, JSON `access_key_id`, `secret_access_key`). `loom-deploy` reads the three only in
+  the serving modes `m4-8b` and `m4-70b` (`docs/runbook-platform.md` §13). The reaper's
+  `serving-runpod-key` stays the serving reaper's alone and denied to the instance role
+  (`iam.tf:76-80`).
 - **P9: the IAM user `loom-poolmgr-lease-writer`** (Q2 (b)): `s3:PutObject`,
   `s3:GetObject` and `s3:DeleteObject` on `<lease bucket>/serving/leases/*`, and
   `s3:ListBucket` on the lease bucket with `s3:prefix` like `serving/leases/*`; nothing
   else (`iam.tf:287-333`). As for `loom-ses-smtp`, Terraform makes no access key.
 - **P10: site keys** `elastic_ip` (the EIP's address, as output `elastic_ip`) and
-  `lease_bucket` (the lease bucket's name) in `/loom/platform/site`. `loom-deploy` ignores
-  keys it does not read, so they are harmless before the M4 deploy change.
+  `lease_bucket` (the lease bucket's name) in `/loom/platform/site`. `loom-deploy` reads
+  them only in the m4 serving modes (the EIP into the serving file's
+  `gateway_egress_cidrs`, the bucket into `LOOM_POOLMGR_LEASE_BUCKET`).
 - **P11: the serving reaper live.** `LOOM_RUNPOD_REAPER_DRY_RUN` follows
   `serving_reaper_dry_run`, the schedule and the P1 alarms' actions follow
   `serving_reaper_enabled`. The defaults (`true`, `false`) are the M3 state, so an apply
@@ -145,8 +148,9 @@ may `PutSecretValue`; the secrets' policies deny only `GetSecretValue`):
    list-access-keys --user-name loom-poolmgr-lease-writer`, then `aws iam
    delete-access-key --user-name loom-poolmgr-lease-writer --access-key-id <id>`) and run
    it again (IAM allows two keys per user). After a rotation, delete the old key.
-   Rendering the key for the poolmgr container (`AWS_SHARED_CREDENTIALS_FILE`, 0400) is
-   P9's `deploy.py` change, not this stack.
+   `loom-deploy apply --serving m4-*` renders the key for the poolmgr container as an AWS
+   shared credentials file, `/run/loom/secrets/poolmgr/aws-credentials` (0400), with
+   `AWS_SHARED_CREDENTIALS_FILE` naming it.
 
 What the manager does with its records: it writes them (`put`,
 `services/poolmgr/src/loom_poolmgr/manager.py:1502`) and deletes them when a pod is

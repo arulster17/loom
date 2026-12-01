@@ -136,7 +136,9 @@ manager serves exists at 0 from start, so the alarms never see a missing series.
 The M3 box has no GPUs: it runs `provider: local` (the bench mock behind `loom-podproxy`,
 as in compose) with `LOOM_ENV` unset, so every production check stays on, and
 `LOOM_POOLMGR_MOCK_BACKEND=true` to allow what dev-only rules would refuse. The flag is
-refused with `provider: runpod`. Its serving file is `deploy/serving.m3.yaml`. The manager
+refused with `provider: runpod`. Its serving file is `deploy/serving.m3.yaml` (the serving
+mode `m3`; M4's modes `m4-8b` and `m4-70b` run provider runpod without the flag,
+`docs/runbook-platform.md` §13). The manager
 still requires the CA, its client certificate and `LOOM_POOLMGR_STATE_DIR`.
 
 ## Certificates
