@@ -28,7 +28,7 @@ from devstack_m4_driver_kit import T0, Kit, answer_manual, make_ctx
 
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_items_load as load
-from loom_devstack import m4_lab, m4_requests
+from loom_devstack import m4_lab, m4_local, m4_requests
 from loom_devstack.acceptance import AcceptanceError
 from loom_devstack.m4_session import START_FILE, M4Start, SessionCtx, SmokeRun
 from loom_platform.serving import ServingConfig
@@ -626,3 +626,106 @@ def test_the_rehearsal_c0_needs_no_runpod_and_no_operator(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     assert not ctx.report.manual and not (ctx.acceptance_dir / START_FILE).exists()
+
+
+# -- rehearse --local (m4_local): the dev compose stack
+
+
+def test_a_local_rehearsal_c0_needs_no_release_json_and_notes_other_orgs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dev stack has no loom-deploy (no release.json), runs the local provider under
+    LOOM_ENV=dev, and may hold M1's and M2's tenants: C0 passes and notes them."""
+    ctx, k = make_ctx(tmp_path, phase="rehearse", local=True, release=None)
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    (ctx.acceptance_dir / "release.json").unlink()
+    ctx.args.release = None
+    k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(
+        {"mock_backend": False, "dev_env": True, "serving_yaml": "/loom-config/serving.yaml"}
+    )
+    k.runner.scripts.pop("list-pods")
+    k.platform.orgs = [("org-m1", "m1 tenant"), ("org-m4", "m4 acceptance 1a2b")]
+    ctx.serving = ServingConfig.model_validate(
+        yaml.safe_load((REPO / "config" / "serving.yaml").read_text())
+    )
+    ctx.args.selected = tuple(m4.select_items("rehearse", None))
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert res.numbers["local"] is True and ctx.report.release is None
+    assert any("1 other org(s)" in n and "not refused" in n for n in res.notes)
+    # Without --local the same box refuses (no release.json, no mock flag, another org).
+    ctx2, k2 = make_ctx(tmp_path / "box", phase="rehearse")
+    box_ready(tmp_path / "box", ctx2, k2, "8b", monkeypatch)
+    (ctx2.acceptance_dir / "release.json").unlink()
+    k2.runner.scripts["preflight"] = k.runner.scripts["preflight"]
+    k2.platform.orgs = k.platform.orgs
+    ctx2.serving = ctx.serving
+    ctx2.args.selected = ctx.args.selected
+    res2 = m4.run_item(ctx2, "c0", m4.c0)
+    assert res2.status == "FAIL"
+    assert any("release.json is missing" in n for n in res2.notes)
+    assert any("needs the mock backend" in n for n in res2.notes)
+    assert any("other org(s) hold an unrevoked API key" in n for n in res2.notes)
+
+
+def test_a_paid_c0_refuses_a_local_rehearsal_report() -> None:
+    local = {"release": RELEASE, "passed": True, "stop": None, "session": {"local": True}}
+    got = m4.check_rehearsal(local, RELEASE)
+    assert got == ["the rehearsal report is a local one (--local, the dev stack), not the box's"]
+    assert m4.check_rehearsal({**local, "session": {}}, RELEASE) == []
+
+
+def test_local_is_the_rehearsals_only_and_takes_the_dev_stacks_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in ("LOOM_ACCEPT_GATEWAY_URL", "LOOM_ACCEPT_DATABASE_URL", "LOOM_ACCEPT_REDIS_URL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LOOM_GATEWAY_PORT", "18080")
+    monkeypatch.setenv("LOOM_GATEWAY_METRICS_PORT", "19100")
+    monkeypatch.setenv("LOOM_PG_PORT", "25432")
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", "loom-ci")
+    args = m4.parser().parse_args(["rehearse", "--local"])
+    m4.resolve_defaults(args)
+    assert args.gateway_url == "http://localhost:18080/v1"
+    assert args.gateway_metrics == "http://localhost:19100/metrics"
+    assert args.database_url == "postgresql://loom:loom@localhost:25432/loom_platform"
+    assert args.project == "loom-ci"
+    assert args.acceptance_dir == ".dev/m4-acceptance"
+    assert Path(args.requests_dir) == Path(".dev/m4-acceptance/requests")
+    assert Path(args.lab_root) == m4_lab.REPO_ROOT
+    box = m4.parser().parse_args(["rehearse", "--domain", "example.org"])
+    m4.resolve_defaults(box)
+    assert (box.gateway_url, box.gateway_metrics, box.lab_root) == (
+        None,
+        "http://gateway:9100/metrics",
+        "/app",
+    )
+    assert box.acceptance_dir == str(m4.ACCEPTANCE_DIR)
+    with pytest.raises(SystemExit) as e:
+        m4.parser().parse_args(["run", "--phase", "8b", "--local"])
+    assert e.value.code == 2
+
+
+def test_the_standin_request_set_is_built_once_and_reads_as_the_8bs(tmp_path: Path) -> None:
+    d = tmp_path / "requests"
+    got = m4_local.ensure_request_set(d, m4_lab.REPO_ROOT)
+    assert got["standin"] is True and got["file"] == "chat-sharegpt-8b.jsonl"
+    assert got["rate_req_s"] == pytest.approx(load.lab_figures("8b", [REPO]).rate_req_s)
+    assert m4.check_request_sets(d, "rehearse", None) == []
+    rset = m4_requests.load_set(d, "8b")
+    assert len(rset.reps) == 3 and load.plan_reps(rset, rehearsal=True)[0].requests
+    before = (d / "manifest.json").read_bytes()
+    assert m4_local.ensure_request_set(d, m4_lab.REPO_ROOT) == {"standin": False, "dir": str(d)}
+    assert (d / "manifest.json").read_bytes() == before
+
+
+def test_local_prepare_stops_an_earlier_runs_mock_pods(tmp_path: Path) -> None:
+    ctx, k = make_ctx(tmp_path, phase="rehearse", local=True)
+    k.platform.add_row("mock-old", ready=True)
+    ctx.args.requests_dir = str(tmp_path / "requests")
+    m4.local_prepare(ctx)
+    assert ctx.report.session["local"] is True
+    assert ctx.report.session["cleared_mock_pods"] == ["mock-old"]
+    assert ctx.report.session["request_set"]["standin"] is True
+    assert not ctx.live_rows()
+    assert k.runner.cli_count("stop") == 1

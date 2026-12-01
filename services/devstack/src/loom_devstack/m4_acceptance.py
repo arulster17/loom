@@ -67,6 +67,7 @@ from loom_devstack import (
     m4_items_tls,
     m4_items_usage,
     m4_lab,
+    m4_local,
     m4_requests,
 )
 from loom_devstack.acceptance import AcceptanceError, ItemResult, say
@@ -80,6 +81,7 @@ from loom_devstack.m4_session import (
     MAX_SMOKE_RUNS,
     MODEL_OF,
     MONTHLY_CAP_CEILING_USD,
+    POLL_S,
     PRICE_CEILING_USD_PER_H,
     SERVING_MODE,
     SIGNAL_SETTLE_S,
@@ -543,10 +545,13 @@ def check_serving(
     return out
 
 
-def check_poolmgr_env(flags: dict[str, Any], phase: str) -> list[str]:
-    """§2 P3, P6-P10 as `m4_pod_ops preflight` reports them (booleans and file modes)."""
+def check_poolmgr_env(flags: dict[str, Any], phase: str, *, local: bool = False) -> list[str]:
+    """§2 P3, P6-P10 as `m4_pod_ops preflight` reports them (booleans and file modes). A
+    local rehearsal (`--local`) also accepts the dev stack's local provider (`LOOM_ENV=dev`)."""
     if phase == "rehearse":
-        return [] if flags.get("mock_backend") else ["the rehearsal needs the mock backend"]
+        if flags.get("mock_backend") or (local and flags.get("dev_env")):
+            return []
+        return ["the rehearsal needs the mock backend"]
     out = []
     if flags.get("mock_backend"):
         out.append("LOOM_POOLMGR_MOCK_BACKEND is set (P10)")
@@ -666,9 +671,13 @@ def earlier_months_micros(rows: Iterable[PodRow], start: M4Start, now: dt.dateti
 
 
 def memory_numbers() -> dict[str, Any]:
-    """The `acceptance` container's peak memory (cgroup v2) and the box's available memory
-    (§3 step 1, §4 C0). Missing files give None."""
-    out: dict[str, Any] = {"container_peak_bytes": None, "box_available_bytes": None}
+    """The `acceptance` container's peak memory (cgroup v2), the driver process's peak RSS
+    and the box's available memory (§3 step 1, §4 C0). Missing files give None."""
+    out: dict[str, Any] = {
+        "container_peak_bytes": None,
+        "box_available_bytes": None,
+        "driver_peak_rss_bytes": m4_local.peak_rss_bytes(),
+    }
     with contextlib.suppress(OSError, ValueError):
         out["container_peak_bytes"] = int(Path("/sys/fs/cgroup/memory.peak").read_text())
     with contextlib.suppress(OSError, ValueError):
@@ -688,6 +697,8 @@ def check_rehearsal(rehearsal: dict[str, Any] | None, release: str | None) -> li
     if not release or got != release:
         return [f"the rehearsal report is for release {got[:12] or None}, not {str(release)[:12]}"]
     out = []
+    if (rehearsal.get("session") or {}).get("local"):
+        out.append("the rehearsal report is a local one (--local, the dev stack), not the box's")
     if rehearsal.get("passed") is not True:
         out.append("the rehearsal of this release did not pass")
     if rehearsal.get("stop"):
@@ -730,13 +741,18 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
     problems: list[str] = []
     phase = ctx.phase
     paid = phase in ("8b", "70b")
+    local = bool(getattr(args, "local", False)) and phase == "rehearse"
 
-    release_doc = read_json(Path(args.release_json or ctx.acceptance_dir / "release.json"))
-    problems += check_release(release_doc, args.release, phase)
-    ctx.report.release = (release_doc or {}).get("release") or args.release
+    if local:  # the dev stack: no loom-deploy, no release.json (m4_local)
+        ctx.report.release = args.release
+        res.numbers["local"] = True
+    else:
+        release_doc = read_json(Path(args.release_json or ctx.acceptance_dir / "release.json"))
+        problems += check_release(release_doc, args.release, phase)
+        ctx.report.release = (release_doc or {}).get("release") or args.release
 
     flags = json.loads(ctx.poolmgr.module("m4_pod_ops", "preflight"))
-    problems += check_poolmgr_env(flags, phase)
+    problems += check_poolmgr_env(flags, phase, local=local)
     rows = ctx.rows()
     if ctx.serving is not None:
         problems += check_serving(
@@ -752,7 +768,9 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
     except Exception as e:
         problems.append(f"gateway metrics: {type(e).__name__}: {e}"[:300])
     problems += check_lab_files(Path(args.lab_root))
-    problems += check_request_sets(Path(args.requests_dir), phase, ctx.report.release)
+    problems += check_request_sets(
+        Path(args.requests_dir), phase, None if local else ctx.report.release
+    )
     if paid:
         problems += m4_items_load.check_load_inputs(
             Path(args.requests_dir), phase, m4_items_load.lab_roots(args)
@@ -780,7 +798,12 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
     if pool.get("state") == "unavailable" and pool.get("reason") in ADMIN_HOLDS:
         problems.append(f"{ctx.model} is held ({pool.get('reason')}): loom-poolmgr reset first")
     others = [n for _, n in ctx.platform.orgs_with_live_keys() if not n.startswith(TENANT_PREFIX)]
-    if others:
+    if others and local:
+        res.notes.append(
+            f"local: {len(others)} other org(s) hold an unrevoked API key (earlier acceptance"
+            " runs on the dev stack); noted, not refused"
+        )
+    elif others:
         problems.append(f"{len(others)} other org(s) hold an unrevoked API key: revoke them first")
     if paid:
         pods = json.loads(ctx.poolmgr.module("m4_pod_ops", "list-pods"))
@@ -1402,9 +1425,37 @@ def cmd_session(args: argparse.Namespace, phase: str, table: ItemTable | None = 
         return 1
 
 
+def clear_mock_pods(ctx: SessionCtx) -> list[str]:
+    """`rehearse --local`: stop each model with a live (mock, free) pod an earlier run on
+    the dev stack left, and wait for none, as the exit path's stop does: the rehearsal's
+    C7 needs a cold model and its C0 refuses a live row. Returns the pods it stopped."""
+    live = ctx.live_rows()
+    for m in sorted({r.model_id for r in live}):
+        ctx.abandon_warm(m)
+    deadline = ctx.clock.monotonic() + ctx.timing.stop_fallback_s
+    while live and ctx.live_rows() and ctx.clock.monotonic() < deadline:
+        ctx.clock.sleep(POLL_S)
+    return [r.pod_id or r.pod_name or r.id for r in live]
+
+
+def local_prepare(ctx: SessionCtx) -> None:
+    """`rehearse --local` before C0 (m4_local): the report says it is local, the request
+    set (the prepared one, else a stand-in built from the repository), no mock pod left."""
+    ctx.report.session["local"] = True
+    try:
+        ctx.report.session["request_set"] = m4_local.ensure_request_set(
+            Path(ctx.args.requests_dir), m4_lab.REPO_ROOT
+        )
+    except Exception as e:  # C0 then reports the missing set
+        ctx.report.session["request_set"] = {"error": f"{type(e).__name__}: {e}"[:300]}
+    ctx.report.session["cleared_mock_pods"] = clear_mock_pods(ctx)
+
+
 def _session(args: argparse.Namespace, phase: str, table: ItemTable | None) -> int:
     selected = select_items(phase, args.only)
     ctx = box_ctx(args, phase)
+    if phase == "rehearse" and getattr(args, "local", False):
+        local_prepare(ctx)
     if phase != "rehearse":
         v = plan_verdict(
             phase,
@@ -1482,6 +1533,25 @@ def _usd(value: str) -> Decimal:
     return d
 
 
+BOX_GATEWAY_METRICS = "http://gateway:9100/metrics"
+
+
+def resolve_defaults(args: argparse.Namespace) -> None:
+    """The options left unset: the box's values, or with `rehearse --local` the dev
+    stack's (`m4_local.apply_defaults`)."""
+    if getattr(args, "local", False):
+        m4_local.apply_defaults(args)
+        return
+    if not args.gateway_metrics:
+        args.gateway_metrics = BOX_GATEWAY_METRICS
+    if not args.acceptance_dir:
+        args.acceptance_dir = str(ACCEPTANCE_DIR)
+    if not args.requests_dir:
+        args.requests_dir = str(Path(args.acceptance_dir) / "requests")
+    if not args.lab_root:
+        args.lab_root = m4_lab.IN_IMAGE_DIR
+
+
 def _box_options(p: argparse.ArgumentParser) -> None:
     env = os.environ.get
     p.add_argument("--domain", default=env("LOOM_DOMAIN"), help="the site's domain")
@@ -1503,10 +1573,12 @@ def _box_options(p: argparse.ArgumentParser) -> None:
         help="the public gateway URL (default https://api.<domain>/v1); another one only for"
         " a local rehearsal on the dev stack (http://gateway:8080/v1)",
     )
-    p.add_argument("--gateway-metrics", default="http://gateway:9100/metrics")
-    p.add_argument("--acceptance-dir", default=str(ACCEPTANCE_DIR))
-    p.add_argument("--requests-dir", default=str(ACCEPTANCE_DIR / "requests"))
-    p.add_argument("--lab-root", default=m4_lab.IN_IMAGE_DIR, help="where the Lab CSVs are (P12)")
+    p.add_argument("--gateway-metrics", help=f"default {BOX_GATEWAY_METRICS}")
+    p.add_argument("--acceptance-dir", help=f"default {ACCEPTANCE_DIR}")
+    p.add_argument("--requests-dir", help="default <acceptance dir>/requests")
+    p.add_argument(
+        "--lab-root", help=f"where the Lab CSVs are (P12), default {m4_lab.IN_IMAGE_DIR}"
+    )
     p.add_argument("--json", help="the report (default: <acceptance dir>/m4-<phase>.json)")
     p.add_argument(
         "--manual-timeout-s",
@@ -1534,6 +1606,13 @@ def parser() -> argparse.ArgumentParser:
     )
     _box_options(plan)
     reh = sub.add_parser("rehearse", help="mode m3, mock backend, free", allow_abbrev=False)
+    reh.add_argument(
+        "--local",
+        action="store_true",
+        help="on the dev compose stack (docker-compose.yml, the mock backend) instead of the"
+        " box: its URLs and database, a stand-in request set unless --requests-dir has one;"
+        " the report never counts as the box's rehearsal (m4_local)",
+    )
     _box_options(reh)
     run = sub.add_parser("run", help="a paid session (8B or 70B)", allow_abbrev=False)
     run.add_argument("--phase", choices=("8b", "70b"), required=True)
@@ -1585,6 +1664,7 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
         sys.exit(m4_items_tls.external_probe(args))
     p = parser()
     args = p.parse_args(argv)
+    resolve_defaults(args)
     if args.command == "teardown":
         sys.exit(cmd_teardown(args, table))
     phase = "rehearse" if args.command == "rehearse" else args.phase

@@ -6,7 +6,7 @@ there and prints only what is not secret: counts, pod ids and names, booleans.
     python - env-set                 # M4_DATA: variable names -> {"NAME": bool}
     python - list-pods               # RunPod's pods: [{"id", "name", "desiredStatus"}]
     python - terminate <pod id>      # RunpodApi.terminate_pod (§3's fallback, C6, C15)
-    python - preflight               # C0: P3, P6-P10 as booleans
+    python - preflight               # C0: P3, P6-P10 as booleans; mock backend, LOOM_ENV=dev
     python - lease-check             # C0: the lease writer check (P9), as below
 
 `M4_DATA` is defined by the driver at the top of the program text (stdin), so data never
@@ -69,6 +69,8 @@ def preflight() -> dict[str, Any]:
         "p9_lease_credentials_mode": _file_mode(creds),
         "p10_lease_bucket": _set("LOOM_POOLMGR_LEASE_BUCKET"),
         "mock_backend": (os.environ.get("LOOM_POOLMGR_MOCK_BACKEND") or "").lower() == "true",
+        # the dev compose stack (`rehearse --local`): provider local runs there without it
+        "dev_env": (os.environ.get("LOOM_ENV") or "") == "dev",
         "serving_yaml": os.environ.get("LOOM_POOLMGR_SERVING_YAML") or "",
     }
 
