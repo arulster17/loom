@@ -1,6 +1,8 @@
 """The Lab CSVs in the devstack image (docs/phase1-m4-spec.md §2 P12, §5): the three files
 `loom-m4-acceptance` reads its comparison figures from are copied into the image at their
-repository paths under `/app/lab`, which `LOOM_M4_LAB_DIR` names (`loom_devstack.m4_lab`);
+repository paths under `/app` (the image's checkout root, `m4_lab.IN_IMAGE_DIR`), which
+`LOOM_M4_LAB_DIR` names (`loom_devstack.m4_lab`) and where `loom-m4-acceptance --lab-root`
+looks by default (the interface between the two, P12);
 `.dockerignore` lets exactly these files of `reports/` into the build context.
 
 Read from the Dockerfile and `.dockerignore` as text (no image is built here), and the
@@ -19,7 +21,7 @@ from loom_devstack import m4_lab
 ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "services" / "devstack" / "Dockerfile"
 DOCKERIGNORE = ROOT / ".dockerignore"
-IN_IMAGE = "/app/lab"
+IN_IMAGE = m4_lab.IN_IMAGE_DIR
 
 
 def test_the_lab_files_exist_in_the_repository() -> None:
@@ -35,6 +37,19 @@ def test_the_dockerfile_copies_each_lab_file_under_the_lab_dir() -> None:
         assert (rel, f"{IN_IMAGE}/{rel}") in copies, f"the Dockerfile does not copy {rel}"
     assert re.search(rf"^ENV {m4_lab.LAB_DIR_ENV}={IN_IMAGE}$", text, re.M), (
         f"the Dockerfile does not set {m4_lab.LAB_DIR_ENV}={IN_IMAGE}"
+    )
+
+
+def test_the_lab_dir_is_the_images_checkout_root() -> None:
+    """The driver reads `<--lab-root>/<repository path>`, `--lab-root` defaulting to `/app`;
+    the files sit there because `/app` is the image's WORKDIR and checkout root."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert IN_IMAGE == "/app"
+    assert re.search(r"^WORKDIR /app$", text, re.M)
+    assert m4_lab.LAB_FILES == (
+        "reports/8b-config-sweep-v1/leaderboard.csv",
+        "reports/70b-h100-v2/leaderboard.csv",
+        "docs/img/data/70b-h100-9f0853d7-load-sweep.csv",
     )
 
 

@@ -1,9 +1,10 @@
 """The Lab figures M4's load test (C10) is compared with (docs/phase1-m4-spec.md §2 P12, §5).
 
 `loom-m4-acceptance` reads them from the Lab's CSVs, never from numbers in code. The
-devstack image carries the three files at their repository paths under `/app/lab`
-(`services/devstack/Dockerfile`, which sets `LOOM_M4_LAB_DIR`); in a checkout, unset, the
-directory is the repository root.
+devstack image carries the three files at their repository paths under `/app`
+(`IN_IMAGE_DIR`, the image's checkout root and the driver's `--lab-root` default;
+`services/devstack/Dockerfile`, which sets `LOOM_M4_LAB_DIR=/app`); in a checkout, unset,
+the directory is the repository root.
 """
 
 from __future__ import annotations
@@ -13,6 +14,9 @@ import os
 from pathlib import Path
 
 LAB_DIR_ENV = "LOOM_M4_LAB_DIR"
+# Where the image carries them: the driver (loom-m4-acceptance --lab-root) and the
+# Dockerfile both name this directory.
+IN_IMAGE_DIR = "/app"
 # Repository-relative paths, the same under LOOM_M4_LAB_DIR.
 LEADERBOARD_8B = "reports/8b-config-sweep-v1/leaderboard.csv"
 LEADERBOARD_70B = "reports/70b-h100-v2/leaderboard.csv"
