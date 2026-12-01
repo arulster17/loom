@@ -453,10 +453,14 @@ handlers and the report. `m4_session.py` holds the contract the items follow:
 `stop_and_wait`, `require_budget`, `manual`), `PoolmgrExec` (the `loom-poolmgr` CLI and
 stdin-piped scripts, data in the program text, never in argv), `Trickle`, the budget
 arithmetic, and the cap: `M4_CAP_USD` is $35, CLAUDE.md's standing approval as the user
-raised it on 2026-12-01 (the plan stays about $25; this spec's "$25" in §3 and §6 is the
-plan, and the driver's open cap is $35 − M4-to-date, less the smoke's $1.25 until it has
-run). `m4_pod_ops.py` is piped into the poolmgr container (`RunpodApi.list_pods`,
-`terminate_pod`, C0's prerequisite booleans). The items are in `m4_items_tls.py` (C1, C2,
+raised it on 2026-12-01 (the plan stays about $25), and the open cap is the rule of branch
+`m4-cap-35`: $35 − M4-to-date − $1.25 × r, r the FP8 smoke runs still allowed (2 before
+the first, so $32.50; `MAX_SMOKE_RUNS`), with every run's cost in M4-to-date and the
+serving files' `monthly_cap_usd` at most 32.5 less earlier months. That branch carries
+the same change to §3, §6, C0's row and CLAUDE.md; it merges before this one, or with it.
+`m4_pod_ops.py` is piped into the poolmgr container (`RunpodApi.list_pods`,
+`terminate_pod`, C0's prerequisite booleans, and `lease-check`, the lease writer check of
+`infra/aws/platform/README.md` on that branch). The items are in `m4_items_tls.py` (C1, C2,
 C3 and its `--external` side, C17), `m4_items_usage.py` (C4's window, C5a, C5b, C6, C15),
 `m4_items_pod.py` (C7, C9, C12, C13, C14 and its renewal half, C16, C18) and
 `m4_items_load.py` (C8, C10, C11, C19). Two more scripts are piped into the poolmgr
@@ -467,7 +471,7 @@ C16, C18: SSH to the pod with the pinned known_hosts, the proxy's and the manage
 metrics, the lease record and prefix, RunPod's GPU runtime); `m4_items_usage.py` and
 `m4_items_load.py` pipe their own small scripts (engine counters, lease record, the
 overhead probe, TCP connects, the pod's certificate). `SessionCtx.shared` keys beyond
-`m4_session`'s list: `c1_repeat` and `c1_stream_usage` (C1 -> C4), `c10_rtt` (C10 -> C8),
+`m4_session`'s list: `c1_stream_usage` (C1 -> C4), `c10_rtt` (C10 -> C8),
 `pod_engine_log_bytes` (C13 -> C12). C6 on the 70B sends `loom-poolmgr stop` once the
 manager has detected the loss (and on every exit path), not as soon as the stream ends as
 §4's table says: a stop drains the ready pod (`manager.py` `_admin_remove`), and a drained
@@ -482,6 +486,38 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 `<workload>-<phase>.jsonl`. For a local rehearsal on the dev stack, `--gateway-url
 http://gateway:8080/v1` replaces `https://api.<domain>/v1` (refused by `run`). Test fakes:
 `services/devstack/tests/devstack_m4_driver_kit.py`.
+
+**As built, beyond §3 and §4's text** (review of branch `m4-driver`):
+
+- C0 of a paid session also refuses: no `m4-rehearse.json` for this release, or one that
+  did not pass or stopped; before the 70B, no `m4-8b.json` of this release that passed,
+  or no `started_at` in `m4-start.json`; a request set C10 would refuse (its workload, the
+  Lab's 3 repetitions, §5's window, the Lab row's rate: `m4_items_load.check_load_inputs`,
+  free, so it fails before a pod exists, not after ~30 min of one); no `--elastic-ip`.
+  `run` refuses `--manual-timeout-s` over 300 (the steps' planned lengths assume it).
+- One driver at a time: `run` and `teardown` take an exclusive, non-blocking `flock` on
+  `/var/lib/loom/acceptance/m4.lock`. A second `run` after a dropped SSM session would
+  otherwise stop the first session's model and terminate its pod.
+- The exit path stops models only once the session has begun its steps (`ctx.woke`): a
+  refused C0 stops nothing (a live row it found is someone else's; `teardown` handles
+  it). It saves the report right after the stop.
+- `wait_ready` takes the `serving_pods` ids from before the wake request (`before=`): the
+  gateway publishes the wake before it answers 503, and the manager inserts the
+  `creating` row at once (`manager.py:584-588, 1115-1121`).
+- The stop path: the trickle's flag, `docker start` of the poolmgr container (C15 may have
+  left it stopped), the wake deleted and `loom-poolmgr stop`, then the join of a trickle
+  request in flight and the stop again. A `serving_pods` read that fails is unknown, not
+  "none left" (a fresh connection, polling to the deadline); the 630 s fallback
+  terminates every `loom-serve-` pod RunPod lists as not TERMINATED and every live row's
+  pod id, so a row with no pod id yet is covered.
+- **Stop grace.** `loom-deploy acceptance --driver m4` stops the container with a 720 s
+  grace (`M4_STOP_TIMEOUT_S`, branch `m4-acceptance-plumbing`). On a signal stop the
+  driver's exit path fits it: at most `drain_max_s` + 2 × `reconcile_every_s` (630 s)
+  to the fallback terminate, then `SIGNAL_SETTLE_S` (45 s) for the rows, the report saved,
+  the tenant revoked; C18 is recorded NOT RUN and left to `loom-m4-acceptance teardown`.
+  Only the first signal raises; later ones are recorded and never interrupt a cleanup.
+- C7 not PASS with no ready replica ends the session (`error`): every later item's
+  requests would wake the model outside `wait_ready`'s rules.
 
 ## 8. What stays manual
 

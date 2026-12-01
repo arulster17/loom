@@ -12,6 +12,7 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
         [--only c1,c4] [--json <path>]
     loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \\
         --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
+        # one --fp8-smoke/--fp8-smoke-usd pair per smoke run, the failed one too (at most 2)
     loom-m4-acceptance teardown                  # C18's automated half
     loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
     loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> \\
@@ -21,8 +22,12 @@ Exit codes: 0 every item passed (or was recorded as not run) and no stop rule fi
 otherwise; 2 a usage error (an `--only` that leaves out a dependency, a missing
 argument); 3 `plan` refused (§6: shorter steps or fewer load points, never a higher cap).
 
+`run` also needs `--elastic-ip` (`loom-deploy acceptance --driver m4` passes it) and waits
+at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
+
 The cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-12-01; the
-plan stays about $25). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
+plan stays about $25); M4's open cap is $35 − M4-to-date − $1.25 x the FP8 smoke runs still
+allowed (branch m4-cap-35). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
 cap), every exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no
 live pod with a 630 s fallback terminate from the poolmgr container, a failed or
