@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import logging
 import time
+import tracemalloc
 import uuid
 from collections import deque
 from typing import Any
@@ -450,6 +451,64 @@ async def test_request_deadline_with_a_slow_reader_bills_what_was_received() -> 
     events = h.client.events()
     assert events[-2]["error"]["code"] == "upstream_lost"
     assert events[-1] == "[DONE]"
+
+
+async def test_a_finished_engine_backlog_is_held_until_the_deadline() -> None:
+    """The cut applies only while the upstream is open. Once the engine has finished
+    ([DONE] read), the backlog of a client that is not reading stays queued, and the
+    stream keeps its replica slot and stays unsettled (its concurrency slot held), until
+    the client reads, leaves or the request deadline passes (contracts §9 "Stream
+    reading", Memory)."""
+    h = Harness(budget=0, backlog=4096, timeout_s=1)
+    h.ctx.t0 = time.perf_counter() - 0.6  # the deadline falls about 0.4 s from now
+    payloads = [chunk(i, text="x" * 900) for i in range(1, 4)]  # under the limit
+    h.start(payloads[0])
+    h.upstream.feed(*payloads[1:], final_usage(3, 0), b"[DONE]", None)
+    await h.upstream.wait_taken(4)
+    assert h.resp is not None
+    await asyncio.sleep(0)  # one loop turn: the reader has returned
+    assert h.resp.done_received
+    assert h.resp.backlog_bytes > 0
+    assert h.backlog_gauge == h.resp.backlog_bytes
+    assert not h.limiter.settled.is_set()
+    assert h.router.released == []
+    assert not h.upstream.closed.is_set()
+    event = await h.settled()  # the deadline
+    assert event.status == "aborted"
+    assert counts(event) == (PROMPT, 3, 0)
+    assert h.aborts("timeout") == 1 and h.aborts("client_too_slow") == 0
+    h.client.gate.set()
+    await h.ended()
+    assert h.backlog_gauge == 0
+
+
+async def test_a_full_backlog_costs_a_small_multiple_of_its_bytes() -> None:
+    """Process memory of a full default backlog (256 KiB) of plain chunks, as tracemalloc
+    sees it: each queued event also holds its `Processed`, its usage dict and a tuple,
+    about 0.6-0.7 kB per event, so memory is 3.5-4 times the bytes counted for these
+    ~230-byte chunks (about 1 MiB in all). Contracts §9 "Stream reading", Memory, quotes
+    this test."""
+    limit = 262_144
+    h = Harness(budget=0, backlog=limit)
+    payloads = [chunk(i) for i in range(1, 3000)]
+    size = len(b"data: " + payloads[0] + b"\n\n")
+    h.upstream.feed(*payloads[1:])  # allocated before tracing: not counted
+    tracemalloc.start()
+    try:
+        h.start(payloads[0])
+        await h.settled()  # the cut
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert h.resp is not None
+    queued = h.resp.backlog_bytes
+    assert limit < queued <= limit + size
+    events = len(h.resp.backlog)
+    # Bounds with room for one-time allocations (the first cut's log line and the like).
+    assert held - queued <= 1024 * events, (held, queued, events)
+    assert held <= 5 * queued, (held, queued, events)
+    h.client.gate.set()
+    await h.ended(STREAM_FLUSH_S + 1)
 
 
 async def test_n_choices_received_but_not_forwarded() -> None:

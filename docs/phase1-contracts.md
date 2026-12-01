@@ -1102,8 +1102,24 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
     noticing it (milliseconds) and, on a cut, the backlog a client that stopped reading
     never collects. They were generated, within `max_tokens`, so the reservation covers
     them.
-  - **Memory**: at most `LOOM_STREAM_BACKLOG_BYTES` per stream; only running sequences
-    produce bytes, so about 256 x replicas x 256 KiB = 64 MiB per replica at most.
+  - **Memory**: per open stream, at most `LOOM_STREAM_BACKLOG_BYTES` of queued payload
+    plus the one event that crossed it. The backlog is held until the client takes it,
+    the client leaves or the request deadline (`LOOM_REQUEST_TIMEOUT_S`, 600 s) passes,
+    and then for at most `STREAM_FLUSH_S` of trailing writes. That includes streams whose
+    engine has finished: the cut applies only while the upstream is open, so such a
+    stream no longer holds an engine slot but keeps its backlog. The number of backlogs
+    is therefore bounded by the open streams, that is by the key and org concurrency
+    limits (default 8 per key, 16 per org), not by the engine's running sequences: a
+    stream holds its concurrency slot until it settles, and one whose `[DONE]` has not
+    reached the client settles only when the stream ends. A cut stream settles first
+    and then keeps its backlog for at most `STREAM_FLUSH_S`. Process memory is a small
+    multiple of the payload counted: each queued event also holds its `Processed`, its
+    usage dict and a tuple, about 0.6-0.7 kB, so a full 256 KiB backlog of plain chunks
+    (about 230-290 bytes each) is about 0.85-1 MiB, and of top-20-logprob chunks (about
+    1.5 kB each) about 0.35 MiB (tracemalloc;
+    `test_a_full_backlog_costs_a_small_multiple_of_its_bytes` in
+    `services/gateway/tests/test_gateway_m4_abort_received.py`). So the worst case is
+    about 1 MiB x the open streams, all of whose clients have stopped reading.
   - **Metrics**: `loom_gateway_stream_aborts_total{model,reason}` gains the reason
     `client_too_slow` (exported at 0 from a model's first stream);
     `loom_gateway_unforwarded_completion_tokens_total{model}` counts completion tokens
