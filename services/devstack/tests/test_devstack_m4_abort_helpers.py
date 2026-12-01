@@ -67,10 +67,13 @@ def test_sample_matches_the_exact_label_set(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def _cut_line(request_id: str, **fields: Any) -> str:
-    """A cut line as the gateway writes it (its JSON formatter, `_log_cut`'s fields)."""
+    """A cut line as the gateway writes it (its JSON formatter, `_log_cut`'s fields). The
+    record's time is fixed: the formatter writes it as `ts`, so two calls a millisecond
+    apart would otherwise give two different lines."""
     record = logging.LogRecord(
         "loom_gateway.request", logging.WARNING, "proxy.py", 1, acc.CUT_LOG_MSG, None, None
     )
+    record.created = 1_764_615_600.0  # 2025-12-01T19:00:00Z
     record.fields = {  # type: ignore[attr-defined]
         "request_id": request_id,
         "model": "qwen3-8b",
@@ -85,12 +88,13 @@ def _cut_line(request_id: str, **fields: Any) -> str:
 def test_cut_log_fields_finds_this_request_s_cut() -> None:
     rid = "5b0c8f7e-0000-4000-8000-000000000001"
     other = "5b0c8f7e-0000-4000-8000-000000000002"
+    mine = _cut_line(rid)
     logs = "\n".join(
         [
             "not json, " + acc.CUT_LOG_MSG + " " + rid,
             _cut_line(other, received_bytes=1),
             json.dumps({"msg": "request done", "request_id": rid}),
-            _cut_line(rid),
+            mine,
             "",
         ]
     )
@@ -99,7 +103,9 @@ def test_cut_log_fields_finds_this_request_s_cut() -> None:
     assert fields["received_bytes"] == 270_000
     assert fields["backlog_bytes"] == 263_000
     assert fields["completion_tokens_received"] == 150
-    assert acc.cut_log_fields(logs.replace(_cut_line(rid), ""), rid) is None
+    without = logs.replace(mine, "")
+    assert without != logs
+    assert acc.cut_log_fields(without, rid) is None
 
 
 def test_cut_log_message_and_fields_match_the_gateway() -> None:
