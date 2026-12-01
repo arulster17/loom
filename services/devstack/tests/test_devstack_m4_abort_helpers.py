@@ -49,6 +49,13 @@ def test_residual_bound(tpot: float, n: int, bound: int) -> None:
     assert acc.residual_bound(tpot, n) == bound
 
 
+def test_engine_prompt_tokens_counts_the_prompt_once_per_choice() -> None:
+    """Part 1b's 8-choice stream: billed the prompt once (31 tokens), the engine counted
+    it per sequence (248), CI run 46742437097's `prompt 31 != engine 248`."""
+    assert acc.engine_prompt_tokens(31) == 31
+    assert acc.engine_prompt_tokens(31, acc.SLOW_READER_CHOICES) == 248
+
+
 def test_sample_matches_the_exact_label_set(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_get(url: str, **kw: Any) -> httpx.Response:
         assert url == "http://gw:9100/metrics"

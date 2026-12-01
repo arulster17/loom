@@ -675,6 +675,16 @@ def residual_bound(tpot: float, n: int = 1) -> int:
     return n * math.ceil(RESIDUAL_BUDGET_S / max(tpot, 0.001)) + 1
 
 
+def engine_prompt_tokens(billed_prompt_tokens: int, n: int = 1) -> int:
+    """The engine's `vllm:prompt_tokens_total` delta for one request of `n` choices
+    billed `billed_prompt_tokens`. The engine counts the prompt once per sequence (the
+    mock adds it at each sequence's first token, bench/src/loom_bench/mock/sim.py:367, as
+    vLLM v1 does for the child requests it fans `n` out into); billing counts it once
+    (contracts §9: "the prompt counts once"). Generation needs no such rule: the engine
+    counts each sequence's tokens and the billed completion tokens sum the choices."""
+    return n * billed_prompt_tokens
+
+
 # ---------------------------------------------------------------------------- API helpers
 
 
@@ -1064,7 +1074,7 @@ class Acceptance:
         check(last_seen is not None, "no per-chunk usage")
         assert last_seen is not None
         check(
-            row["prompt_tokens"] == p1 - p0,
+            engine_prompt_tokens(row["prompt_tokens"]) == p1 - p0,
             f"client abort: prompt {row['prompt_tokens']} != engine {p1 - p0}",
         )
         check(
@@ -1261,9 +1271,10 @@ class Acceptance:
         check(bool(saw), "slow reader: no per-chunk usage")
         client_saw = sum(saw.values())
         check(row["status"] == "aborted", f"slow reader: status {row['status']}")
+        # Per sequence: the engine counted the prompt once per choice, billing once.
         check(
-            row["prompt_tokens"] == p1 - p0,
-            f"slow reader: prompt {row['prompt_tokens']} != engine {p1 - p0}",
+            engine_prompt_tokens(row["prompt_tokens"], n) == p1 - p0,
+            f"slow reader: prompt {row['prompt_tokens']} x {n} choices != engine {p1 - p0}",
         )
         check(
             row["completion_tokens"] >= client_saw,
@@ -1312,6 +1323,7 @@ class Acceptance:
             "client_tpot_ms": round(tpot * 1000, 2),
             "cut_after_s": round(cut_after, 2),
             "billed_prompt_tokens": row["prompt_tokens"],
+            "engine_prompt_tokens": p1 - p0,
             "cost_micros": row["cost_micros"],
         }
 
