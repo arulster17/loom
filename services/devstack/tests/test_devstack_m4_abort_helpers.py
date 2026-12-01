@@ -1,0 +1,61 @@
+"""Helpers of M1 acceptance item a's abort checks (`loom_devstack.acceptance`), after the
+user's M4 decision Q4 (streams billed what the gateway received, docs/phase1-contracts.md
+§9 "Stream reading"): the client's time per token, the unbilled-residual bound, and the
+labelled gateway metric read. No stack needed."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from loom_devstack import acceptance as acc
+
+METRICS = """\
+# HELP loom_gateway_stream_aborts_total Streams that ended early
+# TYPE loom_gateway_stream_aborts_total counter
+loom_gateway_stream_aborts_total{model="qwen3-8b",reason="client_gone"} 2.0
+loom_gateway_stream_aborts_total{model="qwen3-8b",reason="client_too_slow"} 1.0
+loom_gateway_stream_aborts_total{model="qwen3-8b-fp8",reason="client_too_slow"} 7.0
+loom_gateway_unforwarded_completion_tokens_total{model="qwen3-8b"} 4321.0
+loom_gateway_stream_backlog_bytes 0.0
+"""
+
+
+def test_mean_interval() -> None:
+    assert acc.mean_interval([]) == 0.0
+    assert acc.mean_interval([5.0]) == 0.0
+    assert acc.mean_interval([1.0, 1.01, 1.02, 1.03]) == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize(
+    ("tpot", "n", "bound"),
+    [
+        (0.006, 1, 85),  # the local mock: ceil(0.5 / 0.006) + 1
+        (0.033, 1, 17),  # a 70B at about 30 tokens/s
+        (0.5, 1, 2),
+        (0.006, 4, 4 * 84 + 1),
+        (0.0, 1, 501),  # chunks that arrived together: tpot floored at 1 ms
+    ],
+)
+def test_residual_bound(tpot: float, n: int, bound: int) -> None:
+    assert acc.residual_bound(tpot, n) == bound
+
+
+def test_sample_matches_the_exact_label_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_get(url: str, **kw: Any) -> httpx.Response:
+        assert url == "http://gw:9100/metrics"
+        return httpx.Response(200, text=METRICS)
+
+    monkeypatch.setattr(acc.httpx, "get", fake_get)
+    run = SimpleNamespace(stack=SimpleNamespace(gateway_metrics="http://gw:9100/metrics"))
+    sample = acc.Acceptance.sample
+    name = "loom_gateway_stream_aborts_total"
+    assert sample(run, name, {"model": "qwen3-8b", "reason": "client_too_slow"}) == 1.0  # type: ignore[arg-type]
+    assert sample(run, name, {"model": "qwen3-8b", "reason": "client_gone"}) == 2.0  # type: ignore[arg-type]
+    assert sample(run, name, {"model": "qwen3-8b", "reason": "shutdown"}) == 0.0  # type: ignore[arg-type]
+    assert sample(run, name, {"model": "qwen3-8b"}) == 0.0  # type: ignore[arg-type]
+    unforwarded = "loom_gateway_unforwarded_completion_tokens_total"
+    assert sample(run, unforwarded, {"model": "qwen3-8b"}) == 4321.0  # type: ignore[arg-type]
