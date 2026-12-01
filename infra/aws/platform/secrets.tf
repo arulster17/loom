@@ -12,6 +12,7 @@ locals {
     "redis"              = "the Redis credential, ca_crt, server_crt, server_key"
     "pod-ca"             = "crt, key"
     "poolmgr-client"     = "crt, key"
+    "pod-ca-next"        = "crt: CA certificate(s) trusted beside pod-ca's during a rollover (empty otherwise)"
     "ses-smtp"           = "SMTP username and credential"
     "grafana"            = "the Grafana admin credential"
     "serving-runpod-key" = "the serving RunPod API key (empty until M4; only the serving reaper reads it)"

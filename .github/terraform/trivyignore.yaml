@@ -56,7 +56,7 @@ misconfigurations:
   - id: AWS-0098
     paths: ["secrets.tf"]
     statement: >-
-      The ten secrets use the AWS-managed key; a customer-managed key would add cost and a
+      The eleven secrets use the AWS-managed key; a customer-managed key would add cost and a
       second policy to every reader.
   - id: AWS-0104
     paths: ["network.tf"]
