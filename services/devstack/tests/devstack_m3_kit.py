@@ -3,8 +3,9 @@
 Not a test module (no `test_` prefix): imported by `test_devstack_m3_deploy_apply.py`,
 `test_devstack_m3_deploy_acceptance.py`, `test_devstack_m3_prodstack.py`,
 `test_devstack_m3_deploy_secrets.py` (the `aws` option parser) and
-`test_devstack_m3_fakes.py` (the fakes' own checks), which pytest loads with their own
-directory on `sys.path`.
+`test_devstack_m3_fakes.py` (the fakes' own checks) and M4-1's
+`test_devstack_m4_1_ca_bundle.py` / `test_devstack_m4_1_render.py` (`PodCa`, `make_pod_ca`:
+real pod CAs), which pytest loads with their own directory on `sys.path`.
 
 `Box` is a scratch `LOOM_DEPLOY_ROOT` (under `/dev/shm`, a tmpfs, as §6.12 asks) plus a
 directory of fake tools put first on `PATH`:
@@ -27,6 +28,9 @@ outside the deploy root, and is never scanned for secrets (it holds them by desi
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import datetime as dt
+import functools
 import hashlib
 import inspect
 import io
@@ -40,8 +44,14 @@ import sys
 import tarfile
 import urllib.parse
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / "services" / "devstack" / "src"
@@ -109,9 +119,171 @@ def pem(kind: str) -> str:
     return f"-----BEGIN {kind}-----\n" + "\n".join(lines) + f"\n-----END {kind}-----\n"
 
 
+# ---------------------------------------------------------------------------- pod CAs
+
+
+def _name(cn: str) -> x509.Name:
+    return x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Loom"),
+            x509.NameAttribute(NameOID.COMMON_NAME, cn),
+        ]
+    )
+
+
+def _key_pem(key: ec.EllipticCurvePrivateKey) -> str:
+    return key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+
+
+def _cert_pem(cert: x509.Certificate) -> str:
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _key_usage(*, ca: bool) -> x509.KeyUsage:
+    return x509.KeyUsage(
+        digital_signature=True,
+        content_commitment=False,
+        key_encipherment=False,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=ca,
+        crl_sign=ca,
+        encipher_only=False,
+        decipher_only=False,
+    )
+
+
+@dataclass(frozen=True)
+class PodCa:
+    """A pod CA and a manager client certificate it signed, as PEM text: what the secrets
+    `pod-ca` (`crt`, `key`) and `poolmgr-client` (`crt`, `key`) hold. Real certificates:
+    M4-1's `loom-deploy` checks them (CA, key pairs, the client chaining to the CA)."""
+
+    crt: str
+    key: str
+    client_crt: str
+    client_key: str
+    cn: str
+
+    @property
+    def cert(self) -> x509.Certificate:
+        return x509.load_pem_x509_certificate(self.crt.encode())
+
+    @property
+    def der(self) -> bytes:
+        return self.cert.public_bytes(serialization.Encoding.DER)
+
+    @property
+    def sha256(self) -> str:
+        """sha256 of the CA certificate's DER, hex (what `release.json`'s `pod_ca` holds)."""
+        return hashlib.sha256(self.der).hexdigest()
+
+    @property
+    def client_sha256(self) -> str:
+        der = x509.load_pem_x509_certificate(self.client_crt.encode()).public_bytes(
+            serialization.Encoding.DER
+        )
+        return hashlib.sha256(der).hexdigest()
+
+    def pod_ca_secret(self) -> str:
+        return json.dumps({"crt": self.crt, "key": self.key})
+
+    def client_secret(self) -> str:
+        return json.dumps({"crt": self.client_crt, "key": self.client_key})
+
+    def next_secret(self) -> str:
+        """`pod-ca-next` holding this CA's certificate (never its key)."""
+        return json.dumps({"crt": self.crt})
+
+    def leaf(self, cn: str, *, client: bool = True, days: int = 7) -> tuple[str, str]:
+        """(certificate PEM, key PEM) of a leaf this CA signs (clientAuth, or serverAuth)."""
+        ca_key = serialization.load_pem_private_key(self.key.encode(), password=None)
+        assert isinstance(ca_key, ec.EllipticCurvePrivateKey)
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = dt.datetime.now(dt.UTC)
+        eku = ExtendedKeyUsageOID.CLIENT_AUTH if client else ExtendedKeyUsageOID.SERVER_AUTH
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(_name(cn))
+            .issuer_name(self.cert.subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(_key_usage(ca=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([eku]), critical=False)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        return _cert_pem(cert), _key_pem(key)
+
+    def gateway_pem(self) -> str:
+        """The manager's gateway file (`loom-gateway.pem`): key, then a 7-day clientAuth
+        certificate from this CA."""
+        crt, key = self.leaf("loom-gateway")
+        return key + crt
+
+
+def make_pod_ca(
+    cn: str = "Loom pod CA",
+    *,
+    days: int = 730,
+    start: dt.datetime | None = None,
+    basic_constraints: bool = True,
+) -> PodCa:
+    """A self-signed EC P-256 pod CA (path length 0, as `secrets init` and `new-ca` make)
+    valid `days` from `start` (default now), and a client certificate (`loom-poolmgr`) it
+    signed. `basic_constraints=False`: a certificate that signs (keyCertSign) but carries
+    no BasicConstraints, which is not a CA for M4-1's checks."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    begin = (start or dt.datetime.now(dt.UTC)) - dt.timedelta(minutes=5)
+    ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(_name(cn))
+        .issuer_name(_name(cn))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(begin)
+        .not_valid_after(begin + dt.timedelta(days=days))
+    )
+    if basic_constraints:
+        builder = builder.add_extension(
+            x509.BasicConstraints(ca=True, path_length=0), critical=True
+        )
+    cert = (
+        builder.add_extension(_key_usage(ca=True), critical=True)
+        .add_extension(ski, critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski), critical=False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    half = PodCa(_cert_pem(cert), _key_pem(key), "", "", cn)
+    client_crt, client_key = half.leaf("loom-poolmgr", days=min(700, max(days - 1, 1)))
+    return dataclasses.replace(half, client_crt=client_crt, client_key=client_key)
+
+
+@functools.cache
+def kit_pod_ca() -> PodCa:
+    """The pod CA every `full_store()` holds (made once per session)."""
+    return make_pod_ca("Loom pod CA (test kit)")
+
+
 def full_store() -> dict[str, str | None]:
     """Every secret container of §5.2 with a value (the user's and the generated ones),
-    plus the RDS master secret; `serving-runpod-key` has a value the box must never read.
+    plus the RDS master secret; `serving-runpod-key` has a value the box must never read;
+    `pod-ca-next` (M4-1) exists without a value, as in normal operation. `pod-ca` and
+    `poolmgr-client` are a real CA and a client certificate it signed (`kit_pod_ca`).
     The master password holds characters a URL must percent-encode."""
     tok = lambda: "s" + secrets.token_urlsafe(24)  # noqa: E731
     return {
@@ -131,8 +303,9 @@ def full_store() -> dict[str, str | None]:
                 "server_key": pem("PRIVATE KEY"),
             }
         ),
-        "pod-ca": json.dumps({"crt": pem("CERTIFICATE"), "key": pem("PRIVATE KEY")}),
-        "poolmgr-client": json.dumps({"crt": pem("CERTIFICATE"), "key": pem("PRIVATE KEY")}),
+        "pod-ca": kit_pod_ca().pod_ca_secret(),
+        "poolmgr-client": kit_pod_ca().client_secret(),
+        "pod-ca-next": None,
         "ses-smtp": json.dumps(
             {"username": "AKIAEXAMPLE" + secrets.token_hex(4).upper(), "password": tok()}
         ),

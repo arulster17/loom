@@ -766,3 +766,27 @@ def test_a13_no_generated_secret_on_a_command_line(stack: Stack) -> None:
         assert values, f"no secret value found in {name}"
         for v in values:
             assert v not in argv, f"a value of {name} is on a command line"
+
+
+def test_m4_1_the_manager_runs_with_its_ca_bundle(stack: Stack) -> None:
+    """M4-1 T11 (docs/m4-1-ca-rollover-spec.md): `pod-ca-next` has no value here (the fake
+    answers ResourceNotFound), so the bundle is the signer alone: `ca-bundle.crt` was
+    rendered for the manager with `pod-ca`'s certificate, the gateway's `pod-ca.crt` is
+    the same bundle, and the manager runs with `LOOM_POOLMGR_CA_BUNDLE` naming it."""
+    box = stack.need()
+    store = box.load_store()
+    assert not store.get("pod-ca-next"), "pod-ca-next has a value in this stack"
+    pod_ca = json.loads(str(store["pod-ca"]))["crt"]
+    signer = x509.load_pem_x509_certificate(pod_ca.encode()).public_bytes(
+        serialization.Encoding.DER
+    )
+    secrets_dir = box.run_loom / "secrets"
+    for path in (secrets_dir / "poolmgr" / "ca-bundle.crt", secrets_dir / "gateway" / "pod-ca.crt"):
+        assert path.is_file(), f"{path} was not rendered"
+        certs = x509.load_pem_x509_certificates(path.read_bytes())
+        got = [c.public_bytes(serialization.Encoding.DER) for c in certs]
+        assert got == [signer], f"{path.name} is not pod-ca's certificate alone"
+    cid = stack.compose("ps", "-q", "poolmgr", timeout=60).stdout.strip()
+    assert cid, "no poolmgr container"
+    env = json.loads(sh("docker", "inspect", "-f", "{{json .Config.Env}}", cid).stdout)
+    assert "LOOM_POOLMGR_CA_BUNDLE=/run/loom/secrets/poolmgr/ca-bundle.crt" in env, env

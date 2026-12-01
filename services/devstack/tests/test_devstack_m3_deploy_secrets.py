@@ -36,6 +36,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,7 @@ CONTAINERS = (
     "redis",
     "pod-ca",
     "poolmgr-client",
+    "pod-ca-next",  # M4-1: empty in normal operation; nothing generates it
     "ses-smtp",
     "grafana",
     "serving-runpod-key",
@@ -383,6 +385,27 @@ def assert_never_names_the_serving_key(fake: FakeAws) -> None:
     """§6.3, §5.6: the instance role is denied `serving-runpod-key`; no call names it."""
     named = [c for c in fake.calls() if "serving-runpod-key" in " ".join(c)]
     assert not named, f"an aws call names serving-runpod-key: {named}"
+
+
+def test_the_containers_are_the_terraform_secrets() -> None:
+    """The containers this file fakes are exactly `infra/aws/platform/secrets.tf`'s (M3
+    spec §5.2; M4-1 adds `pod-ca-next`)."""
+    text = (ROOT / "infra" / "aws" / "platform" / "secrets.tf").read_text(encoding="utf-8")
+    block = re.search(r"platform_secrets\s*=\s*\{(.*?)\n\s*\}", text, re.S)
+    assert block, "no platform_secrets map in secrets.tf"
+    names = re.findall(r'^\s*"([a-z0-9-]+)"\s*=', block.group(1), re.M)
+    assert sorted(names) == sorted(CONTAINERS), names
+
+
+def test_init_leaves_pod_ca_next_empty(tmp_path: Path) -> None:
+    """M4-1: the operator puts `pod-ca-next` during a rollover only; `secrets init`
+    neither generates nor writes it."""
+    assert "pod-ca-next" in CONTAINERS and "pod-ca-next" not in GENERATED
+    fake = FakeAws(tmp_path)
+    proc = run_deploy(tmp_path, fake, "secrets", "init")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "pod-ca-next" not in fake.puts(), fake.puts()
+    assert fake.store["pod-ca-next"] is None
 
 
 def test_init_never_overwrites_a_secret_that_has_a_value(tmp_path: Path) -> None:

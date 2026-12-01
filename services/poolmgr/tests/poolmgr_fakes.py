@@ -1193,7 +1193,10 @@ class FakeServing:
         servable: tuple[str, ...] = (),
         leases: LeaseRecords | None = None,
         listed_usd_per_hr: float | None = 1.0,
+        gateway_cert_dir: Path | None = None,
     ) -> PoolManager:
+        """A `PoolManager` on the fakes, with `self.pki` as it is now (a test may replace
+        `pki` between managers: a restart with new CA files)."""
         if deployments is None:
             deployments = {
                 m: deployment(config, m, listed_usd_per_hr=listed_usd_per_hr) for m in config.models
@@ -1213,6 +1216,7 @@ class FakeServing:
             clock=self.clock,
             sleep=self.clock.sleep,
             admin_queue=self.admin_queue,  # type: ignore[call-arg]  # spec §11; phase B adds it
+            gateway_cert_dir=gateway_cert_dir,
         )
         self.managers.append(manager)
         return manager

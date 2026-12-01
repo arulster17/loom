@@ -1,0 +1,549 @@
+"""M4-1 T7: `loom-deploy apply` through a pod CA rollover (docs/m4-1-ca-rollover-spec.md,
+"Rollover sequence", "Secret operations", "loom-deploy rules").
+
+`loom-deploy` runs as on the box against the fakes of `devstack_m3_kit.Box` (fake `aws`
+with a Secrets Manager, fake `docker` and `chown`, the real `openssl`). The secrets are
+real certificates: two pod CAs A and B, each with a manager client certificate
+(`devstack_m3_kit.make_pod_ca`). The steps put the secrets as the runbook does:
+
+    0 normal    pod-ca A, poolmgr-client A, pod-ca-next absent
+    1 add       pod-ca-next = B's crt
+    2 switch    pod-ca-next = A's crt, pod-ca B, poolmgr-client B
+    3 drop      pod-ca-next = {}
+    rollback 2->1: pod-ca A, poolmgr-client A, pod-ca-next B; rollback 1->0: pod-ca-next {}
+
+What is checked:
+- rendering: the gateway's `pod-ca.crt` and the manager's new `ca-bundle.crt` hold the
+  bundle (pod-ca plus pod-ca-next, each once, sorted by sha256 of the DER); the manager's
+  `ca.crt` stays the signer; `deploy/compose.prod.yml` gives the manager
+  `LOOM_POOLMGR_CA_BUNDLE`;
+- recreates: the gateway is never `--force-recreate`d by a CA change (it hot-reloads the
+  bundle), but still is for a changed `redis-ca.crt`; the manager is, at each CA step;
+- the record: `release.json`'s `pod_ca` (`signer`, `bundle`, `client`: sha256 of each
+  certificate's DER) is written only by a successful apply that brought the poolmgr up;
+- the guards: steps 1-3 and both rollbacks pass; the skips 0->2 and 1->3 and a step 2 with
+  `pod-ca-next` left empty are refused; a step-1 apply that failed after render leaves the
+  record, so a following step 2 is refused; the drop is refused while the gateway's
+  `loom-gateway.pem` is not from a CA in the new bundle or is younger than 2 x
+  `LOOM_GATEWAY_CERT_CHECK_S` (120 s); an `--only` without the poolmgr is refused when the
+  poolmgr's CA material changed; on a box upgraded from M3 (no `pod_ca` record) the
+  rendered poolmgr `ca.crt` stands for the signer and the bundle;
+- refusals (exit 2) on CA and pairing problems: a certificate without BasicConstraints
+  CA:TRUE, a `pod-ca` key that is not the certificate's, a `poolmgr-client` not signed by
+  `pod-ca` or with another key; `--force-ca-switch` lifts the switch and drop guards only;
+- a refusal changes nothing (no file under the deploy root, no `up`), and `pod-ca-next`'s
+  value is on no command line, in no output, log or temporary file;
+- every apply prints the bundle, one line per CA (common name, sha256 prefix, `signer`
+  marked), the manager's `State.StartedAt`, and "CA rollover in progress" while the
+  bundle holds more than the signer; `loom-deploy status` prints the recorded `pod_ca`.
+
+Linux only (a tmpfs deploy root under /dev/shm, POSIX modes, openssl).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import ssl
+import sys
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from devstack_m3_kit import (
+    PROD,
+    Box,
+    PodCa,
+    compose_calls,
+    deploy_root_base,
+    make_pod_ca,
+    site,
+    text_files,
+)
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the box is Linux")
+
+SHA = "c3" * 20
+MIN_AGE_S = 120  # 2 x LOOM_GATEWAY_CERT_CHECK_S (60 s): the drop guard's minimum age
+OLD_S = 600  # a gateway certificate written this long ago is old enough for the drop
+
+
+@pytest.fixture(scope="module")
+def ab() -> tuple[PodCa, PodCa]:
+    return make_pod_ca("Loom pod CA A-m41"), make_pod_ca("Loom pod CA B-m41")
+
+
+@pytest.fixture
+def box(ab: tuple[PodCa, PodCa]) -> Iterator[Box]:
+    a, _ = ab
+    b = Box(deploy_root_base(), site_doc=site())
+    b.store["pod-ca"] = a.pod_ca_secret()
+    b.store["poolmgr-client"] = a.client_secret()
+    b.store.pop("pod-ca-next", None)  # no AWSCURRENT version (a new container)
+    b.save_store()
+    b.publish(SHA)
+    try:
+        yield b
+    finally:
+        b.close()
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def ran(proc: Any) -> str:
+    out, err = proc.stdout[-3000:], proc.stderr[-3000:]
+    return f"exit {proc.returncode}\n--- stdout\n{out}\n--- stderr\n{err}"
+
+
+def put(
+    box: Box,
+    *,
+    pod_ca: PodCa | None = None,
+    client: PodCa | None = None,
+    nxt: str | bool | None = False,
+) -> None:
+    """Put secrets as the runbook does; `nxt=None` removes `pod-ca-next`'s value,
+    `False` leaves it."""
+    if pod_ca is not None:
+        box.store["pod-ca"] = pod_ca.pod_ca_secret()
+    if client is not None:
+        box.store["poolmgr-client"] = client.client_secret()
+    if nxt is None:
+        box.store.pop("pod-ca-next", None)
+    elif nxt is not False:
+        box.store["pod-ca-next"] = str(nxt)
+    box.save_store()
+
+
+def apply(box: Box, *extra: str) -> Any:
+    """`loom-deploy apply` ran (no import error, its options were accepted: argparse's
+    usage error also exits 2)."""
+    proc = box.deploy("apply", "--release", SHA, *extra)
+    assert "No module named" not in proc.stderr, ran(proc)
+    assert "unrecognized arguments" not in proc.stderr, ran(proc)
+    return proc
+
+
+def ok(box: Box, *extra: str) -> Any:
+    proc = apply(box, *extra)
+    assert proc.returncode == 0, ran(proc)
+    return proc
+
+
+def secret_file(box: Box, svc: str, name: str) -> Path:
+    return box.run_loom / "secrets" / svc / name
+
+
+def ders(path: Path) -> list[bytes]:
+    text = path.read_text()
+    out, begin, end = [], "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    while begin in text:
+        start = text.index(begin)
+        stop = text.index(end, start) + len(end)
+        out.append(ssl.PEM_cert_to_DER_cert(text[start:stop]))
+        text = text[stop:]
+    return out
+
+
+def sha(der: bytes) -> str:
+    return hashlib.sha256(der).hexdigest()
+
+
+def expected(*cas: PodCa) -> list[bytes]:
+    return sorted({c.der for c in cas}, key=sha)
+
+
+def assert_rendered(box: Box, signer: PodCa, *bundle: PodCa) -> None:
+    want = expected(*bundle)
+    assert ders(secret_file(box, "gateway", "pod-ca.crt")) == want, "gateway pod-ca.crt"
+    assert ders(secret_file(box, "poolmgr", "ca-bundle.crt")) == want, "poolmgr ca-bundle.crt"
+    assert ders(secret_file(box, "poolmgr", "ca.crt")) == [signer.der], "poolmgr ca.crt"
+
+
+def record(box: Box) -> dict[str, Any] | None:
+    rec = json.loads((box.var_lib / "release.json").read_text())
+    value = rec.get("pod_ca")
+    return value if isinstance(value, dict) else None
+
+
+def assert_record(box: Box, signer: PodCa, *bundle: PodCa) -> None:
+    rec = record(box)
+    assert rec is not None, "release.json has no pod_ca"
+    assert rec.get("signer") == signer.sha256, rec
+    assert rec.get("client") == signer.client_sha256, rec
+    got = rec.get("bundle")
+    assert isinstance(got, list) and len(got) == len(set(got)), rec
+    assert set(got) == {c.sha256 for c in bundle}, rec
+
+
+def strip_record(box: Box) -> None:
+    """release.json as an M3 loom-deploy wrote it (no pod_ca)."""
+    path = box.var_lib / "release.json"
+    rec = json.loads(path.read_text())
+    rec.pop("pod_ca", None)
+    path.write_text(json.dumps(rec, indent=2) + "\n")
+
+
+def ups_since(box: Box, mark: int) -> dict[str, list[str]]:
+    """Each service brought `up` after timeline index `mark`, with that call's arguments."""
+    out: dict[str, list[str]] = {}
+    for n, _, sub, rest in compose_calls(box.timeline()):
+        if n < mark or sub != "up":
+            continue
+        for word in rest:
+            if not word.startswith("-"):
+                out[word] = rest
+    return out
+
+
+def forced_since(box: Box, mark: int) -> set[str]:
+    return {svc for svc, rest in ups_since(box, mark).items() if "--force-recreate" in rest}
+
+
+def gateway_pem(box: Box) -> Path:
+    return box.var_lib / "gateway-cert" / "loom-gateway.pem"
+
+
+def put_gateway_cert(box: Box, ca: PodCa | None, *, age_s: float) -> None:
+    """The manager's `loom-gateway.pem` (from `ca`, or the one there) written `age_s` ago."""
+    path = gateway_pem(box)
+    if ca is not None:
+        tmp = path.with_name(".m41-test.tmp")
+        tmp.write_text(ca.gateway_pem())
+        os.replace(tmp, path)
+    t = time.time() - age_s
+    os.utime(path, (t, t))
+
+
+def snapshot(box: Box) -> dict[str, Any]:
+    """Every file under the deploy root (content and mtime), for "nothing changed"; not
+    the deploy log (a refusal is logged) nor the fetched release (fetched before render)."""
+    out: dict[str, Any] = {}
+    releases = box.var_lib / "releases"
+    for p in sorted(box.root.rglob("*")):
+        if p.is_relative_to(releases) or p.name == "deploy.log":
+            continue
+        if p.is_file() and not p.is_symlink():
+            out[str(p)] = (p.read_bytes(), p.stat().st_mtime_ns)
+    return out
+
+
+def refused(box: Box, *extra: str) -> Any:
+    """An apply that must be refused (exit 2, `refused: ...`) and change nothing."""
+    before, mark = snapshot(box), len(box.timeline())
+    proc = apply(box, *extra)
+    assert proc.returncode == 2, ran(proc)
+    assert "refused" in proc.stdout + proc.stderr, ran(proc)
+    assert ups_since(box, mark) == {}, "a refused apply brought services up"
+    assert snapshot(box) == before, "a refused apply changed files under the deploy root"
+    return proc
+
+
+def walk_to_1(box: Box, a: PodCa, b: PodCa) -> None:
+    ok(box)
+    put(box, nxt=b.next_secret())
+    ok(box)
+
+
+def walk_to_2(box: Box, a: PodCa, b: PodCa) -> None:
+    walk_to_1(box, a, b)
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    ok(box)
+
+
+# ---------------------------------------------------------------- rendering and recreates
+
+
+def test_the_compose_file_gives_the_manager_its_bundle() -> None:
+    doc = yaml.safe_load(PROD.read_text())
+    env = doc["services"]["poolmgr"]["environment"]
+    assert env.get("LOOM_POOLMGR_CA_BUNDLE") == "/run/loom/secrets/poolmgr/ca-bundle.crt", env
+    assert env.get("LOOM_POOLMGR_CA_CERT") == "/run/loom/secrets/poolmgr/ca.crt", env
+
+
+def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    ok(box)
+    assert_rendered(box, a, a)
+    assert_record(box, a, a)
+
+    mark = len(box.timeline())
+    put(box, nxt=b.next_secret())
+    ok(box)
+    assert_rendered(box, a, a, b)
+    assert_record(box, a, a, b)
+    assert "gateway" not in forced_since(box, mark), "step 1 recreated the gateway"
+    assert "poolmgr" in forced_since(box, mark), "step 1 did not recreate the manager"
+    step1 = secret_file(box, "gateway", "pod-ca.crt").read_bytes()
+
+    mark = len(box.timeline())
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    ok(box)
+    assert_rendered(box, b, a, b)
+    assert_record(box, b, a, b)
+    assert secret_file(box, "gateway", "pod-ca.crt").read_bytes() == step1, (
+        "the switch changed the gateway's bundle file"
+    )
+    assert "gateway" not in forced_since(box, mark), "step 2 recreated the gateway"
+    assert "poolmgr" in forced_since(box, mark), "step 2 did not recreate the manager"
+
+    put_gateway_cert(box, b, age_s=OLD_S)  # the new manager issued it from B
+    mark = len(box.timeline())
+    put(box, nxt="{}")
+    ok(box)
+    assert_rendered(box, b, b)
+    assert_record(box, b, b)
+    assert "gateway" not in forced_since(box, mark), "step 3 recreated the gateway"
+    assert "poolmgr" in forced_since(box, mark), "step 3 did not recreate the manager"
+
+
+def test_a_changed_redis_ca_still_recreates_the_gateway(box: Box) -> None:
+    ok(box)
+    redis = json.loads(str(box.store["redis"]))
+    other = make_pod_ca("Loom Redis CA m41")
+    redis["ca_crt"] = other.crt
+    box.store["redis"] = json.dumps(redis)
+    box.save_store()
+    mark = len(box.timeline())
+    ok(box)
+    assert "gateway" in forced_since(box, mark), "a new redis-ca.crt did not recreate the gateway"
+
+
+def test_the_apply_prints_the_bundle(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    first = ok(box)
+    assert "rollover in progress" not in (first.stdout + first.stderr).lower()
+    put(box, nxt=b.next_secret())
+    proc = ok(box)
+    out = proc.stdout + proc.stderr
+    lines = out.splitlines()
+    for ca in (a, b):
+        assert any(ca.cn in ln and ca.sha256[:8] in ln for ln in lines), (ca.cn, out)
+    assert any("signer" in ln and a.sha256[:8] in ln for ln in lines), out
+    assert not any("signer" in ln and b.sha256[:8] in ln for ln in lines), out
+    assert "ca rollover in progress" in out.lower(), out
+    started = box.load_docker()["started"]["poolmgr"]
+    assert f"2026-11-18T00:00:{started:02d}" in out, "the manager's StartedAt is not printed"
+
+
+def test_status_prints_the_recorded_pod_ca(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    walk_to_1(box, a, b)
+    proc = box.deploy("status")
+    assert proc.returncode == 0, ran(proc)
+    out = proc.stdout + proc.stderr
+    for ca in (a, b):
+        assert ca.sha256[:8] in out, (ca.cn, out)
+
+
+# ---------------------------------------------------------------- the record
+
+
+def test_the_record_follows_only_applies_that_bring_up_the_manager(box: Box) -> None:
+    ok(box)
+    before = record(box)
+    assert before is not None
+    ok(box, "--only", "gateway")
+    assert record(box) == before, "an apply without the poolmgr rewrote pod_ca"
+
+
+def test_a_failed_step_1_leaves_the_record_and_step_2_is_refused(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    a, b = ab
+    ok(box)
+    put(box, nxt=b.next_secret())
+    box.docker_cfg["run_exit"] = {"migrate": 1}  # fails after render, before any up
+    box.save_docker()
+    failed = apply(box)
+    assert failed.returncode == 1, ran(failed)
+    assert_record(box, a, a)
+    box.docker_cfg["run_exit"] = {}
+    box.save_docker()
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    refused(box)
+
+
+# ---------------------------------------------------------------- the guards
+
+
+def test_the_rollbacks_pass(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    walk_to_2(box, a, b)
+    put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
+    ok(box)
+    assert_rendered(box, a, a, b)
+    assert_record(box, a, a, b)
+    put_gateway_cert(box, a, age_s=OLD_S)  # the rolled-back manager issued it from A
+    put(box, nxt="{}")  # rollback 1->0
+    ok(box)
+    assert_rendered(box, a, a)
+    assert_record(box, a, a)
+
+
+def test_the_skip_from_0_to_2_is_refused(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    ok(box)
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    proc = refused(box)
+    assert "pod-ca-next" in proc.stdout + proc.stderr, ran(proc)
+
+
+def test_the_skip_from_1_to_3_is_refused(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    walk_to_1(box, a, b)
+    put_gateway_cert(box, None, age_s=OLD_S)
+    put(box, nxt="{}", pod_ca=b, client=b)
+    refused(box)
+
+
+@pytest.mark.parametrize("empty", ["absent", "{}"])
+def test_a_switch_with_pod_ca_next_empty_is_refused(
+    box: Box, ab: tuple[PodCa, PodCa], empty: str
+) -> None:
+    a, b = ab
+    walk_to_1(box, a, b)
+    put_gateway_cert(box, None, age_s=OLD_S)
+    put(box, pod_ca=b, client=b, nxt=None if empty == "absent" else "{}")
+    refused(box)
+
+
+def test_the_drop_waits_for_the_gateways_new_certificate(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    a, b = ab
+    walk_to_2(box, a, b)
+    put(box, nxt="{}")
+    put_gateway_cert(box, a, age_s=OLD_S)  # the manager has not issued from B yet
+    refused(box)
+    put_gateway_cert(box, b, age_s=0)  # issued from B just now: the gateway may not have it
+    refused(box)
+    put_gateway_cert(box, None, age_s=MIN_AGE_S + 60)
+    ok(box)
+    assert_record(box, b, b)
+
+
+def test_only_without_the_poolmgr_is_refused_when_the_ca_material_changed(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    a, b = ab
+    ok(box)
+    put(box, nxt=b.next_secret())
+    proc = refused(box, "--only", "gateway")
+    assert "poolmgr" in proc.stdout + proc.stderr, ran(proc)
+    ok(box, "--only", "gateway,poolmgr")
+    assert_record(box, a, a, b)
+
+
+def test_the_m3_fallback_without_a_record(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    """A box upgraded from M3: the rendered poolmgr ca.crt is the signer and the bundle."""
+    a, b = ab
+    ok(box)
+    strip_record(box)
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    refused(box)  # 0->2 from the fallback {A}
+    put(box, pod_ca=a, client=a, nxt=b.next_secret())
+    ok(box)  # step 1 from the fallback
+    assert_record(box, a, a, b)
+
+
+def test_force_ca_switch_lifts_the_guards(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+    """A compromised key: straight to B with A dropped (the M3-style outage)."""
+    _, b = ab
+    ok(box)
+    put(box, nxt="{}", pod_ca=b, client=b)
+    refused(box)
+    ok(box, "--force-ca-switch")
+    assert_rendered(box, b, b)
+    assert_record(box, b, b)
+
+
+# ---------------------------------------------------------------- CA and pairing refusals
+
+
+def bad_secrets(case: str, a: PodCa, b: PodCa) -> dict[str, Any]:
+    nobc = make_pod_ca("Loom pod CA no-bc-m41", basic_constraints=False)
+    if case == "client-from-another-ca":
+        return {"pod_ca": a, "client": b}
+    if case == "pod-ca-key-not-the-certificates":
+        return {"pod_ca_raw": json.dumps({"crt": a.crt, "key": b.key})}
+    if case == "client-key-not-the-certificates":
+        return {"client_raw": json.dumps({"crt": a.client_crt, "key": b.client_key})}
+    if case == "next-without-basic-constraints":
+        return {"nxt": nobc.next_secret()}
+    if case == "pod-ca-without-basic-constraints":
+        return {"pod_ca": nobc, "client": nobc}
+    if case == "next-junk":
+        return {"nxt": json.dumps({"crt": "m41-junk\n"})}
+    raise AssertionError(case)
+
+
+BAD = [
+    "client-from-another-ca",
+    "pod-ca-key-not-the-certificates",
+    "client-key-not-the-certificates",
+    "next-without-basic-constraints",
+    "pod-ca-without-basic-constraints",
+    "next-junk",
+]
+
+
+def put_bad(box: Box, bad: dict[str, Any]) -> None:
+    put(box, pod_ca=bad.get("pod_ca"), client=bad.get("client"), nxt=bad.get("nxt", False))
+    if "pod_ca_raw" in bad:
+        box.store["pod-ca"] = bad["pod_ca_raw"]
+    if "client_raw" in bad:
+        box.store["poolmgr-client"] = bad["client_raw"]
+    box.save_store()
+
+
+@pytest.mark.parametrize("case", BAD)
+def test_a_first_deploy_with_bad_ca_material_is_refused(
+    box: Box, ab: tuple[PodCa, PodCa], case: str
+) -> None:
+    """No record yet (the guards pass): the CA and pairing checks alone refuse, before
+    anything is rendered."""
+    a, b = ab
+    put_bad(box, bad_secrets(case, a, b))
+    refused(box)
+    assert not (box.run_loom / "secrets").exists() or not any(
+        (box.run_loom / "secrets").rglob("*")
+    ), "a refused first deploy rendered secrets"
+
+
+@pytest.mark.parametrize("case", BAD)
+def test_force_ca_switch_does_not_lift_ca_or_pairing_refusals(
+    box: Box, ab: tuple[PodCa, PodCa], case: str
+) -> None:
+    a, b = ab
+    ok(box)
+    put_bad(box, bad_secrets(case, a, b))
+    refused(box, "--force-ca-switch")
+
+
+# ---------------------------------------------------------------- secrecy
+
+
+def test_pod_ca_next_is_on_no_command_line_output_log_or_temporary_file(
+    box: Box, ab: tuple[PodCa, PodCa]
+) -> None:
+    _, b = ab
+    outputs = [ok(box)]
+    put(box, nxt=b.next_secret())
+    outputs.append(ok(box))
+    # It was read and rendered (where it belongs: the services' secret files).
+    assert b.der in ders(secret_file(box, "gateway", "pod-ca.crt")), "pod-ca-next not rendered"
+    lines = [ln for ln in b.crt.splitlines() if len(ln) >= 40 and not ln.startswith("-----")]
+    assert lines
+    argv = box.all_argv()
+    said = "".join(p.stdout + p.stderr for p in outputs)
+    log = (box.var_lib / "deploy.log").read_text()
+    left = text_files(box.tmp, box.home, box.work)
+    for ln in lines:
+        assert ln not in argv, "pod-ca-next's value is on a command line"
+        assert ln not in said, "loom-deploy printed pod-ca-next's value"
+        assert ln not in log, "the deploy log holds pod-ca-next's value"
+        assert not [p for p, t in left.items() if ln in t], "pod-ca-next's value left in a file"
