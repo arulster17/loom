@@ -60,7 +60,9 @@ class FakeClock:
 
 
 class FakePlatform:
-    """`serving_pods` rows, pool hashes, deleted wake keys and orgs with live keys."""
+    """`serving_pods` rows, pool hashes, deleted wake keys and orgs with live keys.
+    `read_error` (an exception) makes every `pod_rows` read raise it, as a broken
+    connection does; `reconnects` counts `reconnect()` calls."""
 
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
@@ -68,9 +70,16 @@ class FakePlatform:
         self.pools: dict[str, dict[str, Any]] = {}
         self.wakes_deleted: list[str] = []
         self.orgs: list[tuple[str, str]] = []
+        self.read_error: Exception | None = None
+        self.reconnects = 0
 
     def pod_rows(self, model: str | None = None) -> list[PodRow]:
+        if self.read_error is not None:
+            raise self.read_error
         return [r for r in self.rows if model is None or r.model_id == model]
+
+    def reconnect(self) -> None:
+        self.reconnects += 1
 
     def pool(self, model: str) -> dict[str, Any]:
         return dict(self.pools.get(model, {}))

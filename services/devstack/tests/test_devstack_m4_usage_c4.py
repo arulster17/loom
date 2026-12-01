@@ -69,12 +69,23 @@ def route_c4(env: Env, *, cached: int = CACHED, missing_usage: int = 0) -> None:
     env.gw.route = route
 
 
-def c1_calls(env: Env) -> list[Call]:
-    """C1's four calls, served between c4_open and c4_close."""
+def c1_calls(env: Env, *, completions_with_usage: int = 24) -> list[Call]:
+    """C1's four calls, served between c4_open and c4_close, and the per-chunk usage it
+    saw on its two streams (`ctx.shared["c1_stream_usage"]`, as `m4_items_tls.c1` writes
+    it): every one of the 24 content chunks of each carries usage unless
+    `completions_with_usage` says fewer on the `/v1/completions` stream."""
     calls = []
     for p, c in ((30, 24), (31, 24), (25, 16), (29, 20)):
         row = env.complete(p, c)
         calls.append(Call(row["id"], env.model, p, c, 0, row["cost_micros"], "text"))
+    env.ctx.shared["c1_stream_usage"] = {
+        "completions_stream": {
+            "chunks": 25,
+            "choice_chunks": 24,
+            "choice_chunks_with_usage": completions_with_usage,
+        },
+        "chat_stream": {"chunks": 17, "choice_chunks": 16, "choice_chunks_with_usage": 16},
+    }
     return calls
 
 
@@ -173,6 +184,34 @@ def test_c4_fails_without_a_cache_hit_or_per_chunk_usage(
     route_c4(env, cached=cached, missing_usage=missing)
     with pytest.raises(AcceptanceError, match=match):
         window(env)
+
+
+def test_c4_fails_without_per_chunk_usage_on_c1s_completions_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§4 C4: every streamed chunk carries usage, on `/v1/completions` as on chat; C4's
+    own stream is chat only, so C1's completions stream is the one check of that path."""
+    env = usage_ctx(tmp_path, monkeypatch)
+    route_c4(env)
+    res = ItemResult("c4", "C4")
+    state = usage.c4_open(env.ctx, res)
+    env.ctx.shared["c1_calls"] = c1_calls(env, completions_with_usage=0)
+    with pytest.raises(AcceptanceError, match=r"C1's streamed chunks without usage.*completions"):
+        usage.c4_close(env.ctx, res, state)
+    assert res.numbers["c1_stream_usage"]["completions_stream"]["choice_chunks_with_usage"] == 0
+
+
+def test_c4_fails_when_c1_recorded_no_stream_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = usage_ctx(tmp_path, monkeypatch)
+    route_c4(env)
+    res = ItemResult("c4", "C4")
+    state = usage.c4_open(env.ctx, res)
+    env.ctx.shared["c1_calls"] = c1_calls(env)
+    del env.ctx.shared["c1_stream_usage"]
+    with pytest.raises(AcceptanceError, match="no per-chunk usage"):
+        usage.c4_close(env.ctx, res, state)
 
 
 def test_c4_fails_when_a_row_differs_from_what_c1_saw(

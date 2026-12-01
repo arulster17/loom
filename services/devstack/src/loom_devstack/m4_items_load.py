@@ -98,6 +98,13 @@ REHEARSAL_RATE = 0.5
 REHEARSAL_DURATION_S = 90.0
 REHEARSAL_WARMUP_S = 15.0
 REHEARSAL_DRAIN_S = 30.0
+# §5's table: the Lab's window (duration, warmup, drain; the profiles cited there) and its
+# 3 repetitions. C0 checks the prepared set against them before any paid pod exists.
+LAB_WINDOW: dict[str, tuple[float, float, float]] = {
+    "8b": (255.0, 45.0, 60.0),
+    "70b": (180.0, 30.0, 90.0),
+}
+LAB_REPETITIONS = 3
 
 # §9 Q3, the pass rule; §5, the invalid-run rules.
 RTT_MARGIN_MS = 10.0  # TTFT p95 <= Lab high + RTT p95 + 10 ms
@@ -400,6 +407,52 @@ class RepPlan:
     @property
     def planned_s(self) -> float:
         return self.duration_s + self.drain_timeout_s
+
+
+def check_load_inputs(requests_dir: Path, phase: str, roots: Sequence[Path]) -> list[str]:
+    """C0's free checks of what C10 reads (§4 C0, §5), so a set or Lab row C10 would
+    refuse fails before the first create instead of after ~30 min of pod time: the
+    phase's set loads (`sets.json`, the set, its sha256, size and rep counts), its
+    workload is the Lab row's, it has the Lab's 3 repetitions and §5's window, the Lab
+    CSV row parses, and the set's rate is the row's goodput load."""
+    out: list[str] = []
+    try:
+        rset = load_request_set(requests_dir, phase)
+    except (AcceptanceError, OSError, ValueError, KeyError, TypeError) as e:
+        out.append(f"request set {phase}: {e}"[:300])
+        rset = None
+    try:
+        lab = lab_figures(phase, roots)
+    except (AcceptanceError, OSError, ValueError, KeyError) as e:
+        out.append(f"Lab row {phase}: {e}"[:300])
+        lab = None
+    if rset is None:
+        return out
+    target = LAB[phase]
+    if rset.info.get("workload") != target.workload:
+        out.append(
+            f"request set {phase}: workload {rset.info.get('workload')!r}, not {target.workload}"
+        )
+    if len(rset.reps) != LAB_REPETITIONS:
+        out.append(
+            f"request set {phase}: {len(rset.reps)} repetitions, not the Lab's {LAB_REPETITIONS}"
+        )
+    try:
+        plans = plan_reps(rset, rehearsal=False)
+    except (KeyError, ValueError, TypeError) as e:
+        out.append(f"request set {phase}: no window or rate: {e}"[:300])
+        return out
+    want = LAB_WINDOW[phase]
+    got = (plans[0].duration_s, plans[0].warmup_s, plans[0].drain_timeout_s)
+    if got != want:
+        out.append(
+            f"request set {phase}: window {got} (duration, warmup, drain s), not §5's {want}"
+        )
+    if lab is not None and not math.isclose(lab.rate_req_s, plans[0].rate_req_s, rel_tol=1e-9):
+        out.append(
+            f"request set {phase}: rate {plans[0].rate_req_s}, not the Lab row's {lab.rate_req_s}"
+        )
+    return out
 
 
 def plan_reps(rset: RequestSet, *, rehearsal: bool) -> list[RepPlan]:

@@ -51,7 +51,7 @@ import secrets
 import signal
 import sys
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
@@ -61,13 +61,17 @@ from loom_devstack import m4_items_load, m4_items_pod, m4_items_tls, m4_items_us
 from loom_devstack.acceptance import AcceptanceError, ItemResult, say
 from loom_devstack.m4_session import (
     ACCEPTANCE_DIR,
+    FALLBACK_SETTLE_S,
     FP8_SMOKE_CAP_USD,
     M4_CAP_REASON,
     M4_CAP_USD,
     MANUAL_TIMEOUT_S,
+    MAX_SMOKE_RUNS,
     MODEL_OF,
+    MONTHLY_CAP_CEILING_USD,
     PRICE_CEILING_USD_PER_H,
     SERVING_MODE,
+    SIGNAL_SETTLE_S,
     START_FILE,
     TIME_BOX_S,
     Lead,
@@ -77,6 +81,7 @@ from loom_devstack.m4_session import (
     PodRow,
     SessionCtx,
     SessionStop,
+    SmokeRun,
     StopRequested,
     Timing,
     billed_micros,
@@ -339,7 +344,7 @@ class PlanVerdict:
     estimate_micros: int  # (session_s + lease_ttl_s) at the phase's price ceiling
     to_date_micros: int
     open_cap_micros: int
-    smoke_ran: bool
+    smoke_runs_left: int
 
     @property
     def ok(self) -> bool:
@@ -355,7 +360,8 @@ class PlanVerdict:
             "open_cap_usd": usd(self.open_cap_micros),
             "cap_usd": str(M4_CAP_USD),
             "cap_reason": M4_CAP_REASON,
-            "fp8_smoke_held_out": not self.smoke_ran,
+            "fp8_smoke_held_out": self.smoke_runs_left > 0,
+            "fp8_smoke_runs_left": self.smoke_runs_left,
         }
 
 
@@ -367,12 +373,13 @@ def plan_verdict(
     now: dt.datetime,
     *,
     lease_ttl_s: float,
-    smoke_usd: Decimal | None = None,
+    smoke_runs: Sequence[SmokeRun] = (),
 ) -> PlanVerdict:
     """§3, §6: the session's planned length (its steps, C10's re-runs, at most the time
     box) plus `lease_ttl_s`, at the phase's price ceiling, must fit in M4's open cap
-    (cap − M4-to-date, less the FP8 smoke's cap until it has run). `smoke_usd` is the
-    smoke's reported cost when given on the command line and not yet recorded."""
+    ($35 − M4-to-date − $1.25 x the FP8 smoke runs still allowed). `smoke_runs` are the
+    runs given on the command line (the 70B's, after a passed smoke): added to the ones
+    `start` records, and none is held out any more."""
     steps = session_steps(phase, selected)
     planned = sum(s.planned_s for s in steps)
     planned += C10_RERUNS * sum(s.planned_s for s in steps if s.key == "c10")
@@ -383,23 +390,40 @@ def plan_verdict(
             rounding=ROUND_CEILING
         )
     )
-    smoke = start.smoke_micros
-    if smoke is None and smoke_usd is not None:
-        smoke = usd_micros(smoke_usd)
+    if smoke_runs:
+        start = start.with_runs(smoke_runs, passed=True)
     to_date = m4_to_date_micros(
         list(rows),
         started_at=start.started_at,
-        smoke_micros=smoke,
+        smoke_micros=start.smoke_micros,
         now=now,
     )
+    left = start.smoke_runs_left
     return PlanVerdict(
         phase,
         session_s,
         estimate,
         to_date,
-        open_cap_micros(to_date, smoke_ran=smoke is not None),
-        smoke is not None,
+        open_cap_micros(to_date, smoke_runs_left=left),
+        left,
     )
+
+
+def smoke_runs_of(args: Any) -> list[SmokeRun]:
+    """The `--fp8-smoke <run id> --fp8-smoke-usd <usd>` pairs, one per smoke run (`plan`
+    takes the costs alone). Raises UsageError on unpaired or more than two runs."""
+    ids = list(getattr(args, "fp8_smoke", None) or [])
+    costs = [Decimal(str(c)) for c in (getattr(args, "fp8_smoke_usd", None) or [])]
+    if ids and len(ids) != len(costs):
+        raise UsageError(
+            f"--fp8-smoke and --fp8-smoke-usd come in pairs, one per smoke run: {len(ids)}"
+            f" run id(s), {len(costs)} cost(s)"
+        )
+    if len(costs) > MAX_SMOKE_RUNS:
+        raise UsageError(f"at most {MAX_SMOKE_RUNS} FP8 smoke runs (§3), got {len(costs)}")
+    if not ids:
+        ids = [f"run-{i + 1}" for i in range(len(costs))]
+    return [SmokeRun(i, c) for i, c in zip(ids, costs, strict=True)]
 
 
 # ---------------------------------------------------------------------------- C0's checks
@@ -498,12 +522,12 @@ def check_serving(
     for name, (got, exp) in want.items():
         if got != exp:
             out.append(f"{name} is {got}, not {exp}")
-    ceiling = usd_micros(M4_CAP_USD - FP8_SMOKE_CAP_USD) - earlier_months_micros
+    ceiling = usd_micros(MONTHLY_CAP_CEILING_USD) - earlier_months_micros
     if usd_micros(cfg.spend.monthly_cap_usd) > ceiling:
         out.append(
             f"spend.monthly_cap_usd {cfg.spend.monthly_cap_usd} > ${usd(ceiling)} (the cap"
-            f" ${M4_CAP_USD} less the FP8 smoke's ${FP8_SMOKE_CAP_USD} and M4's spend in"
-            " earlier UTC months, which the guard cannot see)"
+            f" ${M4_CAP_USD} less {MAX_SMOKE_RUNS} FP8 smoke caps of ${FP8_SMOKE_CAP_USD} and"
+            " M4's spend in earlier UTC months, which the guard cannot see)"
         )
     return out
 
@@ -649,6 +673,49 @@ def memory_numbers() -> dict[str, Any]:
     return out
 
 
+def check_rehearsal(rehearsal: dict[str, Any] | None, release: str | None) -> list[str]:
+    """§4 C0, §3 step 1: a paid session needs the free rehearsal's report for this
+    release, passed and not stopped (it covers the driver and the control-plane paths on
+    the same commit)."""
+    if rehearsal is None:
+        return ["no rehearsal report (m4-rehearse.json): run `loom-m4-acceptance rehearse`"]
+    got = str(rehearsal.get("release") or "")
+    if not release or got != release:
+        return [f"the rehearsal report is for release {got[:12] or None}, not {str(release)[:12]}"]
+    out = []
+    if rehearsal.get("passed") is not True:
+        out.append("the rehearsal of this release did not pass")
+    if rehearsal.get("stop"):
+        out.append(f"the rehearsal stopped ({(rehearsal.get('stop') or {}).get('reason')})")
+    return out
+
+
+def check_before_70b(
+    eight_b: dict[str, Any] | None, release: str | None, start: M4Start
+) -> list[str]:
+    """§3 step 4: the 70B only after every 8B gate passed, on the same release; and
+    M4's start recorded, or the 8B's spend would drop out of M4-to-date."""
+    out = []
+    if eight_b is None:
+        out.append("no 8B report (m4-8b.json): the 70B runs only after the 8B passed")
+    else:
+        if not release or eight_b.get("release") != release:
+            out.append(
+                f"the 8B report is for release {str(eight_b.get('release'))[:12]},"
+                f" not {str(release)[:12]}"
+            )
+        if eight_b.get("passed") is not True:
+            out.append("the 8B session did not pass")
+    if start.started_at is None:
+        out.append(f"{START_FILE} has no started_at: M4-to-date would leave out the 8B's spend")
+    return out
+
+
+def check_lease_writer(doc: dict[str, Any]) -> list[str]:
+    """§4 C0 (branch m4-cap-35): `m4_pod_ops lease-check`'s problems."""
+    return [f"lease writer (P9): {p}" for p in doc.get("problems") or []]
+
+
 def c0(ctx: SessionCtx, res: ItemResult) -> None:
     """C0 (§4): every automated check runs and is reported; then, for a paid session, the
     operator's MANUAL confirmation; then M4's start is recorded. Any problem fails C0, and
@@ -681,6 +748,22 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         problems.append(f"gateway metrics: {type(e).__name__}: {e}"[:300])
     problems += check_lab_files(Path(args.lab_root))
     problems += check_request_sets(Path(args.requests_dir), phase)
+    if paid:
+        problems += m4_items_load.check_load_inputs(
+            Path(args.requests_dir), phase, m4_items_load.lab_roots(args)
+        )
+        if not args.elastic_ip:
+            problems.append("--elastic-ip (or LOOM_ELASTIC_IP) is required in a paid session")
+        try:
+            lease = json.loads(ctx.poolmgr.module("m4_pod_ops", "lease-check", timeout=120))
+            res.numbers["lease_writer"] = {
+                "caller_arn": lease.get("caller_arn"),
+                "credentials_method": lease.get("credentials_method"),
+                "steps": lease.get("steps"),
+            }
+            problems += check_lease_writer(lease)
+        except Exception as e:
+            problems.append(f"lease writer check: {type(e).__name__}: {e}"[:300])
 
     live = [r for r in rows if r.live]
     if live:
@@ -699,9 +782,14 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
             problems.append(f"RunPod lists {len(pods)} pod(s): {[p.get('id') for p in pods]}")
         res.numbers["runpod_pods"] = len(pods)
 
-    # The C5b gate (§3 step 1).
+    # The rehearsal of this release (§3 step 1, §4 C0), the 8B before the 70B (step 4),
+    # and the C5b gate.
     rehearsal = read_json(ctx.acceptance_dir / "m4-rehearse.json")
     eight_b = read_json(ctx.acceptance_dir / "m4-8b.json")
+    if paid:
+        problems += check_rehearsal(rehearsal, ctx.report.release)
+    if phase == "70b":
+        problems += check_before_70b(eight_b, ctx.report.release, ctx.start)
     ctx.c5b_enabled, why = c5b_gate(phase, ctx.report.release, rehearsal, eight_b)
     ctx.c5b_gate = {"enabled": ctx.c5b_enabled, "why": why}
     ctx.report.session["c5b_gate"] = ctx.c5b_gate
@@ -713,25 +801,34 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         except AcceptanceError as e:
             problems.append(str(e))
 
-    # The FP8 smoke (70B): given, recorded in m4-start.json, added to M4-to-date.
-    smoke_usd: Decimal | None = None
+    # The FP8 smoke runs (70B): one pair per run, the failed one too, at most two;
+    # recorded in m4-start.json and added to M4-to-date.
+    smoke: list[SmokeRun] = []
     if phase == "70b":
-        if not args.fp8_smoke or args.fp8_smoke_usd is None:
+        try:
+            smoke = smoke_runs_of(args)
+        except UsageError as e:
+            problems.append(str(e))
+        if not smoke:
             problems.append(
-                "--fp8-smoke <run id> --fp8-smoke-usd <usd> are required before the 70B"
+                "--fp8-smoke <run id> --fp8-smoke-usd <usd> are required before the 70B,"
+                " one pair per smoke run"
             )
-        else:
-            smoke_usd = Decimal(str(args.fp8_smoke_usd))
-            res.numbers.update(fp8_smoke_run_id=args.fp8_smoke, fp8_smoke_usd=str(smoke_usd))
+        res.numbers["fp8_smoke_runs"] = [{"run_id": r.run_id, "usd": str(r.usd)} for r in smoke]
+    start = ctx.start.with_runs(smoke, passed=True) if smoke else ctx.start
+    if len(start.fp8_smoke_runs) > MAX_SMOKE_RUNS:
+        problems.append(
+            f"{len(start.fp8_smoke_runs)} FP8 smoke runs recorded and given: at most"
+            f" {MAX_SMOKE_RUNS} (§3)"
+        )
 
     plan = plan_verdict(
         phase,
         getattr(args, "selected", ()) or run_order(phase),
         rows,
-        ctx.start,
+        start,
         now,
         lease_ttl_s=ctx.timing.lease_ttl_s,
-        smoke_usd=smoke_usd,
     )
     res.numbers["plan"] = plan.to_json()
     if not plan.ok:
@@ -754,16 +851,14 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         res.numbers["balance_usd"] = answer.get("balance_usd")
 
     if phase != "rehearse":
-        changed = False
-        if ctx.start.started_at is None:
-            ctx.start.started_at = now  # before the first create: every M4 row counts
+        changed = start != ctx.start
+        if start.started_at is None:
+            start.started_at = now  # before the first create: every M4 row counts
             changed = True
-        if smoke_usd is not None and ctx.start.fp8_smoke_usd is None:
-            ctx.start.fp8_smoke_run_id = args.fp8_smoke
-            ctx.start.fp8_smoke_usd = smoke_usd
-            changed = True
+        ctx.start = start
         if changed:
             ctx.start.save(ctx.acceptance_dir / START_FILE)
+        assert ctx.start.started_at is not None
         res.numbers["m4_started_at"] = ctx.start.started_at.isoformat()
 
 
@@ -844,7 +939,11 @@ def run_item(
 def wake_and_wait(ctx: SessionCtx, res: ItemResult) -> None:
     """The driver's half of C7 (and C1's wake): one request through the public URL while
     the model is cold (expect 503 `model_unavailable` + `Retry-After`), then
-    `ctx.wait_ready()` with §3's stop rules."""
+    `ctx.wait_ready()` with §3's stop rules. The rows are read before the request: the
+    manager inserts the new pod's row as soon as the gateway publishes the wake, which it
+    does before it answers."""
+    before = ctx.pod_ids()
+    ctx.woke = True
     if ctx.http is not None:
         prompt = f"{ctx.canary()} Reply with ok."
         r = ctx.http.post(
@@ -864,7 +963,7 @@ def wake_and_wait(ctx: SessionCtx, res: ItemResult) -> None:
             "retry_after_s": r.headers.get("retry-after"),
             "at": ctx.clock.now().isoformat(),
         }
-    res.numbers["ready_after_s"] = round(ctx.wait_ready(), 1)
+    res.numbers["ready_after_s"] = round(ctx.wait_ready(before=before), 1)
 
 
 def run_step(ctx: SessionCtx, step: Step, table: ItemTable) -> None:
@@ -878,7 +977,11 @@ def run_step(ctx: SessionCtx, step: Step, table: ItemTable) -> None:
                 wake_and_wait(c, r)
                 table.items["c7"](c, r)
 
-            run_item(ctx, "c7", c7)
+            res = run_item(ctx, "c7", c7)
+            if res.status != "PASS" and ctx.ready_replica() is None:
+                # Every later item's requests would wake the model outside wait_ready's
+                # stop rules (§3), and C10 would load a model that is not up.
+                raise SessionStop("error", f"C7 {res.status} and {ctx.model} is not ready")
         elif step.key == "c5b" and not ctx.c5b_enabled:
             why = ctx.c5b_gate.get("why", "the C5b gate is off")
             run_item(ctx, "c5b", lambda c, r: _not_run(f"C5b gate off: {why}"))
@@ -965,7 +1068,15 @@ def run_session(
     save: Callable[[SessionCtx], None] = lambda ctx: None,
 ) -> None:
     """C0, then the steps in order with §3's budget check before each, then (every exit
-    path) stop the model, wait for no live pod, C18, and `finish` (revoke the tenant)."""
+    path) stop the model, wait for no live pod, save the report, C18, and `finish`
+    (revoke the tenant).
+
+    The stop runs only once the session has woken something (`ctx.woke`, set before the
+    first step's work): a C0 that refuses, or a signal before the first step, stops no
+    model this session did not wake (a live row C0 found belongs to someone else; the
+    operator runs `teardown`). On a signal stop the exit path must fit the container's
+    stop grace (720 s, §7): the settle after the fallback is shorter (`SIGNAL_SETTLE_S`),
+    the report is saved right after the stop, and C18 is left to `teardown`."""
     ctx.args.selected = tuple(selected)
     reason = "end"
     try:
@@ -977,6 +1088,7 @@ def run_session(
         for step in session_steps(ctx.phase, selected):
             ctx.checkpoint()
             ctx.require_budget(step.key, step.planned_s, creates=step.creates)
+            ctx.woke = True
             run_step(ctx, step, table)
             if step.key == "c7" and ctx.trickle is not None and not ctx.trickle.stopped:
                 ctx.trickle.start()
@@ -1000,8 +1112,28 @@ def run_session(
         say(f"\n== STOP (driver error): {type(e).__name__}: {e}")
     finally:
         ctx.stopping = True
-        ctx.report.stopping = ctx.stop_and_wait(reason)
-        if ctx.results.get("c0") is not None and ctx.results["c0"].status == "PASS":
+        if ctx.woke:
+            settle = SIGNAL_SETTLE_S if reason == "signal" else FALLBACK_SETTLE_S
+            ctx.report.stopping = ctx.stop_and_wait(reason, settle_s=settle)
+        else:
+            if ctx.trickle is not None:
+                ctx.trickle.stop()
+            ctx.report.stopping = {
+                "reason": reason,
+                "skipped": "the session woke no model: nothing of its own to stop",
+            }
+        save(ctx)
+        c0_passed = ctx.results.get("c0") is not None and ctx.results["c0"].status == "PASS"
+        if c0_passed and reason == "signal":
+            run_item(
+                ctx,
+                "c18",
+                lambda c, r: _not_run(
+                    "a signal stop: the container's stop grace leaves no time for C18;"
+                    " run `loom-m4-acceptance teardown`"
+                ),
+            )
+        elif c0_passed:
             with contextlib.suppress(SessionStop):
                 run_item(ctx, "c18", table.items["c18"])
         try:
@@ -1019,17 +1151,20 @@ def run_session(
 def install_signals(ctx: SessionCtx) -> Callable[[], None]:
     """SIGINT, SIGTERM and SIGHUP (a dropped SSM session, §7) end the session the same
     way: the first one raises `StopRequested` in the main thread unless the driver is
-    already stopping; later ones are recorded and the stop goes on. Returns a function
-    that restores the previous handlers."""
+    already stopping; later ones are only recorded (and set the stop flag), so a second
+    signal never interrupts the cleanup the first one started (C15's `docker start` of
+    the poolmgr container, an item's stop). Returns a function that restores the
+    previous handlers."""
     old: dict[int, Any] = {}
 
     def handler(signum: int, frame: Any) -> None:
         name = signal.Signals(signum).name
-        if ctx.stop_signal is None:
+        first = ctx.stop_signal is None
+        if first:
             ctx.stop_signal = name
         ctx.report.session.setdefault("signals", []).append(name)
         ctx.stop_event.set()
-        if not ctx.stopping:
+        if first and not ctx.stopping:
             raise StopRequested(name)
 
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
@@ -1117,7 +1252,7 @@ def box_ctx(args: argparse.Namespace, phase: str) -> SessionCtx:
         args=args,
         report=report,
         clock=SystemClock(),
-        platform=ComposePlatform(db, rds),
+        platform=ComposePlatform(db, rds, stack.database_url),
         poolmgr=poolmgr,
         acceptance_dir=acceptance_dir,
         timing=Timing.from_serving(serving) if serving is not None else Timing(),
@@ -1206,10 +1341,39 @@ def summary(ctx: SessionCtx) -> None:
 # ---------------------------------------------------------------------------- commands
 
 
+LOCK_FILE = "m4.lock"
+
+
+class SessionLocked(AcceptanceError):
+    pass
+
+
+@contextlib.contextmanager
+def session_lock(acceptance_dir: Path) -> Iterator[None]:
+    """One driver at a time on the box (`<acceptance dir>/m4.lock`, an exclusive,
+    non-blocking flock): a second `run` or `teardown` while a detached session goes on
+    (a dropped SSM session, §7) would otherwise stop that session's model and terminate
+    its pod. Raises SessionLocked when it is held."""
+    import fcntl
+
+    acceptance_dir.mkdir(parents=True, exist_ok=True)
+    f = (acceptance_dir / LOCK_FILE).open("a+")
+    try:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SessionLocked(
+                f"another loom-m4-acceptance session holds {acceptance_dir / LOCK_FILE}:"
+                " follow it (docker logs -f) or stop its container; never a second driver"
+            ) from None
+        yield
+    finally:
+        f.close()
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     ctx = box_ctx(args, args.phase)
     selected = select_items(args.phase, args.only)
-    smoke = Decimal(str(args.fp8_smoke_usd)) if args.fp8_smoke_usd is not None else None
     v = plan_verdict(
         args.phase,
         selected,
@@ -1217,17 +1381,25 @@ def cmd_plan(args: argparse.Namespace) -> int:
         ctx.start,
         ctx.clock.now(),
         lease_ttl_s=ctx.timing.lease_ttl_s,
-        smoke_usd=smoke,
+        smoke_runs=smoke_runs_of(args),
     )
     say(json.dumps(v.to_json(), indent=2))
     return 0 if v.ok else 3
 
 
 def cmd_session(args: argparse.Namespace, phase: str, table: ItemTable | None = None) -> int:
+    try:
+        with session_lock(Path(args.acceptance_dir)):
+            return _session(args, phase, table)
+    except SessionLocked as e:
+        say(f"refused: {e}")
+        return 1
+
+
+def _session(args: argparse.Namespace, phase: str, table: ItemTable | None) -> int:
     selected = select_items(phase, args.only)
     ctx = box_ctx(args, phase)
     if phase != "rehearse":
-        smoke = Decimal(str(args.fp8_smoke_usd)) if args.fp8_smoke_usd is not None else None
         v = plan_verdict(
             phase,
             selected,
@@ -1235,7 +1407,7 @@ def cmd_session(args: argparse.Namespace, phase: str, table: ItemTable | None = 
             ctx.start,
             ctx.clock.now(),
             lease_ttl_s=ctx.timing.lease_ttl_s,
-            smoke_usd=smoke,
+            smoke_runs=smoke_runs_of(args) if phase == "70b" else (),
         )
         say(json.dumps(v.to_json(), indent=2))
         if not v.ok:
@@ -1259,6 +1431,15 @@ def cmd_session(args: argparse.Namespace, phase: str, table: ItemTable | None = 
 
 
 def cmd_teardown(args: argparse.Namespace, table: ItemTable | None = None) -> int:
+    try:
+        with session_lock(Path(args.acceptance_dir)):
+            return _teardown(args, table)
+    except SessionLocked as e:
+        say(f"refused: {e}")
+        return 1
+
+
+def _teardown(args: argparse.Namespace, table: ItemTable | None) -> int:
     ctx = box_ctx(args, "teardown")
     path = report_path(args, "teardown")
     restore = install_signals(ctx)
@@ -1303,7 +1484,11 @@ def _box_options(p: argparse.ArgumentParser) -> None:
         "--release-json",
         help="release.json as loom-deploy copies it (default: <acceptance dir>/release.json)",
     )
-    p.add_argument("--elastic-ip", default=env("LOOM_ELASTIC_IP"), help="the site's elastic_ip")
+    p.add_argument(
+        "--elastic-ip",
+        default=env("LOOM_ELASTIC_IP"),
+        help="the site's elastic_ip (required by `run`: C0's [<EIP>/32], C2, C13)",
+    )
     p.add_argument("--project", default=env("COMPOSE_PROJECT_NAME"))
     p.add_argument("--database-url", dest="database_url")
     p.add_argument("--redis-url", dest="redis_url")
@@ -1317,7 +1502,12 @@ def _box_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--requests-dir", default=str(ACCEPTANCE_DIR / "requests"))
     p.add_argument("--lab-root", default="/app", help="where the Lab CSVs are (P12)")
     p.add_argument("--json", help="the report (default: <acceptance dir>/m4-<phase>.json)")
-    p.add_argument("--manual-timeout-s", type=float, default=MANUAL_TIMEOUT_S)
+    p.add_argument(
+        "--manual-timeout-s",
+        type=float,
+        default=MANUAL_TIMEOUT_S,
+        help=f"MANUAL steps' wait; at most {MANUAL_TIMEOUT_S:.0f} in a paid session (§3)",
+    )
     p.add_argument("--only", help="comma-separated items, e.g. c1,c4 (C0, C7, C18 always run)")
 
 
@@ -1330,7 +1520,12 @@ def parser() -> argparse.ArgumentParser:
         "plan", help="estimate vs M4's open cap; exit 3 = refused", allow_abbrev=False
     )
     plan.add_argument("--phase", choices=("8b", "70b"), required=True)
-    plan.add_argument("--fp8-smoke-usd", type=_usd)
+    plan.add_argument(
+        "--fp8-smoke-usd",
+        type=_usd,
+        action="append",
+        help="70B: each FP8 smoke run's reported cost (at most two)",
+    )
     _box_options(plan)
     reh = sub.add_parser("rehearse", help="mode m3, mock backend, free", allow_abbrev=False)
     _box_options(reh)
@@ -1338,8 +1533,17 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--phase", choices=("8b", "70b"), required=True)
     run.add_argument("--other-ip", type=_global_ip, help="C3: the laptop's public IPv4")
     run.add_argument("--c3-csr", help="C3: the laptop's CSR, one base64 line (public)")
-    run.add_argument("--fp8-smoke", help="70B: the FP8 smoke's run id")
-    run.add_argument("--fp8-smoke-usd", type=_usd, help="70B: the FP8 smoke's reported cost")
+    run.add_argument(
+        "--fp8-smoke",
+        action="append",
+        help="70B: an FP8 smoke run's id; one pair per run, the failed one too (at most two)",
+    )
+    run.add_argument(
+        "--fp8-smoke-usd",
+        type=_usd,
+        action="append",
+        help="70B: that run's reported cost, in the same order as --fp8-smoke",
+    )
     _box_options(run)
     td = sub.add_parser("teardown", help="C18's automated half", allow_abbrev=False)
     _box_options(td)
@@ -1385,8 +1589,27 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
     if args.command == "run":
         if "c3" in selected and not (args.other_ip and args.c3_csr):
             p.error("C3 needs --other-ip and --c3-csr (or leave c3 out with --only)")
-        if phase == "70b" and (not args.fp8_smoke or args.fp8_smoke_usd is None):
-            p.error("the 70B needs --fp8-smoke <run id> --fp8-smoke-usd <usd> (§3 step 3)")
+        if not args.elastic_ip:
+            p.error("run needs --elastic-ip (or LOOM_ELASTIC_IP): C0 checks [<EIP>/32]")
+        try:
+            _global_ip(args.elastic_ip)
+        except argparse.ArgumentTypeError as e:
+            p.error(f"--elastic-ip: {e}")
+        if not 0 < args.manual_timeout_s <= MANUAL_TIMEOUT_S:
+            p.error(
+                f"--manual-timeout-s {args.manual_timeout_s:g}: a paid session waits at most"
+                f" {MANUAL_TIMEOUT_S:.0f} s (§3; the budget's planned lengths assume it)"
+            )
+        if phase == "70b" and not args.fp8_smoke:
+            p.error(
+                "the 70B needs --fp8-smoke <run id> --fp8-smoke-usd <usd>, one pair per smoke"
+                " run (§3 step 3)"
+            )
+    if args.command in ("run", "plan"):
+        try:
+            smoke_runs_of(args)
+        except UsageError as e:
+            p.error(str(e))
     if args.command in ("run", "rehearse") and not (args.domain or args.gateway_url):
         p.error("--domain (or LOOM_DOMAIN) is required")
     if args.command == "run" and args.gateway_url:

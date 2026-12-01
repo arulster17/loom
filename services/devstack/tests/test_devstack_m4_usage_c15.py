@@ -195,6 +195,29 @@ def test_c15_starts_the_container_again_on_a_signal(
     assert pod.events == ["stop", "start"] and pod.running
 
 
+def test_c15_starts_the_container_again_when_its_stop_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SIGHUP (a dropped SSM session) during `docker stop` raises StopRequested from
+    inside `poolmgr.stop()`; the container is started again all the same, so the driver's
+    stop and its RunPod fallback have a container to exec in."""
+    env = usage_ctx(tmp_path, monkeypatch)
+    pod = Pod(env, dies_at=LEASE_IN_S + 4, adopt=False)
+    replacement(env, monkeypatch, pod)
+    piped = env.ctx.poolmgr.runner
+
+    def runner(argv: Sequence[str], stdin: str | None, timeout: float) -> tuple[int, str, str]:
+        out = piped(argv, stdin, timeout)
+        if list(argv)[1] == "stop":
+            raise StopRequested("SIGHUP")  # the handler fires while docker stop runs
+        return out
+
+    env.ctx.poolmgr.runner = runner
+    with pytest.raises(StopRequested):
+        usage.c15(env.ctx, ItemResult("c15", "C15"))
+    assert pod.events == ["stop", "start"] and pod.running
+
+
 def test_c15_is_not_run_without_c6_s_replacement_or_on_the_70b(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

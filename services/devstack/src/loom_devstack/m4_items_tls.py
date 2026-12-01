@@ -7,8 +7,6 @@ the poolmgr container through `m4_tls_ops.py`, piped on stdin with its arguments
 (it holds the pod token) is read for its `url`, `server_name` and `id` and never printed.
 
 Shared keys this module writes (`ctx.shared`), besides the contract's "c1_calls":
-  "c1_repeat": (first, second) request ids of the >= 64-token prompt sent twice, the
-               second non-streamed: the last two of "c1_calls" (C4's cached-token check)
   "c1_stream_usage": {"completions_stream" | "chat_stream": {"chunks", "choice_chunks",
                "choice_chunks_with_usage"}}: per-chunk usage the client saw (C4: "every
                streamed chunk carries usage")
@@ -299,7 +297,6 @@ def c1(ctx: SessionCtx, res: ItemResult) -> None:
     calls.append(call)
     calls.append(sdk_chat(client, model, long, stream=False))
     ctx.shared["c1_calls"] = calls
-    ctx.shared["c1_repeat"] = (calls[2].request_id, calls[3].request_id)
     ctx.shared["c1_stream_usage"] = usage_stats
     kinds = ("completions", "completions_stream", "chat_stream", "chat_repeat")
     res.numbers["calls"] = [

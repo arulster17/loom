@@ -244,7 +244,6 @@ def test_c1_passes_and_hands_c4_its_calls(
     tls.c1(ctx, res)
     calls = ctx.shared["c1_calls"]
     assert len(calls) == 4 and all(isinstance(c, Call) for c in calls)
-    assert ctx.shared["c1_repeat"] == (calls[2].request_id, calls[3].request_id)
     assert gw.requests[2]["messages"] == gw.requests[3]["messages"]  # the same prompt twice
     assert gw.requests[2]["stream"] is True and not gw.requests[3].get("stream")
     assert calls[3].cached_tokens == 80

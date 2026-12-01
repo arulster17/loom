@@ -1,8 +1,9 @@
-"""`loom-m4-acceptance`'s money rules (docs/phase1-m4-spec.md §3 "Stop rules", §6): M4's
-cap ($35, CLAUDE.md 2026-12-01), M4-to-date since `m4-start.json` with the FP8 smoke, the
-open cap holding the smoke's $1.25 out until it has run, the before-each-step rule (live
-pods x (planned length + lease_ttl_s)), and `plan`'s exit 3. Offline, integer
-micro-dollars, a fake clock.
+"""`loom-m4-acceptance`'s money rules (docs/phase1-m4-spec.md §3 "Stop rules", §6, as
+branch m4-cap-35 has them): M4's cap ($35, CLAUDE.md 2026-12-01), M4-to-date since
+`m4-start.json` with every FP8 smoke run, the open cap $35 − M4-to-date − $1.25 x r (r the
+smoke runs still allowed: 2 before the first, the smoke and one retry), the
+before-each-step rule (live pods x (planned length + lease_ttl_s)), and `plan`'s exit 3.
+Offline, integer micro-dollars, a fake clock.
 """
 
 from __future__ import annotations
@@ -20,9 +21,12 @@ from loom_devstack.m4_session import (
     FP8_SMOKE_CAP_USD,
     M4_CAP_REASON,
     M4_CAP_USD,
+    MAX_SMOKE_RUNS,
+    MONTHLY_CAP_CEILING_USD,
     M4Start,
     PodRow,
     SessionStop,
+    SmokeRun,
     billed_micros,
     m4_to_date_micros,
     open_cap_micros,
@@ -48,6 +52,7 @@ def row(pod: str, price: int, created: dt.datetime, ended: dt.datetime | None = 
 def test_the_cap_is_35_with_the_users_reason() -> None:
     assert Decimal("35") == M4_CAP_USD
     assert Decimal("1.25") == FP8_SMOKE_CAP_USD
+    assert MAX_SMOKE_RUNS == 2 and Decimal("32.5") == MONTHLY_CAP_CEILING_USD
     assert "CLAUDE.md" in M4_CAP_REASON and "2026-12-01" in M4_CAP_REASON
 
 
@@ -73,12 +78,33 @@ def test_m4_to_date_counts_rows_since_m4_start_plus_the_smoke() -> None:
     )
 
 
-def test_open_cap_holds_the_smoke_out_until_it_ran() -> None:
-    assert open_cap_micros(0, smoke_ran=False) == 33_750_000
-    assert open_cap_micros(0, smoke_ran=True) == 35_000_000
-    # §3's example, at $35: the 8B spent s8, the smoke $0.93 (in to-date once recorded).
+def test_open_cap_holds_out_a_smoke_cap_per_run_still_allowed() -> None:
+    assert open_cap_micros(0, smoke_runs_left=2) == 32_500_000  # before the first run
+    assert open_cap_micros(0, smoke_runs_left=1) == 33_750_000  # after a failed first run
+    assert open_cap_micros(0, smoke_runs_left=0) == 35_000_000
+    # §3's example: funded $32.50; the 8B spent s8, the smoke passed at $0.93.
     s8 = 1_800_000
-    assert open_cap_micros(s8 + 930_000, smoke_ran=True) == 35_000_000 - s8 - 930_000
+    assert open_cap_micros(s8 + 930_000, smoke_runs_left=0) == 35_000_000 - s8 - 930_000
+    # A retry: runs of $1.19 (failed) and $0.93. The balance, at most $32.50 − s8, stays
+    # within the open cap before the 70B, which a single held-out cap would not give.
+    to_date = s8 + 1_190_000 + 930_000
+    assert open_cap_micros(to_date, smoke_runs_left=0) >= 32_500_000 - s8
+    assert 33_750_000 - s8 > open_cap_micros(to_date, smoke_runs_left=0)
+
+
+@pytest.mark.parametrize(
+    ("runs", "passed", "left"),
+    [
+        ([], False, 2),
+        ([SmokeRun("r1", Decimal("1.19"))], False, 1),
+        ([SmokeRun("r1", Decimal("0.93"))], True, 0),
+        ([SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.93"))], False, 0),
+    ],
+)
+def test_smoke_runs_left(runs: list[SmokeRun], passed: bool, left: int) -> None:
+    start = M4Start(started_at=T0, fp8_smoke_runs=runs, fp8_smoke_passed=passed)
+    assert start.smoke_runs_left == left
+    assert start.smoke_micros == sum(usd_micros(r.usd) for r in runs)
 
 
 def test_step_need_is_live_pods_for_the_step_plus_a_lease() -> None:
@@ -94,22 +120,27 @@ def test_require_budget_refuses_and_records(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0 - 10 * HOUR))
     k.platform.rows.append(row("old", 20_000_000, T0 - 10 * HOUR, T0 - 9 * HOUR))
     k.platform.add_row("pod70", model="llama-3.3-70b-instruct-fp8", price=PRICE_70B, ready=True)
-    # Open cap 35 - 20 - 1.25 = $13.75; C10 (900 s) + 1200 s at $8.42/h = $4.91: fits.
+    # Open cap 35 - 20 - 2 x 1.25 = $12.50; C10 (900 s) + 1200 s at $8.42/h = $4.91: fits.
     ctx.require_budget("c10", 900)
     assert ctx.report.budget[-1]["ok"] is True
     assert ctx.report.budget[-1]["need_usd"] == "4.9117"
-    # 5400 s + 1200 s = $15.44 > $13.75: refused before the step.
+    # 5400 s + 1200 s = $15.44 > $12.50: refused before the step.
     with pytest.raises(SessionStop) as e:
         ctx.require_budget("long", 5400)
     assert e.value.reason == "budget"
     assert ctx.report.budget[-1]["ok"] is False
     assert ctx.report.budget[-1]["fp8_smoke_held_out"] is True
+    assert ctx.report.budget[-1]["fp8_smoke_runs_left"] == 2
 
 
 def test_the_ratio_price_70b_stops_near_the_spec_point(tmp_path: Path) -> None:
     """§3: with the 70B up at $8.42/h the rule stops the run at cap − 1200 s x $8.42/h
     less the step: at $35 and the smoke recorded, about $32.19 M4-to-date for a 0 s step."""
-    start = M4Start(started_at=T0 - 10 * HOUR, fp8_smoke_usd=Decimal("0.93"))
+    start = M4Start(
+        started_at=T0 - 10 * HOUR,
+        fp8_smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
+        fp8_smoke_passed=True,
+    )
     ctx, k = make_ctx(tmp_path, phase="70b", start=start)
     k.platform.add_row("pod70", model="llama-3.3-70b-instruct-fp8", price=PRICE_70B, ready=True)
     ok_spend = 35_000_000 - 930_000 - 2_806_667  # exactly fits
@@ -126,17 +157,38 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
     # 8B: its steps and two C10 re-runs exceed the 120 min box, so the box bounds it.
     assert v8.session_s == 7200
     assert v8.estimate_micros == usd_micros("2.706667")
-    assert v8.open_cap_micros == 33_750_000
+    assert v8.open_cap_micros == 32_500_000 and v8.smoke_runs_left == 2
     v70 = m4.plan_verdict(
-        "70b", m4.run_order("70b"), [], M4Start(), T0, lease_ttl_s=1200, smoke_usd=Decimal("0.93")
+        "70b",
+        m4.run_order("70b"),
+        [],
+        M4Start(),
+        T0,
+        lease_ttl_s=1200,
+        smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
     )
     assert v70.ok and v70.session_s == 6000
     assert v70.estimate_micros == usd_micros("16.84")
-    assert v70.to_date_micros == 930_000 and v70.smoke_ran
+    assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 0
+    # A retried smoke: both runs count in M4-to-date.
+    retried = m4.plan_verdict(
+        "70b",
+        m4.run_order("70b"),
+        [],
+        M4Start(),
+        T0,
+        lease_ttl_s=1200,
+        smoke_runs=[SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.93"))],
+    )
+    assert retried.to_date_micros == 2_120_000 and retried.open_cap_micros == 32_880_000
 
 
 def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
-    start = M4Start(started_at=T0 - 5 * HOUR, fp8_smoke_usd=Decimal("1.19"))
+    start = M4Start(
+        started_at=T0 - 5 * HOUR,
+        fp8_smoke_runs=[SmokeRun("r1", Decimal("1.19"))],
+        fp8_smoke_passed=True,
+    )
     spent = [row("p", 20_000_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
     v = m4.plan_verdict("70b", m4.run_order("70b"), spent, start, T0, lease_ttl_s=1200)
     assert not v.ok  # 20 + 1.19 + 16.84 > 35
@@ -150,8 +202,25 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
 def test_start_file_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "m4-start.json"
     assert M4Start.load(path) == M4Start()
-    M4Start(started_at=T0, fp8_smoke_run_id="run-1", fp8_smoke_usd=Decimal("0.93")).save(path)
+    runs = [SmokeRun("run-1", Decimal("1.19")), SmokeRun("run-2", Decimal("0.93"))]
+    M4Start(started_at=T0, fp8_smoke_runs=runs, fp8_smoke_passed=True).save(path)
     got = M4Start.load(path)
-    assert got.started_at == T0 and got.fp8_smoke_run_id == "run-1"
-    assert got.smoke_micros == 930_000
-    assert json.loads(path.read_text())["fp8_smoke"] == {"run_id": "run-1", "usd": "0.93"}
+    assert got.started_at == T0 and got.fp8_smoke_runs == runs and got.fp8_smoke_passed
+    assert got.smoke_micros == 2_120_000
+    doc = json.loads(path.read_text())
+    assert doc["fp8_smoke"] == [
+        {"run_id": "run-1", "usd": "1.19"},
+        {"run_id": "run-2", "usd": "0.93"},
+    ]
+    # The first layout (one run, an object) still loads.
+    path.write_text(json.dumps({"started_at": T0.isoformat(), "fp8_smoke": doc["fp8_smoke"][1]}))
+    assert M4Start.load(path).fp8_smoke_runs == runs[1:]
+
+
+def test_with_runs_replaces_a_run_given_again() -> None:
+    start = M4Start(started_at=T0, fp8_smoke_runs=[SmokeRun("r1", Decimal("1.19"))])
+    again = start.with_runs(
+        [SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.9"))], passed=True
+    )
+    assert [r.run_id for r in again.fp8_smoke_runs] == ["r1", "r2"] and again.smoke_runs_left == 0
+    assert start.fp8_smoke_runs == [SmokeRun("r1", Decimal("1.19"))]  # a copy

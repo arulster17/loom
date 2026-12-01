@@ -12,12 +12,17 @@ import datetime as dt
 import json
 import subprocess
 import sys
+import threading
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
-from devstack_m4_driver_kit import T0, answer_manual, make_ctx
+from devstack_m4_driver_kit import PRICE_70B, T0, answer_manual, make_ctx
 
-from loom_devstack.acceptance import AcceptanceError
+from loom_devstack import m4_acceptance as m4
+from loom_devstack.acceptance import AcceptanceError, ItemResult
 from loom_devstack.m4_session import (
     MODEL_OF,
     NotRun,
@@ -116,6 +121,102 @@ def test_a_hold_stops_the_wait(tmp_path: Path) -> None:
     assert k.runner.cli[-1] == ["stop", model]
 
 
+# -- the wake's row lands before wait_ready reads the rows (the manager wins the race)
+
+M70 = MODEL_OF["70b"]
+
+
+def waking_gateway(ctx: Any, k: Any, model: str, price: int) -> None:
+    """The public gateway: the 503 to the wake request, after the manager has already
+    inserted the new pod's `creating` row (the wake is published before the reply,
+    `manager.py` ticks on it at once)."""
+
+    def gateway(request: httpx.Request) -> httpx.Response:
+        if not any(r.model_id == model for r in k.platform.rows):
+            k.platform.add_row("podW", model=model, state="creating", price=price)
+        return httpx.Response(
+            503, headers={"Retry-After": "240"}, json={"error": {"code": "model_unavailable"}}
+        )
+
+    ctx.http = httpx.Client(
+        base_url="https://api.example.test/v1", transport=httpx.MockTransport(gateway)
+    )
+
+
+def test_a_row_inserted_before_the_reply_starts_the_time_box(tmp_path: Path) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b")
+    waking_gateway(ctx, k, M70, PRICE_70B)
+
+    def ready(t: float) -> None:
+        if t >= 600:
+            k.platform.update("podW", state="ready", ready_at=k.clock.now())
+            k.platform.set_ready(M70, "podW")
+
+    k.clock.on_sleep.append(ready)
+    res = ItemResult("c7", "")
+    m4.wake_and_wait(ctx, res)
+    assert res.numbers["ready_after_s"] == 600
+    assert ctx.first_create_at == T0  # the row's create, though it predates the wait
+    assert ctx.report.session["creates"] == 1
+    k.clock.t = 6001
+    with pytest.raises(SessionStop) as e:
+        ctx.checkpoint()
+    assert e.value.reason == "time_box"
+
+
+def test_a_row_inserted_before_the_reply_that_never_boots_times_out(tmp_path: Path) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b")
+    waking_gateway(ctx, k, M70, PRICE_70B)
+    with pytest.raises(SessionStop) as e:
+        m4.wake_and_wait(ctx, ItemResult("c7", ""))
+    assert e.value.reason == "bootstrap_timeout"
+    assert k.clock.t == 1201  # the first poll past 1200 s, not the 30 min no-capacity wait
+    assert k.platform.wakes_deleted == [M70] and k.runner.cli[-1] == ["stop", M70]
+
+
+def test_a_row_inserted_before_the_reply_that_fails_ends_the_session(tmp_path: Path) -> None:
+    """§3: one failed 70B bootstrap ends the session; the still-live wake would otherwise
+    make a second 70B create."""
+    ctx, k = make_ctx(tmp_path, phase="70b")
+    waking_gateway(ctx, k, M70, PRICE_70B)
+    k.clock.on_sleep.append(
+        lambda t: (
+            k.platform.update("podW", state="failed", failure="bootstrap_stall")
+            if t >= 60
+            else None
+        )
+    )
+    with pytest.raises(SessionStop) as e:
+        m4.wake_and_wait(ctx, ItemResult("c7", ""))
+    assert e.value.reason == "bootstrap_failed" and k.clock.t == 60
+    assert sum(1 for r in k.platform.rows if r.model_id == M70) == 1  # no second create
+    assert ctx.first_create_at == T0
+
+
+def test_wait_ready_without_a_snapshot_counts_a_live_row_as_new(tmp_path: Path) -> None:
+    """A caller that passes no `before`: only terminated rows (and `not_pod`'s) are old,
+    so a live row already there is still watched."""
+    ctx, k = make_ctx(tmp_path)
+    k.platform.add_row("gone", state="terminated", failure="pod_lost")
+    k.platform.add_row("podA")  # creating, before the wait began
+    k.clock.on_sleep.append(
+        lambda t: k.platform.update("podA", state="failed", failure="x") if t >= 30 else None
+    )
+    with pytest.raises(SessionStop) as e:
+        ctx.wait_ready()
+    assert e.value.reason == "bootstrap_failed" and ctx.first_create_at == T0
+
+
+def test_a_ready_pod_is_never_a_bootstrap_timeout(tmp_path: Path) -> None:
+    """The age rule is for pods not yet ready: a ready replica older than 1200 s that the
+    pool hash does not list yet (a reconcile behind) is waited for, not stopped."""
+    ctx, k = make_ctx(tmp_path)
+    k.platform.add_row("podA", state="ready", ready_at=T0)
+    k.clock.t = 1500
+    k.clock.on_sleep.append(lambda t: k.platform.set_ready(M8, "podA") if t >= 1510 else None)
+    assert ctx.wait_ready() == 10
+
+
 def test_wait_ready_for_a_replacement_skips_the_old_pod(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path)
     k.platform.add_row("old", ready=True)
@@ -170,6 +271,9 @@ def test_stop_and_wait_without_fallback(tmp_path: Path) -> None:
     assert k.runner.cli == [["stop", M8]]
     assert k.platform.wakes_deleted == [M8]
     assert not k.runner.script_calls
+    # The poolmgr container is started first (C15 may have left it stopped; a no-op else).
+    docker = [c[1] for c in k.runner.calls if c[1] in ("start", "exec")]
+    assert docker[0] == "start"
 
 
 def test_stop_and_wait_terminates_from_the_poolmgr_container_after_630_s(tmp_path: Path) -> None:
@@ -183,12 +287,15 @@ def test_stop_and_wait_terminates_from_the_poolmgr_container_after_630_s(tmp_pat
         return json.dumps({"terminated": args[1]})
 
     k.runner.scripts["terminate"] = terminate
+    k.runner.scripts["list-pods"] = lambda args, stdin: json.dumps(
+        [{"id": "pod1", "name": "loom-serve-pod1", "desiredStatus": "RUNNING"}]
+    )
     out = ctx.stop_and_wait("signal")
     assert out["fallback_terminated"] == ["pod1"] and out["still_live"] == []
-    assert k.runner.script_calls == [["terminate", "pod1"]]
+    assert k.runner.script_calls == [["list-pods"], ["terminate", "pod1"]]
     assert 630 <= out["stopped_after_s"] <= 632
     # The exec carries no secret: the pod id only (RUNPOD_API_KEY is read in the container).
-    exec_argv = next(c for c in k.runner.calls if c[1:3] == ["exec", "-i"])
+    exec_argv = [c for c in k.runner.calls if c[1:3] == ["exec", "-i"]][-1]
     assert exec_argv == ["docker", "exec", "-i", "cid-poolmgr", "python", "-", "terminate", "pod1"]
 
 
@@ -197,9 +304,104 @@ def test_stop_and_wait_reports_a_pod_that_stays(tmp_path: Path) -> None:
     k.runner.cli_hooks.clear()
     k.platform.add_row("pod1", ready=True)
     k.runner.scripts["terminate"] = lambda args, stdin: "{}"
+    k.runner.scripts["list-pods"] = lambda args, stdin: "[]"
     out = ctx.stop_and_wait("error")
     assert out["still_live"] == ["pod1"] and out["fallback_terminated"] == ["pod1"]
     assert out["stopped_after_s"] == pytest.approx(750, abs=2)
+    # On a signal stop the settle is shorter, to fit the container's stop grace (720 s).
+    ctx2, k2 = make_ctx(tmp_path / "signal")
+    k2.runner.cli_hooks.clear()
+    k2.platform.add_row("pod1", ready=True)
+    k2.runner.scripts["terminate"] = lambda args, stdin: "{}"
+    k2.runner.scripts["list-pods"] = lambda args, stdin: "[]"
+    out = ctx2.stop_and_wait("signal", settle_s=m4.SIGNAL_SETTLE_S)
+    assert out["stopped_after_s"] <= 720 - 30
+
+
+def test_unreadable_rows_are_unknown_not_none_left(tmp_path: Path) -> None:
+    """A failed `serving_pods` read (a signal that broke the connection, a Postgres
+    restart) keeps the driver waiting to the 630 s deadline, then RunPod's own list
+    decides what to terminate; the report says the rows are unknown."""
+    ctx, k = make_ctx(tmp_path, phase="70b")
+    k.runner.cli_hooks.clear()  # the manager does not stop it
+    k.platform.add_row("pod70", model=M70, price=PRICE_70B, ready=True)
+    k.platform.read_error = RuntimeError("server closed the connection unexpectedly")
+    listed = [
+        {"id": "pod70", "name": "loom-serve-pod70", "desiredStatus": "RUNNING"},
+        {"id": "old", "name": "loom-serve-old", "desiredStatus": "TERMINATED"},
+        {"id": "mine", "name": "someone-else", "desiredStatus": "RUNNING"},
+    ]
+    k.runner.scripts["list-pods"] = lambda args, stdin: json.dumps(listed)
+    k.runner.scripts["terminate"] = lambda args, stdin: json.dumps({"terminated": args[1]})
+    out = ctx.stop_and_wait("signal", settle_s=m4.SIGNAL_SETTLE_S)
+    assert out["fallback_terminated"] == ["pod70"]  # not the terminated one, not another's
+    assert out["still_live"] is None
+    assert out["stopped_after_s"] >= 630
+    assert k.platform.reconnects > 600  # a fresh connection after each failed read
+    assert any("closed the connection" in e for e in out["errors"])
+    assert any("someone-else" in e and "left alone" in e for e in out["errors"])
+    assert len(out["errors"]) < 10  # each distinct error once
+    assert k.runner.cli_count("stop", M70) == 1
+
+
+def test_a_creating_row_without_a_pod_id_is_terminated_through_runpods_list(
+    tmp_path: Path,
+) -> None:
+    ctx, k = make_ctx(tmp_path)
+    k.runner.cli_hooks.clear()
+    k.platform.add_row("pod1", ready=True)
+    k.platform.add_row("x", state="creating")
+    k.platform.rows[-1] = replace(k.platform.rows[-1], pod_id=None)  # create in flight
+
+    def terminate(args: list[str], stdin: str) -> str:
+        k.platform.terminate_all("runpod")
+        return json.dumps({"terminated": args[1]})
+
+    k.runner.scripts["terminate"] = terminate
+    k.runner.scripts["list-pods"] = lambda args, stdin: json.dumps(
+        [
+            {"id": "pod1", "name": "loom-serve-pod1", "desiredStatus": "RUNNING"},
+            {"id": "pod2", "name": "loom-serve-pod2", "desiredStatus": "RUNNING"},
+        ]
+    )
+    out = ctx.stop_and_wait("error")
+    assert sorted(out["fallback_terminated"]) == ["pod1", "pod2"]
+    assert any("has no pod id" in e for e in out["errors"])
+    assert out["still_live"] == []
+
+
+def test_the_stop_goes_out_before_waiting_for_a_trickle_request(tmp_path: Path) -> None:
+    """`docker stop` gives the driver little time before SIGKILL: `loom-poolmgr stop` is
+    sent before the join of a trickle request in flight, and once more after it (the
+    request may have woken the model)."""
+    ctx, k = make_ctx(tmp_path)
+    k.platform.add_row("pod1", ready=True)
+    order: list[str] = []
+    started, release = threading.Event(), threading.Event()
+
+    def send() -> None:
+        started.set()
+        order.append("request-start")
+        assert release.wait(10)
+        order.append("request-end")
+
+    ctx.trickle = Trickle(send, k.clock)
+
+    def cli(argv: list[str]) -> None:
+        order.append(f"cli {argv[0]}")
+        release.set()
+
+    k.runner.cli_hooks.insert(0, cli)
+    t = threading.Thread(target=ctx.trickle.tick)
+    ctx.trickle._thread = t  # as `start()` would
+    t.start()
+    assert started.wait(10)
+    out = ctx.stop_and_wait("signal")
+    t.join(10)
+    assert order[:2] == ["request-start", "cli stop"]
+    assert "request-end" in order and order[-1] == "cli stop"
+    assert k.runner.cli_count("stop", M8) == 2 and out["stopped_again"]
+    assert ctx.trickle.stopped
 
 
 def test_the_rehearsal_has_no_runpod_fallback(tmp_path: Path) -> None:
@@ -273,6 +475,38 @@ def test_the_trickle_sends_once_a_minute_and_pauses(tmp_path: Path) -> None:
     k.clock.t = 1000
     assert not t.tick()
     assert sent == [0, 60, 260]
+
+
+def test_a_counter_window_waits_for_a_trickle_request_in_flight(tmp_path: Path) -> None:
+    """C4, C5a and C5b compare token counts exactly: a trickle request that started just
+    before the window must have ended before it opens."""
+    _, k = make_ctx(tmp_path)
+    order: list[str] = []
+    started, release, opened = threading.Event(), threading.Event(), threading.Event()
+
+    def send() -> None:
+        order.append("send-start")
+        started.set()
+        assert release.wait(10)
+        order.append("send-end")
+
+    t = Trickle(send, k.clock)
+    sender = threading.Thread(target=t.tick)
+    sender.start()
+    assert started.wait(10)
+
+    def window() -> None:
+        with t.paused():
+            order.append("window-open")
+            opened.set()
+
+    w = threading.Thread(target=window)
+    w.start()
+    opened.wait(0.5)  # a window that does not wait would open now
+    release.set()
+    sender.join(10)
+    w.join(10)
+    assert order == ["send-start", "send-end", "window-open"]
 
 
 def test_a_trickle_failure_is_recorded_not_raised(tmp_path: Path) -> None:

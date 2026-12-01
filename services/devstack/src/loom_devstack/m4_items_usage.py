@@ -567,13 +567,21 @@ def c4_open(ctx: SessionCtx, res: ItemResult) -> Any:
 
 def c4_close(ctx: SessionCtx, res: ItemResult, state: Any) -> None:
     """C4, after C1: the repeated prompt (streamed, then not), the counters again, and the
-    sums of `usage_events` against their deltas; `wait_posted`; the cached-prompt check."""
+    sums of `usage_events` against their deltas; `wait_posted`; the cached-prompt check;
+    per-chunk usage on C1's two streams (`/v1/completions` and chat, `c1_stream_usage`)
+    and on C4's own (§4 C4: every streamed chunk carries usage)."""
     org = _org(ctx)
     rep = str(state["replica"])
     calls: list[Call] = list(ctx.shared.get("c1_calls") or [])
     res.numbers["c1_calls"] = len(calls)
     if not calls:
         res.notes.append("C1 recorded no calls: the window holds C4's own requests only")
+    c1_streams: dict[str, Any] = dict(ctx.shared.get("c1_stream_usage") or {})
+    res.numbers["c1_stream_usage"] = c1_streams
+    c1_missing = {
+        kind: int(st.get("choice_chunks", 0)) - int(st.get("choice_chunks_with_usage", 0))
+        for kind, st in sorted(c1_streams.items())
+    }
 
     # One prompt of at least 64 tokens twice, the second not streamed: its prefix is
     # cached by then (vLLM caches whole 16-token blocks).
@@ -627,6 +635,13 @@ def c4_close(ctx: SessionCtx, res: ItemResult, state: Any) -> None:
     check(
         first.without_usage == 0,
         f"{first.without_usage} streamed chunk(s) without usage (continuous_usage_stats)",
+    )
+    if calls:
+        check(c1_streams, "C1 recorded no per-chunk usage for its streamed calls")
+    bad = {k: n for k, n in c1_missing.items() if n}
+    check(
+        not bad,
+        f"C1's streamed chunks without usage (continuous_usage_stats): {bad}",
     )
     check(cached > 0, "the repeated prompt's cached_tokens is 0: no prefix-cache hit")
     check(
@@ -1054,7 +1069,9 @@ def _c6(ctx: SessionCtx, res: ItemResult, http: httpx.Client, old: PodRow, pod: 
 
 def _c6_replacement(ctx: SessionCtx, res: ItemResult, http: httpx.Client, pod: str) -> None:
     """8B: one request gets 503 (it wakes the model), a replacement becomes ready, then
-    `loom-poolmgr reset` (the kill is deliberate: out of the crash-loop count)."""
+    `loom-poolmgr reset` (the kill is deliberate: out of the crash-loop count). The rows
+    are read before the request that wakes the model (`wait_ready(before=...)`)."""
+    before = ctx.pod_ids()
     r = http.post(
         "/chat/completions",
         json=chat_body(ctx, f"{ctx.canary()} Reply with ok.", max_tokens=4),
@@ -1065,7 +1082,7 @@ def _c6_replacement(ctx: SessionCtx, res: ItemResult, http: httpx.Client, pod: s
     res.numbers["after_kill"] = {"status": r.status_code, "code": code}
     check(r.status_code == 503, f"C6: the request after the kill got {r.status_code}, not 503")
     check(code == "model_unavailable", f"C6: 503 code {code}, not model_unavailable")
-    waited = ctx.wait_ready(not_pod=pod)
+    waited = ctx.wait_ready(not_pod=pod, before=before)
     ctx.poolmgr.cli("reset", ctx.model)
     new = ctx.ready_pod()
     ctx.shared["c6_replacement"] = new
@@ -1156,10 +1173,12 @@ def c15(ctx: SessionCtx, res: ItemResult) -> None:
         ctx.trickle.stop()
     ctx.platform.delete_wake(ctx.model)
     began = ctx.clock.now()
-    ctx.poolmgr.stop()
     stopped_m = ctx.clock.monotonic()
     running = False
     try:
+        # Inside the try: a signal during `docker stop` (StopRequested) still starts it.
+        ctx.poolmgr.stop()
+        stopped_m = ctx.clock.monotonic()
         res.notes.append("H1 fires while the poolmgr container is stopped: expected (§4 C15)")
         # Read after the stop: the manager can no longer renew it.
         last = _row(ctx, row.id)

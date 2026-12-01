@@ -68,8 +68,13 @@ M4_CAP_REASON = (
     "models, the rest retry headroom); plan about $25 (spec §6, worst case $23.22)"
 )
 # runpod-smoke-fp8's cap (`bench plan`, runbook-runpod.md:111): held out of the open cap
-# until the smoke has run, because the bench account pays it (§3, §6).
+# for each smoke run still allowed, because the bench account pays it (§3, §6; branch
+# m4-cap-35): the smoke and at most one retry, so $2.50 before the first run.
 FP8_SMOKE_CAP_USD = Decimal("1.25")
+MAX_SMOKE_RUNS = 2
+# The serving files' `monthly_cap_usd` ceiling in M4's first month: the cap less two smoke
+# caps (32.5, §3 "Serving files"), less M4's spend in earlier UTC months.
+MONTHLY_CAP_CEILING_USD = M4_CAP_USD - MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
 # The highest price per hour the M4 serving files' max_price_ratio 1.05 admits, disk
 # included (§6: $7.98 x 1.05 + disk for the 70B, about $1.16/h for the 8B). Used for a pod
 # the step is about to create (no row yet) and by `plan`.
@@ -88,10 +93,16 @@ TRICKLE_EVERY_S = 60.0  # §3: "one short canaried request a minute"
 WARM_EVERY_S = 15.0  # as ensure_ready (acceptance.py:505); a wake lives 600 s
 POLL_S = 1.0  # §3: "polls serving_pods every second"
 FALLBACK_SETTLE_S = 120.0  # after the fallback terminate: wait for the rows to settle
+# On a signal stop the container's stop grace bounds the whole exit path: `loom-deploy
+# acceptance --driver m4` gives it 720 s (`M4_STOP_TIMEOUT_S`, branch m4-acceptance-plumbing),
+# so the settle after the fallback terminate at 630 s is shorter, the report is saved right
+# after the stop, and C18 is left to `loom-m4-acceptance teardown` (§7).
+SIGNAL_SETTLE_S = 45.0
+POD_NAME_PREFIX = "loom-serve-"  # the manager's pod names (`loom_poolmgr/provider.py:26`)
 # Pool reasons that hold a model (`manager.py`, "Holds"): a wait for readiness ends.
 HOLD_REASONS = ("crash_loop", "spend_cap", "price_too_high", "not_configured")
 ACCEPTANCE_DIR = Path("/var/lib/loom/acceptance")
-START_FILE = "m4-start.json"  # §3: M4's start and the FP8 smoke's run id and cost
+START_FILE = "m4-start.json"  # §3: M4's start and each FP8 smoke run's id and cost
 
 
 def usd_micros(usd: Decimal | float | str) -> int:
@@ -241,10 +252,11 @@ def m4_to_date_micros(
     return spent + (smoke_micros or 0)
 
 
-def open_cap_micros(to_date_micros: int, *, smoke_ran: bool) -> int:
-    """§3 "M4's open cap": the cap − M4-to-date, less the FP8 smoke's cap while it has not
-    run (the serving balance then bounds all of M4)."""
-    held = 0 if smoke_ran else usd_micros(FP8_SMOKE_CAP_USD)
+def open_cap_micros(to_date_micros: int, *, smoke_runs_left: int) -> int:
+    """§3 "M4's open cap": $35 − M4-to-date − $1.25 x r, r the FP8 smoke runs still
+    allowed (2 before the first, 1 after a failed first run, 0 once a run passed or two
+    have run), so the serving balance bounds all of M4."""
+    held = smoke_runs_left * usd_micros(FP8_SMOKE_CAP_USD)
     return usd_micros(M4_CAP_USD) - to_date_micros - held
 
 
@@ -274,8 +286,8 @@ class BudgetVerdict:
     label: str
     to_date_micros: int
     need_micros: int
-    open_cap_micros: int  # what is left: cap − to date (− the smoke's cap until it ran)
-    smoke_ran: bool
+    open_cap_micros: int  # what is left: cap − to date − $1.25 x smoke runs still allowed
+    smoke_runs_left: int
 
     @property
     def ok(self) -> bool:
@@ -289,46 +301,74 @@ class BudgetVerdict:
             "need_usd": usd(self.need_micros),
             "open_cap_usd": usd(self.open_cap_micros),
             "cap_usd": str(M4_CAP_USD),
-            "fp8_smoke_held_out": not self.smoke_ran,
+            "fp8_smoke_held_out": self.smoke_runs_left > 0,
+            "fp8_smoke_runs_left": self.smoke_runs_left,
         }
 
 
 # ---------------------------------------------------------------------------- m4-start.json
 
 
+@dataclass(frozen=True)
+class SmokeRun:
+    """One `runpod-smoke-fp8` run (§3 step 3): its run id and reported cost."""
+
+    run_id: str
+    usd: Decimal
+
+
 @dataclass
 class M4Start:
     """`/var/lib/loom/acceptance/m4-start.json` (§3): when M4 started (written by the
-    first session's C0, before its first create) and, from the 70B's C0, the FP8 smoke's
-    run id and reported cost."""
+    first session's C0, before its first create) and, from the 70B's C0, every FP8 smoke
+    run (the failed one too, at most two) with its reported cost, and that one passed."""
 
     started_at: dt.datetime | None = None
-    fp8_smoke_run_id: str | None = None
-    fp8_smoke_usd: Decimal | None = None
+    fp8_smoke_runs: list[SmokeRun] = field(default_factory=list)
+    fp8_smoke_passed: bool = False
 
     @property
-    def smoke_micros(self) -> int | None:
-        return None if self.fp8_smoke_usd is None else usd_micros(self.fp8_smoke_usd)
+    def smoke_micros(self) -> int:
+        """Every smoke run's reported cost (§3: part of M4-to-date)."""
+        return sum(usd_micros(r.usd) for r in self.fp8_smoke_runs)
+
+    @property
+    def smoke_runs_left(self) -> int:
+        """r of §3's open cap: 0 once a run passed, else the runs still allowed."""
+        if self.fp8_smoke_passed:
+            return 0
+        return max(0, MAX_SMOKE_RUNS - len(self.fp8_smoke_runs))
+
+    def with_runs(self, given: Sequence[SmokeRun], *, passed: bool) -> M4Start:
+        """A copy with `given` added (a run id already recorded is replaced by the given
+        one), and `passed` (the 70B's C0: the smoke passed, §3 step 3)."""
+        ids = {r.run_id for r in given}
+        runs = [r for r in self.fp8_smoke_runs if r.run_id not in ids] + list(given)
+        return M4Start(self.started_at, runs, self.fp8_smoke_passed or passed)
 
     @classmethod
     def load(cls, path: Path) -> M4Start:
         if not path.is_file():
             return cls()
         doc = json.loads(path.read_text())
-        smoke = doc.get("fp8_smoke") or {}
+        smoke = doc.get("fp8_smoke") or []
+        if isinstance(smoke, dict):  # the first layout: one run
+            smoke = [smoke]
         started = doc.get("started_at")
         return cls(
             started_at=dt.datetime.fromisoformat(started) if started else None,
-            fp8_smoke_run_id=smoke.get("run_id"),
-            fp8_smoke_usd=Decimal(str(smoke["usd"])) if "usd" in smoke else None,
+            fp8_smoke_runs=[
+                SmokeRun(str(r["run_id"]), Decimal(str(r["usd"]))) for r in smoke if "usd" in r
+            ],
+            fp8_smoke_passed=bool(doc.get("fp8_smoke_passed")),
         )
 
     def save(self, path: Path) -> None:
         doc: dict[str, Any] = {
-            "started_at": None if self.started_at is None else self.started_at.isoformat()
+            "started_at": None if self.started_at is None else self.started_at.isoformat(),
+            "fp8_smoke": [{"run_id": r.run_id, "usd": str(r.usd)} for r in self.fp8_smoke_runs],
+            "fp8_smoke_passed": self.fp8_smoke_passed,
         }
-        if self.fp8_smoke_run_id is not None:
-            doc["fp8_smoke"] = {"run_id": self.fp8_smoke_run_id, "usd": str(self.fp8_smoke_usd)}
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, indent=2) + "\n")
@@ -497,6 +537,16 @@ class PoolmgrExec:
         self._run(["stop", self.container()], timeout=120)
 
     def start(self) -> None:
+        """`docker start` (a no-op on a running container); a cached id of a container
+        that is gone is looked up once more, as `_exec` does."""
+        cached = self._cid is not None
+        try:
+            self._run(["start", self.container()], timeout=120)
+            return
+        except AcceptanceError as e:
+            if not cached or "No such container" not in str(e):
+                raise
+        self.forget()
         self._run(["start", self.container()], timeout=120)
 
 
@@ -523,11 +573,29 @@ class Platform(Protocol):
         """(org id, org name) of every org holding an unrevoked API key."""
         ...
 
+    def reconnect(self) -> None:
+        """A fresh database connection after a read failed (a signal that interrupted a
+        query, a Postgres restart): the stop path must still read `serving_pods`."""
+        ...
+
 
 class ComposePlatform:
-    def __init__(self, db: Any, redis_client: Any) -> None:
+    def __init__(self, db: Any, redis_client: Any, database_url: str | None = None) -> None:
         self.db = db  # acceptance.Db
         self.redis = redis_client
+        self.database_url = database_url
+
+    def reconnect(self) -> None:
+        """Replace the shared `Db`'s connection (the items and `box_finish` use the same
+        object, so they get the fresh one too)."""
+        import psycopg
+
+        if not self.database_url:
+            return
+        old = self.db.conn
+        self.db.conn = psycopg.connect(self.database_url, autocommit=True)
+        with contextlib.suppress(Exception):
+            old.close()
 
     def pod_rows(self, model: str | None = None) -> list[PodRow]:
         sql = f"SELECT {POD_COLUMNS} FROM serving_pods"
@@ -565,6 +633,11 @@ class Trickle:
     `tick()` sends when a minute has passed since the last request and it is neither
     paused nor stopped; the thread `start()` starts calls it every second. Tests call
     `tick()` with a fake clock.
+
+    A request in flight holds `_send_lock` (taken before the paused/stopped check, so a
+    window cannot open between the check and the send): `paused()` takes and releases it
+    after raising the pause count, so a counter window opens only once no trickle request
+    is in flight, and none starts inside it.
     """
 
     def __init__(
@@ -574,11 +647,13 @@ class Trickle:
         self.clock = clock
         self.every_s = every_s
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._paused = 0
         self._stopped = threading.Event()
         self._last = -math.inf
         self._thread: threading.Thread | None = None
         self.sent = 0
+        self.attempts = 0  # requests started, failed ones included
         self.errors: list[str] = []
 
     @property
@@ -590,11 +665,19 @@ class Trickle:
         with self._lock:
             return self._paused > 0
 
+    @property
+    def in_flight(self) -> bool:
+        """A tick holds the send lock (a request may be on its way)."""
+        return self._send_lock.locked()
+
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:
         with self._lock:
             self._paused += 1
         try:
+            # Wait for a request already in flight: its tokens would land in the window.
+            with self._send_lock:
+                pass
             yield
         finally:
             with self._lock:
@@ -605,18 +688,20 @@ class Trickle:
 
     def tick(self) -> bool:
         """Send one request if one is due; True when it sent."""
-        with self._lock:
-            if self._stopped.is_set() or self._paused:
-                return False
-            now = self.clock.monotonic()
-            if now - self._last < self.every_s:
-                return False
-            self._last = now
-        try:
-            self._send()
-            self.sent += 1
-        except Exception as e:  # a trickle failure is recorded, never fatal
-            self.errors.append(f"{type(e).__name__}: {e}"[:300])
+        with self._send_lock:
+            with self._lock:
+                if self._stopped.is_set() or self._paused:
+                    return False
+                now = self.clock.monotonic()
+                if now - self._last < self.every_s:
+                    return False
+                self._last = now
+                self.attempts += 1
+            try:
+                self._send()
+                self.sent += 1
+            except Exception as e:  # a trickle failure is recorded, never fatal
+                self.errors.append(f"{type(e).__name__}: {e}"[:300])
         return True
 
     def start(self) -> None:
@@ -627,11 +712,20 @@ class Trickle:
         self._thread = threading.Thread(target=loop, name="m4-trickle", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, *, wait: bool = True) -> None:
+        """End the trickle for good. `wait=False` only sets the flag (no request starts
+        after it); `join()` then waits for one in flight."""
         self._stopped.set()
+        if wait:
+            self.join()
+
+    def join(self, timeout: float = 30) -> bool:
+        """Wait for the thread to end; True when it has (or never started)."""
         t = self._thread
-        if t is not None and t is not threading.current_thread():
-            t.join(timeout=30)
+        if t is None or t is threading.current_thread():
+            return True
+        t.join(timeout=timeout)
+        return not t.is_alive()
 
 
 # ---------------------------------------------------------------------------- the report
@@ -714,7 +808,6 @@ class SessionCtx:
     `shared` keys (writer -> readers):
       "wake": {"status", "code", "retry_after_s", "at"} (driver -> C1, C7)
       "c1_calls": list of acceptance.Call (C1 -> C4)
-      "c1_repeat": (first, second) request ids of C1's repeated chat prompt (C1 -> C4)
       "c1_stream_usage": per streamed call, chunk counts with and without usage (C1 -> C4)
       "c10_substrings": list[str], 20 distinctive 40-character substrings (C10 -> C12)
       "c10_windows": list of (start, end) aware UTC datetimes of C10's measured windows
@@ -756,6 +849,7 @@ class SessionCtx:
     stop_event: threading.Event = field(default_factory=threading.Event)
     stop_signal: str | None = None
     stopping: bool = False
+    woke: bool = False  # the session began its steps: its exit path stops the model
 
     # -- the stop rules every loop goes through
 
@@ -828,7 +922,7 @@ class SessionCtx:
         to_date = m4_to_date_micros(
             rows, started_at=self.start.started_at, smoke_micros=self.start.smoke_micros, now=now
         )
-        smoke_ran = self.start.fp8_smoke_usd is not None
+        left = self.start.smoke_runs_left
         create = usd_micros(PRICE_CEILING_USD_PER_H[self.phase]) if creates else 0
         need = step_need_micros(
             [r for r in rows if r.live],
@@ -837,7 +931,7 @@ class SessionCtx:
             create_per_hr_micros=create,
         )
         return BudgetVerdict(
-            label, to_date, need, open_cap_micros(to_date, smoke_ran=smoke_ran), smoke_ran
+            label, to_date, need, open_cap_micros(to_date, smoke_runs_left=left), left
         )
 
     def require_budget(self, label: str, planned_s: float, *, creates: bool = False) -> None:
@@ -851,7 +945,12 @@ class SessionCtx:
                 "budget",
                 f"{label}: M4-to-date ${usd(v.to_date_micros)} + need ${usd(v.need_micros)}"
                 f" > cap ${M4_CAP_USD}"
-                + ("" if v.smoke_ran else f" less the FP8 smoke's ${FP8_SMOKE_CAP_USD}"),
+                + (
+                    f" less ${FP8_SMOKE_CAP_USD} x {v.smoke_runs_left} FP8 smoke run(s) still"
+                    " allowed"
+                    if v.smoke_runs_left
+                    else ""
+                ),
             )
 
     # -- MANUAL steps
@@ -896,29 +995,50 @@ class SessionCtx:
         self.platform.delete_wake(m)
         self.poolmgr.cli("stop", m)
 
-    def wait_ready(self, *, not_pod: str | None = None, warm: bool = True) -> float:
+    def pod_ids(self, model: str | None = None) -> set[str]:
+        """The ids of the model's `serving_pods` rows now: a caller takes this before the
+        request that wakes the model and passes it to `wait_ready(before=...)`."""
+        return {r.id for r in self.rows(model or self.model)}
+
+    def wait_ready(
+        self, *, not_pod: str | None = None, warm: bool = True, before: set[str] | None = None
+    ) -> float:
         """Wait until the model's pool is ready (with a replica other than `not_pod`),
         keeping a wake alive (`loom-poolmgr warm` every 15 s, as `ensure_ready`), and
-        apply §3's rules while waiting, polling `serving_pods` every second:
+        apply §3's rules while waiting, polling `serving_pods` every second, to the rows
+        created for this wait (every row whose id is not in `before`):
 
-        - a `failed` row, or a `terminated` one not for `no_capacity`, created since the
-          wait began: stop warming, delete the wake key, `loom-poolmgr stop`, raise
-          `SessionStop('bootstrap_failed')`; a hold (crash_loop, spend_cap,
-          price_too_high, not_configured) likewise (`'hold'`);
-        - a live row older than `bootstrap_timeout_s`: the same, `'bootstrap_timeout'`;
+        - a `failed` row, or a `terminated` one not for `no_capacity`: stop warming,
+          delete the wake key, `loom-poolmgr stop`, raise `SessionStop('bootstrap_failed')`;
+          a hold (crash_loop, spend_cap, price_too_high, not_configured) likewise
+          (`'hold'`);
+        - a live row not yet ready `bootstrap_timeout_s` after its create: the same,
+          `'bootstrap_timeout'`;
         - no live row (RunPod refused the creates: no capacity costs nothing) for 30 min:
           the same, `'no_capacity'`.
 
-        Returns the seconds it took."""
+        `before` is the caller's `pod_ids()` from before its wake request: the gateway
+        publishes the wake before it answers 503 and the manager inserts the `creating`
+        row at once, so a snapshot taken here, after the request, can already hold the
+        new pod's row. Without it, only rows that are already terminated, and `not_pod`'s,
+        count as old (C0 leaves no live row, and C6 waits for its killed row first). The
+        time box (§3) starts from the first new row, or else from any live row of the
+        model, so it is never left off. Returns the seconds it took."""
         model = self.model
         t0 = self.clock.monotonic()
-        before = {r.id for r in self.rows(model)}
+        if before is None:
+            before = {
+                r.id
+                for r in self.rows(model)
+                if not r.live or (not_pod is not None and not_pod in (r.pod_id, r.pod_name))
+            }
         last_warm = -math.inf
         no_live_since: float | None = None
         while True:
             self.checkpoint()
-            rows = [r for r in self.rows(model) if r.id not in before]
-            self.note_first_create(rows)
+            every = self.rows(model)
+            rows = [r for r in every if r.id not in before]
+            self.note_first_create(rows or [r for r in every if r.live])
             rep = self.ready_replica()
             if rep is not None and rep.get("id") != not_pod:
                 self.report.session.setdefault("creates", 0)
@@ -941,17 +1061,10 @@ class SessionCtx:
                 self.abandon_warm()
                 raise SessionStop("hold", f"{model}: unavailable ({pool.get('reason')})")
             live = [r for r in rows if r.live]
+            booting = [r for r in live if r.state != "ready" and r.ready_at is None]
             now_m = self.clock.monotonic()
             if live:
                 no_live_since = None
-                age = (self.clock.now() - min(r.created_at for r in live)).total_seconds()
-                if age > self.timing.bootstrap_timeout_s:
-                    self.abandon_warm()
-                    raise SessionStop(
-                        "bootstrap_timeout",
-                        f"{model}: not ready {age:.0f} s after its create"
-                        f" (bootstrap_timeout_s {self.timing.bootstrap_timeout_s:.0f})",
-                    )
             else:
                 if no_live_since is None:
                     no_live_since = now_m
@@ -962,6 +1075,15 @@ class SessionCtx:
                         f"{model}: no pod for {NO_CAPACITY_WAIT_S:.0f} s"
                         f" (pool {pool.get('state')} {pool.get('reason')})",
                     )
+            if booting:
+                age = (self.clock.now() - min(r.created_at for r in booting)).total_seconds()
+                if age > self.timing.bootstrap_timeout_s:
+                    self.abandon_warm()
+                    raise SessionStop(
+                        "bootstrap_timeout",
+                        f"{model}: not ready {age:.0f} s after its create"
+                        f" (bootstrap_timeout_s {self.timing.bootstrap_timeout_s:.0f})",
+                    )
             if warm and now_m - last_warm >= WARM_EVERY_S:
                 self.poolmgr.cli("warm", model)
                 last_warm = now_m
@@ -969,55 +1091,134 @@ class SessionCtx:
 
     # -- stopping (every exit path, §3)
 
-    def stop_and_wait(self, reason: str) -> dict[str, Any]:
+    def stop_and_wait(self, reason: str, *, settle_s: float = FALLBACK_SETTLE_S) -> dict[str, Any]:
         """Stop the model (and any other with a live pod), wait for no live pod; after
-        `drain_max_s` + 2 x `reconcile_every_s` (630 s) terminate what is left with
-        `RunpodApi.terminate_pod` from the poolmgr container (`m4_pod_ops terminate`) and
-        report it. Never raises: it is the last thing every exit path does."""
+        `drain_max_s` + 2 x `reconcile_every_s` (630 s) terminate what is left from the
+        poolmgr container (`m4_pod_ops`) and report it. Never raises: it is the last thing
+        every exit path does.
+
+        Order: the trickle's flag (no request starts after it, and nothing waits for one
+        in flight yet); `docker start` of the poolmgr container (C15 may have left it
+        stopped, and the stop and the fallback both exec in it; a no-op otherwise); the
+        wake key deleted and `loom-poolmgr stop` for every model with a live row; then the
+        join of a trickle request that was in flight, and the stop once more if there was
+        one (it may have woken the model after the stop).
+
+        A failed `serving_pods` read is "unknown", never "none left": the driver opens a
+        fresh connection (`Platform.reconnect`) and keeps polling until the 630 s deadline.
+        At the deadline, with rows still live or unreadable, the fallback lists RunPod's
+        pods (`m4_pod_ops list-pods`; the serving account holds only M4's pods, C0) and
+        terminates each `loom-serve-` pod that is not TERMINATED, and each live row's pod
+        id, so a row with no pod id yet (a create in flight) is covered too. Then it
+        waits up to `settle_s` for the rows to settle. `still_live` is None when the rows
+        could not be read at the end."""
         self.stopping = True
         out: dict[str, Any] = {"reason": reason, "fallback_terminated": [], "errors": []}
-        if self.trickle is not None:
-            self.trickle.stop()
-        t0 = self.clock.monotonic()
-        try:
-            models = {self.model} | {r.model_id for r in self.live_rows()}
-        except Exception as e:
-            models = {self.model}
-            out["errors"].append(f"rows: {type(e).__name__}: {e}"[:300])
-        for m in sorted(models):
-            try:
-                self.abandon_warm(m)
-            except Exception as e:
-                out["errors"].append(f"stop {m}: {type(e).__name__}: {e}"[:300])
 
-        def live() -> list[PodRow]:
+        def err(what: str, e: BaseException) -> None:
+            msg = f"{what}: {type(e).__name__}: {e}"[:300]
+            if msg not in out["errors"]:
+                out["errors"].append(msg)
+
+        t0 = self.clock.monotonic()
+        trickle = self.trickle
+        in_flight = False
+        if trickle is not None:
+            in_flight = trickle.in_flight
+            trickle.stop(wait=False)
+        try:
+            self.poolmgr.start()
+        except Exception as e:
+            err("start poolmgr", e)
+
+        def live() -> list[PodRow] | None:
             try:
                 return self.live_rows()
             except Exception as e:
-                out["errors"].append(f"rows: {type(e).__name__}: {e}"[:300])
-                return []
+                err("rows", e)
+                try:
+                    self.platform.reconnect()
+                except Exception as e2:
+                    err("reconnect", e2)
+                return None
+
+        def stop_models(rows: list[PodRow] | None) -> None:
+            for m in sorted({self.model} | {r.model_id for r in rows or []}):
+                try:
+                    self.abandon_warm(m)
+                except Exception as e:
+                    err(f"stop {m}", e)
+
+        stop_models(live())
+        if trickle is not None:
+            ended = trickle.join()
+            if in_flight or not ended:
+                out["stopped_again"] = "a trickle request was in flight at the stop"
+                stop_models(live())
 
         left = live()
-        while left and self.clock.monotonic() - t0 < self.timing.stop_fallback_s:
+        while (left is None or left) and self.clock.monotonic() - t0 < self.timing.stop_fallback_s:
             self.clock.sleep(POLL_S)
             left = live()
-        if left:
+        if left is None or left:
             if self.rehearsal:
-                out["errors"].append("pods still live; no RunPod fallback on the mock backend")
-            for r in left:
-                if not r.pod_id or self.rehearsal:
-                    continue
-                try:
-                    self.poolmgr.module("m4_pod_ops", "terminate", r.pod_id)
-                    out["fallback_terminated"].append(r.pod_id)
-                except Exception as e:
-                    out["errors"].append(f"terminate {r.pod_id}: {type(e).__name__}: {e}"[:300])
-            t1 = self.clock.monotonic()
-            while left and self.clock.monotonic() - t1 < FALLBACK_SETTLE_S:
-                self.clock.sleep(POLL_S)
+                out["errors"].append(
+                    "pods still live or unknown; no RunPod fallback on the mock backend"
+                )
+            else:
+                self._fallback_terminate(left, out, err)
+                t1 = self.clock.monotonic()
                 left = live()
+                while (left is None or left) and self.clock.monotonic() - t1 < settle_s:
+                    self.clock.sleep(POLL_S)
+                    left = live()
         out["stopped_after_s"] = round(self.clock.monotonic() - t0, 1)
-        out["still_live"] = [r.pod_id or r.pod_name for r in left]
+        out["still_live"] = None if left is None else [r.pod_id or r.pod_name for r in left]
         if out["fallback_terminated"]:
             say(f"   fallback: terminated {out['fallback_terminated']} from the poolmgr container")
         return out
+
+    def _fallback_terminate(
+        self,
+        left: list[PodRow] | None,
+        out: dict[str, Any],
+        err: Callable[[str, BaseException], None],
+    ) -> None:
+        """§3's fallback: RunPod's view (every `loom-serve-` pod not TERMINATED) and every
+        live row's pod id, terminated from the poolmgr container."""
+        targets: list[str] = []
+        for r in left or []:
+            if not r.pod_id:
+                out["errors"].append(
+                    f"row {r.id} ({r.state}) has no pod id: terminated through RunPod's list"
+                )
+        try:
+            pods = json.loads(self.poolmgr.module("m4_pod_ops", "list-pods"))
+            out["runpod_listed"] = [
+                {"id": p.get("id"), "name": p.get("name"), "desiredStatus": p.get("desiredStatus")}
+                for p in pods
+            ]
+            for p in pods:
+                name = str(p.get("name") or "")
+                if p.get("desiredStatus") == "TERMINATED" or not p.get("id"):
+                    continue
+                if name.startswith(POD_NAME_PREFIX):
+                    targets.append(str(p["id"]))
+                else:
+                    out["errors"].append(
+                        f"RunPod lists {p.get('id')} ({name}): not a {POD_NAME_PREFIX} pod,"
+                        " left alone"
+                    )
+        except Exception as e:
+            err("list-pods", e)
+        for r in left or []:
+            if r.pod_id and r.pod_id not in targets:
+                targets.append(r.pod_id)
+        if left is None:
+            out["errors"].append("serving_pods could not be read: RunPod's list decided")
+        for pod in targets:
+            try:
+                self.poolmgr.module("m4_pod_ops", "terminate", pod)
+                out["fallback_terminated"].append(pod)
+            except Exception as e:
+                err(f"terminate {pod}", e)

@@ -208,6 +208,32 @@ def test_c6_70b_fails_on_a_new_pod_after_the_kill_and_still_stops(
     assert env.kit.runner.cli_count("stop", env.model) == 1
 
 
+@pytest.mark.parametrize("fails", ["stream", "terminate"])
+def test_c6_70b_stops_the_model_when_the_stream_or_the_kill_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    """The 70B's C6 ends the pod: on every exit path the trickle is stopped, the wake key
+    deleted and `loom-poolmgr stop` sent, even when the stream breaks before the kill or
+    the terminate script errors."""
+    env = usage_ctx(tmp_path, monkeypatch, phase="70b")
+    box = Box(env)
+    route_kill(env, box)
+    env.ctx.trickle = Trickle(lambda: None, env.kit.clock)
+    if fails == "stream":
+        env.gw.route = lambda body: httpx.Response(502, json={"error": {"code": "bad_gateway"}})
+    else:
+
+        def broken(args: list[str], stdin: str) -> str:
+            raise RuntimeError("RunPod 500")
+
+        env.kit.runner.scripts["terminate"] = broken
+    with pytest.raises((AcceptanceError, RuntimeError)):
+        usage.c6(env.ctx, ItemResult("c6", "C6"))
+    assert env.kit.runner.cli == [["stop", env.model]]
+    assert env.ctx.trickle.stopped
+    assert env.kit.platform.wakes_deleted == [env.model]
+
+
 @pytest.mark.parametrize(
     ("box_kw", "billed", "match"),
     [

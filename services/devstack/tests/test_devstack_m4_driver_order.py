@@ -122,7 +122,8 @@ def usage_error(*argv: str) -> str:
     return err.getvalue()
 
 
-RUN_8B = ["run", "--phase", "8b", "--domain", "example.test"]
+RUN_8B = ["run", "--phase", "8b", "--domain", "example.test", "--elastic-ip", "44.212.10.20"]
+RUN_70B = ["run", "--phase", "70b", "--domain", "example.test", "--elastic-ip", "44.212.10.20"]
 C3 = ["--other-ip", "8.8.4.4", "--c3-csr", "AAAA"]
 
 
@@ -136,11 +137,54 @@ def test_run_needs_c3s_arguments_unless_c3_is_left_out() -> None:
 
 
 def test_the_70b_needs_the_fp8_smoke() -> None:
-    err = usage_error("run", "--phase", "70b", "--domain", "example.test", *C3)
+    err = usage_error(*RUN_70B, *C3)
     assert "--fp8-smoke" in err
-    assert "outside" in usage_error(
-        "run", "--phase", "70b", "--domain", "d", *C3, "--fp8-smoke", "r", "--fp8-smoke-usd", "9"
+    assert "outside" in usage_error(*RUN_70B, *C3, "--fp8-smoke", "r", "--fp8-smoke-usd", "9")
+
+
+def smoke(*pairs: tuple[str, str]) -> list[str]:
+    out: list[str] = []
+    for run_id, cost in pairs:
+        out += ["--fp8-smoke", run_id, "--fp8-smoke-usd", cost]
+    return out
+
+
+def test_the_fp8_smoke_comes_in_pairs_one_per_run_at_most_two() -> None:
+    """§3 (branch m4-cap-35): one pair per smoke run, the failed one too; a third run is
+    not allowed (two failed runs stop M4 before the 70B)."""
+    assert "pairs" in usage_error(*RUN_70B, *C3, "--fp8-smoke", "r1")
+    assert "pairs" in usage_error(*RUN_70B, *C3, *smoke(("r1", "1.1")), "--fp8-smoke", "r2")
+    assert "at most 2" in usage_error(
+        *RUN_70B, *C3, *smoke(("r1", "1.1"), ("r2", "0.9"), ("r3", "0.9"))
     )
+    args = m4.parser().parse_args([*RUN_70B, *C3, *smoke(("r1", "1.19"), ("r2", "0.93"))])
+    runs = m4.smoke_runs_of(args)
+    assert [(r.run_id, str(r.usd)) for r in runs] == [("r1", "1.19"), ("r2", "0.93")]
+    # `plan` takes the costs alone.
+    plan = m4.parser().parse_args(["plan", "--phase", "70b", "--fp8-smoke-usd", "0.93"])
+    assert [str(r.usd) for r in m4.smoke_runs_of(plan)] == ["0.93"]
+
+
+def test_run_needs_a_public_elastic_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """§4 C0 checks the serving file's [<EIP>/32]; without the EIP it could only check
+    "one /32", and C2 and C13 would fail after a paid pod is up."""
+    monkeypatch.delenv("LOOM_ELASTIC_IP", raising=False)
+    no_eip = ["run", "--phase", "8b", "--domain", "example.test", *C3]
+    assert "--elastic-ip" in usage_error(*no_eip)
+    assert "public IPv4" in usage_error(*no_eip, "--elastic-ip", "10.1.2.3")
+    assert "not an IP address" in usage_error(*no_eip, "--elastic-ip", "not-an-ip")
+
+
+@pytest.mark.parametrize("value", ["900", "301", "0"])
+def test_a_paid_run_waits_at_most_300_s_for_a_manual_step(value: str) -> None:
+    """§3: MANUAL steps in paid sessions wait at most 300 s; the steps' planned lengths
+    (the budget rule) assume it."""
+    assert "at most 300 s" in usage_error(*RUN_8B, *C3, "--manual-timeout-s", value)
+
+
+def test_a_rehearsal_may_wait_longer_for_a_manual_step() -> None:
+    args = m4.parser().parse_args(["rehearse", "--manual-timeout-s", "900"])
+    assert args.manual_timeout_s == 900
 
 
 def test_gateway_url_is_for_a_local_rehearsal_only(monkeypatch: pytest.MonkeyPatch) -> None:

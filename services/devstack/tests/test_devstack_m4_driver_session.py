@@ -24,6 +24,7 @@ from loom_devstack.m4_session import (
     M4Start,
     SessionCtx,
     SessionStop,
+    StopRequested,
     Tenant,
     Trickle,
 )
@@ -165,12 +166,17 @@ def test_a_failing_item_does_not_stop_the_session(tmp_path: Path) -> None:
 
 def test_a_refused_preflight_creates_nothing(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path)
+    k.platform.add_row("theirs", ready=True)  # e.g. the live row C0 refused on
     rec = Recorder()
     rec.raises["c0"] = AssertionError("preflight refused: 1 problem(s)")
     run(ctx, rec)
     assert rec.calls == ["c0"]  # no wake, no C18 (nothing was started)
     assert ctx.report.stop is not None and ctx.report.stop["reason"] == "preflight"
     assert k.runner.cli_count("warm", M8) == 0
+    # Nothing this session woke: no stop of a model, no terminate of a pod not its own.
+    assert k.runner.cli == [] and k.runner.script_calls == []
+    assert ctx.report.stopping is not None and "skipped" in ctx.report.stopping
+    assert k.platform.rows[0].live
 
 
 def test_the_budget_refuses_before_the_wake(tmp_path: Path) -> None:
@@ -225,15 +231,107 @@ def test_a_signal_stops_the_model_and_waits(tmp_path: Path, name: str) -> None:
                 handler(sig, None)
 
         k.runner.cli_hooks.insert(0, second)
-        run(ctx, rec)
+        saved: list[dict[str, Any]] = []
+        m4.run_session(
+            ctx,
+            m4.select_items(ctx.phase, None),
+            rec.table(),
+            save=lambda c: saved.append(c.report.to_json()),
+        )
     finally:
         restore()
     assert signal.getsignal(sig) is not handler
-    assert rec.calls[-2:] == ["c2", "c18"]
+    assert rec.calls[-1] == "c2"  # C18 is left to `teardown` after a signal stop
+    assert ctx.results["c18"].status == "NOT RUN"
+    assert "teardown" in ctx.results["c18"].notes[0]
     assert ctx.report.stop is not None
     assert ctx.report.stop == {"reason": "signal", "detail": name, "at": ctx.report.stop["at"]}
     assert ctx.report.session["signals"] == [name, name]
     assert ctx.report.stopping is not None and ctx.report.stopping["still_live"] == []
+    # The report is written right after the stop, before anything else in the exit path.
+    first_with_stop = next(d for d in saved if d["stopping"] is not None)
+    assert first_with_stop["stopping"]["still_live"] == []
+    assert "c18" not in [i["item"] for i in first_with_stop["items"]]
+
+
+def test_a_second_signal_does_not_interrupt_the_cleanup_of_the_first(tmp_path: Path) -> None:
+    """A second SIGTERM while an item cleans up after the first (C15's `docker start` of
+    the poolmgr container in its finally) is recorded, never raised."""
+    sig = signal.SIGTERM
+    ctx, _ = make_ctx(tmp_path)
+    restore = m4.install_signals(ctx)
+    try:
+        handler = signal.getsignal(sig)
+        assert callable(handler)
+        with pytest.raises(StopRequested):
+            handler(sig, None)
+        assert not ctx.stopping  # still inside the item: its finally runs now
+        handler(sig, None)  # must not raise
+        handler(signal.SIGINT, None)
+    finally:
+        restore()
+    assert ctx.stop_signal == "SIGTERM" and ctx.stop_event.is_set()
+    assert ctx.report.session["signals"] == ["SIGTERM", "SIGTERM", "SIGINT"]
+
+
+def test_a_failed_c7_without_a_ready_model_ends_the_session(tmp_path: Path) -> None:
+    """§3: later items would wake the model outside wait_ready's stop rules."""
+    import httpx
+
+    ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
+    ctx.trickle = Trickle(lambda: None, k.clock)
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    ctx.http = httpx.Client(
+        base_url="https://api.example.test/v1", transport=httpx.MockTransport(down)
+    )
+    rec = Recorder()
+    m4.run_session(ctx, m4.select_items("8b", None), rec.table())
+    assert rec.calls == ["c0", "c18"]  # the wake failed before C7's own checks
+    assert ctx.results["c7"].status == "FAIL"
+    assert ctx.report.stop is not None and ctx.report.stop["reason"] == "error"
+    assert "C7 FAIL" in ctx.report.stop["detail"]
+    assert k.runner.cli_count("stop", M8) == 1  # it woke the model: stopped
+    assert ctx.trickle.stopped and ctx.trickle.sent == 0
+
+
+def test_a_failed_c7_with_a_ready_model_goes_on(tmp_path: Path) -> None:
+    ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
+    ready_box(ctx, k)
+    rec = Recorder()
+    rec.raises["c7"] = AssertionError("no Retry-After")
+    run(ctx, rec, "c13")
+    assert rec.calls == ["c0", "c7", "c13", "c18"] and ctx.report.stop is None
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="flock is POSIX")
+def test_one_driver_at_a_time(tmp_path: Path) -> None:
+    """A second `run` or `teardown` while a detached session goes on is refused before it
+    reads the box (it would stop that session's model)."""
+    acc = tmp_path / "acceptance"
+    with m4.session_lock(acc):
+        with (
+            pytest.raises(m4.SessionLocked, match="another loom-m4-acceptance session"),
+            m4.session_lock(acc),
+        ):
+            pass
+        args = m4.parser().parse_args(["teardown", "--acceptance-dir", str(acc)])
+        called: list[str] = []
+        real = m4.box_ctx
+        try:
+            m4.box_ctx = lambda *a: called.append("box") or real(*a)  # type: ignore[assignment]
+            assert m4.cmd_teardown(args) == 1
+            run_args = m4.parser().parse_args(
+                ["run", "--phase", "8b", "--acceptance-dir", str(acc), "--domain", "d"]
+            )
+            assert m4.cmd_session(run_args, "8b") == 1
+        finally:
+            m4.box_ctx = real  # type: ignore[assignment]
+        assert called == []
+    with m4.session_lock(acc):  # released
+        pass
 
 
 def is_stub(fn: Any) -> bool:
