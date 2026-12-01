@@ -344,6 +344,26 @@ and deterministic for CI's flake check. No test calls RunPod.
 
 ## 9. Open questions for the user
 
+**Answered by the user, 2026-12-01** (the sections above still need updating to match):
+
+1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
+   alarms stay live after M4.
+2. (b): the narrow IAM user, its key in Secrets Manager container `poolmgr-lease-writer`.
+3. Accepted as written.
+4. **Changed: bill the engine's delta.** On a client abort, billed completion tokens are
+   the engine's counter delta, not what the client saw: a slow-reading client that hangs
+   up must not get the tokens the engine ran ahead with for free. This changes contracts §9,
+   `loom_platform` and its tests, and M1's abort check, in one change.
+5. **Changed: C19 on both models.** The user approved up to $5 more for it: M4's cap is
+   **$25** ($20 + $5 for C19). §3, §6 and the driver's plan move to that.
+6. **Changed: a real certificate.** C3's probe uses a throwaway client certificate from the
+   pod CA, valid about 15 minutes, made for the probe and deleted after it; the gateway's
+   own key never leaves the box. The pass rule is unchanged (zero bytes, the refused line).
+7. **Changed: add the FP8 smoke.** Run `runpod-smoke-fp8` (about $0.93, bench account)
+   before the 70B session, as well as the rehearsal and 8B-first.
+
+The questions as first asked:
+
 1. **One yes for M4's infrastructure.** The prerequisites need one `terraform apply` on
    the live stack and one `images` dispatch. The apply adds two secret containers (P6,
    P7), or three with Q2(b), about $0.80 or $1.20 a month, a new kind of spend; the lease
