@@ -714,9 +714,13 @@ class SessionCtx:
     `shared` keys (writer -> readers):
       "wake": {"status", "code", "retry_after_s", "at"} (driver -> C1, C7)
       "c1_calls": list of acceptance.Call (C1 -> C4)
+      "c1_repeat": (first, second) request ids of C1's repeated chat prompt (C1 -> C4)
+      "c1_stream_usage": per streamed call, chunk counts with and without usage (C1 -> C4)
       "c10_substrings": list[str], 20 distinctive 40-character substrings (C10 -> C12)
       "c10_windows": list of (start, end) aware UTC datetimes of C10's measured windows
                      (C10 -> C8, C9)
+      "c10_rtt": per window, the gateway's RTT histogram deltas by replica (C10 -> C8)
+      "pod_engine_log_bytes": {"pod_id", "bytes"} of engine.log (C13 -> C12)
       "c1_window", "c10_window": (start, end) of the item (driver, from `windows`)
       "c6_replacement": PodRow of the replacement (C6 -> C15, 8B)
       "c5b": {"cut_fired": bool, "bytes_at_cut": int, ...} (C5b -> the report's gate)
