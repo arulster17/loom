@@ -426,9 +426,10 @@ M4 → M5, with M4 run on the AWS box; the home variant is not built.
 | M5 | Go-live in the chosen mode (invite-only preview unless decided otherwise) | Cap $35 for the window, then the mode's cost | Both models live, Stripe test mode [deliverable 3]; dashboards show cost per 1M served next to the Lab prediction; the M4 checks pass again on both models; a written acceptance note like `phase0-acceptance.md` |
 
 **M4 spec (draft, 2026-12-01):** [phase1-m4-spec.md](phase1-m4-spec.md): prerequisites,
-run sequence and stop rules, acceptance items C0-C19, the load test against the Lab's
-rows, cost under the $20 cap, the driver `loom-m4-acceptance` (not built), and the open
-questions for the user.
+serving modes (the box rests in the mock mode after M4), run sequence and stop rules,
+acceptance items C0-C19, the load test against the Lab's rows, cost under the $20 cap
+(worst case $19.17), the driver `loom-m4-acceptance` (not built), and the open questions
+for the user.
 
 **M2 status (2026-11-16; merged into `main` the same day, PR #8):** built on branch `phase1-m2-pool` to
 [phase1-m2-spec.md](phase1-m2-spec.md): `services/poolmgr` (lifecycle, health rules,
