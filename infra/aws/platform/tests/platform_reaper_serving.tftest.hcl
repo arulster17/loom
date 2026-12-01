@@ -1,7 +1,8 @@
 # A7 (docs/phase1-m3-spec.md §13, §5.2 reaper_serving): the serving RunPod reaper
 # (`loom-serving-runpod-reaper`): serving rule on, lease bucket set, dry run on, key from
 # serving-runpod-key; its 15-minute schedule disabled while serving_reaper_enabled = false
-# (the default) and enabled when true.
+# (the default) and enabled when true. Dry run follows var.serving_reaper_dry_run (default
+# true) since M4's P11; platform_m4_prereqs covers that variable.
 #
 # Addresses this file expects (the spec names none):
 #   aws_lambda_function.serving_reaper                       the Lambda

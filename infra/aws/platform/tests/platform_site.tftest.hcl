@@ -3,7 +3,8 @@
 # SSM parameter /loom/platform/site (String), whose JSON has exactly the 7 keys of §6.12:
 # domain, brand_name, ops_email, releases_bucket (from the variables, the bucket name may
 # come from the bucket), db_host, db_port (a JSON number) and db_master_secret_arn (from
-# the RDS instance's address, port and master_user_secret[0].secret_arn); only the
+# the RDS instance's address, port and master_user_secret[0].secret_arn), plus M4's
+# elastic_ip and lease_bucket (docs/phase1-m4-spec.md §2 P10; platform_m4_prereqs); only the
 # instance role may read it. (The scan for domain literals and loom-deploy's rendering are
 # pytest, another area.)
 #
@@ -13,7 +14,8 @@
 #   aws_s3_bucket.releases                         the releases bucket (see platform_releases_bucket)
 #   aws_iam_role_policy.instance                   the instance role's inline policy
 #   aws_iam_role_policy.serving_reaper, aws_iam_role_policy.github_images,
-#   aws_iam_user_policy.ses_smtp                   the stack's other identities' policies
+#   aws_iam_user_policy.ses_smtp,
+#   aws_iam_user_policy.poolmgr_lease_writer       the stack's other identities' policies
 # A run cannot omit a variable that has no default (terraform test stops with "No value
 # for required variable" before any assertion), so "no default" is read from
 # variables.tf through the source scan.
@@ -112,10 +114,12 @@ run "site_parameter_holds_the_keys_of_6_12" {
       db_master_secret_arn = aws_db_instance.platform.master_user_secret[0].secret_arn
       db_port              = aws_db_instance.platform.port
       domain               = "example.test"
+      elastic_ip           = aws_eip.platform.public_ip
+      lease_bucket         = aws_s3_bucket.leases.bucket
       ops_email            = "ops@example.test"
       releases_bucket      = "loom-test-releases"
     })
-    error_message = "The site parameter is exactly the JSON of §6.12: {\"domain\", \"brand_name\", \"ops_email\", \"releases_bucket\" (the variables), \"db_host\" (aws_db_instance.platform.address), \"db_port\" (its port, a JSON number), \"db_master_secret_arn\" (master_user_secret[0].secret_arn)}, nothing else. Got ${aws_ssm_parameter.site.insecure_value == null || aws_ssm_parameter.site.insecure_value == "" ? nonsensitive(aws_ssm_parameter.site.value) : aws_ssm_parameter.site.insecure_value}."
+    error_message = "The site parameter is exactly the JSON of §6.12: {\"domain\", \"brand_name\", \"ops_email\", \"releases_bucket\" (the variables), \"db_host\" (aws_db_instance.platform.address), \"db_port\" (its port, a JSON number), \"db_master_secret_arn\" (master_user_secret[0].secret_arn), and M4's \"elastic_ip\" (aws_eip.platform.public_ip) and \"lease_bucket\" (the lease bucket's name)}, nothing else. Got ${aws_ssm_parameter.site.insecure_value == null || aws_ssm_parameter.site.insecure_value == "" ? nonsensitive(aws_ssm_parameter.site.value) : aws_ssm_parameter.site.insecure_value}."
   }
 
   # The mocked instance's values, so the comparison above is not between two defaults.
@@ -158,6 +162,8 @@ run "site_parameter_follows_the_variables" {
       db_master_secret_arn = aws_db_instance.platform.master_user_secret[0].secret_arn
       db_port              = aws_db_instance.platform.port
       domain               = "other-placeholder.test"
+      elastic_ip           = aws_eip.platform.public_ip
+      lease_bucket         = aws_s3_bucket.leases.bucket
       ops_email            = "other-ops@other-placeholder.test"
       releases_bucket      = "other-test-releases"
     })
@@ -187,12 +193,13 @@ run "only_the_instance_role_reads_the_site_parameter" {
         aws_iam_role_policy.serving_reaper.policy,
         aws_iam_role_policy.github_images.policy,
         aws_iam_user_policy.ses_smtp.policy,
+        aws_iam_user_policy.poolmgr_lease_writer.policy,
       ] :
       alltrue([
         for a in flatten([for s in jsondecode(p).Statement : flatten([s.Action]) if s.Effect == "Allow"]) :
         !startswith(lower(a), "ssm:") && !can(regex("^[^:]*[*?]", a))
       ])
     ])
-    error_message = "No other role or user of the stack may read SSM parameters (serving reaper, OIDC role, SES SMTP user): no ssm: action and no wildcard service prefix (*, *:*)."
+    error_message = "No other role or user of the stack may read SSM parameters (serving reaper, OIDC role, SES SMTP user, lease writer): no ssm: action and no wildcard service prefix (*, *:*)."
   }
 }

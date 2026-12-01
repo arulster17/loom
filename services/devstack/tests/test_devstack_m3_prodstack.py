@@ -292,6 +292,11 @@ def user_store(master_pw: str) -> dict[str, str | None]:
         "ses-smtp": json.dumps({"username": "AKIAM3PRODTEST0000", "password": tok()}),
         "grafana": None,
         "serving-runpod-key": None,
+        # M4's containers (infra/aws/platform secrets.tf): `secrets init` makes poolmgr-ssh;
+        # the serving mode m3 reads none of them.
+        "poolmgr-runpod-key": None,
+        "poolmgr-ssh": None,
+        "poolmgr-lease-writer": None,
         MASTER_ARN: json.dumps({"username": "loom_owner", "password": master_pw}),
     }
 
@@ -790,3 +795,43 @@ def test_m4_1_the_manager_runs_with_its_ca_bundle(stack: Stack) -> None:
     assert cid, "no poolmgr container"
     env = json.loads(sh("docker", "inspect", "-f", "{{json .Config.Env}}", cid).stdout)
     assert "LOOM_POOLMGR_CA_BUNDLE=/run/loom/secrets/poolmgr/ca-bundle.crt" in env, env
+
+
+def container_env(stack: Stack, svc: str) -> dict[str, str]:
+    """The environment the service's process runs with (/proc/1/environ). Not `docker
+    inspect`'s Config.Env: a name compose.prod.yml lists without a value and compose.env
+    does not set is kept there as a bare `NAME`, which the daemon leaves out of the
+    process."""
+    cid = stack.compose("ps", "-q", svc, timeout=60).stdout.strip()
+    assert cid, f"no {svc} container"
+    raw = sh("docker", "exec", cid, "cat", "/proc/1/environ").stdout
+    return dict(e.split("=", 1) for e in raw.split("\0") if e)
+
+
+def test_m4_the_stack_runs_in_the_serving_mode_m3(stack: Stack) -> None:
+    """M4 P10 (docs/phase1-m4-spec.md §2): an apply without --serving runs the mode m3
+    (release.json records it), and the real compose passes compose.env's set: the manager
+    has the mock backend's three variables and none of the RunPod ones, the gateway no
+    LOOM_CLOUD (the default, local), and both read serving.m3.yaml from the serving
+    directory."""
+    box = stack.need()
+    rec = json.loads((box.var_lib / "release.json").read_text())
+    assert rec.get("serving") == "m3", rec.get("serving")
+    rendered = box.run_loom / "serving" / "serving.yaml"
+    assert rendered.read_bytes() == (ROOT / "deploy" / "serving.m3.yaml").read_bytes()
+    poolmgr = container_env(stack, "poolmgr")
+    assert poolmgr.get("LOOM_POOLMGR_MOCK_BACKEND") == "true", poolmgr
+    assert poolmgr.get("LOOM_POOLMGR_LOCAL_HOST") == "poolmgr", poolmgr
+    assert poolmgr.get("LOOM_POOLMGR_ALLOW_CIDRS") == "10.214.0.0/24", poolmgr
+    assert poolmgr.get("LOOM_POOLMGR_SERVING_YAML") == "/etc/loom/serving/serving.yaml"
+    for name in (
+        "LOOM_POOLMGR_LEASE_BUCKET",
+        "LOOM_POOLMGR_PROXY_BUNDLE",
+        "LOOM_POOLMGR_SSH_KEY",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "RUNPOD_API_KEY",
+    ):
+        assert name not in poolmgr, f"the m3 manager has {name}"
+    gateway = container_env(stack, "gateway")
+    assert "LOOM_CLOUD" not in gateway, gateway.get("LOOM_CLOUD")
+    assert gateway.get("LOOM_SERVING_YAML") == "/etc/loom/serving/serving.yaml"

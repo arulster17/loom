@@ -1,4 +1,5 @@
-# A5 (docs/phase1-m3-spec.md §13, §5.2 secrets): every secret of §5.2 exists, none has an
+# A5 (docs/phase1-m3-spec.md §13, §5.2 secrets): every secret of §5.2 (and M4's three,
+# docs/phase1-m4-spec.md §2 P6, P7, P9; platform_m4_prereqs) exists, none has an
 # aws_secretsmanager_secret_version in Terraform, each resource policy names only its
 # reader role (the instance role; for serving-runpod-key, the serving reaper's role).
 #
@@ -53,8 +54,9 @@ run "every_secret_of_5_2_exists" {
     condition = length(setsubtract(toset([
       "stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca",
       "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key",
+      "poolmgr-runpod-key", "poolmgr-ssh", "poolmgr-lease-writer",
     ]), toset(keys(aws_secretsmanager_secret.platform)))) == 0
-    error_message = "Missing secrets (keys of aws_secretsmanager_secret.platform): ${jsonencode(setsubtract(toset(["stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca", "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key"]), toset(keys(aws_secretsmanager_secret.platform))))}."
+    error_message = "Missing secrets (keys of aws_secretsmanager_secret.platform): ${jsonencode(setsubtract(toset(["stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca", "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key", "poolmgr-runpod-key", "poolmgr-ssh", "poolmgr-lease-writer"]), toset(keys(aws_secretsmanager_secret.platform))))}."
   }
 
   assert {

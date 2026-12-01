@@ -16,6 +16,12 @@ locals {
     "ses-smtp"           = "SMTP username and credential"
     "grafana"            = "the Grafana admin credential"
     "serving-runpod-key" = "the serving RunPod API key (empty until M4; only the serving reaper reads it)"
+
+    # M4 (docs/phase1-m4-spec.md §2 P6, P7, P9). Read by the instance role, like the ones
+    # above; the instance role is the reader of every secret except serving-runpod-key.
+    "poolmgr-runpod-key"   = "the pool manager's RunPod API key for the serving account (plain string; the operator puts it, M4)"
+    "poolmgr-ssh"          = "the pool manager's SSH private key for serving pods (made by secrets init, M4)"
+    "poolmgr-lease-writer" = "access_key_id, secret_access_key of the IAM user loom-poolmgr-lease-writer (the operator creates the key, M4)"
   }
 }
 
