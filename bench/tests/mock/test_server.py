@@ -590,6 +590,21 @@ def test_metrics_counters_move_and_prefix_cache(make_client):
     assert after["vllm:num_requests_waiting"] == 0
 
 
+def test_metrics_count_the_prompt_once_per_choice(make_client):
+    """vLLM v1 fans `n` out into child requests, each counting the prompt in
+    `vllm:prompt_tokens_total`; the usage counts it once. M1 acceptance item a part 1b
+    (`engine_prompt_tokens` in loom_devstack.acceptance) relies on both."""
+    c = make_client()
+    before = metrics(c)
+    data = chat(c, "Tell a story.", max_tokens=40, n=3).json()
+    after = metrics(c)
+    usage = data["usage"]
+    prompt = after["vllm:prompt_tokens_total"] - before["vllm:prompt_tokens_total"]
+    generated = after["vllm:generation_tokens_total"] - before["vllm:generation_tokens_total"]
+    assert prompt == 3 * usage["prompt_tokens"]
+    assert generated == usage["completion_tokens"]  # summed over the choices
+
+
 def test_client_disconnect_aborts_request(make_client):
     # Real-time simulation: the 2000-token answer takes ~12 s, so it is surely still
     # running when checked (sped up, it can finish before the check on a busy machine).

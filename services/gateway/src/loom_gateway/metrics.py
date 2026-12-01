@@ -120,6 +120,18 @@ class GatewayMetrics:
             ["model", "reason"],
             registry=r,
         )
+        self.unforwarded = Counter(
+            "loom_gateway_unforwarded_completion_tokens",
+            "Completion tokens received from the engine and billed but never sent to the "
+            "client (a stream that ended early behind a slow or departed client)",
+            ["model"],
+            registry=r,
+        )
+        self.stream_backlog = Gauge(
+            "loom_gateway_stream_backlog_bytes",
+            "Bytes received from engines and not yet sent to clients, over all open streams",
+            registry=r,
+        )
         self.upstream_failures = Counter(
             "loom_gateway_upstream_failures",
             "Failed upstream attempts before the first byte",

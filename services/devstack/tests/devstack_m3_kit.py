@@ -19,7 +19,9 @@ directory of fake tools put first on `PATH`:
   the one fake that is not Python: it runs most often);
 - `docker`: either a fake (`fake_docker=True`: answers `login`, `compose pull`, `compose run
   --rm <svc>`, `compose up -d --no-deps <svc>`, `compose ps -q <svc>` and `inspect` as
-  §6.12 describes, and M4's `compose exec <svc>`, from a small config) or a wrapper
+  §6.12 describes, M4's `compose exec <svc>`, and M4's detached driver: `compose run -d
+  --name <name>`, then `logs`, `wait`, `rm` and `inspect` of that name, from a small
+  config) or a wrapper
   around the real docker that records
   and answers only `login` and `compose pull` (A15's harness).
 
@@ -685,7 +687,29 @@ if argv[:1] == ["compose"]:
     if sub == "run":
         names = positional(rest, RUN_VALUED)
         svc = names[0] if names else ""
-        sys.exit(int(cfg.get("run_exit", {}).get(svc, 0)))
+        code = int(cfg.get("run_exit", {}).get(svc, 0))
+        if "-d" in rest or "--detach" in rest:
+            # M4's detached driver: a named container that has already ended with `code`
+            # (`docker logs` prints `run_log`, `docker wait` its code). `run_start_exit`:
+            # compose itself fails to start it, leaving the container `created` (as Docker
+            # does on an OCI error) when `run_start_created` is set.
+            name = rest[rest.index("--name") + 1] if "--name" in rest else f"{svc}-run-1"
+            if name in cfg.get("containers", {}):  # Docker refuses a name in use
+                sys.stderr.write(f"Conflict. The container name /{name} is already in use\n")
+                sys.exit(1)
+            if int(cfg.get("run_start_exit", 0)):
+                if cfg.get("run_start_created"):
+                    cfg.setdefault("containers", {})[name] = {"service": svc,
+                                                              "status": "created"}
+                    save()
+                sys.stderr.write("cannot start the container\n")
+                sys.exit(int(cfg["run_start_exit"]))
+            cfg.setdefault("containers", {})[name] = {"service": svc, "status": "exited",
+                                                      "exit": code}
+            save()
+            print(name)
+            sys.exit(0)
+        sys.exit(code)
     if sub == "up":
         # Compose leaves a running container as it is unless `--force-recreate` (or a new
         # image or config, which this fake does not model): a changed bind-mounted file
@@ -729,6 +753,28 @@ if argv[:1] == ["compose"]:
         sys.exit(int(cfg.get("exec_exit", {}).get(svc, 0)))
     sys.exit(0)
 
+# M4's detached driver's container (`compose run -d --name`), by name: `containers`.
+CONTAINERS = cfg.get("containers", {})
+if argv[:1] in (["logs"], ["wait"], ["rm"]):
+    names = [w for w in argv[1:] if not w.startswith("-")]
+    known = [n for n in names if n in CONTAINERS]
+    if len(known) != len(names) or not names:
+        sys.stderr.write(f"Error response from daemon: No such container: {names}\n")
+        sys.exit(1)
+    for n in names:
+        c = CONTAINERS[n]
+        if argv[0] == "logs":
+            sys.stdout.write(cfg.get("run_log", {}).get(c["service"], ""))
+        elif argv[0] == "wait":
+            print(c.get("exit", 0))
+        else:
+            if c.get("status") == "running" and "-f" not in argv:
+                sys.stderr.write(f"Error: container {n} is running\n")
+                sys.exit(1)
+            del CONTAINERS[n]
+            save()
+    sys.exit(0)
+
 if argv[:1] == ["inspect"] or argv[:2] == ["container", "inspect"]:
     words = argv[1:] if argv[0] == "inspect" else argv[2:]
     fmt, ids, i = "", [], 0
@@ -742,7 +788,13 @@ if argv[:1] == ["inspect"] or argv[:2] == ["container", "inspect"]:
             ids.append(w)
         i += 1
     for cid in ids:
-        svc = cid[4:] if cid.startswith("cid-") else cid
+        if cid in CONTAINERS:
+            print(CONTAINERS[cid].get("status", "exited"))
+            continue
+        if not cid.startswith("cid-"):
+            sys.stderr.write(f"Error: No such object: {cid}\n")
+            sys.exit(1)
+        svc = cid[4:]
         n = cfg.get("started", {}).get(svc, 0)
         if "StartedAt" in fmt:
             print(f"2026-11-18T00:00:{n:02d}.000000000Z")

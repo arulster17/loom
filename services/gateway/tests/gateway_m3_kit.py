@@ -1,12 +1,13 @@
 """Helpers for the before-M3 review-fix tests (docs/m3-review-fixes-spec.md, "Gateway"):
 engines the shared `FakeEngine` cannot play (one that records when each request reached
 it and then stalls, one that floods a stream with large chunks), routing a model to them,
-and small polling and metric helpers."""
+a client that stops reading, and small polling and metric helpers."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -116,6 +117,31 @@ class FloodEngine:
             await asyncio.sleep(3600)  # never finishes: the deadline must cut it
 
         return StreamingResponse(events(), media_type="text/event-stream")
+
+
+async def open_stalled_stream(url: str, key: str, body: bytes) -> tuple[socket.socket, float]:
+    """POST a streaming request over a raw socket with a tiny receive buffer, read the
+    response head, then never read again. Returns the socket and the send time."""
+    host, port = "127.0.0.1", int(url.rsplit(":", 1)[1])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    await asyncio.to_thread(sock.connect, (host, port))
+    head = (
+        f"POST /v1/chat/completions HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"Authorization: Bearer {key}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    ).encode()
+    t_send = time.perf_counter()
+    await asyncio.to_thread(sock.sendall, head + body)
+    got = b""
+    while b"\r\n\r\n" not in got:
+        chunk = await asyncio.to_thread(sock.recv, 1024)
+        assert chunk, "the gateway closed the connection before the response head"
+        got += chunk
+    assert got.startswith(b"HTTP/1.1 200"), got[:200]
+    return sock, t_send
 
 
 async def route_to(stack: Any, app: Starlette, model: str, replica_id: str) -> str:

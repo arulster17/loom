@@ -5,10 +5,12 @@ After a successful reserve every path ends in exactly one `settle` call, which r
 the reservation, charges the engine-reported tokens and appends the usage event:
 
 - complete: the engine's final usage, status `ok`;
-- client gone mid-stream: usage of the chunks forwarded (prompt plus each choice's last
-  running count, `sse.UsageTracker`), status `aborted`;
-- pod lost mid-stream (or the request timeout): the same, after an `upstream_lost` error
-  chunk and `[DONE]`;
+- any other end of a stream (client gone, client too slow, pod lost, the request
+  timeout, shutdown): the usage of the events received from the engine (the engine's
+  final usage if it arrived, else the prompt plus each choice's last running count,
+  `sse.UsageTracker`), whether or not they reached the client, status `aborted`. The
+  upstream is read independently of the client (`StreamResponse`), so a client that
+  stops reading cannot make the engine run ahead of what is billed;
 - engine 4xx, or no replica answered: nothing billed, status `error`.
 
 A failure before the first byte reaches the client (connect error, TLS failure, 5xx,
@@ -25,6 +27,7 @@ import logging
 import math
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass
 from typing import Any
@@ -42,6 +45,7 @@ from loom_gateway.spool import SettleSpool
 from loom_gateway.sse import (
     DONE_EVENT,
     ChunkRewriter,
+    Processed,
     UsageTracker,
     client_usage,
     sse_payloads,
@@ -63,6 +67,8 @@ _PASS_THROUGH = (400, 413, 422)  # engine statuses that are the client's fault
 _BACKGROUND: set[asyncio.Task[Any]] = set()
 # How long shutdown waits for the settles it started (each retries Redis briefly).
 SHUTDOWN_SETTLE_S = 5.0
+# The trailing writes of a stream that ended early (backlog, error chunk, [DONE]).
+STREAM_FLUSH_S = 5.0
 
 
 async def shielded[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -164,7 +170,7 @@ class Proxy:
 
     async def abort_streams(self, timeout_s: float = SHUTDOWN_SETTLE_S) -> int:
         """Shutdown: cut every open stream (error chunk and [DONE] to the client, the
-        tokens streamed billed as `aborted`, reservation released) and wait for them to
+        tokens received billed as `aborted`, reservation released) and wait for them to
         finish. Streams that start afterwards are cut at once. Returns how many were cut."""
         self.shutting_down = True
         streams = list(self.live)
@@ -573,8 +579,18 @@ def error_response(error: ApiError, headers: dict[str, str]) -> Response:
 
 
 class StreamResponse(Response):
-    """SSE pass-through that notices a client disconnect while waiting on the engine
-    (uvicorn's `send` silently drops data after one) and always settles."""
+    """SSE pass-through billed for what the engine sent (contracts §9 "Stream reading").
+
+    Two tasks: `_read` takes the engine's events as fast as they come, records each
+    one's usage (`received`, what is billed) and queues it; `_write` hands the queue to
+    the client. A client that stops reading therefore never slows the reader: once the
+    queue would hold more than LOOM_STREAM_BACKLOG_BYTES while the engine is still
+    sending, the stream is cut (`client_too_slow`), which closes the upstream and so
+    stops the engine. uvicorn's `send` waits for the transport to drain before it
+    writes, so a send cancelled while waiting wrote nothing: the writer drops an event
+    from the queue only once its send has returned, and the trailing writes resend it.
+    It notices a client disconnect while waiting (uvicorn's `send` silently drops data
+    after one) and always settles."""
 
     media_type = "text/event-stream"
 
@@ -607,15 +623,25 @@ class StreamResponse(Response):
             (b"x-accel-buffering", b"no"),
             *((k.lower().encode(), v.encode()) for k, v in ctx.headers.items()),
         ]
-        self.usage = UsageTracker()
-        self.saw_done = False
+        self.received = UsageTracker()  # every event read from the engine: what is billed
+        self.forwarded = UsageTracker()  # the events sent to the client
+        # Events read and not yet sent, with their size in bytes (0 for [DONE]).
+        self.backlog: deque[tuple[Processed, int]] = deque()
+        self.backlog_bytes = 0
+        self.received_bytes = 0  # bytes of the events read, as queued for the client
+        self._queued = asyncio.Event()
+        self.done_received = False  # the engine's [DONE] was read
+        self.done_sent = False  # [DONE] is being sent to the client: the stream completed
         self.engine_error = False
         self.client_gone = False
-        self.lost: str | None = None  # upstream_lost | timeout | shutdown
+        self.lost: str | None = None  # upstream_lost | client_too_slow | timeout | shutdown
         self.first_token_at: float | None = None
         self._abort = asyncio.Event()
         self._finished = False
         self.started = False
+        # Exported at 0 from a model's first stream, so a rise is visible from the start.
+        proxy.metrics.aborts.labels(ctx.model_id, "client_too_slow")
+        proxy.metrics.unforwarded.labels(ctx.model_id)
         # Registered from creation: it owns the replica and the upstream from here on.
         proxy.live.add(self)
         if proxy.shutting_down:
@@ -625,109 +651,218 @@ class StreamResponse(Response):
         """Cut this stream (gateway shutdown)."""
         self._abort.set()
 
+    def _end(self, reason: str) -> None:
+        """Record why the stream ended early; the first reason stands."""
+        if self.lost is None:
+            self.lost = reason
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        pump: asyncio.Task[None] | None = None
+        read: asyncio.Task[None] | None = None
+        write: asyncio.Task[None] | None = None
         watch: asyncio.Task[None] | None = None
         abort: asyncio.Task[bool] | None = None
         self.started = True
         try:
             await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
-            pump = asyncio.create_task(self._pump(send))
+            read = asyncio.create_task(self._read())
+            write = asyncio.create_task(self._write(send))
             watch = asyncio.create_task(_wait_disconnect(receive))
             abort = asyncio.create_task(self._abort.wait())
-            await asyncio.wait({pump, watch, abort}, return_when=asyncio.FIRST_COMPLETED)
+            remaining = self.ctx.t0 + self.proxy.settings.request_timeout_s - time.perf_counter()
+            try:
+                async with asyncio.timeout(max(remaining, 0.001)):
+                    pending: set[asyncio.Task[Any]] = {read, write, watch, abort}
+                    while True:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        # The reader is done once it has read [DONE]; the writer goes on.
+                        if done != {read} or read.exception() is not None:
+                            break
+                        if not self.done_received:
+                            break
+            except TimeoutError:
+                self._end("timeout")
         finally:
-            shutdown = False
-            if pump is not None and not pump.done():
-                if abort is not None and abort.done() and not (watch and watch.done()):
-                    self.lost = "shutdown"
-                    shutdown = True
-                else:
+            completed = (
+                write is not None
+                and write.done()
+                and not write.cancelled()
+                and write.exception() is None
+                and self.done_sent
+            )
+            if not completed:
+                if watch is not None and watch.done():
                     self.client_gone = True
-                pump.cancel()
-            for t in (watch, abort):
+                elif abort is not None and abort.done():
+                    self._end("shutdown")
+                elif self.lost is None and not (_failed(read) or _failed(write)):
+                    self.client_gone = True  # cancelled from outside
+            for t in (read, watch, abort):
                 if t is not None:
                     t.cancel()
-            tasks = [t for t in (pump, watch, abort) if t]
+            if write is not None and not completed:
+                write.cancel()  # the trailing writes resend what it had not sent
+            tasks = [t for t in (read, write, watch, abort) if t]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for r in results:
                 if isinstance(r, Exception):
-                    self.lost = self.lost or "upstream_lost"
+                    self._end("upstream_lost")
                     log.error(
-                        "stream pump failed",
+                        "stream task failed",
                         exc_info=r,
                         extra={"fields": {"request_id": str(self.ctx.request_id)}},
                     )
-            if shutdown:
-                await self._send_shutdown(send)
-            await shielded(self._finish())
+            try:
+                # Settle (for what was received) and release before any trailing write:
+                # a client that stopped reading would block them.
+                await shielded(self._finish())
+                if not self.client_gone:
+                    await self._flush(send)
+            finally:
+                self._drop_backlog()
 
-    async def _send_shutdown(self, send: Send) -> None:
-        """Tell the client why the stream ends (unless it already saw [DONE])."""
-        body = b"" if self.saw_done else errors.server_shutdown().sse_chunk() + DONE_EVENT
-        await self._send_end(send, body)
+    # ------------------------------------------------------------ the two tasks
 
-    @staticmethod
-    async def _send_end(send: Send, body: bytes) -> None:
-        """The trailing writes, bounded together at 1 s: a client that stopped reading
-        must not hold up the settle or the shutdown."""
-        with contextlib.suppress(Exception):
-            async with asyncio.timeout(1.0):
-                if body:
-                    await send({"type": "http.response.body", "body": body, "more_body": True})
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
-
-    async def _pump(self, send: Send) -> None:
-        remaining = self.ctx.t0 + self.proxy.settings.request_timeout_s - time.perf_counter()
+    async def _read(self) -> None:
+        """Read the engine's events until [DONE], the end of the upstream or the cut."""
+        limit = self.proxy.settings.stream_backlog_bytes
+        payload = self.first
         try:
-            async with asyncio.timeout(max(remaining, 0.001)):
-                await self._emit(send, self.first)
-                if not self.saw_done:
-                    async for payload in self.payloads:
-                        await self._emit(send, payload)
-                        if self.saw_done:
-                            break
-        except TimeoutError:
-            self.lost = "timeout"
-        except httpx.HTTPError:
-            self.lost = "upstream_lost"
-        if not self.saw_done:
-            self.lost = self.lost or "upstream_lost"
-            # Settle (aborted, for the tokens forwarded so far) and release before any
-            # trailing write: a client that stopped reading would block them.
-            await shielded(self._finish())
-            body = errors.upstream_lost().sse_chunk() + DONE_EVENT
-        else:
-            body = b""
-        await self._send_end(send, body)
+            while True:
+                p = self.rewriter.process(payload)
+                self.received.add(p)
+                if p.error:
+                    self.engine_error = True
+                self._queue(p)
+                if p.done:
+                    self.done_received = True
+                    return
+                if self.backlog_bytes > limit:
+                    # Events read in one burst (one network read holds several) are not
+                    # a slow client: let the writer take what the transport accepts
+                    # (one loop turn; its send only waits once the transport is full).
+                    await asyncio.sleep(0)
+                if self.backlog_bytes > limit:
+                    # Never wait for room: that would let the client slow the engine's
+                    # reader, and the engine would run ahead of what is billed.
+                    self._end("client_too_slow")
+                    self._log_cut()
+                    return
+                payload = await anext(self.payloads)
+        except (StopAsyncIteration, httpx.HTTPError):
+            self._end("upstream_lost")
 
-    async def _emit(self, send: Send, payload: bytes) -> None:
-        p = self.rewriter.process(payload)
-        if p.done:
-            # Settle before the client sees [DONE]: the usage event exists once it has.
-            self.saw_done = True
-            await shielded(self._settle())
-            await send({"type": "http.response.body", "body": DONE_EVENT, "more_body": True})
-            return
-        if p.error:
-            self.engine_error = True
-        if p.out is not None:
-            await send({"type": "http.response.body", "body": p.out, "more_body": True})
-        # Recorded only once forwarded: an aborted stream bills what the client was sent.
-        self.usage.add(p)
+    async def _write(self, send: Send) -> None:
+        """Send the queued events to the client, up to and including [DONE]."""
+        while True:
+            while not self.backlog:
+                self._queued.clear()
+                await self._queued.wait()
+            p, _ = self.backlog[0]
+            if p.done:
+                # Settle before the client sees [DONE]: the usage event exists once it has.
+                self.done_sent = True
+                await shielded(self._settle())
+                await send({"type": "http.response.body", "body": DONE_EVENT, "more_body": True})
+                self._pop()
+                return
+            if p.out is not None:
+                await send({"type": "http.response.body", "body": p.out, "more_body": True})
+            self._sent()
+
+    def _queue(self, p: Processed) -> None:
+        size = len(p.out) if p.out is not None and not p.done else 0
+        self.backlog.append((p, size))
+        self.backlog_bytes += size
+        self.received_bytes += size
+        self.proxy.metrics.stream_backlog.inc(size)
+        self._queued.set()
+
+    def _pop(self) -> Processed:
+        p, size = self.backlog.popleft()
+        self.backlog_bytes -= size
+        self.proxy.metrics.stream_backlog.dec(size)
+        return p
+
+    def _sent(self) -> None:
+        """The event at the head of the backlog reached `send`."""
+        p = self._pop()
+        self.forwarded.add(p)
         if p.content and self.first_token_at is None:
             self.first_token_at = time.perf_counter()
+
+    def _drop_backlog(self) -> None:
+        self.proxy.metrics.stream_backlog.dec(self.backlog_bytes)
+        self.backlog.clear()
+        self.backlog_bytes = 0
+
+    def _log_cut(self) -> None:
+        _, completion, _ = token_counts(self.received.usage)
+        log.warning(
+            "stream cut: client too slow",
+            extra={
+                "fields": {
+                    "request_id": str(self.ctx.request_id),
+                    "model": self.ctx.model_id,
+                    "received_bytes": self.received_bytes,
+                    "backlog_bytes": self.backlog_bytes,
+                    "completion_tokens_received": completion,
+                }
+            },
+        )
+
+    # ------------------------------------------------------------ the end
+
+    def _tail(self) -> bytes:
+        """What follows the backlog when the stream ended early: why, then [DONE]."""
+        if self.done_sent:
+            return b""
+        if self.lost == "shutdown":
+            error = errors.server_shutdown()
+        elif self.lost == "client_too_slow":
+            error = errors.client_too_slow()
+        else:  # upstream_lost, timeout, or a failed task
+            error = errors.upstream_lost()
+        return error.sse_chunk() + DONE_EVENT
+
+    async def _flush(self, send: Send) -> None:
+        """The trailing writes (the backlog, the tail, the final empty body), bounded
+        together at STREAM_FLUSH_S: a client that stopped reading must not hold the
+        connection for long. The request is settled before they start."""
+        tail = self._tail()
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(STREAM_FLUSH_S):
+                while self.backlog:
+                    p, _ = self.backlog[0]
+                    if p.done:
+                        if self.done_sent:  # the writer was cut while sending it
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": DONE_EVENT,
+                                    "more_body": True,
+                                }
+                            )
+                        self._pop()
+                        continue
+                    if p.out is not None:
+                        await send({"type": "http.response.body", "body": p.out, "more_body": True})
+                    self._sent()
+                if tail:
+                    await send({"type": "http.response.body", "body": tail, "more_body": True})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     def _status(self) -> UsageStatus:
         if self.engine_error:
             return "error"
-        if self.client_gone or self.lost or not self.saw_done:
-            return "aborted"
-        return "ok"
+        if self.done_sent and not self.client_gone and not self.lost:
+            return "ok"
+        return "aborted"
 
     async def _settle(self) -> int:
         ttft = None if self.first_token_at is None else self.first_token_at - self.ctx.t0
-        return await self.proxy.settle(self.ctx, self.usage.usage, self._status(), ttft)
+        return await self.proxy.settle(self.ctx, self.received.usage, self._status(), ttft)
 
     async def _finish(self) -> None:
         if self._finished:
@@ -735,6 +870,8 @@ class StreamResponse(Response):
         self._finished = True
         proxy, ctx, m = self.proxy, self.ctx, self.ctx.model_id
         try:
+            # Closing the upstream makes the pod proxy close the engine connection, and
+            # the engine aborts the request (no drain).
             with contextlib.suppress(Exception):
                 await self.upstream.aclose()
             proxy.router.release(self.replica, failed=self.lost == "upstream_lost")
@@ -746,12 +883,25 @@ class StreamResponse(Response):
         elif self.lost:
             proxy.metrics.aborts.labels(m, self.lost).inc()
         proxy.metrics.requests.labels(ctx.prep.endpoint, m, "200").inc()
+        # Billed but not sent to the client by the settle. Counted here, not after the
+        # trailing writes: once the client is gone uvicorn's `send` drops data silently,
+        # so a send that returns then proves nothing.
+        _, billed, _ = token_counts(self.received.usage)
+        _, sent, _ = token_counts(self.forwarded.usage)
+        if billed > sent:
+            proxy.metrics.unforwarded.labels(m).inc(billed - sent)
         if self.first_token_at is not None:
             proxy.metrics.ttft.labels(m).observe(self.first_token_at - ctx.t0)
-            _, completion, _ = token_counts(self.usage.usage)
             elapsed = time.perf_counter() - self.first_token_at
-            if completion > 1 and elapsed > 0:
-                proxy.metrics.tokens_per_s.labels(m).observe((completion - 1) / elapsed)
+            if sent > 1 and elapsed > 0:
+                proxy.metrics.tokens_per_s.labels(m).observe((sent - 1) / elapsed)
+
+
+def _failed(task: asyncio.Task[Any] | None) -> bool:
+    """The task ended with an exception (a bug or an unexpected error, logged)."""
+    return (
+        task is not None and task.done() and not task.cancelled() and task.exception() is not None
+    )
 
 
 async def _wait_disconnect(receive: Receive) -> None:

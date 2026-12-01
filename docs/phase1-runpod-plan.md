@@ -43,7 +43,7 @@ RunPod only).
   disk, as the bench does today. A network volume is the later option for faster warm
   starts and is measured before it is used.
 - **Five milestones**, the first three free: local platform on the mock backend, the pool
-  manager against a fake RunPod, the AWS control plane, a paid serving smoke (cap $25
+  manager against a fake RunPod, the AWS control plane, a paid serving smoke (cap $35
   since 2026-12-01, was $20), and go-live in the chosen mode (cap $35 for the acceptance
   window).
 
@@ -289,7 +289,7 @@ stream, settle, usage event. On RunPod:
 |---|---|---|---|
 | No ready replica (pool empty, warming, all circuits open) | 503 `model_unavailable`, OpenAI-shaped, `Retry-After` (warming: the model's cold-start estimate) | No | Reservation released; nothing billed |
 | Connect error, TLS failure, timeout or 5xx **before the first byte** is sent to the client | Nothing, if the retry works | **Once**, on a different replica of the same model; with no other replica, 503 | Billed once, for the request that succeeded |
-| Pod lost **mid-stream** | The stream ends with an OpenAI-shaped error chunk (`server_error`, `upstream_lost`) and `[DONE]` | Never: tokens were already sent | Prompt tokens plus the completion tokens actually streamed |
+| Pod lost **mid-stream** | The stream ends with an OpenAI-shaped error chunk (`server_error`, `upstream_lost`) and `[DONE]` | Never: tokens were already sent | Prompt tokens plus the completion tokens received from the engine (contracts §9 "Stream reading") |
 | Pod lost during a non-streamed request | 502 `upstream_lost` | Once if nothing was returned and it is still within the timeout budget | Nothing (the client got nothing) |
 | Client disconnects | (gone) | No | The gateway closes the upstream connection, vLLM aborts the request; billed for tokens generated so far |
 | 4xx from the engine (bad schema, context too long) | The engine's error, passed through | Never | Nothing |
@@ -302,7 +302,11 @@ stream, settle, usage event. On RunPod:
 from what the client receives unless the client asked for usage. Then the token count for
 a stream cut at any point is the engine's own, not an estimate, which is how "usage in
 the DB matches engine-reported tokens exactly" holds for aborted streams too. M4 checks
-that vLLM 0.30.0 honours it.
+that vLLM 0.30.0 honours it. The gateway reads the engine independently of the client
+and bills every chunk it received, not only those the client read; a client that falls
+more than 256 KiB behind is cut, which stops the engine (the user's M4 decision Q4,
+contracts §9 "Stream reading"). What stays unbilled is only what the engine makes after
+the gateway's last read, until it aborts (about one round trip and one step).
 
 ## 9. Observability
 
@@ -391,7 +395,7 @@ its GPU to someone else in the meantime.
 
 | Step | Estimate | Proposed cap |
 |---|---|---|
-| M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 | $25 ($20, plus $5 the user approved on 2026-12-01 for the CA rollover check C19 on both models; [phase1-m4-spec.md](phase1-m4-spec.md) §6) |
+| M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 | $35 (was $20; the user raised it on 2026-12-01, $5 of it for the CA rollover check C19 on both models and the rest retry headroom; worst case $23.22 with the FP8 smoke; [phase1-m4-spec.md](phase1-m4-spec.md) §6) |
 | M5 acceptance window: both models up ~3 h | $27.35 | $35 |
 | After M5 | the chosen mode, plus ~$63 a month for AWS (M3 spec §14) | the serving cap in `config/serving.yaml` |
 
@@ -434,13 +438,13 @@ M4 → M5, with M4 run on the AWS box; the home variant is not built.
 | M1 | Platform locally on the mock: gateway, billing worker, web app, Postgres, Redis, mock backend behind a local mTLS pod proxy, all in `docker compose up` | No | Sign up, free $5, create key, chat in the playground, call with the OpenAI Python SDK, see usage and balance drop [deliverable 1]; mock backend [deliverable 2]; unit tests for pricing, ledger, rate limiter, key hashing, reserve/settle; integration test request to usage to ledger including an aborted stream; cross-tenant tests; load test reporting TTFT and tokens/s [deliverable 4]; SDK unchanged, revoked key fails within 5 s, documented worst-case overshoot under concurrent load, gateway p50 overhead < 10 ms [acceptance] |
 | M2 | Pool manager offline: lifecycle, health checks, lease watchdog, reaper serving rule, spend guard, routing, retry and 503 rules | No | Against `FakeRunpod` and `FakePodExec`: create, bootstrap, ready, drain, replace; lease expiry terminates; reaper ignores bench pods and the other project's; pod killed mid-stream bills exactly the streamed tokens; retry happens only before the first byte; no replica gives 503 with `Retry-After` |
 | M3 | AWS control plane: Terraform (`infra/aws/platform`: VPC, EC2, RDS, Secrets Manager, IAM, alarms), Compose deploy, domain and TLS, Stripe test webhooks; backend still the mock | ~$63/month from apply (spec §14) | M1's flow on the public URL; Stripe test checkout posts a ledger credit idempotently; revoked key within 5 s and p50 overhead < 10 ms re-measured on the deployed box [acceptance] |
-| M4 | Serving smoke on RunPod: one 8B pod, then one 70B FP8 pod, through the real gateway | Cap $25 ($20 + $5 for C19, 2026-12-01) | mTLS path works and refuses a request without our client certificate and from another IP; usage equals the engine's tokens exactly, including a client abort and a pod terminated mid-stream [acceptance]; cold start, gateway-to-pod RTT and GPU metrics recorded; load test through the gateway at the Lab's goodput reports TTFT and tokens/s within the Lab's intervals plus the RTT [deliverable 4]; engine log holds no prompt text; teardown verified |
+| M4 | Serving smoke on RunPod: one 8B pod, then one 70B FP8 pod, through the real gateway | Cap $35 (2026-12-01: $20 + $5 for C19 + retry headroom; plan about $25) | mTLS path works and refuses a request without our client certificate and from another IP; usage equals the engine's tokens exactly, including a client abort and a pod terminated mid-stream [acceptance]; cold start, gateway-to-pod RTT and GPU metrics recorded; load test through the gateway at the Lab's goodput reports TTFT and tokens/s within the Lab's intervals plus the RTT [deliverable 4]; engine log holds no prompt text; teardown verified |
 | M5 | Go-live in the chosen mode (invite-only preview unless decided otherwise) | Cap $35 for the window, then the mode's cost | Both models live, Stripe test mode [deliverable 3]; dashboards show cost per 1M served next to the Lab prediction; the M4 checks pass again on both models; a written acceptance note like `phase0-acceptance.md` |
 
 **M4 spec (draft, 2026-12-01; the user's answers to its §9 applied the same day):**
 [phase1-m4-spec.md](phase1-m4-spec.md): prerequisites, serving modes (the box rests in the
 mock mode after M4), run sequence and stop rules, acceptance items C0-C19, the load test
-against the Lab's rows, cost under the $25 cap (worst case $23.22, the FP8 smoke
+against the Lab's rows, cost under the $35 cap (worst case $23.22, the FP8 smoke
 included), the driver `loom-m4-acceptance` (not built), and the user's answers to its
 questions.
 
