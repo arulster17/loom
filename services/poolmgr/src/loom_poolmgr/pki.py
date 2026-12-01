@@ -6,6 +6,11 @@
 - A **client** certificate (`clientAuth`): the manager's own, for its health checks and
   probes through each pod's proxy (the gateway's path), and in dev the gateway's.
 
+The manager's **trust bundle** (`LOOM_POOLMGR_CA_BUNDLE`, docs/m4-1-ca-rollover-spec.md):
+the CA certificates it trusts for pods' server certificates and sends as each pod's
+`ca.crt` (the pod's client-trust bundle). During a CA rollover it holds the old and the
+new CA; otherwise, or when unset, the signing CA alone.
+
 Keys are EC P-256, as `loom-devcerts`. Nothing here writes a secret anywhere but the
 files `write_dev_ca` is asked for; certificates and keys for pods go to the pod over SSH
 stdin only (`loom_poolmgr.bootstrap`). Every issue takes `now` (epoch seconds) so the
@@ -15,6 +20,7 @@ clock is injectable.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import re
 import ssl
@@ -35,6 +41,8 @@ POOLMGR_CN = "loom-poolmgr"
 GATEWAY_CN = "loom-gateway"
 # Issued slightly in the past, so a pod whose clock lags a little accepts it.
 BACKDATE = dt.timedelta(minutes=5)
+
+log = logging.getLogger("loom_poolmgr")
 
 
 def _utc(now: float | None) -> dt.datetime:
@@ -195,22 +203,34 @@ class CertificateAuthority:
 
 @dataclass(frozen=True)
 class Pki:
-    """What the manager holds: the CA (to issue pod server certificates) and its own
-    client certificate as files (to talk to pod proxies with mTLS)."""
+    """What the manager holds: the CA (to issue pod server certificates), its own client
+    certificate as files (to talk to pod proxies with mTLS) and its trust bundle."""
 
     ca: CertificateAuthority
     ca_cert_path: Path
     client_cert_path: Path
     client_key_path: Path
+    # The trust bundle's bytes (`LOOM_POOLMGR_CA_BUNDLE`); None: the signing CA alone.
+    bundle_pem: bytes | None = None
 
     @classmethod
-    def load(cls, ca_cert: Path, ca_key: Path, client_cert: Path, client_key: Path) -> Pki:
-        """From the `LOOM_POOLMGR_CA_*` and `LOOM_POOLMGR_CLIENT_*` files. The client
-        certificate must chain to the CA."""
+    def load(
+        cls,
+        ca_cert: Path,
+        ca_key: Path,
+        client_cert: Path,
+        client_key: Path,
+        ca_bundle: Path | None = None,
+    ) -> Pki:
+        """From the `LOOM_POOLMGR_CA_*`, `LOOM_POOLMGR_CLIENT_*` and
+        `LOOM_POOLMGR_CA_BUNDLE` files. The client certificate must chain to the CA; the
+        bundle (optional) must hold only CA certificates, the signing CA among them
+        (`ValueError` otherwise)."""
         ca = CertificateAuthority.load(ca_cert, ca_key)
         client = x509.load_pem_x509_certificate(client_cert.read_bytes())
         client.verify_directly_issued_by(ca.cert)
-        return cls(ca, ca_cert, client_cert, client_key)
+        bundle = None if ca_bundle is None else load_trust_bundle(ca_bundle, ca.cert)
+        return cls(ca, ca_cert, client_cert, client_key, bundle)
 
     @classmethod
     def generate(cls, directory: Path, *, now: float | None = None) -> Pki:
@@ -224,14 +244,74 @@ class Pki:
             directory / f"{POOLMGR_CN}.key",
         )
 
+    @property
+    def trust_pem(self) -> bytes:
+        """The CAs the manager trusts for pods and sends as each pod's `ca.crt`: the
+        bundle's bytes as loaded, else the signing CA."""
+        return self.ca.cert_pem() if self.bundle_pem is None else self.bundle_pem
+
+    def trust_count(self) -> int:
+        """How many CAs the trust bundle holds (1: the signer alone)."""
+        return len(x509.load_pem_x509_certificates(self.trust_pem))
+
     def client_ssl_context(self) -> ssl.SSLContext:
-        """TLS 1.3, the pod CA as the only trust root, the manager's client certificate.
-        The server name (the pod id) is checked per request (`sni_hostname`), as the
-        gateway does."""
-        ctx = ssl.create_default_context(cafile=str(self.ca_cert_path))
+        """TLS 1.3, the trust bundle (else the pod CA) as the only trust roots, the
+        manager's client certificate. The server name (the pod id) is checked per
+        request (`sni_hostname`), as the gateway does."""
+        if self.bundle_pem is None:
+            ctx = ssl.create_default_context(cafile=str(self.ca_cert_path))
+        else:
+            ctx = ssl.create_default_context(cadata=self.bundle_pem.decode("ascii"))
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.load_cert_chain(str(self.client_cert_path), str(self.client_key_path))
         return ctx
+
+
+_PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.S)
+
+
+def load_trust_bundle(path: Path, signer: x509.Certificate) -> bytes:
+    """The bundle file's bytes, checked: one or more CERTIFICATE PEM blocks and nothing
+    else, each a CA (`BasicConstraints ca=True`), the signing CA among them. An expired
+    CA is logged as a warning (it stays until the rollover's last step drops it)."""
+    data = path.read_bytes()
+    blocks = list(_PEM_BLOCK.finditer(data))
+    rest = _PEM_BLOCK.sub(b"", data)
+    if rest.strip():
+        raise ValueError(f"{path}: text outside PEM blocks")
+    if not blocks:
+        raise ValueError(f"{path}: no certificate")
+    certs: list[x509.Certificate] = []
+    for block in blocks:
+        if block.group(1) != b"CERTIFICATE":
+            raise ValueError(f"{path}: a {block.group(1).decode()} block (certificates only)")
+        try:
+            certs.append(x509.load_pem_x509_certificate(block.group(0)))
+        except ValueError:
+            raise ValueError(f"{path}: a CERTIFICATE block is not a certificate") from None
+    now = dt.datetime.now(dt.UTC)
+    for cert in certs:
+        try:
+            constraints = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        except x509.ExtensionNotFound:
+            constraints = None
+        if constraints is None or not constraints.ca:
+            raise ValueError(f"{path}: {_cn(cert)} is not a CA certificate")
+        if cert.not_valid_after_utc <= now:
+            log.warning(
+                "%s: the CA %s expired %s; it stays trusted until it is dropped from the bundle",
+                path,
+                _cn(cert),
+                f"{cert.not_valid_after_utc:%Y-%m-%d %H:%M}Z",
+            )
+    if signer not in certs:
+        raise ValueError(f"{path}: the signing CA ({_cn(signer)}) is not in the bundle")
+    return data
+
+
+def _cn(cert: x509.Certificate) -> str:
+    names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    return str(names[0].value) if names else cert.subject.rfc4514_string()
 
 
 def _write(path: Path, data: bytes, mode: int) -> None:
@@ -328,15 +408,18 @@ def write_gateway_cert(
 
 
 def write_new_ca(directory: Path, *, now: float | None = None) -> list[str]:
-    """`loom-poolmgr new-ca --out DIR`: a new pod CA (`ca.crt`, `ca.key`, mode 0600) and
-    the manager's client certificate from it (`loom-poolmgr.crt`/`.key`, valid as long
-    as the CA), for the secrets `pod-ca` and `poolmgr-client` (docs/runbook-pod-ca.md).
-    Refuses to overwrite an existing CA. Returns the stems written."""
+    """`loom-poolmgr new-ca --out DIR`: a new pod CA (`ca.crt`, `ca.key`, mode 0600; named
+    `Loom pod CA <YYYY-MM-DD>`, UTC) and the manager's client certificate from it
+    (`loom-poolmgr.crt`/`.key`, valid as long as the CA), for the secrets `pod-ca` and
+    `poolmgr-client` (docs/runbook-pod-ca.md). Refuses to overwrite an existing CA.
+    Returns the stems written."""
     directory.mkdir(parents=True, exist_ok=True)
     for name in ("ca.crt", "ca.key"):
         if (directory / name).exists():
             raise FileExistsError(f"{directory / name} exists: not overwriting a CA")
-    ca = CertificateAuthority.generate("Loom pod CA", days=NEW_CA_DAYS, now=now)
+    # Dated, so `status` and loom-deploy tell the old and the new CA apart.
+    cn = f"Loom pod CA {_utc(now):%Y-%m-%d}"
+    ca = CertificateAuthority.generate(cn, days=NEW_CA_DAYS, now=now)
     _write(directory / "ca.key", IssuedCert(ca.cert, ca.key).key_pem(), 0o600)
     _write(directory / "ca.crt", ca.cert_pem(), 0o644)
     write_issued(directory, POOLMGR_CN, ca.issue_client(POOLMGR_CN, days=NEW_CA_DAYS, now=now))

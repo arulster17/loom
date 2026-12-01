@@ -3,8 +3,9 @@
 Not a test module (no `test_` prefix): imported by `test_devstack_m3_deploy_apply.py`,
 `test_devstack_m3_deploy_acceptance.py`, `test_devstack_m3_prodstack.py`,
 `test_devstack_m3_deploy_secrets.py` (the `aws` option parser) and
-`test_devstack_m3_fakes.py` (the fakes' own checks), which pytest loads with their own
-directory on `sys.path`.
+`test_devstack_m3_fakes.py` (the fakes' own checks) and M4-1's
+`test_devstack_m4_1_ca_bundle.py` / `test_devstack_m4_1_render.py` (`PodCa`, `make_pod_ca`:
+real pod CAs), which pytest loads with their own directory on `sys.path`.
 
 `Box` is a scratch `LOOM_DEPLOY_ROOT` (under `/dev/shm`, a tmpfs, as §6.12 asks) plus a
 directory of fake tools put first on `PATH`:
@@ -13,7 +14,8 @@ directory of fake tools put first on `PATH`:
   get-object`), Secrets Manager (`get-secret-value`, `describe-secret`,
   `list-secret-version-ids`, `put-secret-value`), `ecr get-login-password` and `sts
   get-caller-identity` (no `logs` operation: nothing in `loom-deploy` reads logs, §5.6);
-- `chown`: records its argv and changes nothing (the test is not root);
+- `chown`: records its argv and changes nothing (the test is not root; a bash script,
+  the one fake that is not Python: it runs most often);
 - `docker`: either a fake (`fake_docker=True`: answers `login`, `compose pull`, `compose run
   --rm <svc>`, `compose up -d --no-deps <svc>`, `compose ps -q <svc>` and `inspect` as
   §6.12 describes, from a small config) or a wrapper around the real docker that records
@@ -22,11 +24,16 @@ directory of fake tools put first on `PATH`:
 Every call of every tool is appended to one `timeline.jsonl` (`{"tool", "argv", ...}`), so
 a test can check the order across tools. The tools' state lives in `<scratch>/state`,
 outside the deploy root, and is never scanned for secrets (it holds them by design).
+`Box.clone` copies a box (a state prepared once, for many tests).
 """
 
 from __future__ import annotations
 
 import contextlib
+import copy
+import dataclasses
+import datetime as dt
+import functools
 import hashlib
 import inspect
 import io
@@ -38,10 +45,17 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT = Path(__file__).resolve().parents[3]
 SRC = ROOT / "services" / "devstack" / "src"
@@ -109,9 +123,171 @@ def pem(kind: str) -> str:
     return f"-----BEGIN {kind}-----\n" + "\n".join(lines) + f"\n-----END {kind}-----\n"
 
 
+# ---------------------------------------------------------------------------- pod CAs
+
+
+def _name(cn: str) -> x509.Name:
+    return x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Loom"),
+            x509.NameAttribute(NameOID.COMMON_NAME, cn),
+        ]
+    )
+
+
+def _key_pem(key: ec.EllipticCurvePrivateKey) -> str:
+    return key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+
+
+def _cert_pem(cert: x509.Certificate) -> str:
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _key_usage(*, ca: bool) -> x509.KeyUsage:
+    return x509.KeyUsage(
+        digital_signature=True,
+        content_commitment=False,
+        key_encipherment=False,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=ca,
+        crl_sign=ca,
+        encipher_only=False,
+        decipher_only=False,
+    )
+
+
+@dataclass(frozen=True)
+class PodCa:
+    """A pod CA and a manager client certificate it signed, as PEM text: what the secrets
+    `pod-ca` (`crt`, `key`) and `poolmgr-client` (`crt`, `key`) hold. Real certificates:
+    M4-1's `loom-deploy` checks them (CA, key pairs, the client chaining to the CA)."""
+
+    crt: str
+    key: str
+    client_crt: str
+    client_key: str
+    cn: str
+
+    @property
+    def cert(self) -> x509.Certificate:
+        return x509.load_pem_x509_certificate(self.crt.encode())
+
+    @property
+    def der(self) -> bytes:
+        return self.cert.public_bytes(serialization.Encoding.DER)
+
+    @property
+    def sha256(self) -> str:
+        """sha256 of the CA certificate's DER, hex (what `release.json`'s `pod_ca` holds)."""
+        return hashlib.sha256(self.der).hexdigest()
+
+    @property
+    def client_sha256(self) -> str:
+        der = x509.load_pem_x509_certificate(self.client_crt.encode()).public_bytes(
+            serialization.Encoding.DER
+        )
+        return hashlib.sha256(der).hexdigest()
+
+    def pod_ca_secret(self) -> str:
+        return json.dumps({"crt": self.crt, "key": self.key})
+
+    def client_secret(self) -> str:
+        return json.dumps({"crt": self.client_crt, "key": self.client_key})
+
+    def next_secret(self) -> str:
+        """`pod-ca-next` holding this CA's certificate (never its key)."""
+        return json.dumps({"crt": self.crt})
+
+    def leaf(self, cn: str, *, client: bool = True, days: int = 7) -> tuple[str, str]:
+        """(certificate PEM, key PEM) of a leaf this CA signs (clientAuth, or serverAuth)."""
+        ca_key = serialization.load_pem_private_key(self.key.encode(), password=None)
+        assert isinstance(ca_key, ec.EllipticCurvePrivateKey)
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = dt.datetime.now(dt.UTC)
+        eku = ExtendedKeyUsageOID.CLIENT_AUTH if client else ExtendedKeyUsageOID.SERVER_AUTH
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(_name(cn))
+            .issuer_name(self.cert.subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(_key_usage(ca=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([eku]), critical=False)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        return _cert_pem(cert), _key_pem(key)
+
+    def gateway_pem(self) -> str:
+        """The manager's gateway file (`loom-gateway.pem`): key, then a 7-day clientAuth
+        certificate from this CA."""
+        crt, key = self.leaf("loom-gateway")
+        return key + crt
+
+
+def make_pod_ca(
+    cn: str = "Loom pod CA",
+    *,
+    days: int = 730,
+    start: dt.datetime | None = None,
+    basic_constraints: bool = True,
+) -> PodCa:
+    """A self-signed EC P-256 pod CA (path length 0, as `secrets init` and `new-ca` make)
+    valid `days` from `start` (default now), and a client certificate (`loom-poolmgr`) it
+    signed. `basic_constraints=False`: a certificate that signs (keyCertSign) but carries
+    no BasicConstraints, which is not a CA for M4-1's checks."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    begin = (start or dt.datetime.now(dt.UTC)) - dt.timedelta(minutes=5)
+    ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(_name(cn))
+        .issuer_name(_name(cn))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(begin)
+        .not_valid_after(begin + dt.timedelta(days=days))
+    )
+    if basic_constraints:
+        builder = builder.add_extension(
+            x509.BasicConstraints(ca=True, path_length=0), critical=True
+        )
+    cert = (
+        builder.add_extension(_key_usage(ca=True), critical=True)
+        .add_extension(ski, critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski), critical=False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    half = PodCa(_cert_pem(cert), _key_pem(key), "", "", cn)
+    client_crt, client_key = half.leaf("loom-poolmgr", days=min(700, max(days - 1, 1)))
+    return dataclasses.replace(half, client_crt=client_crt, client_key=client_key)
+
+
+@functools.cache
+def kit_pod_ca() -> PodCa:
+    """The pod CA every `full_store()` holds (made once per session)."""
+    return make_pod_ca("Loom pod CA (test kit)")
+
+
 def full_store() -> dict[str, str | None]:
     """Every secret container of §5.2 with a value (the user's and the generated ones),
-    plus the RDS master secret; `serving-runpod-key` has a value the box must never read.
+    plus the RDS master secret; `serving-runpod-key` has a value the box must never read;
+    `pod-ca-next` (M4-1) exists without a value, as in normal operation. `pod-ca` and
+    `poolmgr-client` are a real CA and a client certificate it signed (`kit_pod_ca`).
     The master password holds characters a URL must percent-encode."""
     tok = lambda: "s" + secrets.token_urlsafe(24)  # noqa: E731
     return {
@@ -131,8 +307,9 @@ def full_store() -> dict[str, str | None]:
                 "server_key": pem("PRIVATE KEY"),
             }
         ),
-        "pod-ca": json.dumps({"crt": pem("CERTIFICATE"), "key": pem("PRIVATE KEY")}),
-        "poolmgr-client": json.dumps({"crt": pem("CERTIFICATE"), "key": pem("PRIVATE KEY")}),
+        "pod-ca": kit_pod_ca().pod_ca_secret(),
+        "poolmgr-client": kit_pod_ca().client_secret(),
+        "pod-ca-next": None,
         "ses-smtp": json.dumps(
             {"username": "AKIAEXAMPLE" + secrets.token_hex(4).upper(), "password": tok()}
         ),
@@ -425,16 +602,17 @@ fail("InvalidAction", f"not faked: {svc} {op}")
 """
 )
 
-CHOWN = (
-    r"""#!__PYTHON__ -IS
-import json, os, sys
-D = __DIR__
+# `chown`, faked: bash, not Python (it runs about 15 times per apply, and the flake check
+# repeats every apply 20 times under CPU load). Writes the line `log` writes, one append.
+CHOWN = r"""#!/bin/bash
+D=__DIR__
+j=""
+for a in "$@"; do
+    a=${a//\\/\\\\}; a=${a//\"/\\\"}; a=${a//$'\n'/\\n}; a=${a//$'\t'/\\t}
+    j+="${j:+, }\"$a\""
+done
+printf '{"tool": "chown", "argv": [%s]}\n' "$j" >> "$D/timeline.jsonl"
 """
-    + _LOG
-    + r"""
-log("chown", sys.argv[1:])
-"""
-)
 
 # `docker`, faked (A13's unit tests).
 FAKE_DOCKER = (
@@ -489,14 +667,32 @@ if argv[:1] == ["compose"]:
     if sub == "version":
         print("Docker Compose version v2.30.0"); sys.exit(0)
     if sub == "pull":
-        sys.exit(0)
+        sys.exit(int(cfg.get("pull_exit", 0)))
     if sub == "run":
         names = positional(rest, RUN_VALUED)
         svc = names[0] if names else ""
         sys.exit(int(cfg.get("run_exit", {}).get(svc, 0)))
     if sub == "up":
+        # Compose leaves a running container as it is unless `--force-recreate` (or a new
+        # image or config, which this fake does not model): a changed bind-mounted file
+        # alone does not restart it. A (re)start records what the service loaded: the
+        # sha256 of each file in its secret directory (M4-1 review round 3).
+        import hashlib
+        started = cfg.setdefault("started", {})
         for svc in positional(rest, UP_VALUED):
-            cfg.setdefault("started", {})[svc] = cfg.get("started", {}).get(svc, 0) + 1
+            if started.get(svc) and "--force-recreate" not in rest:
+                continue
+            started[svc] = started.get(svc, 0) + 1
+            loaded = {}
+            d = os.path.join(os.environ.get("LOOM_DEPLOY_ROOT", "/"), "run", "loom",
+                             "secrets", svc)
+            if os.path.isdir(d):
+                for name in sorted(os.listdir(d)):
+                    if not os.path.isfile(os.path.join(d, name)):
+                        continue
+                    with open(os.path.join(d, name), "rb") as f:
+                        loaded[name] = hashlib.sha256(f.read()).hexdigest()
+            cfg.setdefault("loaded", {})[svc] = loaded
         save(); sys.exit(0)
     if sub == "ps":
         for svc in positional(rest, PS_VALUED):
@@ -785,10 +981,60 @@ class Box:
                 out.append(rec)
         return out
 
+    def clone(self) -> Box:
+        """An independent copy of this box (deploy root, fakes' state, tools) at a fresh
+        base: a test starts from a state prepared once (a module-scoped template) instead of
+        applying its way there. This box's base path is rewritten in every file and
+        symbolic link, modes are kept, and every file's mtime moves forward by the time
+        since this box was last written, so ages (the pod CA guards' clocks) read as if it
+        had been prepared just now. The deploy root must lie inside the base."""
+        assert self.root.is_relative_to(self.base), "clone: the deploy root is outside the base"
+        new = deploy_root_base()
+        shutil.copytree(self.base, new, symlinks=True, dirs_exist_ok=True)
+        old_b, new_b = str(self.base).encode(), str(new).encode()
+        files = [p for p in new.rglob("*") if p.is_file() and not p.is_symlink()]
+        shift = time.time() - max((p.stat().st_mtime for p in files), default=time.time())
+        for p in new.rglob("*"):
+            if p.is_symlink():
+                target = os.readlink(p)
+                if str(self.base) in target:
+                    with _writable(p.parent):
+                        p.unlink()
+                        os.symlink(target.replace(str(self.base), str(new)), p)
+        for p in files:
+            st = p.stat()
+            data = p.read_bytes()
+            if old_b in data:
+                p.chmod(0o600)
+                p.write_bytes(data.replace(old_b, new_b))
+                p.chmod(stat.S_IMODE(st.st_mode))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + int(shift * 1e9)))
+        box = Box.__new__(Box)
+        box.base, box.root = new, new / self.root.relative_to(self.base)
+        box.state, box.bin = new / "state", new / "bin"
+        box.home, box.tmp, box.work = new / "home", new / "tmp", new / "work"
+        box.store = box.load_store()
+        box.site = copy.deepcopy(self.site)
+        box.ecr_token = self.ecr_token
+        box.docker_cfg = box.load_docker()
+        box.releases = copy.deepcopy(self.releases)
+        return box
+
     def close(self) -> None:
         rmtree(self.base)
         if not self.root.is_relative_to(self.base):
             rmtree(self.root)
+
+
+@contextlib.contextmanager
+def _writable(d: Path) -> Iterator[None]:
+    """`d` writable by its owner for a moment (a 0500 secrets directory), then as it was."""
+    mode = stat.S_IMODE(d.stat().st_mode)
+    d.chmod(mode | 0o700)
+    try:
+        yield
+    finally:
+        d.chmod(mode)
 
 
 def deploy_files() -> dict[str, bytes]:

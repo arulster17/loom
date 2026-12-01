@@ -256,7 +256,11 @@ production certificates (they are kept on the data volume, per CA).
 2. read the secrets and the site parameter with the instance role; render
    `/run/loom/compose.env`, `env/<service>.env` (0400) and `secrets/<service>/` (0500
    directories, 0400 files owned by the service's uid) on the tmpfs; every database URL is
-   checked for `sslmode=verify-full` and the RDS CA file (D10);
+   checked for `sslmode=verify-full` and the RDS CA file (D10); the pod CA bundle
+   (`pod-ca` + `pod-ca-next`, the gateway's `pod-ca.crt` and the poolmgr's
+   `ca-bundle.crt`), the CA key pairs and `poolmgr-client` are checked before anything is
+   written, and a CA rollover step out of order is refused (`docs/runbook-pod-ca.md`;
+   `--force-ca-switch` lifts the order checks for a compromised key); the bundle is printed;
 3. ECR login (once per registry the images name), `docker compose pull`;
 4. `migrate` as the RDS owner `loom_owner` (creates `loom_platform` on the first deploy,
    applies the migrations, creates or updates `loom_app`); exit 0 required;
@@ -268,8 +272,9 @@ production certificates (they are kept on the data volume, per CA).
 6. record the release in `/var/lib/loom/release.json`, then remove the marker.
 
 Exit codes: 0 done, 2 refused (the reason on stderr, nothing changed: not on a tmpfs, the
-site parameter lacks a key, the P4 rule, `--only` while the marker is set), 1 any other
-failure. Rendered files stay after a failed step; the next apply renders them again.
+site parameter lacks a key, the P4 rule, `--only` while the marker is set, a pod CA problem
+or rollover step out of order), 1 any other failure. Rendered files stay after a failed
+step; the next apply renders them again.
 
 **After a failed apply.** An apply that stops during step 5 (or is cut off during it: a
 dropped session, a reboot) leaves the marker, and `release.json` still names the release
@@ -323,6 +328,8 @@ and `poolmgr`'s `depends_on: gateway: service_healthy`). `loom-deploy` refuses a
 that would leave the poolmgr on another release than the gateway, `apply --only poolmgr`
 included (exit 2, naming the gateway). To move both: `apply --release <sha>` (all), or
 `apply --release <sha> --only gateway --only poolmgr`.
+An `--only` without `poolmgr` is refused while the pod CA secrets (`pod-ca`,
+`pod-ca-next`, `poolmgr-client`) differ from what the poolmgr runs with (M4-1).
 While `/var/lib/loom/apply-in-progress.json` exists (an apply that did not finish), every
 `--only` apply is refused, whatever it names: run a full apply first (section 5, "After a
 failed apply").

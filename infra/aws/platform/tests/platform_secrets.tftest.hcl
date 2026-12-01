@@ -52,9 +52,9 @@ run "every_secret_of_5_2_exists" {
   assert {
     condition = length(setsubtract(toset([
       "stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca",
-      "poolmgr-client", "ses-smtp", "grafana", "serving-runpod-key",
+      "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key",
     ]), toset(keys(aws_secretsmanager_secret.platform)))) == 0
-    error_message = "Missing secrets (keys of aws_secretsmanager_secret.platform): ${jsonencode(setsubtract(toset(["stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca", "poolmgr-client", "ses-smtp", "grafana", "serving-runpod-key"]), toset(keys(aws_secretsmanager_secret.platform))))}."
+    error_message = "Missing secrets (keys of aws_secretsmanager_secret.platform): ${jsonencode(setsubtract(toset(["stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca", "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key"]), toset(keys(aws_secretsmanager_secret.platform))))}."
   }
 
   assert {
@@ -98,6 +98,82 @@ run "each_policy_names_only_its_reader_role" {
       contains(flatten([for s in jsondecode(p.policy).Statement : flatten([s.Action])]), "secretsmanager:GetSecretValue")
     ])
     error_message = "Each secret policy governs secretsmanager:GetSecretValue."
+  }
+}
+
+# M4-1 (docs/m4-1-ca-rollover-spec.md, "Terraform"): `pod-ca-next` holds the CA(s) trusted
+# beside pod-ca's during a rollover, and loom-deploy reads it on the box. Its resource
+# policy names the instance role; the instance policy allows secretsmanager:GetSecretValue
+# on a resource that is its ARN or a `*` pattern matching it, with no condition; no Deny
+# of the instance policy covers it. The secrets get ARNs of their own here (the mock gives
+# every secret the same one, which would put pod-ca-next under the serving key's Deny).
+run "pod_ca_next_is_read_by_the_instance_role" {
+  command = plan
+
+  override_resource {
+    target          = aws_secretsmanager_secret.platform["pod-ca-next"]
+    override_during = plan
+    values = {
+      id  = "arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/pod-ca-next-AbCdEf"
+      arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/pod-ca-next-AbCdEf"
+    }
+  }
+
+  override_resource {
+    target          = aws_secretsmanager_secret.platform["serving-runpod-key"]
+    override_during = plan
+    values = {
+      id  = "arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/serving-runpod-key-AbCdEf"
+      arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/serving-runpod-key-AbCdEf"
+    }
+  }
+
+  assert {
+    condition     = contains(keys(aws_secretsmanager_secret.platform), "pod-ca-next")
+    error_message = "No pod-ca-next secret (aws_secretsmanager_secret.platform[\"pod-ca-next\"], loom/platform/pod-ca-next); keys: ${jsonencode(keys(aws_secretsmanager_secret.platform))}."
+  }
+
+  assert {
+    condition = toset(regexall(
+      "arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+",
+      try(aws_secretsmanager_secret_policy.platform["pod-ca-next"].policy, "")
+    )) == toset([aws_iam_role.instance.arn])
+    error_message = "pod-ca-next's resource policy names the instance role and no other; got ${try(aws_secretsmanager_secret_policy.platform["pod-ca-next"].policy, "no policy")}."
+  }
+
+  assert {
+    condition = anytrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
+        for a in flatten([s.Action]) : [
+          for r in flatten([s.Resource]) :
+          s.Effect == "Allow"
+          && contains(["secretsmanager:GetSecretValue", "secretsmanager:*"], a)
+          && length(try(s.Condition, {})) == 0
+          && (
+            r == "arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/pod-ca-next-AbCdEf"
+            || (endswith(r, "*") && startswith("arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/pod-ca-next-AbCdEf", trimsuffix(r, "*")))
+          )
+        ]
+      ]
+    ]))
+    error_message = "The instance policy allows secretsmanager:GetSecretValue on pod-ca-next (its ARN or a matching * pattern, no condition); got ${aws_iam_role_policy.instance.policy}."
+  }
+
+  assert {
+    condition = !anytrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
+        for a in flatten([s.Action]) : [
+          for r in flatten([s.Resource]) :
+          s.Effect == "Deny"
+          && contains(["secretsmanager:GetSecretValue", "secretsmanager:*", "*"], a)
+          && (
+            r == "arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/pod-ca-next-AbCdEf"
+            || (endswith(r, "*") && startswith("arn:aws:secretsmanager:us-east-1:123456789012:secret:loom/platform/pod-ca-next-AbCdEf", trimsuffix(r, "*")))
+          )
+        ]
+      ]
+    ]))
+    error_message = "No Deny of the instance policy covers pod-ca-next; got ${aws_iam_role_policy.instance.policy}."
   }
 }
 

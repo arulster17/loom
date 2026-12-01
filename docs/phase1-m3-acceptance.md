@@ -101,9 +101,11 @@ credentials from the user), and the runbooks' commands on a real box (Stage B).
 
 - **The pod CA rollover is not zero downtime** (spec §7; user, 2026-11-19). From the deploy
   that switches the CA, requests can fail until the pool manager has re-keyed every pod and
-  the gateway has loaded its new certificate (minutes, longer with more pods). The runbook
-  `docs/runbook-pod-ca.md` says so, and B20 records the outage. The fix is M4-1 (plan §13,
-  "M4 prerequisites from M3").
+  the gateway has loaded its new certificate (minutes, longer with more pods). **Closed by
+  M4-1** (`docs/m4-1-ca-rollover-spec.md`): the gateway, the manager and every pod trust
+  `pod-ca` + `pod-ca-next` through the rollover (add, switch, drop), so no request fails
+  for a trust reason; each of the three deploys keeps the usual manager-restart gap. The
+  runbook `docs/runbook-pod-ca.md` and B20 are reworded for it.
 - **m3-i's CloudWatch half** is not run by `loom-deploy acceptance` (no Loom role may read
   logs). It is B26, by hand with the operator's credentials.
 - **Live mode** needs LM1-LM11 first (plan §13, "Live-mode prerequisites"; spec §8.13).
@@ -134,7 +136,7 @@ whether it was automated or manual and who did it.
 | B10-B19: m3-p | P4: gateway healthy before poolmgr; older gateway refused | not run | not run | not run | not run |
 | B10-B19: m3-x | Containers cannot reach the instance metadata service | not run | not run | not run | not run |
 | m3-a | Alarm routes: `set-alarm-state` on each alarm; each metric present | not run | not run | not run | not run |
-| B20 | `docs/runbook-pod-ca.md` executed once under load; outage recorded | not run | not run | not run | not run |
+| B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | not run | not run | not run | not run |
 | B21 | (optional) RDS point-in-time restore | not run | not run | not run | not run |
 | B22 | Teardown or keep (D8) | not run | not run | not run | not run |
 | B23 | Webhook secret roll (T15) | not run | not run | not run | not run |

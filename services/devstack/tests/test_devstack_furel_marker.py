@@ -3,12 +3,14 @@ Rollback; §6.12 "The apply-in-progress marker", Deploy log; §13 A12).
 
 `loom-deploy` runs as on the box against the fakes of `devstack_m3_kit.py` (Linux only, like
 the other deploy tests: the deploy root is under /dev/shm). An update is made to fail by
-setting the fake docker's health of a service to `starting` with a 2 s health timeout.
+setting the fake docker's health of a service to `starting` with a 1 s health timeout.
+Most tests start from a state built once per session (`at`, `Box.clone`).
 
 What these tests take from the spec:
 - every apply (full, `--only`, rollback) writes `<root>/var/lib/loom/apply-in-progress.json`
   after migrate's exit 0 and before its first `up`, and removes it in the `record` step;
-- a failed apply leaves it: `0644`, JSON with exactly `release`, `only`, `started_at`;
+- a failed apply leaves it: `0644`, JSON with exactly `release`, `only`, `started_at` and
+  (M4-1) `pod_ca_pending`;
 - while anything exists at that path, every `apply --only` is refused (exit 2, one
   `apply`/`refused` record, before any fetch), naming the marker's path and the full apply to
   run, never the gateway, never the marker's `only`; `acceptance` is refused too (exit 2,
@@ -29,7 +31,7 @@ import os
 import shutil
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +56,10 @@ SHA_B = "2b" * 20
 SHA_C = "3c" * 20
 STEPS = ("apply", "manifest", "render", "pull", "migrate", "update", "record")
 STATUSES = ("start", "ok", "failed", "refused")
-FAST = {"LOOM_DEPLOY_HEALTH_TIMEOUT_S": "2"}
+FAST = {"LOOM_DEPLOY_HEALTH_TIMEOUT_S": "1"}  # loom-deploy's minimum
+# M4-1 adds `pod_ca_pending` (the pod CA material of each manager an unfinished apply may
+# have brought up; docs/m4-1-ca-rollover-spec.md, "loom-deploy rules").
+MARKER_KEYS = {"release", "only", "started_at", "pod_ca_pending"}
 TS = "2026-11-20T00:00:00+00:00"
 
 
@@ -74,6 +79,55 @@ def box() -> Iterator[Box]:
     b = Box(deploy_root_base(), site_doc=site())
     yield b
     b.close()
+
+
+At = Callable[[str], Box]
+
+
+@pytest.fixture(scope="session")
+def templates() -> Iterator[dict[str, Box]]:
+    made: dict[str, Box] = {}
+    try:
+        yield made
+    finally:
+        for t in made.values():
+            t.close()
+
+
+@pytest.fixture
+def at(box: Box, templates: dict[str, Box]) -> Iterator[At]:
+    """`at(state)`: a box of its own (`Box.clone`) at `state`, built once per session (per
+    xdist worker; session-scoped, so xdist and pytest-repeat moving between modules do not
+    rebuild it) with the steps the tests used to run themselves: "A" (A applied), "A,B"
+    (then B applied), "B-failed" (`failed_b_over_a`)."""
+    clones: list[Box] = []
+
+    def template(state: str) -> Box:
+        if state not in templates:
+            if state == "A":
+                t = box.clone()
+                applied(t, SHA_A)
+            elif state == "A,B":
+                t = template("A").clone()
+                applied(t, SHA_B)
+            elif state == "B-failed":
+                t = template("A").clone()
+                fail_full_apply(t, SHA_B)
+            else:
+                raise AssertionError(state)
+            templates[state] = t
+        return templates[state]
+
+    def get(state: str) -> Box:
+        c = template(state).clone()
+        clones.append(c)
+        return c
+
+    try:
+        yield get
+    finally:
+        for c in clones:
+            c.close()
 
 
 def marker(box: Box) -> Path:
@@ -242,7 +296,7 @@ def test_a_failed_full_apply_leaves_the_marker(box: Box) -> None:
     assert mode(p) == 0o644, f"marker mode {oct(mode(p))}, not 0o644"
     text = p.read_text()
     doc = json.loads(text)
-    assert isinstance(doc, dict) and set(doc) == {"release", "only", "started_at"}, doc
+    assert isinstance(doc, dict) and set(doc) == MARKER_KEYS, doc
     assert doc["release"] == SHA_B and doc["only"] is None, doc
     started = dt.datetime.fromisoformat(str(doc["started_at"]).replace("Z", "+00:00"))
     assert started.utcoffset() == dt.timedelta(0), f"started_at not UTC: {doc['started_at']}"
@@ -254,8 +308,8 @@ def test_a_failed_full_apply_leaves_the_marker(box: Box) -> None:
 # ---------------------------------------------------------------- --only refused
 
 
-def test_only_is_refused_after_a_failed_apply(box: Box) -> None:
-    failed_b_over_a(box)
+def test_only_is_refused_after_a_failed_apply(at: At) -> None:
+    box = at("B-failed")
     before = tree(box.root)
     n_log, n_tl = len(box.log_records()), len(box.timeline())
     proc = apply(box, SHA_A, "poolmgr")
@@ -281,16 +335,16 @@ def test_only_is_refused_after_a_failed_apply(box: Box) -> None:
         pytest.param(["poolmgr"], SHA_B, id="poolmgr-B"),
     ],
 )
-def test_every_only_is_refused_while_the_marker_is_set(box: Box, only: list[str], sha: str) -> None:
-    failed_b_over_a(box)
+def test_every_only_is_refused_while_the_marker_is_set(at: At, only: list[str], sha: str) -> None:
+    box = at("B-failed")
     n_log, n_tl = len(box.log_records()), len(box.timeline())
     proc = apply(box, sha, *only)
     assert_refused_by_marker(box, proc, n_log, n_tl)
     assert not up_services(box, n_tl)
 
 
-def test_a_failed_only_apply_stores_only_as_given(box: Box) -> None:
-    applied(box, SHA_A)
+def test_a_failed_only_apply_stores_only_as_given(at: At) -> None:
+    box = at("A")
     box.publish(SHA_B)
     n_log = len(box.log_records())
     set_health(box, {"gateway": "starting"})
@@ -322,6 +376,10 @@ UNREADABLE = [
     pytest.param("dangling-link", id="dangling-link"),
 ]
 VALID_ONLY = {"release": SHA_B, "only": ["gateway"], "started_at": TS}
+# The full apply that clears the marker, for one marker of each kind: every JSON marker
+# above but the valid one reads as `{}` (the refusal says "cannot be read" for each), so
+# `not json` stands for them; the valid one, mode 000 and the dangling link differ.
+CLEARED_CASES = ("not json", VALID_ONLY, "mode-000", "dangling-link")
 
 
 def cannot_be_read(content: Any) -> bool:
@@ -336,14 +394,15 @@ def cannot_be_read(content: Any) -> bool:
 
 
 @pytest.mark.parametrize("content", UNREADABLE)
-def test_a_marker_that_cannot_be_read_still_refuses(box: Box, content: Any) -> None:
+def test_a_marker_that_cannot_be_read_still_refuses(at: At, content: Any) -> None:
     """Whatever the marker holds, `--only` is refused; the message never prints `only`
-    (no "gateway") and has no "None"/"null"; a full apply then clears it.
+    (no "gateway") and has no "None"/"null"; a full apply then clears it
+    (`CLEARED_CASES`).
 
     §6.12: something at the path (a dangling symbolic link included) is a set marker; one
     that cannot be read makes the messages say so, the refusal gives only the R command,
     and `status`'s first line is `<path> cannot be read; ...`."""
-    applied(box, SHA_A)
+    box = at("A")
     if content == "mode-000":
         write_marker(box, {"release": SHA_B, "only": None, "started_at": TS}, 0o000)
     elif content == "dangling-link":
@@ -362,9 +421,10 @@ def test_a_marker_that_cannot_be_read_still_refuses(box: Box, content: Any) -> N
         assert f"--release {SHA_B}" not in said, f"only the R command when unreadable: {said}"
         assert "cannot be read" in first, f"status's first line: {first!r}"
         assert "refused until a full apply succeeds" in first, first
-    again = apply(box, SHA_A)
-    assert_exit(again, 0)
-    assert_no_marker(box)
+    if content in CLEARED_CASES:
+        again = apply(box, SHA_A)
+        assert_exit(again, 0)
+        assert_no_marker(box)
 
 
 @pytest.mark.parametrize("kind", ["not-json", "dangling-link"])
@@ -401,11 +461,10 @@ def test_a_first_ever_failed_apply_refuses_only_naming_its_release(box: Box) -> 
     assert "None" not in said and "null" not in said, said
 
 
-def test_a_stop_after_record_is_cleared_by_a_full_apply(box: Box) -> None:
+def test_a_stop_after_record_is_cleared_by_a_full_apply(at: At) -> None:
     """Stopped after `release.json` was written, before the removal: `--only` stays
     refused, and a full apply of the same release clears it (and updates Redis too)."""
-    applied(box, SHA_A)
-    applied(box, SHA_B)
+    box = at("A,B")
     write_marker(box, {"release": SHA_B, "only": None, "started_at": TS})
     n_log, n_tl = len(box.log_records()), len(box.timeline())
     proc = apply(box, SHA_B, "poolmgr")
@@ -418,14 +477,14 @@ def test_a_stop_after_record_is_cleared_by_a_full_apply(box: Box) -> None:
     assert_no_marker(box)
 
 
-def test_a_record_that_cannot_write_release_json_keeps_the_marker(box: Box) -> None:
+def test_a_record_that_cannot_write_release_json_keeps_the_marker(at: At) -> None:
     """§6.6 step 5 ("removes it once `release.json` is written") and §6.12 ("Removed in the
     `record` step: `record`/`start`, `release.json` written, the marker removed ..."): when
     `release.json` cannot be written, the marker stays and `--only` stays refused.
 
     `release.json` is replaced by a non-empty directory during the last service's `up`
     (after every read an apply makes before step 4), so only its write at `record` fails."""
-    applied(box, SHA_A)
+    box = at("A")
     box.publish(SHA_B)
     rj = box.var_lib / "release.json"
     recorded = rj.read_bytes()
@@ -470,8 +529,8 @@ def test_a_record_that_cannot_write_release_json_keeps_the_marker(box: Box) -> N
 # ---------------------------------------------------------------- full apply, rollback
 
 
-def test_a_full_apply_after_a_failed_one_also_updates_redis(box: Box) -> None:
-    failed_b_over_a(box)
+def test_a_full_apply_after_a_failed_one_also_updates_redis(at: At) -> None:
+    box = at("B-failed")
     n_tl = len(box.timeline())
     proc = apply(box, SHA_B)
     assert_exit(proc, 0)
@@ -488,9 +547,8 @@ def test_a_full_apply_after_a_failed_one_also_updates_redis(box: Box) -> None:
     assert rec["release"] == SHA_B, rec
 
 
-def test_rollback_after_a_failed_apply_goes_to_previous(box: Box) -> None:
-    applied(box, SHA_A)
-    applied(box, SHA_B)
+def test_rollback_after_a_failed_apply_goes_to_previous(at: At) -> None:
+    box = at("A,B")
     fail_full_apply(box, SHA_C)
     n_tl = len(box.timeline())
     proc = box.deploy("rollback")
@@ -501,15 +559,14 @@ def test_rollback_after_a_failed_apply_goes_to_previous(box: Box) -> None:
     assert_no_marker(box)
 
 
-def test_a_failed_rollback_keeps_the_marker(box: Box) -> None:
-    applied(box, SHA_A)
-    applied(box, SHA_B)
+def test_a_failed_rollback_keeps_the_marker(at: At) -> None:
+    box = at("A,B")
     set_health(box, {"gateway": "starting"})
     proc = box.deploy("rollback", **FAST)
     set_health(box, {})
     assert_exit(proc, 1)
     doc = read_marker(box)
-    assert set(doc) == {"release", "only", "started_at"}, doc
+    assert set(doc) == MARKER_KEYS, doc
     assert doc["release"] == SHA_A and doc["only"] is None, doc
     assert isinstance(doc["started_at"], str), doc
     n_log, n_tl = len(box.log_records()), len(box.timeline())
@@ -530,8 +587,8 @@ def test_a_failed_rollback_keeps_the_marker(box: Box) -> None:
         pytest.param(SHA_C, id="a-third-release"),
     ],
 )
-def test_any_successful_full_apply_clears_the_marker(box: Box, target: str) -> None:
-    applied(box, SHA_A)
+def test_any_successful_full_apply_clears_the_marker(at: At, target: str) -> None:
+    box = at("A")
     box.publish(SHA_B)
     box.publish(SHA_C)
     write_marker(box, {"release": SHA_B, "only": None, "started_at": TS})
@@ -545,8 +602,8 @@ def test_any_successful_full_apply_clears_the_marker(box: Box, target: str) -> N
 # ---------------------------------------------------------------- status, acceptance
 
 
-def test_status_shows_the_marker(box: Box) -> None:
-    failed_b_over_a(box)
+def test_status_shows_the_marker(at: At) -> None:
+    box = at("B-failed")
     doc = read_marker(box)
     proc = box.deploy("status")
     assert_exit(proc, 0)
@@ -561,8 +618,8 @@ def test_status_shows_the_marker(box: Box) -> None:
     assert "only all" in first, first
 
 
-def test_acceptance_is_refused_while_the_marker_is_set(box: Box) -> None:
-    applied(box, SHA_A)
+def test_acceptance_is_refused_while_the_marker_is_set(at: At) -> None:
+    box = at("A")
     box.publish(SHA_B)
     first = box.deploy("acceptance", "--p4-release", SHA_B)
     assert_exit(first, 0)
@@ -601,8 +658,8 @@ def test_a_first_ever_failed_apply_status_and_acceptance(box: Box) -> None:
 # ---------------------------------------------------------------- edges
 
 
-def test_a_marker_that_cannot_be_written_fails_cleanly(box: Box) -> None:
-    applied(box, SHA_A)
+def test_a_marker_that_cannot_be_written_fails_cleanly(at: At) -> None:
+    box = at("A")
     p = marker(box)
     p.mkdir()
     (p / "keep").write_text("x")
@@ -632,9 +689,9 @@ def test_a_failed_migration_writes_no_marker(box: Box) -> None:
 
 @pytest.mark.parametrize("case, code", [("site-lacks-domain", 2), ("compose-sha256-wrong", 1)])
 def test_a_refused_or_early_failed_full_apply_leaves_the_marker(
-    box: Box, case: str, code: int
+    at: At, case: str, code: int
 ) -> None:
-    applied(box, SHA_A)
+    box = at("A")
     p = write_marker(box, {"release": SHA_B, "only": None, "started_at": TS})
     before = p.read_bytes()
     if case == "site-lacks-domain":
@@ -648,8 +705,8 @@ def test_a_refused_or_early_failed_full_apply_leaves_the_marker(
     assert p.is_file() and p.read_bytes() == before, "the marker already there changed"
 
 
-def test_a_successful_only_apply_leaves_no_marker_and_p4_holds(box: Box) -> None:
-    applied(box, SHA_A)
+def test_a_successful_only_apply_leaves_no_marker_and_p4_holds(at: At) -> None:
+    box = at("A")
     box.publish(SHA_B)
     proc = apply(box, SHA_B, "gateway", "poolmgr")
     assert_exit(proc, 0)
@@ -660,8 +717,8 @@ def test_a_successful_only_apply_leaves_no_marker_and_p4_holds(box: Box) -> None
     assert "gateway" in message(box, refused, n_log).lower(), ran(refused)
 
 
-def test_the_marker_adds_no_deploy_log_values(box: Box) -> None:
-    failed_b_over_a(box)
+def test_the_marker_adds_no_deploy_log_values(at: At) -> None:
+    box = at("B-failed")
     proc = apply(box, SHA_B)
     assert_exit(proc, 0)
     recs = box.log_records()

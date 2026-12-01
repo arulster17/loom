@@ -24,7 +24,9 @@ The kinds of call (a fake must answer each; the order is at the end):
 
    - `server.crt`: the pod's server certificate (PEM; SAN DNS = pod id, serverAuth);
    - `server.key`: its private key (PEM, PKCS#8);
-   - `ca.crt`: the Loom pod CA certificate (client certificates must chain to it);
+   - `ca.crt`: the pod's client-trust bundle, one or more CA certificates (client
+     certificates must chain to one of them): the manager's trust bundle (both CAs
+     during a pod CA rollover), else the Loom pod CA;
    - `token`: the pod token (`X-Loom-Pod-Token`), one line;
    - `allow`: the proxy allowlist, one CIDR per line: `gateway_egress_cidrs`, or, when
      that is empty (allowed only for `local`/`fake`), `LOOPBACK_ALLOW`;

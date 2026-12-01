@@ -323,7 +323,11 @@ mock; no RunPod credential is on the box.
   secrets init` generated; `appendonly yes`, `noeviction`; not published.
 - **Pod PKI.** The pod CA (2 years) and the pool manager's client certificate are secrets
   of the poolmgr container only; the gateway holds the CA's certificate (never its key)
-  and a client certificate the pool manager rotates daily (7-day validity).
+  and a client certificate the pool manager rotates daily (7-day validity). During a CA
+  rollover (M4-1) the gateway, the manager and every pod trust the old and the new CA's
+  certificates (`pod-ca` + `pod-ca-next`, certificates only; `loom-deploy` refuses a key
+  there); `loom-deploy` keeps the rollover's steps in order, and a compromised key is
+  dropped at once with `apply --force-ca-switch` (`docs/runbook-pod-ca.md`).
 - **Images and releases.** Images are built by one manual workflow on `main`, pushed to ECR
   through a short-lived OIDC role (ECR push and S3 put only; trusted for one GitHub
   environment), referenced only by digest, and recorded in a release manifest whose sha256

@@ -438,7 +438,8 @@ class PoolManager:
         - `redis`: pool hashes, wake and last-request keys, the admin queue.
         - `database_url`: `serving_pods` and the lock; `start()` connects, `stop()` closes.
         - `leases`: lease records (`S3LeaseRecords`; tests: `MemoryLeaseRecords`).
-        - `pki`: the CA for pod server certificates, and the manager's client certificate.
+        - `pki`: the CA for pod server certificates, the manager's client certificate and
+          its trust bundle (each pod's `ca.crt`).
         - `ssh`: the key pods authorize.
         - `bundle`: the pinned proxy bundle serve_bootstrap installs.
         - `servable`: every servable model id in the registry; those missing from
@@ -1460,7 +1461,8 @@ class PoolManager:
         delivered = PodSecrets(
             server_cert=issued.cert_pem(),
             server_key=issued.key_pem(),
-            ca_cert=self.pki.ca.cert_pem(),
+            # The pod's client-trust bundle: the manager's (both CAs during a rollover).
+            ca_cert=self.pki.trust_pem,
             token=token,
             allow=self._allow(),
         )

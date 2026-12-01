@@ -7,6 +7,9 @@
   certificates;
 - `LOOM_POOLMGR_CLIENT_CERT`, `LOOM_POOLMGR_CLIENT_KEY`: the manager's client
   certificate, signed by that CA;
+- `LOOM_POOLMGR_CA_BUNDLE` (M4-1): the trust bundle, the CA certificates the manager
+  trusts for pods and sends as each pod's `ca.crt` (the signing CA plus, during a CA
+  rollover, the other one); unset: the signing CA alone;
 - `LOOM_POOLMGR_SSH_KEY`: the private key serving pods authorize (`<key>.pub` next to it);
 - `LOOM_POOLMGR_LEASE_BUCKET`: the S3 bucket of the lease records;
 - `LOOM_POOLMGR_PROXY_BUNDLE`: the `loom-podproxy` bundle tarball (its sha256 must match
@@ -66,6 +69,7 @@ class PoolmgrSettings(PlatformSettings):
     poolmgr_ca_key: Path | None = None
     poolmgr_client_cert: Path | None = None
     poolmgr_client_key: Path | None = None
+    poolmgr_ca_bundle: Path | None = None
     poolmgr_ssh_key: Path | None = None
     poolmgr_lease_bucket: str | None = None
     poolmgr_proxy_bundle: Path | None = None
@@ -86,6 +90,7 @@ class PoolmgrSettings(PlatformSettings):
         "runpod_api_key",
         "poolmgr_idle_stop_s",
         "poolmgr_gateway_cert_dir",
+        "poolmgr_ca_bundle",
         mode="before",
     )
     @classmethod
