@@ -196,7 +196,7 @@ flowchart LR
     PP --> PD["engine pod"]
     PM["pool manager: replicas, idle stop"] --> PD
     GW --> RD[("Redis")]
-    GW --> BL["billing: usage stream, double-entry ledger, Stripe Checkout (local stub in dev and tests)"]
+    GW --> BL["billing: usage stream, double-entry ledger, Stripe Checkout in test mode (local stub in dev and tests)"]
     BL --> PG[("Postgres")]
     WB["web app: signup, keys, usage"] --> PG
     TF["Terraform + deploy tooling for AWS (built, not applied)"]
