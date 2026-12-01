@@ -209,9 +209,11 @@ only for a compromised key (below).
   (`/var/lib/loom/apply-in-progress.json`, `pod_ca_pending`) records it, and the next apply
   must be legal from the recorded step and from each pending one: retry the step, or roll
   it back one step. A jump further back (a failed step 2, then step 0) is refused. An
-  apply that failed earlier (pull, migrate) has already rendered the new files; the retry
-  still recreates the manager whenever the CA secrets differ from what any manager since
-  the record was started with, so check the new `poolmgr started at` line as usual.
+  apply that failed earlier (pull, migrate) has already rendered the new files, and Docker
+  restarts a crashed manager on them, so they count as a step that may be running too:
+  retry the step or roll it back one step, as above. The retry still recreates the
+  manager whenever the CA secrets differ from what any manager since the record may have
+  been started with, so check the new `poolmgr started at` line as usual.
 
 `loom-deploy` refuses any other order (a skip from 0 to 2 or 1 to 3, a switch with
 `pod-ca-next` empty, a drop too early) and says which step comes first. It also refuses

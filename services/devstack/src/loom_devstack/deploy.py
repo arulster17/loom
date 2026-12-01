@@ -1301,7 +1301,15 @@ def pending_pod_cas(marker: dict[str, Any] | None) -> list[dict[str, Any]]:
         )
         return []
     value = marker.get("pod_ca_pending")
-    return [x for x in value if _is_pod_ca(x)] if isinstance(value, list) else []
+    if value is None:  # a marker from before M4-1
+        return []
+    entries = [x for x in value if _is_pod_ca(x)] if isinstance(value, list) else []
+    if not isinstance(value, list) or len(entries) != len(value):
+        say(
+            "warning: the apply-in-progress marker's pod_ca_pending cannot be read in full: "
+            "the pod CA guards check against release.json's pod_ca and the readable entries"
+        )
+    return entries
 
 
 def recorded_pod_ca(paths: Paths, rec: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1311,6 +1319,18 @@ def recorded_pod_ca(paths: Paths, rec: dict[str, Any] | None) -> dict[str, Any] 
     value = (rec or {}).get("pod_ca")
     if _is_pod_ca(value):
         return value
+    rendered = rendered_pod_ca(paths)
+    if rendered is None:
+        return None
+    return {**rendered, "bundle": [rendered["signer"]]}
+
+
+def rendered_pod_ca(paths: Paths) -> dict[str, Any] | None:
+    """The pod CA material rendered for the poolmgr (as `release.json`'s `pod_ca`): what
+    a manager Docker restarts (`restart: unless-stopped`) loads, even when the apply that
+    rendered it failed before the manager's update. `ca-bundle.crt` missing or unreadable
+    (rendered by M3): the signer alone. None when there is no readable `ca.crt` (nothing
+    rendered since boot: /run/loom is a tmpfs)."""
     d = paths.run_loom / "secrets" / "poolmgr"
     try:
         signer = pem_ders((d / "ca.crt").read_text(), "pod-ca")
@@ -1318,11 +1338,14 @@ def recorded_pod_ca(paths: Paths, rec: dict[str, Any] | None) -> dict[str, Any] 
         return None
     if len(signer) != 1:
         return None
+    bundle = [sha256_hex(signer[0])]
+    with contextlib.suppress(OSError, ValueError, Refused):
+        bundle = [sha256_hex(x) for x in pem_ders((d / "ca-bundle.crt").read_text(), "pod-ca-next")]
     client: str | None = None
     with contextlib.suppress(OSError, ValueError, Refused):
         ders = pem_ders((d / "client.crt").read_text(), "poolmgr-client")
         client = sha256_hex(ders[0]) if ders else None
-    return {"signer": sha256_hex(signer[0]), "bundle": [sha256_hex(signer[0])], "client": client}
+    return {"signer": sha256_hex(signer[0]), "bundle": bundle, "client": client}
 
 
 def _file_ders(path: Path) -> list[bytes]:
@@ -1435,8 +1458,9 @@ def check_pod_ca_guards(
                 raise
             raise Refused(
                 f"{e}; the manager may run the CA material of an apply that did not finish "
-                f"(apply-in-progress.json's pod_ca_pending), not release.json's: finish or "
-                "roll back that step first"
+                "(apply-in-progress.json's pod_ca_pending, or the files it rendered in "
+                "/run/loom/secrets/poolmgr), not release.json's: finish or roll back that "
+                "step first"
             ) from None
 
 
@@ -1718,6 +1742,11 @@ def apply_release(sha: str, only: list[str] | None, *, force_ca_switch: bool = F
         rendered = prepare_render(paths, site, manifest)
         pod_ca_pending = pending_pod_cas(pending)
         recorded_ca = recorded_pod_ca(paths, previous)  # before the render replaces the files
+        # An apply that rendered and failed before the marker (pull, migrate) leaves its
+        # files, and Docker restarts a crashed manager on them: unfinished too (M4-1).
+        on_disk = rendered_pod_ca(paths)
+        if on_disk is not None and on_disk != recorded_ca and on_disk not in pod_ca_pending:
+            pod_ca_pending.append(on_disk)
         new_ca = rendered.pod_ca_record()
         check_pod_ca_guards(
             paths,

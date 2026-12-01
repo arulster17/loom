@@ -14,7 +14,8 @@ directory of fake tools put first on `PATH`:
   get-object`), Secrets Manager (`get-secret-value`, `describe-secret`,
   `list-secret-version-ids`, `put-secret-value`), `ecr get-login-password` and `sts
   get-caller-identity` (no `logs` operation: nothing in `loom-deploy` reads logs, §5.6);
-- `chown`: records its argv and changes nothing (the test is not root);
+- `chown`: records its argv and changes nothing (the test is not root; a bash script,
+  the one fake that is not Python: it runs most often);
 - `docker`: either a fake (`fake_docker=True`: answers `login`, `compose pull`, `compose run
   --rm <svc>`, `compose up -d --no-deps <svc>`, `compose ps -q <svc>` and `inspect` as
   §6.12 describes, from a small config) or a wrapper around the real docker that records
@@ -23,11 +24,13 @@ directory of fake tools put first on `PATH`:
 Every call of every tool is appended to one `timeline.jsonl` (`{"tool", "argv", ...}`), so
 a test can check the order across tools. The tools' state lives in `<scratch>/state`,
 outside the deploy root, and is never scanned for secrets (it holds them by design).
+`Box.clone` copies a box (a state prepared once, for many tests).
 """
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import datetime as dt
 import functools
@@ -42,8 +45,9 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -598,16 +602,17 @@ fail("InvalidAction", f"not faked: {svc} {op}")
 """
 )
 
-CHOWN = (
-    r"""#!__PYTHON__ -IS
-import json, os, sys
-D = __DIR__
+# `chown`, faked: bash, not Python (it runs about 15 times per apply, and the flake check
+# repeats every apply 20 times under CPU load). Writes the line `log` writes, one append.
+CHOWN = r"""#!/bin/bash
+D=__DIR__
+j=""
+for a in "$@"; do
+    a=${a//\\/\\\\}; a=${a//\"/\\\"}; a=${a//$'\n'/\\n}; a=${a//$'\t'/\\t}
+    j+="${j:+, }\"$a\""
+done
+printf '{"tool": "chown", "argv": [%s]}\n' "$j" >> "$D/timeline.jsonl"
 """
-    + _LOG
-    + r"""
-log("chown", sys.argv[1:])
-"""
-)
 
 # `docker`, faked (A13's unit tests).
 FAKE_DOCKER = (
@@ -976,10 +981,60 @@ class Box:
                 out.append(rec)
         return out
 
+    def clone(self) -> Box:
+        """An independent copy of this box (deploy root, fakes' state, tools) at a fresh
+        base: a test starts from a state prepared once (a module-scoped template) instead of
+        applying its way there. This box's base path is rewritten in every file and
+        symbolic link, modes are kept, and every file's mtime moves forward by the time
+        since this box was last written, so ages (the pod CA guards' clocks) read as if it
+        had been prepared just now. The deploy root must lie inside the base."""
+        assert self.root.is_relative_to(self.base), "clone: the deploy root is outside the base"
+        new = deploy_root_base()
+        shutil.copytree(self.base, new, symlinks=True, dirs_exist_ok=True)
+        old_b, new_b = str(self.base).encode(), str(new).encode()
+        files = [p for p in new.rglob("*") if p.is_file() and not p.is_symlink()]
+        shift = time.time() - max((p.stat().st_mtime for p in files), default=time.time())
+        for p in new.rglob("*"):
+            if p.is_symlink():
+                target = os.readlink(p)
+                if str(self.base) in target:
+                    with _writable(p.parent):
+                        p.unlink()
+                        os.symlink(target.replace(str(self.base), str(new)), p)
+        for p in files:
+            st = p.stat()
+            data = p.read_bytes()
+            if old_b in data:
+                p.chmod(0o600)
+                p.write_bytes(data.replace(old_b, new_b))
+                p.chmod(stat.S_IMODE(st.st_mode))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + int(shift * 1e9)))
+        box = Box.__new__(Box)
+        box.base, box.root = new, new / self.root.relative_to(self.base)
+        box.state, box.bin = new / "state", new / "bin"
+        box.home, box.tmp, box.work = new / "home", new / "tmp", new / "work"
+        box.store = box.load_store()
+        box.site = copy.deepcopy(self.site)
+        box.ecr_token = self.ecr_token
+        box.docker_cfg = box.load_docker()
+        box.releases = copy.deepcopy(self.releases)
+        return box
+
     def close(self) -> None:
         rmtree(self.base)
         if not self.root.is_relative_to(self.base):
             rmtree(self.root)
+
+
+@contextlib.contextmanager
+def _writable(d: Path) -> Iterator[None]:
+    """`d` writable by its owner for a moment (a 0500 secrets directory), then as it was."""
+    mode = stat.S_IMODE(d.stat().st_mode)
+    d.chmod(mode | 0o700)
+    try:
+        yield
+    finally:
+        d.chmod(mode)
 
 
 def deploy_files() -> dict[str, bytes]:

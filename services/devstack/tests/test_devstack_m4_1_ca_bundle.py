@@ -266,3 +266,40 @@ def test_a_signer_with_more_than_2_days_passes_quietly(
     deploy.check_signer_left(cas[name].der, manager_starts=True)
     said = capsys.readouterr()
     assert "warning" not in (said.out + said.err).lower(), said
+
+
+GOOD_PENDING = {"signer": "a" * 64, "bundle": ["a" * 64, "b" * 64], "client": None}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not a list",
+        {"signer": "a" * 64},
+        [GOOD_PENDING, {"signer": 1, "bundle": []}],
+        [GOOD_PENDING, "junk"],
+    ],
+    ids=["not-a-list", "an-object", "a-bad-entry", "a-string-entry"],
+)
+def test_a_malformed_pod_ca_pending_is_a_warning(
+    value: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`pending_pod_cas` keeps the readable entries and warns, as for a marker that cannot
+    be read: the guards then check against fewer managers than may run."""
+    got = deploy.pending_pod_cas({"pod_ca_pending": value})
+    assert got == ([GOOD_PENDING] if isinstance(value, list) else []), got
+    said = capsys.readouterr()
+    assert "warning" in (said.out + said.err).lower(), said
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [None, {"release": "c3" * 20}, {"pod_ca_pending": []}, {"pod_ca_pending": [GOOD_PENDING]}],
+)
+def test_a_readable_pod_ca_pending_is_quiet(
+    marker: dict[str, object] | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No marker, one from before M4-1 (no `pod_ca_pending`), or a well-formed list."""
+    deploy.pending_pod_cas(marker)
+    said = capsys.readouterr()
+    assert "warning" not in (said.out + said.err).lower(), said

@@ -157,11 +157,12 @@ value):
 - **The record**: `release.json` gains `pod_ca`: `{"signer": <sha256>, "bundle":
   [<sha256>...], "client": <sha256>}` of what the poolmgr was brought up with. It is
   written at the `record` step only, and only when poolmgr was in the apply's services (an
-  `--only` apply without poolmgr keeps the old record). The guards read this record, not
-  the rendered files: `render()` writes every service's directory before any `compose up`,
-  and the gateway hot-reloads its file from the bind mount (`compose.prod.yml:94`) whether
-  or not the apply finishes. On a box upgraded from M3 (no record) the guards use the
-  rendered poolmgr `ca.crt` as signer and bundle; a first deploy (neither) passes.
+  `--only` apply without poolmgr keeps the old record). The guards start from this record,
+  not from the rendered files alone: `render()` writes every service's directory before
+  any `compose up`, and the gateway hot-reloads its file from the bind mount
+  (`compose.prod.yml:94`) whether or not the apply finishes. On a box upgraded from M3 (no
+  record) the guards use the rendered poolmgr `ca.crt` as signer and bundle; a first
+  deploy (neither) passes.
 - **Unfinished applies (review round 2)**: an apply can recreate the manager and still
   fail (a later service's `wait_healthy`, ORDER puts poolmgr before web, caddy,
   prometheus, grafana), so the record no longer describes the running manager. The
@@ -172,7 +173,22 @@ value):
   the marker. The switch and drop guards run from the record and from each pending entry,
   and refuse if either refuses. A retry of the step and a one-step rollback pass; a failed
   step 2 followed by step 0 is refused (B, the pending signer, is not in {A}). A marker
-  that cannot be read gives no entries (a warning; the record alone guards).
+  that cannot be read gives no entries (a warning; the record alone guards); one whose
+  `pod_ca_pending` is not a list, or holds entries that are not `pod_ca` records, gives
+  the readable entries, with the same warning.
+- **Rendered but not recorded (review round 4)**: an apply that renders and then fails
+  before the marker (pull, migrate) leaves new poolmgr CA files with no pending entry and
+  the record unchanged, and the poolmgr has `restart: unless-stopped`
+  (`compose.prod.yml`): a crash, an OOM kill or a Docker restart starts a manager on those
+  files. So the poolmgr CA material rendered on disk (`ca.crt`, `ca-bundle.crt`,
+  `client.crt` under `/run/loom/secrets/poolmgr`, read before this apply renders; a
+  missing `ca-bundle.crt` stands for the signer alone) is one more unfinished entry when
+  it differs from the record: the guards run from it, the force-recreate check below
+  counts it, and the marker keeps it in `pod_ca_pending` if this apply writes one. A
+  failed step 2 at pull followed by step 0 is refused; the retry of step 2 and the
+  rollback to step 1 pass. Left open: two applies in a row that both fail before the
+  marker keep only the later one's files, so a manager restarted between them on the
+  first one's is not covered.
 - **Recreate on CA change (review round 3)**: compose keeps a running container whose
   bind-mounted files changed, and an apply can render and then fail before the manager's
   update (pull, migrate, an earlier service). So the poolmgr is `--force-recreate`d
@@ -280,7 +296,10 @@ Rendering and recreate:
   apply that fails after render (pull fails) leaves the record, and a following step 2 is
   refused; a step-2 apply that fails after the manager's update (web's health times out)
   can be retried or rolled back to step 1, but step 0 is refused, also after a rollback
-  that failed before the manager's update (review round 2); the switch refused while the gateway's `pod-ca.crt` lacks B or is too new, and
+  that failed before the manager's update (review round 2); a step-2 apply that fails at
+  pull (no marker) can be retried or rolled back to step 1, but step 0 is refused, also
+  after a rollback to step 1 that then failed before the manager's update (review round
+  4); the switch refused while the gateway's `pod-ca.crt` lacks B or is too new, and
   passed with no gateway file (after a reboot); the drop refused while `loom-gateway.pem`
   is an A certificate or too new; the gateway's `pod-ca.crt` chowned before its rename and
   left as it is when unchanged; `--only gateway` with changed CA material refused; pairing
@@ -292,6 +311,9 @@ Rendering and recreate:
   `cryptography`): its fake PEMs would fail the checks. This affects every apply,
   acceptance and marker test that uses `full_store`; with real certificates
   `bootstrap_gateway_cert` now really runs openssl and writes the gateway's certificate.
+  Speed (review round 4, the flake check's 7-minute sessions): most T7 and marker tests
+  start from a state built once per session per worker and copied (`Box.clone`, which
+  keeps files' ages relative to now), and the fake `chown` is a bash script.
 - **T7b** `services/gateway/tests/test_gateway_m4_1_tls_retry.py` (review round 1): a
   bundle that failed to load (unreadable) is retried at the next check although its
   signature is unchanged (made readable by a chmod), and the failure is logged once.

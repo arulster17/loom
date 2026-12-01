@@ -30,7 +30,10 @@ What is checked:
   `pod-ca-next` left empty are refused; a step-1 apply that failed after render leaves the
   record, so a following step 2 is refused; a step-2 apply that brought the manager up and
   then failed can be retried or rolled back to step 1, but step 0 is refused (the marker's
-  `pod_ca_pending`), also after a rollback that failed before the manager's update; the
+  `pod_ca_pending`), also after a rollback that failed before the manager's update; a
+  step-2 apply that failed at pull (no marker, but Docker may restart the manager on the
+  rendered files) can be retried or rolled back to step 1, but step 0 is refused, also
+  after a rollback that then failed before the manager's update; the
   switch is refused while the gateway's `pod-ca.crt` lacks the new signer or is younger
   than 2 x `LOOM_GATEWAY_CERT_CHECK_S` (120 s), and passes with no gateway file (a reboot
   emptied /run/loom); the drop is refused while the gateway's `loom-gateway.pem` is not
@@ -51,6 +54,9 @@ What is checked:
   marked), the manager's `State.StartedAt`, and "CA rollover in progress" while the
   bundle holds more than the signer; `loom-deploy status` prints the recorded `pod_ca`.
 
+Most tests start from a state (`STATES`) built once per session and copied (`at`,
+`Box.clone`): the flake check runs every test 20 times under CPU load.
+
 Linux only (a tmpfs deploy root under /dev/shm, POSIX modes, openssl).
 """
 
@@ -64,7 +70,7 @@ import shutil
 import ssl
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +96,7 @@ OLD_S = 600  # a gateway file written this long ago is old enough for the switch
 GATEWAY_UID = 10001  # the gateway image's user (deploy.UIDS)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def ab() -> tuple[PodCa, PodCa]:
     return make_pod_ca("Loom pod CA A-m41"), make_pod_ca("Loom pod CA B-m41")
 
@@ -108,6 +114,76 @@ def box(ab: tuple[PodCa, PodCa]) -> Iterator[Box]:
         yield b
     finally:
         b.close()
+
+
+At = Callable[[str], Box]
+# The states a test can start from (`at`): each is built once per session (per xdist
+# worker; session-scoped, so xdist and pytest-repeat moving between modules do not
+# rebuild it) from the one before it, and every test gets its own copy (`Box.clone`, which
+# keeps the files' ages relative to now). Building runs the same applies and checks the
+# tests used to run themselves; `test_steps_0_to_3` still walks 0 to 3 from scratch.
+STATES = {
+    "0": None,  # step 0 applied
+    "1": "0",  # step 1 applied
+    "2": "1",  # step 2 applied (the gateway had loaded {A,B} first)
+    "failed-2": "1",  # `fail_step_2`
+    "failed-2-pull": "1",  # `fail_step_2_at_pull`
+}
+
+
+def _prepare(state: str, box: Box, a: PodCa, b: PodCa) -> None:
+    """Take `box`, at the state before `state` (`STATES`), to `state`."""
+    if state == "0":
+        ok(box)
+    elif state == "1":
+        put(box, nxt=b.next_secret())
+        ok(box)
+    elif state == "2":
+        age_gateway_bundle(box, OLD_S)  # the gateway has loaded {A,B}
+        put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+        ok(box)
+    elif state == "failed-2":
+        fail_step_2(box, a, b)
+    elif state == "failed-2-pull":
+        fail_step_2_at_pull(box, a, b)
+    else:
+        raise AssertionError(state)
+
+
+@pytest.fixture(scope="session")
+def templates() -> Iterator[dict[str, Box]]:
+    made: dict[str, Box] = {}
+    try:
+        yield made
+    finally:
+        for t in made.values():
+            t.close()
+
+
+@pytest.fixture
+def at(box: Box, templates: dict[str, Box], ab: tuple[PodCa, PodCa]) -> Iterator[At]:
+    """`at(state)`: a box of its own at `state` (`STATES`). `box` (fresh, with step 0's
+    secrets) is the root of the templates the first time this module needs one."""
+    clones: list[Box] = []
+
+    def template(state: str) -> Box:
+        if state not in templates:
+            before = STATES[state]
+            t = box.clone() if before is None else template(before).clone()
+            _prepare(state, t, *ab)
+            templates[state] = t
+        return templates[state]
+
+    def get(state: str) -> Box:
+        c = template(state).clone()
+        clones.append(c)
+        return c
+
+    try:
+        yield get
+    finally:
+        for c in clones:
+            c.close()
 
 
 # ---------------------------------------------------------------- helpers
@@ -288,19 +364,6 @@ def refused(box: Box, *extra: str) -> Any:
     return proc
 
 
-def walk_to_1(box: Box, a: PodCa, b: PodCa) -> None:
-    ok(box)
-    put(box, nxt=b.next_secret())
-    ok(box)
-
-
-def walk_to_2(box: Box, a: PodCa, b: PodCa) -> None:
-    walk_to_1(box, a, b)
-    age_gateway_bundle(box, OLD_S)  # the gateway has loaded {A,B}
-    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
-    ok(box)
-
-
 # ---------------------------------------------------------------- rendering and recreates
 
 
@@ -355,8 +418,8 @@ def test_steps_0_to_3(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     assert "poolmgr" not in forced_since(box, mark), "an unchanged apply recreated the manager"
 
 
-def test_a_changed_redis_ca_still_recreates_the_gateway(box: Box) -> None:
-    ok(box)
+def test_a_changed_redis_ca_still_recreates_the_gateway(at: At) -> None:
+    box = at("0")
     redis = json.loads(str(box.store["redis"]))
     other = make_pod_ca("Loom Redis CA m41")
     redis["ca_crt"] = other.crt
@@ -384,9 +447,9 @@ def test_the_apply_prints_the_bundle(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     assert f"2026-11-18T00:00:{started:02d}" in out, "the manager's StartedAt is not printed"
 
 
-def test_status_prints_the_recorded_pod_ca(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_status_prints_the_recorded_pod_ca(at: At, ab: tuple[PodCa, PodCa]) -> None:
     a, b = ab
-    walk_to_1(box, a, b)
+    box = at("1")
     proc = box.deploy("status")
     assert proc.returncode == 0, ran(proc)
     out = proc.stdout + proc.stderr
@@ -397,8 +460,8 @@ def test_status_prints_the_recorded_pod_ca(box: Box, ab: tuple[PodCa, PodCa]) ->
 # ---------------------------------------------------------------- the record
 
 
-def test_the_record_follows_only_applies_that_bring_up_the_manager(box: Box) -> None:
-    ok(box)
+def test_the_record_follows_only_applies_that_bring_up_the_manager(at: At) -> None:
+    box = at("0")
     before = record(box)
     assert before is not None
     ok(box, "--only", "gateway")
@@ -406,10 +469,10 @@ def test_the_record_follows_only_applies_that_bring_up_the_manager(box: Box) -> 
 
 
 def test_a_failed_step_1_leaves_the_record_and_step_2_is_refused(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     a, b = ab
-    ok(box)
+    box = at("0")
     put(box, nxt=b.next_secret())
     box.docker_cfg["run_exit"] = {"migrate": 1}  # fails after render, before any up
     box.save_docker()
@@ -419,7 +482,8 @@ def test_a_failed_step_1_leaves_the_record_and_step_2_is_refused(
     box.docker_cfg["run_exit"] = {}
     box.save_docker()
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
-    refused(box)
+    proc = refused(box)
+    assert "do not trust yet" in proc.stdout + proc.stderr, ran(proc)
 
 
 def set_health(box: Box, health: dict[str, str]) -> None:
@@ -432,15 +496,14 @@ def fail_after(box: Box, svc: str) -> None:
     """A full apply whose update of `svc` times out (exit 1): ORDER brings up every
     service before it (the poolmgr before web; with a pending marker Redis comes first)."""
     set_health(box, {svc: "starting"})
-    proc = box.deploy("apply", "--release", SHA, LOOM_DEPLOY_HEALTH_TIMEOUT_S="2")
+    proc = box.deploy("apply", "--release", SHA, LOOM_DEPLOY_HEALTH_TIMEOUT_S="1")
     set_health(box, {})
     assert proc.returncode == 1, ran(proc)
 
 
-def failed_step_2(box: Box, a: PodCa, b: PodCa) -> None:
-    """Step 1 done; a step-2 apply recreated the manager (signer B) and then failed (web's
-    update timed out): the record stays at step 1, the manager runs step 2."""
-    walk_to_1(box, a, b)
+def fail_step_2(box: Box, a: PodCa, b: PodCa) -> None:
+    """From step 1: a step-2 apply recreates the manager (signer B) and then fails (web's
+    update times out): the record stays at step 1, the manager runs step 2."""
     age_gateway_bundle(box, OLD_S)
     put_gateway_cert(box, a, age_s=OLD_S)  # the step-2 manager has not rewritten it yet
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
@@ -451,18 +514,19 @@ def failed_step_2(box: Box, a: PodCa, b: PodCa) -> None:
 
 
 def test_a_failed_step_2_then_a_revert_to_step_0_is_refused(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     """The record says step 1, but the manager may sign with B: dropping B is refused."""
-    a, b = ab
-    failed_step_2(box, a, b)
+    a, _b = ab
+    box = at("failed-2")
     put(box, pod_ca=a, client=a, nxt="{}")
-    refused(box)
+    proc = refused(box)
+    assert "drops the CA the manager signs" in proc.stdout + proc.stderr, ran(proc)
 
 
-def test_a_failed_step_2_can_be_retried_or_rolled_back(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_a_failed_step_2_can_be_retried_or_rolled_back(at: At, ab: tuple[PodCa, PodCa]) -> None:
     a, b = ab
-    failed_step_2(box, a, b)
+    box = at("failed-2")
     ok(box)  # the retry
     assert_record(box, b, a, b)
     assert_manager_loaded_render(box)
@@ -473,18 +537,19 @@ def test_a_failed_step_2_can_be_retried_or_rolled_back(box: Box, ab: tuple[PodCa
 
 
 def test_the_managers_that_may_run_add_up_over_failed_applies(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     """A failed step 2, then a rollback to step 1 that fails before the manager is
     recreated (Redis first): the manager still signs with B, so step 0 stays refused."""
     a, b = ab
-    failed_step_2(box, a, b)
+    box = at("failed-2")
     put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
     mark = len(box.timeline())
     fail_after(box, "redis")
     assert "poolmgr" not in ups_since(box, mark), "the failed rollback brought the manager up"
     put(box, nxt="{}")
-    refused(box)
+    proc = refused(box)
+    assert "drops the CA the manager signs" in proc.stdout + proc.stderr, ran(proc)
     put(box, nxt=b.next_secret())
     mark = len(box.timeline())
     ok(box)  # the rollback, finished: its render is the failed one's, unchanged on disk
@@ -498,14 +563,14 @@ def test_the_managers_that_may_run_add_up_over_failed_applies(
 
 @pytest.mark.parametrize("fails_at", ["pull", "migrate", "redis"])
 def test_a_retried_step_1_recreates_the_manager(
-    box: Box, ab: tuple[PodCa, PodCa], fails_at: str
+    at: At, ab: tuple[PodCa, PodCa], fails_at: str
 ) -> None:
     """A step-1 apply that rendered and then failed before the manager's update leaves the
     poolmgr directory as the retry renders it; the retry must still recreate the manager
     (compose keeps a container whose bind-mounted files changed), or the record claims CA
     material the manager never loaded."""
     a, b = ab
-    ok(box)
+    box = at("0")
     put(box, nxt=b.next_secret())
     if fails_at == "redis":
         fail_after(box, "redis")
@@ -526,13 +591,13 @@ def test_a_retried_step_1_recreates_the_manager(
 
 
 def test_a_forced_switch_retried_after_a_failed_pull_recreates_the_manager(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     """Compromised key: `--force-ca-switch` straight to {B}. The first apply rendered {B}
     (the gateway hot-reloads it) and failed at pull; the retry must bring up a manager
     that signs with B, or every request fails until someone restarts it."""
     _, b = ab
-    ok(box)
+    box = at("0")
     put(box, pod_ca=b, client=b, nxt="{}")
     set_docker(box, pull_exit=1)
     failed = apply(box, "--force-ca-switch")
@@ -546,12 +611,73 @@ def test_a_forced_switch_retried_after_a_failed_pull_recreates_the_manager(
     assert_manager_loaded_render(box)
 
 
+def fail_step_2_at_pull(box: Box, a: PodCa, b: PodCa) -> None:
+    """From step 1: a step-2 apply renders (B, {A,B}) and fails at pull, before any marker:
+    the record stays at step 1, but Docker restarts the manager (`restart: unless-stopped`:
+    a crash, an OOM kill) on the rendered files, so it may sign with B."""
+    age_gateway_bundle(box, OLD_S)
+    put_gateway_cert(box, a, age_s=OLD_S)  # no manager has issued from B yet
+    put(box, nxt=a.next_secret(), pod_ca=b, client=b)
+    set_docker(box, pull_exit=1)
+    failed = apply(box)
+    assert failed.returncode == 1, ran(failed)
+    set_docker(box, pull_exit=0)
+    assert_record(box, a, a, b)
+    assert_rendered(box, b, a, b)
+    assert not (box.var_lib / "apply-in-progress.json").exists(), "a failed pull left a marker"
+
+
+def test_a_step_2_failed_at_pull_then_a_revert_to_step_0_is_refused(
+    at: At, ab: tuple[PodCa, PodCa]
+) -> None:
+    """The rendered poolmgr files are what a restarted manager loads: dropping B is refused
+    though neither the record nor a marker names B."""
+    a, _b = ab
+    box = at("failed-2-pull")
+    put(box, pod_ca=a, client=a, nxt="{}")
+    proc = refused(box)
+    assert "drops the CA the manager signs" in proc.stdout + proc.stderr, ran(proc)
+
+
+@pytest.mark.parametrize("then", ["retry", "rollback"])
+def test_a_step_2_failed_at_pull_can_be_retried_or_rolled_back(
+    at: At, ab: tuple[PodCa, PodCa], then: str
+) -> None:
+    a, b = ab
+    box = at("failed-2-pull")
+    if then == "rollback":
+        put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
+    mark = len(box.timeline())
+    ok(box)
+    assert "poolmgr" in forced_since(box, mark), "the apply did not recreate the manager"
+    if then == "retry":
+        assert_record(box, b, a, b)
+    else:
+        assert_record(box, a, a, b)
+    assert_manager_loaded_render(box)
+
+
+def test_a_rendered_signer_is_kept_in_the_marker(at: At, ab: tuple[PodCa, PodCa]) -> None:
+    """A step 2 failed at pull, then a rollback to step 1 that fails before the manager's
+    update (Redis first) overwrites the rendered files with A: the manager may still sign
+    with B, so the marker must keep it and step 0 stays refused."""
+    a, b = ab
+    box = at("failed-2-pull")
+    put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
+    mark = len(box.timeline())
+    fail_after(box, "redis")
+    assert "poolmgr" not in ups_since(box, mark), "the failed rollback brought the manager up"
+    put(box, nxt="{}")
+    proc = refused(box)
+    assert "drops the CA the manager signs" in proc.stdout + proc.stderr, ran(proc)
+
+
 # ---------------------------------------------------------------- the guards
 
 
-def test_the_rollbacks_pass(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_the_rollbacks_pass(at: At, ab: tuple[PodCa, PodCa]) -> None:
     a, b = ab
-    walk_to_2(box, a, b)
+    box = at("2")
     put(box, pod_ca=a, client=a, nxt=b.next_secret())  # rollback 2->1
     ok(box)
     assert_rendered(box, a, a, b)
@@ -563,52 +689,57 @@ def test_the_rollbacks_pass(box: Box, ab: tuple[PodCa, PodCa]) -> None:
     assert_record(box, a, a)
 
 
-def test_the_skip_from_0_to_2_is_refused(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_the_skip_from_0_to_2_is_refused(at: At, ab: tuple[PodCa, PodCa]) -> None:
     a, b = ab
-    ok(box)
+    box = at("0")
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
     proc = refused(box)
-    assert "pod-ca-next" in proc.stdout + proc.stderr, ran(proc)
+    assert "do not trust yet" in proc.stdout + proc.stderr, ran(proc)
 
 
-def test_the_skip_from_1_to_3_is_refused(box: Box, ab: tuple[PodCa, PodCa]) -> None:
-    a, b = ab
-    walk_to_1(box, a, b)
+def test_the_skip_from_1_to_3_is_refused(at: At, ab: tuple[PodCa, PodCa]) -> None:
+    _a, b = ab
+    box = at("1")
     put_gateway_cert(box, None, age_s=OLD_S)
+    age_gateway_bundle(box, OLD_S)  # not the switch's wait for the gateway
     put(box, nxt="{}", pod_ca=b, client=b)
-    refused(box)
+    proc = refused(box)
+    assert "drops the CA the manager signs" in proc.stdout + proc.stderr, ran(proc)
 
 
 @pytest.mark.parametrize("empty", ["absent", "{}"])
 def test_a_switch_with_pod_ca_next_empty_is_refused(
-    box: Box, ab: tuple[PodCa, PodCa], empty: str
+    at: At, ab: tuple[PodCa, PodCa], empty: str
 ) -> None:
-    a, b = ab
-    walk_to_1(box, a, b)
+    _a, b = ab
+    box = at("1")
     put_gateway_cert(box, None, age_s=OLD_S)
+    age_gateway_bundle(box, OLD_S)  # not the switch's wait for the gateway
     put(box, pod_ca=b, client=b, nxt=None if empty == "absent" else "{}")
-    refused(box)
+    proc = refused(box)
+    assert "drops the CA the manager signs" in proc.stdout + proc.stderr, ran(proc)
 
 
 def test_the_switch_waits_for_the_gateway_to_load_the_bundle(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     """Steps 1 and 2 back to back: the gateway may not have reloaded {A,B} yet."""
     a, b = ab
-    walk_to_1(box, a, b)
+    box = at("1")
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
     proc = refused(box)
-    assert "pod-ca.crt" in proc.stdout + proc.stderr, ran(proc)
+    out = proc.stdout + proc.stderr
+    assert "pod-ca.crt" in out and "may not have loaded it" in out, ran(proc)
     age_gateway_bundle(box, MIN_AGE_S + 60)
     ok(box)
     assert_record(box, b, a, b)
 
 
 def test_the_switch_is_refused_while_the_gateways_bundle_lacks_the_new_ca(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     a, b = ab
-    walk_to_1(box, a, b)
+    box = at("1")
     path = gateway_bundle(box)
     path.parent.chmod(0o700)
     path.chmod(0o600)
@@ -622,11 +753,11 @@ def test_the_switch_is_refused_while_the_gateways_bundle_lacks_the_new_ca(
     assert "gateway" in out and "does not hold" in out, ran(proc)
 
 
-def test_after_a_reboot_the_switch_relies_on_the_record(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_after_a_reboot_the_switch_relies_on_the_record(at: At, ab: tuple[PodCa, PodCa]) -> None:
     """A reboot empties /run/loom (a tmpfs): no gateway file, so the gateway loads this
     render's bundle when it starts; the recorded bundle alone guards the switch."""
     a, b = ab
-    walk_to_1(box, a, b)
+    box = at("1")
     for p in box.run_loom.rglob("*"):
         if p.is_dir() and not p.is_symlink():
             p.chmod(0o700)
@@ -641,10 +772,10 @@ def test_after_a_reboot_the_switch_relies_on_the_record(box: Box, ab: tuple[PodC
     assert_record(box, b, a, b)
 
 
-def test_an_unchanged_bundle_file_is_left_in_place(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_an_unchanged_bundle_file_is_left_in_place(at: At, ab: tuple[PodCa, PodCa]) -> None:
     """Its mtime is when the gateway's trust last changed (the switch guard's clock)."""
-    a, b = ab
-    walk_to_1(box, a, b)
+    _a, _b = ab
+    box = at("1")
     age_gateway_bundle(box, OLD_S)
     before = gateway_bundle(box).stat()
     ok(box)
@@ -654,12 +785,12 @@ def test_an_unchanged_bundle_file_is_left_in_place(box: Box, ab: tuple[PodCa, Po
     )
 
 
-def test_the_gateway_bundle_is_owned_before_it_is_placed(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_the_gateway_bundle_is_owned_before_it_is_placed(at: At, ab: tuple[PodCa, PodCa]) -> None:
     """The gateway may re-read `pod-ca.crt` at any moment: it must never see the file
     owned by root (EACCES). The temp file is chowned (the test box is not root, so with
     the chown tool) before the rename."""
     _, b = ab
-    ok(box)
+    box = at("0")
     put(box, nxt=b.next_secret())
     mark = len(box.timeline())
     ok(box)
@@ -673,24 +804,27 @@ def test_the_gateway_bundle_is_owned_before_it_is_placed(box: Box, ab: tuple[Pod
     assert tmp == [(want, False)], f"the temp file was not chowned {want} first: {tmp}"
 
 
-def test_the_drop_waits_for_the_gateways_new_certificate(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_the_drop_waits_for_the_gateways_new_certificate(at: At, ab: tuple[PodCa, PodCa]) -> None:
     a, b = ab
-    walk_to_2(box, a, b)
+    box = at("2")
     put(box, nxt="{}")
     put_gateway_cert(box, a, age_s=OLD_S)  # the manager has not issued from B yet
-    refused(box)
+    proc = refused(box)
+    assert "is not issued by a CA in the new bundle" in proc.stdout + proc.stderr, ran(proc)
     put_gateway_cert(box, b, age_s=0)  # issued from B just now: the gateway may not have it
-    refused(box)
+    proc = refused(box)
+    out = proc.stdout + proc.stderr
+    assert "loom-gateway.pem" in out and "may not have loaded it" in out, ran(proc)
     put_gateway_cert(box, None, age_s=MIN_AGE_S + 60)
     ok(box)
     assert_record(box, b, b)
 
 
 def test_only_without_the_poolmgr_is_refused_when_the_ca_material_changed(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     a, b = ab
-    ok(box)
+    box = at("0")
     put(box, nxt=b.next_secret())
     proc = refused(box, "--only", "gateway")
     assert "poolmgr" in proc.stdout + proc.stderr, ran(proc)
@@ -698,24 +832,26 @@ def test_only_without_the_poolmgr_is_refused_when_the_ca_material_changed(
     assert_record(box, a, a, b)
 
 
-def test_the_m3_fallback_without_a_record(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_the_m3_fallback_without_a_record(at: At, ab: tuple[PodCa, PodCa]) -> None:
     """A box upgraded from M3: the rendered poolmgr ca.crt is the signer and the bundle."""
     a, b = ab
-    ok(box)
+    box = at("0")
     strip_record(box)
     put(box, nxt=a.next_secret(), pod_ca=b, client=b)
-    refused(box)  # 0->2 from the fallback {A}
+    proc = refused(box)  # 0->2 from the fallback {A}
+    assert "do not trust yet" in proc.stdout + proc.stderr, ran(proc)
     put(box, pod_ca=a, client=a, nxt=b.next_secret())
     ok(box)  # step 1 from the fallback
     assert_record(box, a, a, b)
 
 
-def test_force_ca_switch_lifts_the_guards(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_force_ca_switch_lifts_the_guards(at: At, ab: tuple[PodCa, PodCa]) -> None:
     """A compromised key: straight to B with A dropped (the M3-style outage)."""
     _, b = ab
-    ok(box)
+    box = at("0")
     put(box, nxt="{}", pod_ca=b, client=b)
-    refused(box)
+    proc = refused(box)
+    assert "do not trust yet" in proc.stdout + proc.stderr, ran(proc)
     ok(box, "--force-ca-switch")
     assert_rendered(box, b, b)
     assert_record(box, b, b)
@@ -776,10 +912,10 @@ def test_a_first_deploy_with_bad_ca_material_is_refused(
 
 @pytest.mark.parametrize("case", BAD)
 def test_force_ca_switch_does_not_lift_ca_or_pairing_refusals(
-    box: Box, ab: tuple[PodCa, PodCa], case: str
+    at: At, ab: tuple[PodCa, PodCa], case: str
 ) -> None:
     a, b = ab
-    ok(box)
+    box = at("0")
     put_bad(box, bad_secrets(case, a, b))
     refused(box, "--force-ca-switch")
 
@@ -788,13 +924,15 @@ def test_force_ca_switch_does_not_lift_ca_or_pairing_refusals(
 
 
 def test_a_switch_to_a_signer_with_2_days_or_less_is_refused(
-    box: Box, ab: tuple[PodCa, PodCa]
+    at: At, ab: tuple[PodCa, PodCa]
 ) -> None:
     """The recreated manager would refuse to start (server_cert_renew_before_s, 2 days):
     refused before anything is written, `--force-ca-switch` included."""
     a, _ = ab
     short = make_pod_ca("Loom pod CA 1 day m41", days=1)
-    walk_to_1(box, a, short)
+    box = at("0")
+    put(box, nxt=short.next_secret())  # step 1 with the short-lived CA
+    ok(box)
     age_gateway_bundle(box, OLD_S)
     put(box, nxt=a.next_secret(), pod_ca=short, client=short)
     for extra in ((), ("--force-ca-switch",)):
@@ -803,14 +941,14 @@ def test_a_switch_to_a_signer_with_2_days_or_less_is_refused(
         assert "loom/platform/pod-ca" in out and "2 days" in out, ran(proc)
 
 
-def test_an_expired_ca_in_pod_ca_next_is_a_warning(box: Box, ab: tuple[PodCa, PodCa]) -> None:
+def test_an_expired_ca_in_pod_ca_next_is_a_warning(at: At, ab: tuple[PodCa, PodCa]) -> None:
     a, _ = ab
     old = make_pod_ca(
         "Loom pod CA expired m41",
         days=30,
         start=dt.datetime.now(dt.UTC) - dt.timedelta(days=60),
     )
-    ok(box)
+    box = at("0")
     put(box, nxt=old.next_secret())
     proc = ok(box)
     assert "expired" in (proc.stdout + proc.stderr).lower(), ran(proc)
