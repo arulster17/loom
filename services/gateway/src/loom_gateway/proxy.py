@@ -47,6 +47,7 @@ from loom_gateway.sse import (
     sse_payloads,
     token_counts,
 )
+from loom_gateway.upstream_timing import connect_trace, min_rtt_s
 from loom_platform import errors
 from loom_platform.auth import AuthRecord
 from loom_platform.errors import ApiError
@@ -304,9 +305,21 @@ class Proxy:
                 "X-Loom-Pod-Token": replica.token,
                 "X-Loom-Request-Id": str(ctx.request_id),
             },
-            extensions={"sni_hostname": replica.server_name},
+            extensions=self._upstream_extensions(ctx, replica),
         )
-        return await self.client.send(request, stream=stream)
+        resp = await self.client.send(request, stream=stream)
+        rtt = min_rtt_s(resp)
+        if rtt is not None:
+            self.metrics.upstream_rtt.labels(ctx.model_id, replica.id).observe(rtt)
+        return resp
+
+    def _upstream_extensions(self, ctx: RequestCtx, replica: Replica) -> dict[str, Any]:
+        """Per upstream request: the server name to check, and the trace that times a
+        new connection's TCP connect and TLS handshake (loom_gateway.upstream_timing)."""
+        return {
+            "sni_hostname": replica.server_name,
+            "trace": connect_trace(self.metrics, ctx.model_id, replica.id),
+        }
 
     async def _send_fitting(
         self, ctx: RequestCtx, replica: Replica, *, stream: bool
@@ -349,7 +362,7 @@ class Proxy:
             replica.url.rstrip("/") + "/tokenize",
             json={k: sent[k] for k in keep if k in sent},
             headers={"X-Loom-Pod-Token": replica.token, "Accept": "application/json"},
-            extensions={"sni_hostname": replica.server_name},
+            extensions=self._upstream_extensions(ctx, replica),
         )
         try:
             r = await self.client.send(req)

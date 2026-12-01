@@ -12,6 +12,12 @@ from prometheus_client.registry import Collector
 _FAST = (0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1, 0.25)
 _SLOW = (0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60, 120, 300, 600)
 _RATE = (1, 5, 10, 20, 40, 60, 80, 100, 150, 200, 400, 1000)
+# Gateway-to-pod network times: fine from 5 to 100 ms (the RunPod regions), 2 s for a
+# slow TLS handshake on a busy pod.
+_NET = (
+    *(0.0005, 0.001, 0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05, 0.065, 0.08, 0.1),
+    *(0.15, 0.25, 0.5, 1, 2),
+)
 
 
 class _ClientCertExpiry(Collector):
@@ -117,6 +123,24 @@ class GatewayMetrics:
             "loom_gateway_upstream_failures",
             "Failed upstream attempts before the first byte",
             ["model", "replica"],
+            registry=r,
+        )
+        self.upstream_rtt = Histogram(
+            "loom_gateway_upstream_rtt_seconds",
+            "Gateway-to-pod network round trip: the kernel's minimum TCP RTT (Linux "
+            "TCP_INFO min_rtt) of the upstream connection that carried the request; no "
+            "gateway or pod processing time. Not part of loom_gateway_overhead_seconds.",
+            ["model", "replica"],
+            buckets=_NET,
+            registry=r,
+        )
+        self.upstream_connect = Histogram(
+            "loom_gateway_upstream_connect_seconds",
+            "New upstream connections only: tcp = TCP connect (one round trip; plus DNS "
+            "when the replica host is a name), tls = TLS 1.3 handshake (one round trip "
+            "plus handshake crypto on both ends)",
+            ["model", "replica", "phase"],
+            buckets=_NET,
             registry=r,
         )
         self.upstream_retries = Counter(
