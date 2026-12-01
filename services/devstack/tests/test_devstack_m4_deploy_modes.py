@@ -427,6 +427,40 @@ def test_only_cannot_switch_the_mode(box: Box) -> None:
     ok(box, "--serving", "m3", "--only", "web")
 
 
+def test_only_is_refused_when_a_new_release_changes_the_serving_file(box: Box) -> None:
+    """/run/loom/serving is mounted as a directory: rewriting it under --only web would show
+    the running gateway and manager a new file with their old variables."""
+    ok(box)
+    before = {p.name: p.read_bytes() for p in serving_dir(box).iterdir()}
+    changed = m4_template("m3") + "# release B\n"
+    publish_m4(box, SHA_B, files_over={"serving.m3.yaml": changed.encode()})
+    proc = refused(box, "--only", "web", sha=SHA_B)
+    assert "include gateway and poolmgr" in proc.stderr, ran(proc)
+    assert {p.name: p.read_bytes() for p in serving_dir(box).iterdir()} == before
+    proc = box.deploy("apply", "--release", SHA_B, "--only", "gateway,poolmgr")
+    assert proc.returncode == 0, ran(proc)
+    assert (serving_dir(box) / "serving.yaml").read_text() == changed
+
+
+def test_a_release_recorded_before_m4_is_in_m3(box: Box) -> None:
+    """The Stage B box, deployed before M4: release.json has no `serving`. It is m3: a
+    switch reads serving_pods, status says so, and acceptance runs."""
+    ok(box)
+    rec = release_json(box)
+    del rec["serving"]
+    (box.var_lib / "release.json").write_text(json.dumps(rec))
+    set_live_pods(box, [["qwen3-8b", "pod-m3era", "ready"]])
+    proc = refused(box, "--serving", "m4-8b")
+    assert "pod-m3era" in proc.stderr, ran(proc)
+    proc = box.deploy("status")
+    assert "serving mode m3" in proc.stdout, ran(proc)
+    mark = len(box.timeline())
+    proc = box.deploy("acceptance", "--p4-release", SHA_B, timeout=110)
+    assert "serving mode" not in proc.stderr, ran(proc)
+    subs = [sub for n, _, sub, _ in compose_calls(box.timeline()) if n >= mark]
+    assert "run" in subs, ran(proc)
+
+
 def test_rollback_keeps_the_mode(box: Box) -> None:
     ok(box, "--serving", "m4-8b")
     publish_m4(box, SHA_B)
