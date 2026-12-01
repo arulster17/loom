@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, ClassVar
 
+import boto3  # type: ignore[import-untyped]
 import pytest
 from devstack_m4_kit import ELASTIC_IP, LEASE_BUCKET, m4_store
 
@@ -101,6 +102,10 @@ def test_the_rendered_key_signs_the_managers_lease_writes(
         monkeypatch.setenv(name, env[name])
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", s3)
+    # A new process, as `loom-poolmgr run` is: boto3.client() uses one default session
+    # per process, and botocore keeps the credentials it first resolved on it, so a
+    # second run of this test in the same worker would sign with the first run's key.
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
 
     records = S3LeaseRecords(env["LOOM_POOLMGR_LEASE_BUCKET"])
     now = dt.datetime.now(dt.UTC)
