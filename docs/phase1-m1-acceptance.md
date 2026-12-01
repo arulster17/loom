@@ -166,6 +166,34 @@ How each was checked:
   generated 10. The gateway bills the usage of the last chunk it forwarded
   (contracts §9), so tokens the engine generates after that are not billed; here there
   were none: the proxy cancelled the engine request before its next step.
+  *Changed 2026-12-01 (the user's M4 decision Q4):* streams are now billed what the
+  gateway received from the engine, not what it forwarded, and a client that stops
+  reading is cut (`client_too_slow`; contracts §9 "Stream reading"). The item now also
+  bounds the unbilled residual and adds part 1b, a slow reader; this run predates both.
+  Part 1b only proves the cut if its stream outgrows every buffer between the gateway
+  and the client, so it records how far in the cut fell: `gateway_received_bytes_at_cut`
+  (the gateway's `stream cut: client too slow` log line, `received_bytes`) against
+  `stream_bytes_estimate` (n x 8,000 x the bytes per token the client read), in
+  `numbers.slow_reader`, and notes a cut more than half way in. Its stream is 8 choices
+  x 8,000 tokens with top-20 logprobs, about 115 MB on the mock, 7 times the most every
+  buffer on the compose path can hold together (about 16 MB at the Linux maxima; the
+  table is at `SLOW_READER_CHOICES`, `services/devstack/src/loom_devstack/acceptance.py`).
+  Its first CI run (46724917201, one choice of 8,000 tokens) failed: the client broke
+  out of a loop over a temporary generator, which closes httpx's response, so it hung
+  up (`client_gone` after 0.2 s and 10 tokens) instead of stalling. The client now holds
+  the generator open while it waits for the cut. The next run (46742437097) was cut as
+  it should be and failed the prompt check, `prompt 31 != engine 248`: the engine counts
+  the prompt once per sequence (the mock at each sequence's first token,
+  `bench/src/loom_bench/mock/sim.py:367`, as vLLM v1 does for the child requests it fans
+  `n` out into) and billing once (contracts §9), so with 8 choices the check is now
+  engine prompt delta = 8 x billed (`engine_prompt_tokens`,
+  `services/devstack/src/loom_devstack/acceptance.py:678-685`). Passed on the compose
+  stack in CI run 46746974502 (2026-12-01, part 1b's `numbers.slow_reader`): the cut came
+  2.0 s after the client stopped reading, with the gateway at 3,420,336 bytes received
+  (3% of the 115 MB stream estimate) and 263,341 in its backlog; one `client_too_slow`
+  cut, row `aborted`; prompt 33 billed, 264 = 8 x 33 at the engine; the client saw 73
+  completion tokens, 1,932 billed, the engine generated 1,936, so 4 unbilled (bound
+  529, 7.6 ms per token); 149 completion tokens received and never forwarded.
 - **Pod killed mid-stream.** The client asked for `continuous_usage_stats`, so it saw the
   engine's own running usage on each chunk. The killed pod's counters die with it, so
   the reference is the last engine usage the client received: 12, billed 12. The client
@@ -173,7 +201,9 @@ How each was checked:
   again and healthy after 5.6 s, and the next request to the 70B succeeded and was billed
   exactly.
 
-Code: `Acceptance.item_a`. Tests: `services/gateway/tests/test_gateway_billing.py::test_client_abort_bills_exactly_the_streamed_tokens`,
+Code: `Acceptance.item_a`, `Acceptance.slow_reader`. Tests: `services/gateway/tests/test_gateway_billing.py::test_client_abort_bills_the_tokens_the_engine_sent`,
+`services/gateway/tests/test_gateway_m4_abort_received.py`,
+`services/gateway/tests/test_gateway_m4_slow_reader_cut.py`,
 `services/podproxy/tests/test_podproxy_proxy.py::test_client_abort_cancels_the_engine_request`,
 `::test_engine_lost_mid_stream_is_not_a_clean_end`.
 
@@ -413,7 +443,8 @@ lint clean, typecheck clean, 51 unit and 32 integration tests passed.
 3. **Aborted streams bill the tokens forwarded, not the tokens generated.** The brief
    says "bill tokens actually generated"; the contracts bill the last chunk forwarded. In
    this run the two were equal; on a real GPU, tokens generated after the last forwarded
-   chunk (one engine step at most) would go unbilled.
+   chunk (one engine step at most) would go unbilled. *Decided 2026-12-01 (M4 Q4):* bill
+   what the gateway received from the engine (contracts §9 "Stream reading").
 4. **The balance is shown in cents** ($5.00 while the exact balance is $4.999885), next to
    the exact "used" figure. Clear enough, or show the exact balance?
 5. **The cold-start `Retry-After`** in M1 is poolsim's 20 s; the gateway's production

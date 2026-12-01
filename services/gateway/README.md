@@ -45,9 +45,13 @@ other than compose's, and it never dispatches to an `http://` replica.
    failed goes last. Retry once on another replica, only before the first byte reaches the
    client.
 6. One `settle.lua` call when the response ends, which appends the usage event. Streams
-   ask the engine for usage on every chunk and bill what was forwarded (the prompt plus
-   each choice's last running count, as vLLM counts per choice with `n > 1`), so a client
-   abort or a lost pod bills exactly the tokens streamed.
+   ask the engine for usage on every chunk and bill what the gateway received from the
+   engine, whether or not it reached the client (the engine's final usage, or the prompt
+   plus each choice's last running count, as vLLM counts per choice with `n > 1`). The
+   upstream is read independently of the client: a client that stops reading cannot make
+   the engine run ahead of what is billed, and one more than `LOOM_STREAM_BACKLOG_BYTES`
+   (256 KiB) behind is cut with a `client_too_slow` error chunk, which stops the engine
+   (contracts §9 "Stream reading"; the user's M4 decision Q4).
 
 A chat request without `max_tokens` is sent the cap; if the engine refuses that for the
 context (a long prompt), it is resent once with `max_tokens = context - prompt tokens`
@@ -59,8 +63,8 @@ requests get 503 `service_unavailable` within `LOOM_REDIS_SOCKET_TIMEOUT_S` (2 s
 
 Shutdown (SIGTERM): stop accepting, give in-flight requests `LOOM_SHUTDOWN_GRACE_S`
 (10 s), then cut open streams with a `server_shutdown` error chunk and `[DONE]`, billing
-the tokens streamed and releasing their reservations at once; exits within about the
-grace + 8 s. Orchestrator stop timeout: 30 s (contracts §6 "Shutdown").
+the tokens received from the engine and releasing their reservations at once; exits
+within about the grace + 8 s. Orchestrator stop timeout: 30 s (contracts §6 "Shutdown").
 
 Cost: `X-Loom-Request-Id`, `X-Loom-Price-Version`, `X-Loom-Max-Cost-Micros` on every
 admitted response; `X-Loom-Cost-Micros` / `X-Loom-Cost-USD` on non-streaming ones;

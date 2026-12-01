@@ -126,6 +126,7 @@ Settings are `LOOM_*` environment variables, read by `loom_platform.settings.Pla
 | `LOOM_REDIS_SOCKET_TIMEOUT_S` / `LOOM_REDIS_CONNECT_TIMEOUT_S` | 2 / 1 | gateway, billing: a frozen or unreachable Redis fails a call within this (gateway: 503 `service_unavailable`, `/ready` 503); billing raises the read timeout to its blocking read + 3 s |
 | `LOOM_SETTLE_SPOOL_PATH` | unset: a per-process temp file; image: `/var/lib/loom-gateway/settle-spool.jsonl` (a volume) | gateway: settles Redis refused, replayed until accepted (§6 "Settle spool"); required outside `LOOM_ENV=dev` |
 | `LOOM_SHUTDOWN_GRACE_S` | 10 | gateway: on SIGTERM, how long in-flight requests may finish before open streams are cut (§6 "Shutdown") |
+| `LOOM_STREAM_BACKLOG_BYTES` | 262144 (256 KiB; at least 4096) | gateway: per stream, the most bytes read from the engine and not yet sent to the client; a stream whose backlog would pass it while the engine is still sending is cut, `client_too_slow` (§9 "Stream reading") |
 | `AUTH_SECRET`, `AUTH_URL`, `AUTH_GOOGLE_ID` / `_SECRET`, `EMAIL_SERVER` | none | web (Auth.js); `AUTH_URL` is required outside `LOOM_ENV=dev` |
 | `EMAIL_FROM` | *(M3)* no default name (was `Loom <no-reply@loom.local>`); compose: `Loom <login@loom.localhost>` | web: the magic-link sender. Production: `<name> <no-reply@<domain>>`, rendered by `loom-deploy` from the site parameter |
 | `LOOM_BRAND_NAME` | unset | *(M3)* web and billing, optional: the product name; unset = no name shown (the web app uses each page's own title and a neutral header; billing's Checkout product is `API credits`). Web reads it on the server at request time (not a `NEXT_PUBLIC_` variable, not at build time); billing names the Checkout line item `<name> credits` |
@@ -629,11 +630,12 @@ On SIGTERM the gateway (`python -m loom_gateway`, `GatewayServer`):
 
 1. closes its listener (no new connections);
 2. gives in-flight requests `LOOM_SHUTDOWN_GRACE_S` (10 s) to finish on their own;
-3. cuts every stream still open: the client gets `data: {"error": {... "code":
-   "server_shutdown"}}` and `data: [DONE]` (503 `server_error`, §11; bounded at 1 s for a
-   client that stopped reading), and the request settles `aborted`, billed for the
-   tokens streamed like a client abort; its reservation and in-flight counts are
-   released at once;
+3. cuts every stream still open: the request settles `aborted`, billed for the tokens
+   received from the engine like a client abort (§9 "Stream reading"), and its
+   reservation and in-flight counts are released at once; then the client gets the
+   events still queued for it, `data: {"error": {... "code": "server_shutdown"}}` and
+   `data: [DONE]` (503 `server_error`, §11), bounded together at 5 s for a client that
+   stopped reading (step 4 cancels what is left after 2 s);
 4. waits up to 2 s more for connections to close, then cancels what is left (a
    non-streaming request still waiting on the engine settles `error`, releasing its
    reservation; its tokens are unbilled);
@@ -659,7 +661,8 @@ the event counts in `loom_gateway_usage_estimated_total{model}` (not `usage_miss
 its request log line has `estimated: true`. `R` = 0 turns estimating off: `aborted` at
 cost 0, counted in `loom_gateway_usage_missing_total`, no cost headers. A request whose
 deadline passed before any dispatch, or that shutdown cut, settles `error` and bills
-nothing. Streams are unchanged (they bill the engine's own counts).
+nothing. Streams are unchanged (they bill the engine's own counts as received, §9
+"Stream reading").
 Not fixed by streaming from the engine internally: vLLM's streaming tool-call and
 reasoning parsers are a different code path from the non-streaming ones the quality gate
 measured, so that switch waits for a user decision and a gate run on the streaming path.
@@ -669,9 +672,10 @@ longer applies: the client gets that body and its cost however long settle takes
 502 for a request that is billed `ok`.
 
 A **stream** that ends at the deadline (or loses its pod) settles `aborted` for the tokens
-forwarded and releases its reservation before the trailing writes (the `upstream_lost`
-error chunk, `[DONE]`, the final empty body), which together are bounded at 1 s: a client
-that stopped reading cannot hold up the settle.
+received from the engine (§9 "Stream reading") and releases its reservation before the
+trailing writes (the events still queued for the client, the `upstream_lost` error
+chunk, `[DONE]`, the final empty body), which together are bounded at 5 s: a client that
+stopped reading cannot hold up the settle.
 
 ### Rate limits
 
@@ -706,7 +710,7 @@ Stream `loom:usage`, consumer group `billing`, one consumer per billing process
 | `cloud`, `region` | `local` / empty in M1 |
 | `prompt_tokens`, `completion_tokens`, `cached_prompt_tokens` | ints, from the engine's usage; for a non-streaming request cut at the timeout, the gateway's estimate (§6 "Shutdown") |
 | `latency_ms`, `ttft_ms` | ints; `ttft_ms` empty when no token was sent |
-| `status` | `ok`, `aborted` (client gone, upstream lost mid-stream, or a non-streaming request cut at the timeout and billed an estimate), `error` |
+| `status` | `ok`, `aborted` (a stream that ended without its `[DONE]` reaching the client: client gone, cut as `client_too_slow`, upstream lost mid-stream, the request deadline or shutdown, billed the tokens received from the engine, §9 "Stream reading"; or a non-streaming request cut at the timeout and billed an estimate), `error` |
 | `cost_micros` | int; must equal `cost_micros(Price.from_version(price_version), ...)` |
 | `created_at` | ISO 8601 UTC with microseconds: when the gateway received the request |
 | `org_usage_total_micros` | added by `settle.lua`: the org's `usage` after this event; empty if the org was not loaded |
@@ -968,7 +972,9 @@ information.
    polling an unavailable model is rate-limited like any other request.
 5. Dispatch to a replica (§9); retry once on another replica only before the first byte
    reaches the client.
-6. Stream through; settle once at the end; usage event.
+6. Stream through, reading the engine independently of the client (§9 "Stream
+   reading"); settle once at the end, for what was received from the engine; usage
+   event.
 
 ## 9. Gateway to pod
 
@@ -1052,8 +1058,85 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   the choices interleave and each chunk's `completion_tokens` is **its own choice's**
   running count (only the final usage chunk sums the choices; the prompt counts once). A
   stream that ends early is billed the prompt plus, per choice index, the highest count
-  forwarded (`sse.UsageTracker`), with 0 cached tokens (cached input is priced as input
-  in M1, so this is exact today). Non-streaming responses carry the engine's total.
+  **received** from the engine (`sse.UsageTracker`), whether or not it reached the
+  client, with 0 cached tokens (cached input is priced as input in M1, so this is exact
+  today); if the engine's final usage chunk was received, that is billed instead, cached
+  tokens included. Non-streaming responses carry the engine's total.
+- **Stream reading** (the user's M4 decision Q4, docs/phase1-m4-spec.md §9: a client
+  that stops reading and hangs up must not get the tokens the engine ran ahead with for
+  free). `StreamResponse` (`loom_gateway/proxy.py`) reads a stream's upstream in its own
+  task, independently of the client, and never pauses while the upstream is open. Each
+  event's engine usage is recorded when it arrives; events not yet sent to the client
+  wait in a per-stream backlog of at most `LOOM_STREAM_BACKLOG_BYTES` (256 KiB, counted as
+  the bytes queued for the client).
+  - **The cut**: if an event takes the backlog over its limit while the upstream is still
+    open (no `[DONE]` read), and it is still over after one turn of the event loop (so a
+    burst from one network read to a client that is reading is not a cut), the stream is
+    cut: the upstream is closed at once (the engine aborts the request) and the request
+    settles `aborted`. Then the client gets the backlog, the chunk `{"error": {"type":
+    "invalid_request_error", "code": "client_too_slow", ...}}` and `data: [DONE]`.
+  - **Every end other than the client being sent `[DONE]`** (client gone,
+    `client_too_slow`, pod lost, the request deadline, gateway shutdown): the request
+    settles `aborted` before any trailing write, for the prompt plus, per choice index,
+    the highest running count received, or the engine's final usage if it was received.
+    The upstream is closed at once; there is no drain. The trailing writes (backlog,
+    error chunk, `[DONE]`, final empty body) are bounded together at 5 s
+    (`STREAM_FLUSH_S`); a client that is gone gets none.
+  - A stream whose `[DONE]` is sent to the client settles `ok` with the engine's final
+    usage, before the client sees `[DONE]`. A client that reads a stream to its end has
+    seen every event that was billed, so a pod lost mid-stream still bills the last
+    per-chunk usage that client saw. On upstream loss the backlog is sent before the
+    `upstream_lost` chunk.
+  - **Unbilled residual**: only what the engine generates after the last event the
+    gateway received, until it processes the abort: data in flight on the network plus
+    the time from the gateway's decision to the engine's abort (one-way latency to the
+    pod proxy, its connection close, about one engine step). Bound: n x decode rate x
+    (gateway-to-pod RTT + about one step), a few tokens per sequence on RunPod to AWS.
+    The client cannot enlarge it: a client that falls behind is cut, which stops the
+    engine, instead of slowing the reader. Not covered: gateway event-loop lag under
+    load, an engine without per-chunk usage (billed 0, `usage_missing`), tokens on a pod
+    that dies before sending them. The user's recorded wording, "the engine's counter
+    delta", is not enforceable as such: the counter is pod-wide, and after the gateway
+    closes the upstream vLLM aborts the request without a final usage chunk.
+  - **Over-billing**: only events received between the client's FIN and the gateway
+    noticing it (milliseconds) and, on a cut, the backlog a client that stopped reading
+    never collects. They were generated, within `max_tokens`, so the reservation covers
+    them.
+  - **Memory**: per open stream, at most `LOOM_STREAM_BACKLOG_BYTES` of queued payload
+    plus the one event that crossed it. The backlog is held until the client takes it,
+    the client leaves or the request deadline (`LOOM_REQUEST_TIMEOUT_S`, 600 s) passes,
+    and then for at most `STREAM_FLUSH_S` of trailing writes. That includes streams whose
+    engine has finished: the cut applies only while the upstream is open, so such a
+    stream no longer holds an engine slot but keeps its backlog. The number of backlogs
+    is therefore bounded by the open streams, that is by the key and org concurrency
+    limits (default 8 per key, 16 per org), not by the engine's running sequences: a
+    stream holds its concurrency slot until it settles, and one whose `[DONE]` has not
+    reached the client settles only when the stream ends. A cut stream settles first
+    and then keeps its backlog for at most `STREAM_FLUSH_S`. Process memory is a small
+    multiple of the payload counted: each queued event also holds its `Processed`, its
+    usage dict and a tuple, about 0.6-0.7 kB, so a full 256 KiB backlog of plain chunks
+    (about 230-290 bytes each) is about 0.85-1 MiB, and of top-20-logprob chunks (about
+    1.5 kB each) about 0.35 MiB (tracemalloc;
+    `test_a_full_backlog_costs_a_small_multiple_of_its_bytes` in
+    `services/gateway/tests/test_gateway_m4_abort_received.py`). So the worst case is
+    about 1 MiB x the open streams, all of whose clients have stopped reading.
+  - **Metrics**: `loom_gateway_stream_aborts_total{model,reason}` gains the reason
+    `client_too_slow` (exported at 0 from a model's first stream);
+    `loom_gateway_unforwarded_completion_tokens_total{model}` counts completion tokens
+    billed and not sent to the client by the settle; the gauge
+    `loom_gateway_stream_backlog_bytes` is the sum over open streams.
+    `loom_gateway_stream_tokens_per_second` stays on the tokens sent. Each cut logs one
+    warning line, `stream cut: client too slow`, with `request_id`, `model`,
+    `received_bytes` (all events read, as queued for the client), `backlog_bytes` and
+    `completion_tokens_received`.
+  - Non-streaming requests are unchanged: the gateway reads the engine's whole body
+    whatever the client does, so a client that hangs up first is billed the engine's
+    total, `ok`; a timeout cut is billed an estimate (§6).
+  - Rejected: keeping the gateway's reads paced by the client and draining the upstream
+    for D seconds after a hang-up (what is left on the pod grows with how long the
+    client stalled and can outlast D); draining to `[DONE]` (every cancel, the
+    playground's Stop included, would be billed `max_tokens`); unbounded read-ahead
+    (memory per stream up to `max_tokens` x bytes per token).
 - **Proxy behaviour** (`loom_podproxy`, tests in `services/podproxy/tests`): source-address
   allowlist (`LOOM_PODPROXY_ALLOW_IPS`) checked before the TLS handshake; TLS 1.3 only; a
   client certificate chaining to a CA in the pod's client-trust bundle (`ca.crt`; Loom's
@@ -1192,7 +1275,8 @@ Clients branch on the status; `code` gives the reason.
 | 503 | `server_error` | `model_unavailable` | §10; `Retry-After` in seconds |
 | 503 | `server_error` | `balance_unavailable` | *(wave 2)* the org's balance could not be loaded into Redis, or Postgres failed while loading it, including the pool held back by the deferred role check (§8 step 3); `Retry-After: 1`; no reservation, no usage event |
 | 503 | `server_error` | `service_unavailable` | Redis unreachable or frozen past `LOOM_REDIS_SOCKET_TIMEOUT_S` during auth, reserve or the pool check (§6 "Settle spool"); Postgres unreachable during auth for a key not cached in Redis, including the pool held back by the deferred role check (§3 "Roles"; a failed balance load is `balance_unavailable`); `Retry-After: 1`; nothing reserved. A reserve that may have run is released in the background; one that never reached Redis, or that fails while 1,000 releases run, is not (§6 "Settle spool") |
-| 503 | `server_error` | `server_shutdown` | Only as a stream's last error chunk: the gateway is shutting down (§6 "Shutdown"); the tokens streamed are billed; retry |
+| 503 | `server_error` | `server_shutdown` | Only as a stream's last error chunk: the gateway is shutting down (§6 "Shutdown"); the tokens received from the engine are billed; retry |
+| 400 | `invalid_request_error` | `client_too_slow` | Only as a stream's last error chunk (the HTTP status is already 200): the client fell more than `LOOM_STREAM_BACKLOG_BYTES` behind the engine and the stream was cut (§9 "Stream reading"); the tokens received from the engine are billed (usage event `aborted`) |
 
 Mid-stream failures end the stream with `data: {"error": {... "code": "upstream_lost"}}`
 and `data: [DONE]` (`ApiError.sse_chunk`).
@@ -1249,6 +1333,13 @@ strings. An unknown id is 404 `model_not_found`.
 - **Auth.js with uuid ids**: verify on the installed `@auth/pg-adapter` (web agent).
 - **Mock `continuous_usage_stats`**: done (§9). Cached tokens of an aborted stream are
   unknown (as in vLLM); exact while cached input is priced as input.
+- **Streams billed what was received, not what was forwarded** (the user's M4 decision
+  Q4, 2026-12-01; §9 "Stream reading"): built; M1 item a checks it on the mock (part
+  1a hang-up, part 1b slow reader), M4's C5 on the GPUs. The recorded Q4 wording "the
+  engine's counter delta" is enforced as "the latest usage received", with the unbilled
+  residual bounded (§9); the user is to confirm that rewording. Behaviour change: a
+  client more than `LOOM_STREAM_BACKLOG_BYTES` behind (about 700 plain chunks, about 170
+  with top-20 logprobs) has its stream ended (`client_too_slow`).
 - **Pod proxy on RunPod**: closed in M2: the Python `loom-podproxy`, shipped as a pinned
   bundle and reloaded with SIGHUP (§9; docs/phase1-m2-spec.md §9, decision 1). Whether
   the pinned vLLM image's Python can install it is checked in M4's smoke.

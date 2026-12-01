@@ -124,6 +124,19 @@ def upstream_lost() -> ApiError:
     return ApiError(502, "server_error", "upstream_lost", "The model server stopped responding.")
 
 
+def client_too_slow() -> ApiError:
+    """A stream cut because the client fell more than LOOM_STREAM_BACKLOG_BYTES behind
+    the engine (contracts §9 "Stream reading"); only ever a stream's last error chunk.
+    The tokens the gateway received from the engine are billed."""
+    return ApiError(
+        400,
+        "invalid_request_error",
+        "client_too_slow",
+        "The stream was ended because the client stopped reading; the tokens generated "
+        "so far are billed.",
+    )
+
+
 def service_unavailable() -> ApiError:
     """Redis (balances, limits, auth cache) unreachable or frozen past its timeout, or
     Postgres unreachable (or its pool held back by the deferred role check) for a key or

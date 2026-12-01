@@ -12,6 +12,7 @@ import httpx
 import openai
 import psycopg
 import pytest
+from gateway_m3_kit import wait_until
 from gateway_testkit import HIGH_LIMITS, replica, set_ready
 
 from loom_platform.limiter import org_key
@@ -42,7 +43,10 @@ async def _stream_text(stack, key: str, **body) -> tuple[int, list]:
 # ------------------------------------------------------------------ aborts
 
 
-async def test_client_abort_bills_exactly_the_streamed_tokens(stack):
+async def test_client_abort_bills_the_tokens_the_engine_sent(stack):
+    """A client that hangs up is billed every token the gateway received from the engine
+    (contracts §9 "Stream reading"): at least what it read, at most what the engine
+    generated before the gateway closed the upstream."""
     t = await stack.tenant()
     stack.engine.behavior.tokens = 50
     stack.engine.behavior.token_delay_s = 0.25
@@ -66,15 +70,22 @@ async def test_client_abort_bills_exactly_the_streamed_tokens(stack):
                 break  # leaving the block closes the connection mid-stream
     [event] = await stack.wait_events(1)
     assert event.status == "aborted"
-    assert (event.prompt_tokens, event.completion_tokens) == (11, 4)
-    assert event.cost_micros == cost_micros(QWEN, 11, 4, 0)
+    assert event.prompt_tokens == 11
+    assert event.cost_micros == cost_micros(QWEN, 11, event.completion_tokens, 0)
     assert event.ttft_ms is not None
     assert await stack.reserved(t) == (0, 0)
     assert await stack.usage(t) == event.cost_micros
+
     # The gateway closed the upstream stream, so the engine stopped generating.
-    await asyncio.sleep(0.6)
-    assert stack.engine.aborted == 1
-    assert stack.engine.generated[0] in (4, 5)
+    async def engine_stopped() -> bool:
+        return stack.engine.aborted == 1
+
+    assert await wait_until(engine_stopped, 5.0)
+    generated = stack.engine.generated[0]
+    # Billed at least what the client read; unbilled at most the token the engine had
+    # yielded and the gateway had not yet received when it closed the upstream.
+    assert received <= event.completion_tokens <= generated <= event.completion_tokens + 1
+    assert generated < 50
 
 
 async def test_client_abort_without_engine_usage_is_flagged(stack):

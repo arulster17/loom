@@ -289,7 +289,7 @@ stream, settle, usage event. On RunPod:
 |---|---|---|---|
 | No ready replica (pool empty, warming, all circuits open) | 503 `model_unavailable`, OpenAI-shaped, `Retry-After` (warming: the model's cold-start estimate) | No | Reservation released; nothing billed |
 | Connect error, TLS failure, timeout or 5xx **before the first byte** is sent to the client | Nothing, if the retry works | **Once**, on a different replica of the same model; with no other replica, 503 | Billed once, for the request that succeeded |
-| Pod lost **mid-stream** | The stream ends with an OpenAI-shaped error chunk (`server_error`, `upstream_lost`) and `[DONE]` | Never: tokens were already sent | Prompt tokens plus the completion tokens actually streamed |
+| Pod lost **mid-stream** | The stream ends with an OpenAI-shaped error chunk (`server_error`, `upstream_lost`) and `[DONE]` | Never: tokens were already sent | Prompt tokens plus the completion tokens received from the engine (contracts §9 "Stream reading") |
 | Pod lost during a non-streamed request | 502 `upstream_lost` | Once if nothing was returned and it is still within the timeout budget | Nothing (the client got nothing) |
 | Client disconnects | (gone) | No | The gateway closes the upstream connection, vLLM aborts the request; billed for tokens generated so far |
 | 4xx from the engine (bad schema, context too long) | The engine's error, passed through | Never | Nothing |
@@ -302,7 +302,11 @@ stream, settle, usage event. On RunPod:
 from what the client receives unless the client asked for usage. Then the token count for
 a stream cut at any point is the engine's own, not an estimate, which is how "usage in
 the DB matches engine-reported tokens exactly" holds for aborted streams too. M4 checks
-that vLLM 0.30.0 honours it.
+that vLLM 0.30.0 honours it. The gateway reads the engine independently of the client
+and bills every chunk it received, not only those the client read; a client that falls
+more than 256 KiB behind is cut, which stops the engine (the user's M4 decision Q4,
+contracts §9 "Stream reading"). What stays unbilled is only what the engine makes after
+the gateway's last read, until it aborts (about one round trip and one step).
 
 ## 9. Observability
 

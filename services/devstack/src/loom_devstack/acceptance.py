@@ -25,8 +25,9 @@ Items (the M1 row of docs/phase1-runpod-plan.md §13 and the brief §8.4):
 
 0  sign up -> pending -> admin approves -> $5 -> key -> SDK (both models, stream and not,
    chat and completions) and the playground -> usage rows and balance drop match
-a  usage in Postgres = engine-reported tokens, incl. a client abort and a killed pod
-   (its engine killed; the manager fails the pod and starts a replacement)
+a  usage in Postgres = engine-reported tokens, incl. a client abort, a client that
+   stops reading (cut, billed what the gateway received) and a killed pod (its engine
+   killed; the manager fails the pod and starts a replacement)
 b  a revoked key (and a suspended org) is refused within 5 s
 c  concurrent load against a small balance cannot overshoot it
 d  gateway p50 added overhead < 10 ms (gateway vs direct to the pod, same mTLS path)
@@ -550,9 +551,9 @@ def wait_replaced(
     raise AcceptanceError(f"{model}: {old_pod} not replaced within {timeout_s} s")
 
 
-def engine_counters(stack: Stack, model: str) -> tuple[int, int]:
-    """(prompt_tokens_total, generation_tokens_total) of the mock engine of `model`'s
-    ready replica, read on the pod itself from the engine's own Prometheus endpoint."""
+def engine_metrics(stack: Stack, model: str, *names: str) -> dict[str, float]:
+    """The named samples (summed over labels) of the mock engine of `model`'s ready
+    replica, read on the pod itself from the engine's own Prometheus endpoint."""
     r = redis.Redis.from_url(stack.redis_url)
     try:
         rep = ready_replica(r, model)
@@ -562,13 +563,126 @@ def engine_counters(stack: Stack, model: str) -> tuple[int, int]:
     assert rep is not None
     text = pod_tool(stack, "metrics", rep["id"])
     vals = {}
-    for name in ("vllm:prompt_tokens_total", "vllm:generation_tokens_total"):
+    for name in names:
         total = 0.0
         for line in text.splitlines():
-            if line.startswith(name):
+            if line.startswith(name + " ") or line.startswith(name + "{"):
                 total += float(line.rsplit(" ", 1)[1])
-        vals[name] = int(total)
-    return vals["vllm:prompt_tokens_total"], vals["vllm:generation_tokens_total"]
+        vals[name] = total
+    return vals
+
+
+def engine_counters(stack: Stack, model: str) -> tuple[int, int]:
+    """(prompt_tokens_total, generation_tokens_total) of `model`'s engine."""
+    prompt, generation = "vllm:prompt_tokens_total", "vllm:generation_tokens_total"
+    vals = engine_metrics(stack, model, prompt, generation)
+    return int(vals[prompt]), int(vals[generation])
+
+
+def wait_engine_idle(stack: Stack, model: str, timeout_s: float = 20) -> float:
+    """Wait until `model`'s engine runs no request (`vllm:num_requests_running` 0), so
+    its counters hold every token of an aborted request; returns the seconds it took."""
+    t0 = time.monotonic()
+    while True:
+        running = engine_metrics(stack, model, "vllm:num_requests_running")
+        if running["vllm:num_requests_running"] == 0:
+            return time.monotonic() - t0
+        if time.monotonic() - t0 > timeout_s:
+            raise AcceptanceError(f"{model}: engine still running a request after {timeout_s} s")
+        time.sleep(0.2)
+
+
+# Item a part 1b: the slow reader's stream, and how long the cut may take to show. The
+# cut comes only once every buffer between the gateway and the stalled client is full,
+# so the stream must outgrow all of them together. On the compose path (client ->
+# 127.0.0.1 -> docker-proxy -> the gateway container), each at its Linux maximum:
+#   client socket receive, SO_RCVBUF 4096 set before connect (doubled, no autotuning)  8 KiB
+#   docker-proxy's socket to the client, send (tcp_wmem max)                            4 MiB
+#   docker-proxy's copy (Go io.Copy: splice through a pipe of at most 1 MiB)            1 MiB
+#   docker-proxy's socket to the gateway, receive (tcp_rmem max)                        6 MiB
+#   the gateway's socket, send (tcp_wmem max)                                           4 MiB
+#   uvicorn's transport (asyncio's 64 KiB high-water mark)                             64 KiB
+#   the gateway's backlog, LOOM_STREAM_BACKLOG_BYTES                                  256 KiB
+# at most about 15.3 MiB (16.1 MB) in all. Measured with this client against a uvicorn
+# server in a container (2026-12-01): its sends block after 2.5 MiB on the container's
+# loopback and after 5.1 to 7.6 MiB through Docker Desktop's port forwarding. The stream:
+# 8 choices x 8000 tokens of top-20 logprob chunks (1.8 kB per token, measured on the
+# mock), about 115 MB, 7 times that sum. The choices share the engine's steps (the mock's
+# default: 6 ms + 0.15 ms per sequence), so the stream runs at about 2 MB/s: 16.1 MB in
+# about 8 s, the whole stream in about a minute. Within the gateway's caps (n x prompts
+# at most 16, max_tokens at most 16384).
+SLOW_READER_CHOICES = 8
+SLOW_READER_TOKENS = 8000
+SLOW_READER_CUT_S = 90.0
+# The unbilled residual's time budget: the gateway-to-pod round trip plus the engine's
+# abort (contracts §9 "Stream reading"; M4's C5 uses the same).
+RESIDUAL_BUDGET_S = 0.5
+
+
+def mean_interval(times: list[float]) -> float:
+    """Mean time between consecutive entries (the client's time per token); 0 if fewer
+    than two."""
+    if len(times) < 2:
+        return 0.0
+    return (times[-1] - times[0]) / (len(times) - 1)
+
+
+CUT_LOG_MSG = "stream cut: client too slow"  # the gateway's warning at each cut
+
+
+def cut_log_fields(logs: str, request_id: str) -> dict[str, Any] | None:
+    """The fields of the gateway's `stream cut: client too slow` line for this request
+    (contracts §9 "Stream reading", Metrics: `received_bytes`, `backlog_bytes`,
+    `completion_tokens_received`), from its JSON log lines; None if there is none."""
+    for line in logs.splitlines():
+        if CUT_LOG_MSG not in line or request_id not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            isinstance(obj, dict)
+            and obj.get("msg") == CUT_LOG_MSG
+            and obj.get("request_id") == request_id
+        ):
+            return obj
+    return None
+
+
+def gateway_cut_log(stack: Stack, request_id: str, timeout_s: float = 10) -> dict[str, Any]:
+    """`cut_log_fields` from the gateway container's log, polled until the line shows."""
+    gw = container(stack, "gateway")
+    t0 = time.monotonic()
+    while True:
+        r = subprocess.run(
+            ["docker", "logs", gw], capture_output=True, text=True, errors="replace", timeout=60
+        )
+        fields = cut_log_fields(r.stdout + r.stderr, request_id)
+        if fields is not None:
+            return fields
+        check(
+            time.monotonic() - t0 < timeout_s,
+            f"no `{CUT_LOG_MSG}` line for {request_id} in the gateway's log",
+        )
+        time.sleep(0.5)
+
+
+def residual_bound(tpot: float, n: int = 1) -> int:
+    """The most tokens the engine may generate after the gateway's last read and still
+    pass: n x ceil(RESIDUAL_BUDGET_S / tpot) + 1 (tpot floored at 1 ms: chunks that
+    arrived together say nothing about the engine's pace)."""
+    return n * math.ceil(RESIDUAL_BUDGET_S / max(tpot, 0.001)) + 1
+
+
+def engine_prompt_tokens(billed_prompt_tokens: int, n: int = 1) -> int:
+    """The engine's `vllm:prompt_tokens_total` delta for one request of `n` choices
+    billed `billed_prompt_tokens`. The engine counts the prompt once per sequence (the
+    mock adds it at each sequence's first token, bench/src/loom_bench/mock/sim.py:367, as
+    vLLM v1 does for the child requests it fans `n` out into); billing counts it once
+    (contracts §9: "the prompt counts once"). Generation needs no such rule: the engine
+    counts each sequence's tokens and the billed completion tokens sum the choices."""
+    return n * billed_prompt_tokens
 
 
 # ---------------------------------------------------------------------------- API helpers
@@ -929,10 +1043,14 @@ class Acceptance:
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
         }
         hdr = {"Authorization": f"Bearer {key}"}
-        # 1. Client abort: read 10 content chunks, then hang up.
+        # 1a. Client abort: read 10 content chunks, then hang up. Billed what the gateway
+        # received from the engine (contracts §9 "Stream reading"), at least what the
+        # client saw; unbilled at most what the engine made after the gateway's last
+        # read (`residual_bound`).
         p0, g0 = engine_counters(self.stack, MODELS[0])
         seen = 0
         last_seen: dict[str, Any] | None = None
+        times: list[float] = []
         with (
             httpx.Client(timeout=60, trust_env=False) as http,
             http.stream(
@@ -946,16 +1064,17 @@ class Acceptance:
                     last_seen = ev.get("usage")
                     if ev["choices"][0].get("delta", {}).get("content"):
                         seen += 1
+                        times.append(time.monotonic())
                 if seen >= 10:
                     break
-        time.sleep(1.0)  # let the engine see the hang-up
-        p1, g1 = engine_counters(self.stack, MODELS[0])
         row = self.db.usage([rid])[rid]
+        wait_engine_idle(self.stack, MODELS[0])
+        p1, g1 = engine_counters(self.stack, MODELS[0])
         check(row["status"] == "aborted", f"client abort: status {row['status']}")
         check(last_seen is not None, "no per-chunk usage")
         assert last_seen is not None
         check(
-            row["prompt_tokens"] == p1 - p0,
+            engine_prompt_tokens(row["prompt_tokens"]) == p1 - p0,
             f"client abort: prompt {row['prompt_tokens']} != engine {p1 - p0}",
         )
         check(
@@ -963,20 +1082,37 @@ class Acceptance:
             f"client abort: billed {row['completion_tokens']} outside "
             f"[client saw {last_seen['completion_tokens']}, engine generated {g1 - g0}]",
         )
+        tpot = mean_interval(times)
+        bound = residual_bound(tpot)
+        residual = g1 - g0 - row["completion_tokens"]
+        check(
+            residual <= bound,
+            f"client abort: the engine generated {residual} token(s) not billed, over the "
+            f"bound {bound} (0.5 s at the client's {tpot * 1000:.1f} ms per token)",
+        )
         res.numbers["client_abort"] = {
             "client_received_completion_tokens": last_seen["completion_tokens"],
             "billed_completion_tokens": row["completion_tokens"],
             "engine_generated_completion_tokens": g1 - g0,
+            "unbilled_residual_tokens": residual,
+            "residual_bound_tokens": bound,
+            "client_tpot_ms": round(tpot * 1000, 2),
             "billed_prompt_tokens": row["prompt_tokens"],
             "engine_prompt_tokens": p1 - p0,
             "cost_micros": row["cost_micros"],
         }
-        if row["completion_tokens"] != g1 - g0:
-            res.notes.append(
-                "client abort: the engine generated "
-                f"{g1 - g0 - row['completion_tokens']} token(s) after the last chunk the "
-                "gateway forwarded; they are not billed (contracts §9: bill what was sent)"
-            )
+        res.notes.append(
+            f"client abort: billed {row['completion_tokens']} completion tokens, the client "
+            f"saw {last_seen['completion_tokens']}, the engine generated {g1 - g0}; "
+            f"{residual} unbilled (made after the gateway's last read; bound {bound})"
+        )
+
+        # 1b. Slow reader: read 10 content chunks, then stop reading but stay connected.
+        # A stream far larger than every buffer on the way (SLOW_READER_CHOICES choices of
+        # top-20 logprob chunks) and a tiny receive buffer: the gateway's backlog for it
+        # passes LOOM_STREAM_BACKLOG_BYTES and it cuts the stream (`client_too_slow`)
+        # while the client is still there.
+        self.slow_reader(res, hdr)
 
         # 2. Pod killed mid-stream (its engine, as a GPU process dying): the client reads
         # to the end and sees upstream_lost.
@@ -1035,6 +1171,161 @@ class Acceptance:
         }
         rows = self.db.usage([call.request_id])
         check_rows([call], rows, org)
+
+    def slow_reader(self, res: ItemResult, hdr: dict[str, str]) -> None:
+        """Item a part 1b: a client that stops reading is cut, billed what the gateway
+        received, and the engine stops (contracts §9 "Stream reading")."""
+        model = MODELS[0]
+        n = SLOW_READER_CHOICES
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": self.prompt()}],
+            "n": n,
+            "max_tokens": SLOW_READER_TOKENS,
+            "min_tokens": SLOW_READER_TOKENS,
+            "logprobs": True,
+            "top_logprobs": 20,
+            "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        }
+        aborts = "loom_gateway_stream_aborts_total"
+        cut = {"model": model, "reason": "client_too_slow"}
+        gone = {"model": model, "reason": "client_gone"}
+        unforwarded = {"model": model}
+        c0 = self.sample(aborts, cut)
+        h0 = self.sample(aborts, gone)
+        u0 = self.sample("loom_gateway_unforwarded_completion_tokens_total", unforwarded)
+        p0, g0 = engine_counters(self.stack, model)
+        seen = 0  # choice 0's content chunks
+        times: list[float] = []  # when each of them came: the engine's time per token
+        # Per choice, its running completion tokens in the last chunk the client read
+        # (continuous usage: each chunk carries its own choice's count, as vLLM's).
+        saw: dict[int, int] = {}
+        event_bytes: list[int] = []  # the size of each data event the client read
+
+        def lines(it: Iterator[str]) -> Iterator[str]:
+            for line in it:
+                if line.startswith("data:") and line != "data: [DONE]":
+                    event_bytes.append(len(line.encode()) + 2)  # the event's "\n\n"
+                yield line
+
+        transport = httpx.HTTPTransport(
+            socket_options=[(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)]
+        )
+        with (
+            httpx.Client(timeout=60, trust_env=False, transport=transport) as http,
+            http.stream(
+                "POST", f"{self.stack.gateway}/chat/completions", json=body, headers=hdr
+            ) as r,
+        ):
+            check(r.status_code == 200, f"slow reader: {r.status_code}")
+            rid = r.headers["x-loom-request-id"]
+            # Held in a name, not iterated as a temporary: `break` drops a temporary
+            # generator, closing it closes the generators under it down to httpcore's,
+            # and httpcore then closes the connection: a client that hung up
+            # (`client_gone`, as in part 1a), not one that stopped reading.
+            events = sse_events(lines(r.iter_lines()))
+            for ev in events:
+                if isinstance(ev, dict) and ev.get("choices"):
+                    choice = ev["choices"][0]
+                    index = int(choice.get("index", 0))
+                    if ev.get("usage"):
+                        saw[index] = int(ev["usage"]["completion_tokens"])
+                    if index == 0 and choice.get("delta", {}).get("content"):
+                        seen += 1
+                        times.append(time.monotonic())
+                if seen >= 10:
+                    break
+            # Stop reading and stay connected: only the cut can write the row now.
+            t_stop = time.monotonic()
+            try:
+                rows = self.db.usage([rid], timeout_s=SLOW_READER_CUT_S)
+            except AcceptanceError:
+                rows = {}  # no row yet: reported below
+            cut_after = time.monotonic() - t_stop
+            check(
+                rid in rows,
+                f"slow reader: no usage row within {SLOW_READER_CUT_S} s while the client "
+                "held the stream open and read nothing: the gateway never cut it",
+            )
+            row = rows[rid]
+            check(
+                row["status"] != "ok",
+                "slow reader: the stream completed while the client read nothing: all of "
+                "it fit in the buffers between the gateway and the client; raise "
+                "SLOW_READER_CHOICES or SLOW_READER_TOKENS",
+            )
+            deadline = time.monotonic() + 5
+            while self.sample(aborts, cut) == c0 and time.monotonic() < deadline:
+                time.sleep(0.2)
+            cuts = self.sample(aborts, cut) - c0
+            hung_up = self.sample(aborts, gone) - h0
+            check(
+                cuts == 1,
+                f"slow reader: {cuts:g} client_too_slow cut(s), expected 1 (client_gone "
+                f"went up by {hung_up:g}; status {row['status']})",
+            )
+            del events  # the response closes with the `with`
+        wait_engine_idle(self.stack, model)
+        p1, g1 = engine_counters(self.stack, model)
+        check(bool(saw), "slow reader: no per-chunk usage")
+        client_saw = sum(saw.values())
+        check(row["status"] == "aborted", f"slow reader: status {row['status']}")
+        # Per sequence: the engine counted the prompt once per choice, billing once.
+        check(
+            engine_prompt_tokens(row["prompt_tokens"], n) == p1 - p0,
+            f"slow reader: prompt {row['prompt_tokens']} x {n} choices != engine {p1 - p0}",
+        )
+        check(
+            row["completion_tokens"] >= client_saw,
+            f"slow reader: billed {row['completion_tokens']} < client saw {client_saw}",
+        )
+        tpot = mean_interval(times)
+        bound = residual_bound(tpot, n)
+        residual = g1 - g0 - row["completion_tokens"]
+        check(
+            residual <= bound,
+            f"slow reader: the engine generated {residual} token(s) not billed, over the "
+            f"bound {bound} ({n} choices, 0.5 s at {tpot * 1000:.1f} ms per token)",
+        )
+        unsent = self.sample("loom_gateway_unforwarded_completion_tokens_total", unforwarded) - u0
+        check(unsent >= 1, f"slow reader: unforwarded completion tokens went up by {unsent}")
+        # How far into the stream the cut fell: the bytes the gateway had read when it
+        # cut (its log line), against the whole stream as the client's chunks size it.
+        # The margin is what keeps 1b meaningful: the stream must outgrow every buffer
+        # between the gateway and the client, or the cut never comes.
+        cut_line = gateway_cut_log(self.stack, rid)
+        received_bytes = int(cut_line["received_bytes"])
+        per_token = sum(event_bytes) / client_saw if client_saw else 0.0
+        stream_bytes = round(per_token * n * SLOW_READER_TOKENS)
+        fraction = received_bytes / stream_bytes if stream_bytes else None
+        if fraction is not None and fraction > 0.5:
+            res.notes.append(
+                f"slow reader: the cut came {fraction:.0%} into the stream: the buffers "
+                "between the gateway and the client hold most of it; raise "
+                "SLOW_READER_CHOICES or SLOW_READER_TOKENS before it stops being cut"
+            )
+        res.numbers["slow_reader"] = {
+            "choices": n,
+            "gateway_received_bytes_at_cut": received_bytes,
+            "gateway_backlog_bytes_at_cut": int(cut_line["backlog_bytes"]),
+            "gateway_completion_tokens_at_cut": int(cut_line["completion_tokens_received"]),
+            "client_bytes_per_token": round(per_token),
+            "stream_bytes_estimate": stream_bytes,
+            "cut_at_fraction_of_stream": round(fraction, 3) if fraction is not None else None,
+            "billed_bytes_estimate": round(per_token * row["completion_tokens"]),
+            "client_received_completion_tokens": client_saw,
+            "billed_completion_tokens": row["completion_tokens"],
+            "engine_generated_completion_tokens": g1 - g0,
+            "unbilled_residual_tokens": residual,
+            "residual_bound_tokens": bound,
+            "unforwarded_completion_tokens": int(unsent),
+            "client_tpot_ms": round(tpot * 1000, 2),
+            "cut_after_s": round(cut_after, 2),
+            "billed_prompt_tokens": row["prompt_tokens"],
+            "engine_prompt_tokens": p1 - p0,
+            "cost_micros": row["cost_micros"],
+        }
 
     # -- item b: revocation
 
@@ -1688,6 +1979,17 @@ class Acceptance:
                 return float(line.rsplit(" ", 1)[1])
         return None
 
+    def sample(self, name: str, labels: dict[str, str]) -> float:
+        """The gateway's sample `name` with exactly these labels; 0 when absent."""
+        text = httpx.get(self.stack.gateway_metrics, timeout=5, trust_env=False).text
+        for line in text.splitlines():
+            if not line.startswith(name + "{"):
+                continue
+            head, value = line.rsplit(" ", 1)
+            if dict(re.findall(r'(\w+)="([^"]*)"', head[len(name) :])) == labels:
+                return float(value)
+        return 0.0
+
     # -- item k: gateway SIGTERM mid-stream
 
     def item_k(self, res: ItemResult) -> None:
@@ -1883,7 +2185,7 @@ def run(stack: Stack, only: str, report: Report) -> None:
     acc = Acceptance(stack, report)
     titles = {
         "0": "Sign up, approve, $5, key, SDK + playground, usage and balance",
-        "a": "Usage = engine-reported tokens, incl. client abort and killed pod",
+        "a": "Usage = engine-reported tokens, incl. client abort, slow reader and killed pod",
         "b": "Revoked key (and suspended org) refused within 5 s",
         "c": "Concurrent load cannot overshoot a small balance",
         "d": "Gateway p50 added overhead < 10 ms",
