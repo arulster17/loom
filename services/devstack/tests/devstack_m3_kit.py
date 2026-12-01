@@ -691,11 +691,19 @@ if argv[:1] == ["compose"]:
         if "-d" in rest or "--detach" in rest:
             # M4's detached driver: a named container that has already ended with `code`
             # (`docker logs` prints `run_log`, `docker wait` its code). `run_start_exit`:
-            # compose itself fails to start it.
+            # compose itself fails to start it, leaving the container `created` (as Docker
+            # does on an OCI error) when `run_start_created` is set.
+            name = rest[rest.index("--name") + 1] if "--name" in rest else f"{svc}-run-1"
+            if name in cfg.get("containers", {}):  # Docker refuses a name in use
+                sys.stderr.write(f"Conflict. The container name /{name} is already in use\n")
+                sys.exit(1)
             if int(cfg.get("run_start_exit", 0)):
+                if cfg.get("run_start_created"):
+                    cfg.setdefault("containers", {})[name] = {"service": svc,
+                                                              "status": "created"}
+                    save()
                 sys.stderr.write("cannot start the container\n")
                 sys.exit(int(cfg["run_start_exit"]))
-            name = rest[rest.index("--name") + 1] if "--name" in rest else f"{svc}-run-1"
             cfg.setdefault("containers", {})[name] = {"service": svc, "status": "exited",
                                                       "exit": code}
             save()

@@ -159,7 +159,7 @@ AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
 # the words after `--`.
 M4_COMMANDS = ("plan", "rehearse", "run", "teardown")
 M4_PHASES = ("8b", "70b")
-# A prepared request set's file name (P13): `manifest.json`, `requests-8b.jsonl`, ...
+# A prepared request set's file name (P13): `manifest.json`, `chat-sharegpt-8b.jsonl`, ...
 REQUEST_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -2687,14 +2687,49 @@ def cmd_acceptance(p4_release: str, extra: list[str]) -> int:
     return 0 if ok else 1
 
 
-def m4_report(extra: Sequence[str]) -> tuple[str, str | None]:
-    """`loom-m4-acceptance`'s subcommand and phase in `extra` (the words after `--`), and so
-    its report `m4-<phase>.json` (docs/phase1-m4-spec.md §7): `run --phase P` writes
-    `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse` and `teardown` `m4-<command>.json`.
-    Refused: no subcommand or an unknown one, a `run`/`plan` without `--phase 8b|70b`,
-    `--external` (the laptop's mode, never through the box), and `--json` (set here)."""
+# M4's driver on the box: `docker stop`'s wait before it kills the container. §3 gives the
+# driver up to 630 s on SIGTERM (stop the model, wait for no live pod, then terminate the
+# pod); compose.prod.yml's `acceptance` sets `stop_grace_period: 12m`, which `compose run`
+# carries into the container's StopTimeout, and the hints name the same wait explicitly.
+M4_STOP_TIMEOUT_S = 720
+# The options `--driver m4` sets on loom-m4-acceptance itself (refused after `--`).
+M4_SET_OPTIONS = ("--json", "--release", "--domain", "--elastic-ip")
+M4_ITEM = re.compile(r"^[a-z0-9]{1,16}$")
+
+
+class M4Args:
+    """What `--driver m4` reads from loom-m4-acceptance's arguments (the words after `--`):
+    the subcommand, the phase (`run` and `plan`) and the `--only` items (lower case)."""
+
+    def __init__(self, command: str, phase: str | None, only: list[str] | None) -> None:
+        self.command = command
+        self.phase = phase
+        self.only = only
+
+    def report(self) -> str:
+        """The report's file name (docs/phase1-m4-spec.md §7): `run --phase P` writes
+        `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse` and `teardown`
+        `m4-<command>.json`; an `--only` run adds `-only-<items>`, so a partial rerun never
+        lands on the full session's report."""
+        if self.command == "run":
+            stem = f"m4-{self.phase}"
+        elif self.command == "plan":
+            stem = f"m4-plan-{self.phase}"
+        else:
+            stem = f"m4-{self.command}"
+        if self.only:
+            stem += "-only-" + "-".join(self.only)
+        return stem + ".json"
+
+
+def m4_args(extra: Sequence[str]) -> M4Args:
+    """Read `extra` (see `M4Args`). Refused: no subcommand or an unknown one, a `run`/`plan`
+    without `--phase 8b|70b`, `--external` (the laptop's mode, never through the box), an
+    option `--driver m4` sets itself (`M4_SET_OPTIONS`), and an `--only` item that is not a
+    plain item name (it goes into the report's file name)."""
     command: str | None = None
     phase: str | None = None
+    only: str | None = None
     skip = False
     for i, word in enumerate(extra):
         if skip:
@@ -2705,16 +2740,23 @@ def m4_report(extra: Sequence[str]) -> tuple[str, str | None]:
                 "--external is loom-m4-acceptance's laptop mode (C3): run it on the laptop, "
                 "not through loom-deploy"
             )
-        if word == "--json" or word.startswith("--json="):
-            raise Refused(
-                "loom-deploy sets --json itself (/var/lib/loom/acceptance/m4-<phase>.json): "
-                "leave it out after --"
-            )
-        if word == "--phase" and i + 1 < len(extra):
-            phase = extra[i + 1]
+        for opt in M4_SET_OPTIONS:
+            if word == opt or word.startswith(opt + "="):
+                raise Refused(
+                    f"loom-deploy sets {opt} itself (--json /var/lib/loom/acceptance/m4-<phase>"
+                    ".json; --release, --domain and --elastic-ip from release.json and the "
+                    "site parameter): leave it out after --"
+                )
+        if word in ("--phase", "--only") and i + 1 < len(extra):
+            if word == "--phase":
+                phase = extra[i + 1]
+            else:
+                only = extra[i + 1]
             skip = True
         elif word.startswith("--phase="):
             phase = word.split("=", 1)[1]
+        elif word.startswith("--only="):
+            only = word.split("=", 1)[1]
         elif command is None and not word.startswith("-"):
             command = word
     if command not in M4_COMMANDS:
@@ -2722,11 +2764,17 @@ def m4_report(extra: Sequence[str]) -> tuple[str, str | None]:
             f"give loom-m4-acceptance's subcommand after -- ({', '.join(M4_COMMANDS)}), e.g. "
             "`loom-deploy acceptance --driver m4 -- run --phase 8b ...`"
         )
+    items: list[str] | None = None
+    if only is not None:
+        items = [s.strip().lower() for s in only.split(",") if s.strip()]
+        bad = [s for s in items if not M4_ITEM.match(s)]
+        if bad or not items:
+            raise Refused(f"--only takes item names such as c1,c19 after --, not {only!r}")
     if command in ("run", "plan"):
         if phase not in M4_PHASES:
             raise Refused(f"{command} needs --phase {'|'.join(M4_PHASES)} after --")
-        return command, phase
-    return command, None
+        return M4Args(command, phase, items)
+    return M4Args(command, None, items)
 
 
 def m4_container() -> str:
@@ -2740,14 +2788,53 @@ def container_status(name: str) -> str | None:
     return (r.stdout.strip() or None) if r.returncode == 0 else None
 
 
+def m4_site_args(rec: dict[str, Any], mode: str) -> list[str]:
+    """`--release`, `--domain` and `--elastic-ip` for loom-m4-acceptance (§7, its C0): the
+    current release, the site's domain and, when the site has one, its `elastic_ip` (a public
+    IPv4 address; required in an m4 mode, where the apply required it too)."""
+    site = validate_site(read_site())
+    out = ["--release", str(rec["release"]), "--domain", site["domain"]]
+    if mode != "m3":
+        out += ["--elastic-ip", serving_site(site, mode)["elastic_ip"]]
+        return out
+    ip = site.get("elastic_ip")
+    addr: ipaddress.IPv4Address | None = None
+    if isinstance(ip, str):
+        with contextlib.suppress(ValueError):
+            addr = ipaddress.IPv4Address(ip)
+    if addr is not None and addr.is_global:
+        out += ["--elastic-ip", str(addr)]
+    return out
+
+
+def move_aside(path: Path) -> Path | None:
+    """An earlier report at `path` renamed to `<stem>.<its mtime, UTC>.json` (with `-<n>`
+    when that name is taken), so a new session never overwrites it. None: nothing there."""
+    if not path.exists():
+        return None
+    # dt.UTC is Python 3.11+; the box's system python3 is 3.9
+    when = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc)  # noqa: UP017
+    base = f"{path.stem}.{when.strftime('%Y%m%dT%H%M%SZ')}"
+    dest = path.with_name(base + path.suffix)
+    n = 1
+    while dest.exists():
+        dest = path.with_name(f"{base}-{n}{path.suffix}")
+        n += 1
+    os.replace(path, dest)
+    return dest
+
+
 def cmd_acceptance_m4(extra: list[str]) -> int:
     """`loom-deploy acceptance --driver m4 -- <loom-m4-acceptance arguments>` (docs/phase1-m4-
     spec.md §2 P12, §7): the driver in the `acceptance` service, started **detached** as
     container `<project>-m4-acceptance`, then its log followed. A dropped SSM session (or
     Ctrl-C) ends only the follow: the driver keeps running and `docker logs -f <container>`
-    follows it again; `docker stop <container>` stops it (SIGTERM: it stops the model first,
-    §3). Its arguments go through as given, then `--json /var/lib/loom/acceptance/m4-
-    <phase>.json`; none of M3's options, no m3-p. Refused (exit 2) while another driver's
+    follows it again; `docker stop -t 720 <container>` stops it (SIGTERM: it stops the model
+    first and may take 630 s, §3). Its arguments go through as given, then `--json
+    /var/lib/loom/acceptance/<report>` (`M4Args.report`), `--release`, `--domain` and
+    `--elastic-ip` (`m4_site_args`); `release.json` is copied into the acceptance directory
+    (0644) for the driver's C0. None of M3's options, no m3-p. An earlier report of the same
+    name is moved aside first (`move_aside`). Refused (exit 2) while another driver's
     container runs, and for a phase the serving mode does not serve: `rehearse` only in mode
     m3 (the mock backend, free), `run --phase P` only in mode m4-P. Exits with the driver's
     exit code (3: its plan refused), 1 when it did not start or its code cannot be read."""
@@ -2761,11 +2848,12 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
         )
         return 2
     try:
-        command, phase = m4_report(extra)
+        args = m4_args(extra)
         check_tmpfs(paths)
     except Refused as e:
         say(f"refused: {e}")
         return 2
+    command, phase = args.command, args.phase
     rec = load_release(paths)
     marker = read_marker(paths)
     if marker is not None:
@@ -2783,34 +2871,48 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
             "(docs/phase1-m4-spec.md §3)"
         )
         return 2
+    try:
+        site_args = m4_site_args(rec, mode or DEFAULT_SERVING)
+    except Refused as e:
+        say(f"refused: {e}")
+        return 2
     name = m4_container()
+    stop = f"docker stop -t {M4_STOP_TIMEOUT_S} {name}"
     status = container_status(name)
-    if status is not None and status not in ("exited", "dead"):
+    if status is not None and status not in ("created", "exited", "dead"):
         say(
             f"refused: container {name} is {status}: a driver is still running; follow it "
-            f"with `docker logs -f {name}`, or stop it with `docker stop {name}`"
+            f"with `docker logs -f {name}`, or stop it with `{stop}` (it stops the model "
+            "first: let it take its time)"
         )
         return 2
-    if status is not None:  # an earlier driver's, ended: its report is on disk
-        run_cmd(["docker", "rm", name], check=False)
-    report = {"run": f"m4-{phase}.json", "plan": f"m4-plan-{phase}.json"}.get(
-        command, f"m4-{command}.json"
-    )
+    if status is not None:  # an earlier driver's, ended (its report is on disk) or never started
+        run_cmd(["docker", "rm", "-f", name], check=False)
+    report = args.report()
     compose = Compose(paths, str(rec["release"]))
     paths.acceptance.mkdir(parents=True, exist_ok=True)
+    write_file(paths.acceptance / "release.json", paths.release_json.read_bytes(), 0o644)
+    moved = move_aside(paths.acceptance / report)
+    if moved is not None:
+        say(f"moved the earlier report {report} to {moved.name}")
     cmd = [
         "--profile", "acceptance", "run", "-d", "--name", name, "acceptance",
         "loom-m4-acceptance", *extra, "--json", f"/var/lib/loom/acceptance/{report}",
+        *site_args,
     ]  # fmt: skip
     r = compose.run(*cmd, check=False)
     if r.returncode != 0:
+        # A container compose created but could not start stays `created`: remove it, or it
+        # blocks the next run.
+        run_cmd(["docker", "rm", "-f", name], check=False)
         tail = (r.stderr or "").strip()[-400:]
         say(f"failed: the acceptance container did not start (exit {r.returncode}) {tail}")
         return 1
     say(
         f"loom-m4-acceptance runs detached in container {name} (report "
         f"/var/lib/loom/acceptance/{report}). A dropped session ends only this log: follow "
-        f"it again with `docker logs -f {name}`; `docker stop {name}` stops the driver"
+        f"it again with `docker logs -f {name}`; `{stop}` stops the driver (it stops the "
+        "model first, up to 630 s)"
     )
     try:
         run_cmd(["docker", "logs", "-f", name], check=False, inherit=True)

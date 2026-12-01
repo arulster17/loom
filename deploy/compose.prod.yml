@@ -287,6 +287,11 @@ services:
     image: ${LOOM_IMAGE_DEVSTACK:?run loom-deploy apply (compose.env sets the image)}
     profiles: ["acceptance"]
     restart: "no"
+    # M4's driver runs here detached (`loom-deploy acceptance --driver m4`); on SIGTERM it
+    # stops the model and waits for no live pod, up to 630 s, before it terminates the pod
+    # (docs/phase1-m4-spec.md §3). `compose run` carries this into the container's
+    # StopTimeout, so a plain `docker stop` waits for that instead of Docker's 10 s.
+    stop_grace_period: 12m
     env_file:
       - ${LOOM_DEPLOY_ROOT:-}/run/loom/env/acceptance.env
     volumes:

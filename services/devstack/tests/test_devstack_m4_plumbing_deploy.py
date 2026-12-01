@@ -3,14 +3,23 @@
 under /dev/shm).
 
 `--driver m4`: `loom-m4-acceptance` with the operator's arguments after `--`, then
-`--json /var/lib/loom/acceptance/m4-<phase>.json`; none of M3's options and no m3-p host
-half; the container started **detached** (`compose run -d --name <project>-m4-acceptance`),
-its log followed (`docker logs -f`), its exit code read (`docker wait`) and passed on, the
-container removed. Refused (exit 2, no container started): `-h`/`--help` after `--`,
-`--external`, `--json`, no or an unknown subcommand, `run`/`plan` without a phase, a
+`--json /var/lib/loom/acceptance/<report>`, `--release <current> --domain <site domain>`
+and `--elastic-ip <site elastic_ip>` (the interface the driver reads, docs/phase1-m4-
+spec.md §7 "Layout"), with `release.json` copied into the acceptance directory (0644);
+none of M3's other options and no m3-p host half; the container started **detached**
+(`compose run -d --name <project>-m4-acceptance`), its log followed (`docker logs -f`),
+its exit code read (`docker wait`) and passed on, the container removed. An `--only` run
+writes its own report (`m4-<phase>-only-<items>.json`), and an earlier report of the same
+name is moved aside, never overwritten. A container left `created` (compose could not
+start it) is removed, on the failed start and before the next. Refused (exit 2, no
+container started): `-h`/`--help` after `--`, `--external`, `--json`, `--release`,
+`--domain`, `--elastic-ip`, no or an unknown subcommand, `run`/`plan` without a phase, a
 `rehearse` outside mode m3 or a `run --phase P` outside mode m4-P, another driver's
 container still running. The fake `compose run -d` records a container that has already
-ended with the configured `run_exit`.
+ended with the configured `run_exit`, and refuses a name in use as Docker does.
+
+`docker stop` gives the driver its 630 s on SIGTERM (§3): compose.prod.yml's `acceptance`
+sets `stop_grace_period`, and the hints say `docker stop -t 720`.
 
 Request sets: a release whose manifest has `acceptance_requests` `{path, files: {name:
 sha256}}` (the files in the deploy bundle under that path) gets exactly those files in
@@ -25,13 +34,17 @@ Readings this file takes: the serving mode a `--driver m4` check sees is the one
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from devstack_m3_kit import (
     Box,
     compose_calls,
@@ -40,14 +53,18 @@ from devstack_m3_kit import (
     mode,
     option_values,
     runs,
-    site,
 )
+from devstack_m4_kit import ELASTIC_IP, m4_site
 
 SHA_A = "e5" * 20
 SHA_B = "f6" * 20
 PROJECT = "loom-unit"
 CONTAINER = f"{PROJECT}-m4-acceptance"
-M3_OPTIONS = ("--domain", "--release", "--deploy-log", "--admin-email", "--webhook-secret-file")
+DOMAIN = "example.test"
+M3_ONLY = ("--deploy-log", "--admin-email", "--webhook-secret-file", "--p4-release")
+STOP = f"docker stop -t 720 {CONTAINER}"
+ROOT = Path(__file__).resolve().parents[3]
+NOON = int(dt.datetime(2026, 12, 1, 12, tzinfo=dt.UTC).timestamp())
 
 
 def ran(proc: Any) -> str:
@@ -62,7 +79,7 @@ def assert_exit(proc: Any, code: int) -> None:
 
 @pytest.fixture
 def box() -> Iterator[Box]:
-    b = Box(deploy_root_base(), site_doc=site())
+    b = Box(deploy_root_base(), site_doc=m4_site())
     yield b
     b.close()
 
@@ -104,7 +121,8 @@ def driver_argv(rest: list[str]) -> list[str]:
     [
         ("m3", ["rehearse"], "m4-rehearse.json"),
         ("m4-8b", ["run", "--phase", "8b", "--other-ip", "198.51.100.7"], "m4-8b.json"),
-        ("m4-70b", ["run", "--phase=70b", "--only", "c1,c4"], "m4-70b.json"),
+        ("m4-70b", ["run", "--phase=70b", "--only", "c1,c4"], "m4-70b-only-c1-c4.json"),
+        ("m4-8b", ["run", "--phase", "8b", "--only=C19"], "m4-8b-only-c19.json"),
         ("m4-8b", ["plan", "--phase", "8b"], "m4-plan-8b.json"),
         ("m3", ["teardown"], "m4-teardown.json"),
     ],
@@ -125,9 +143,13 @@ def test_the_m4_driver_runs_detached_with_its_own_arguments(
     assert option_values(before, "--name") == [CONTAINER]
     assert "--rm" not in before, "the container is removed after its exit code is read"
     argv = driver_argv(rest)
-    assert argv == [*args, "--json", f"/var/lib/loom/acceptance/{report}"]
-    for opt in M3_OPTIONS:
+    site_args = ["--release", SHA_A, "--domain", DOMAIN, "--elastic-ip", ELASTIC_IP]
+    assert argv == [*args, "--json", f"/var/lib/loom/acceptance/{report}", *site_args]
+    for opt in M3_ONLY:
         assert not option_values(argv, opt), f"an m3 option reached the m4 driver: {opt}"
+    copied = box.var_lib / "acceptance" / "release.json"
+    assert copied.read_bytes() == (box.var_lib / "release.json").read_bytes()
+    assert mode(copied) == 0o644, "the driver (in the container) reads release.json"
     # Followed, waited for, removed: in that order, after the start.
     start = next(i for i, r in enumerate(tl) if r["argv"][-len(argv) :] == argv)
     later = [r["argv"][:2] for r in tl[start + 1 :] if r["tool"] == "docker"]
@@ -135,6 +157,7 @@ def test_the_m4_driver_runs_detached_with_its_own_arguments(
     assert not (box.var_lib / "acceptance" / "host.json").exists(), "an m3-p host half ran"
     assert not [r for r in box.log_records() if r.get("release") == SHA_B]
     assert "docker logs -f " + CONTAINER in proc.stderr, "no hint for following it again"
+    assert STOP in proc.stderr, "the stop hint does not give the driver its 630 s"
     for _, opts, _, _ in compose_calls(tl):
         assert option_values(opts, "-p") == [PROJECT]
 
@@ -161,6 +184,36 @@ def test_a_container_that_does_not_start_fails(box: Box) -> None:
     assert not docker_words(box.timeline()[n:], "logs")
 
 
+def test_a_container_left_created_is_removed_and_the_next_run_starts(box: Box) -> None:
+    """Compose created the container but could not start it (an OCI error): Docker leaves
+    it `created`. The failed start removes it, so the next run is not blocked."""
+    ready(box)
+    box.docker_cfg["run_start_exit"] = 1
+    box.docker_cfg["run_start_created"] = True
+    box.save_docker()
+    assert_exit(m4(box, "--", "rehearse"), 1)
+    assert CONTAINER not in box.load_docker().get("containers", {}), "left `created`"
+    cfg = box.load_docker()
+    cfg["run_start_exit"] = 0
+    box.docker_cfg = cfg
+    box.save_docker()
+    assert_exit(m4(box, "--", "rehearse"), 0)
+
+
+def test_a_created_container_from_before_is_removed_first(box: Box) -> None:
+    ready(box)
+    box.docker_cfg["containers"] = {CONTAINER: {"service": "acceptance", "status": "created"}}
+    box.save_docker()
+    n = len(box.timeline())
+    proc = m4(box, "--", "rehearse")
+    assert_exit(proc, 0)
+    assert "still running" not in proc.stderr
+    tl = box.timeline()[n:]
+    rm = [i for i, r in enumerate(tl) if r["tool"] == "docker" and r["argv"][:1] == ["rm"]]
+    start = next(i for i, r in enumerate(tl) if "loom-m4-acceptance" in r["argv"])
+    assert rm and rm[0] < start, "the created container is not removed before the new one"
+
+
 def test_refused_while_another_driver_runs(box: Box) -> None:
     ready(box)
     box.docker_cfg["containers"] = {CONTAINER: {"service": "acceptance", "status": "running"}}
@@ -169,6 +222,7 @@ def test_refused_while_another_driver_runs(box: Box) -> None:
     proc = m4(box, "--", "rehearse")
     assert_exit(proc, 2)
     assert f"docker logs -f {CONTAINER}" in proc.stderr
+    assert STOP in proc.stderr, "the stop hint does not give the driver its 630 s"
     tl = box.timeline()[n:]
     assert not acceptance_runs(tl) and not docker_words(tl, "rm")
 
@@ -216,6 +270,11 @@ def test_a_phase_the_serving_mode_does_not_serve_is_refused(
         (["--external", "--c3-prepare"], "laptop"),
         (["rehearse", "--json", "/tmp/x.json"], "--json"),
         (["rehearse", "--json=/tmp/x.json"], "--json"),
+        (["rehearse", "--release", SHA_B], "sets --release itself"),
+        (["rehearse", "--domain=other.test"], "sets --domain itself"),
+        (["run", "--phase", "8b", "--elastic-ip", "44.1.2.3"], "sets --elastic-ip itself"),
+        (["run", "--phase", "8b", "--only", "c1,../x"], "--only takes item names"),
+        (["run", "--phase", "8b", "--only="], "--only takes item names"),
         ([], "subcommand"),
         (["--only", "c1"], "subcommand"),
         (["sweep"], "subcommand"),
@@ -230,6 +289,79 @@ def test_arguments_the_m4_path_cannot_run_are_refused(box: Box, args: list[str],
     assert_exit(proc, 2)
     assert said in proc.stderr
     assert not acceptance_runs(box.timeline()[n:])
+
+
+def test_an_earlier_report_is_moved_aside_not_overwritten(box: Box) -> None:
+    ready(box, "m4-8b")
+    acc = box.var_lib / "acceptance"
+    acc.mkdir(parents=True, exist_ok=True)
+    (acc / "m4-8b.json").write_text('{"full": true}')
+    os.utime(acc / "m4-8b.json", (NOON, NOON))
+    proc = m4(box, "--", "run", "--phase", "8b", "--only", "c19")
+    assert_exit(proc, 0)
+    assert (acc / "m4-8b.json").read_text() == '{"full": true}', "a partial rerun touched it"
+    proc = m4(box, "--", "run", "--phase", "8b")
+    assert_exit(proc, 0)
+    assert not (acc / "m4-8b.json").exists()
+    assert (acc / "m4-8b.20261201T120000Z.json").read_text() == '{"full": true}'
+    assert "m4-8b.20261201T120000Z.json" in proc.stderr
+    # A second report from the same second does not overwrite the first moved one.
+    (acc / "m4-8b.json").write_text('{"second": true}')
+    os.utime(acc / "m4-8b.json", (NOON, NOON))
+    assert_exit(m4(box, "--", "run", "--phase", "8b"), 0)
+    assert (acc / "m4-8b.20261201T120000Z-1.json").read_text() == '{"second": true}'
+    assert (acc / "m4-8b.20261201T120000Z.json").read_text() == '{"full": true}'
+
+
+def test_a_refused_run_moves_no_report(box: Box) -> None:
+    ready(box, "m4-8b")
+    acc = box.var_lib / "acceptance"
+    acc.mkdir(parents=True, exist_ok=True)
+    (acc / "m4-70b.json").write_text("{}")
+    assert_exit(m4(box, "--", "run", "--phase", "70b"), 2)  # the box runs m4-8b
+    assert (acc / "m4-70b.json").exists()
+
+
+def test_rehearse_in_mode_m3_without_an_elastic_ip_passes_none(box: Box) -> None:
+    ready(box)
+    box.set_site(m4_site(elastic_ip=None))
+    n = len(box.timeline())
+    assert_exit(m4(box, "--", "rehearse"), 0)
+    argv = driver_argv(acceptance_runs(box.timeline()[n:])[0])
+    assert not option_values(argv, "--elastic-ip")
+    assert option_values(argv, "--release") == [SHA_A]
+    assert option_values(argv, "--domain") == [DOMAIN]
+
+
+def test_a_run_needs_the_sites_elastic_ip(box: Box) -> None:
+    ready(box, "m4-8b")
+    box.set_site(m4_site(elastic_ip=None))
+    n = len(box.timeline())
+    proc = m4(box, "--", "run", "--phase", "8b")
+    assert_exit(proc, 2)
+    assert "elastic_ip" in proc.stderr
+    assert not acceptance_runs(box.timeline()[n:])
+
+
+def grace_seconds(value: str) -> float:
+    """A compose duration (`12m`, `630s`, `1m30s`) in seconds."""
+    parts = re.findall(r"(\d+(?:\.\d+)?)(h|ms|m|s|us)", value)
+    assert parts and "".join(n + u for n, u in parts) == value, f"not a duration: {value!r}"
+    scale = {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "us": 1e-6}
+    return sum(float(n) * scale[u] for n, u in parts)
+
+
+def test_docker_stop_gives_the_driver_its_630_s() -> None:
+    """§3: on SIGTERM the driver stops the model and waits up to 630 s before it terminates
+    the pod. `compose run` carries `stop_grace_period` into the container's StopTimeout, so
+    a plain `docker stop` waits that long; the hints' `-t 720` matches it."""
+    doc = yaml.safe_load((ROOT / "deploy" / "compose.prod.yml").read_text(encoding="utf-8"))
+    grace = grace_seconds(str(doc["services"]["acceptance"]["stop_grace_period"]))
+    assert grace >= 630 + 60, f"stop_grace_period {grace} s leaves the driver no margin"
+    assert grace <= 720, "the hints' docker stop -t 720 is shorter than the grace period"
+    runbook = " ".join((ROOT / "docs" / "runbook-platform.md").read_text(encoding="utf-8").split())
+    assert "docker stop -t 720 loom-m4-acceptance" in runbook
+    assert not re.search(r"docker stop\s+loom-m4-acceptance", runbook), "a stop without -t"
 
 
 def test_p4_release_is_the_m3_drivers_only(box: Box) -> None:
@@ -260,9 +392,10 @@ REQ_DIR = "acceptance-requests"
 def request_files() -> dict[str, bytes]:
     lines = b'{"rep":0,"i":0,"body":{"model":"qwen3-8b"}}\n'
     return {
-        "manifest.json": b'{"format":"loom-m4-requests/1","sets":{}}\n',
-        "requests-8b.jsonl": lines,
-        "requests-70b.jsonl": lines.replace(b"qwen3-8b", b"llama-3.3-70b-instruct-fp8"),
+        "manifest.json": b'{"chat-sharegpt-8b.jsonl":"...","sets.json":"..."}\n',
+        "sets.json": b'{"format":"loom-m4-requests/1","sets":{}}\n',
+        "chat-sharegpt-8b.jsonl": lines,
+        "fixed-1k-1k-70b.jsonl": lines.replace(b"qwen3-8b", b"llama-3.3-70b-instruct-fp8"),
     }
 
 
@@ -302,7 +435,7 @@ def test_a_new_release_replaces_the_sets_and_one_without_removes_them(box: Box) 
     files = request_files()
     publish_with_requests(box, SHA_A, files)
     assert_exit(box.deploy("apply", "--release", SHA_A, LOOM_DEPLOY_PROJECT=PROJECT), 0)
-    fewer = {"manifest.json": b"{}\n", "requests-70b.jsonl": b"[]\n"}
+    fewer = {"manifest.json": b"{}\n", "fixed-1k-1k-70b.jsonl": b"[]\n"}
     publish_with_requests(box, SHA_B, fewer)
     assert_exit(box.deploy("apply", "--release", SHA_B, LOOM_DEPLOY_PROJECT=PROJECT), 0)
     assert placed(box) == fewer, "a file of the older set was left behind"
@@ -314,11 +447,11 @@ def test_a_new_release_replaces_the_sets_and_one_without_removes_them(box: Box) 
 def test_a_mismatched_sha256_refuses_the_apply_before_anything_is_written(box: Box) -> None:
     files = request_files()
     shas = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
-    shas["requests-8b.jsonl"] = "0" * 64
+    shas["chat-sharegpt-8b.jsonl"] = "0" * 64
     publish_with_requests(box, SHA_A, files, shas)
     proc = box.deploy("apply", "--release", SHA_A, LOOM_DEPLOY_PROJECT=PROJECT)
     assert_exit(proc, 2)
-    assert "requests-8b.jsonl" in proc.stderr
+    assert "chat-sharegpt-8b.jsonl" in proc.stderr
     assert placed(box) is None
     assert not (box.run_loom / "compose.env").exists(), "the apply rendered before refusing"
 
