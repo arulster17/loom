@@ -11,6 +11,7 @@
 - [phase1-m3-spec.md](phase1-m3-spec.md) and [phase1-m3-acceptance.md](phase1-m3-acceptance.md): M3 (the AWS control plane, built and tested offline): spec and Stage A acceptance record.
 - [m3-review-fixes-spec.md](m3-review-fixes-spec.md): the fixes from the review before M3.
 - [m4-local-gateway-check.md](m4-local-gateway-check.md): whether M4 can run with the gateway and pool manager on the user's machine (free check, 2026-11-30).
+- [phase1-m4-spec.md](phase1-m4-spec.md): M4 (serving smoke on RunPod, run from the AWS box): spec, draft for the user's review.
 - [local-dev.md](local-dev.md): setup, tests, the mock backend, mock experiments end to end, lint, CI.
 
 ## Benchmark Lab
