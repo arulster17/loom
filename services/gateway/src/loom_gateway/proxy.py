@@ -628,6 +628,7 @@ class StreamResponse(Response):
         # Events read and not yet sent, with their size in bytes (0 for [DONE]).
         self.backlog: deque[tuple[Processed, int]] = deque()
         self.backlog_bytes = 0
+        self.received_bytes = 0  # bytes of the events read, as queued for the client
         self._queued = asyncio.Event()
         self.done_received = False  # the engine's [DONE] was read
         self.done_sent = False  # [DONE] is being sent to the client: the stream completed
@@ -746,6 +747,7 @@ class StreamResponse(Response):
                     # Never wait for room: that would let the client slow the engine's
                     # reader, and the engine would run ahead of what is billed.
                     self._end("client_too_slow")
+                    self._log_cut()
                     return
                 payload = await anext(self.payloads)
         except (StopAsyncIteration, httpx.HTTPError):
@@ -773,6 +775,7 @@ class StreamResponse(Response):
         size = len(p.out) if p.out is not None and not p.done else 0
         self.backlog.append((p, size))
         self.backlog_bytes += size
+        self.received_bytes += size
         self.proxy.metrics.stream_backlog.inc(size)
         self._queued.set()
 
@@ -793,6 +796,21 @@ class StreamResponse(Response):
         self.proxy.metrics.stream_backlog.dec(self.backlog_bytes)
         self.backlog.clear()
         self.backlog_bytes = 0
+
+    def _log_cut(self) -> None:
+        _, completion, _ = token_counts(self.received.usage)
+        log.warning(
+            "stream cut: client too slow",
+            extra={
+                "fields": {
+                    "request_id": str(self.ctx.request_id),
+                    "model": self.ctx.model_id,
+                    "received_bytes": self.received_bytes,
+                    "backlog_bytes": self.backlog_bytes,
+                    "completion_tokens_received": completion,
+                }
+            },
+        )
 
     # ------------------------------------------------------------ the end
 

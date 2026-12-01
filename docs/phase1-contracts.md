@@ -1109,7 +1109,10 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
     `loom_gateway_unforwarded_completion_tokens_total{model}` counts completion tokens
     billed and not sent to the client by the settle; the gauge
     `loom_gateway_stream_backlog_bytes` is the sum over open streams.
-    `loom_gateway_stream_tokens_per_second` stays on the tokens sent.
+    `loom_gateway_stream_tokens_per_second` stays on the tokens sent. Each cut logs one
+    warning line, `stream cut: client too slow`, with `request_id`, `model`,
+    `received_bytes` (all events read, as queued for the client), `backlog_bytes` and
+    `completion_tokens_received`.
   - Non-streaming requests are unchanged: the gateway reads the engine's whole body
     whatever the client does, so a client that hangs up first is billed the engine's
     total, `ok`; a timeout cut is billed an estimate (§6).

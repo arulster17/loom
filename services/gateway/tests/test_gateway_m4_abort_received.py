@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 import time
 import uuid
 from collections import deque
@@ -299,7 +300,7 @@ async def test_slow_reader_then_hang_up_bills_every_chunk_received() -> None:
     assert h.backlog_gauge == 0
 
 
-async def test_backlog_over_the_limit_cuts_the_stream() -> None:
+async def test_backlog_over_the_limit_cuts_the_stream(caplog: pytest.LogCaptureFixture) -> None:
     """With the client not reading, the reader stops at the event that takes the backlog
     over LOOM_STREAM_BACKLOG_BYTES, closes the upstream and settles `aborted` for what it
     received. Once the client reads again it gets every received event, the
@@ -310,11 +311,16 @@ async def test_backlog_over_the_limit_cuts_the_stream() -> None:
     payloads = [chunk(i, text=text) for i in range(1, 21)]
     size = len(b"data: " + payloads[0] + b"\n\n")
     crossing = limit // size + 1  # the first event that takes the backlog over the limit
+    caplog.set_level(logging.WARNING, logger="loom_gateway.request")
     h.start(payloads[0])
     h.upstream.feed(*payloads[1:])
     event = await h.settled()
     assert event.status == "aborted"
     assert counts(event) == (PROMPT, crossing, 0)
+    [cut] = [r for r in caplog.records if r.getMessage() == "stream cut: client too slow"]
+    fields = cut.fields  # type: ignore[attr-defined]
+    assert fields["received_bytes"] == fields["backlog_bytes"] == crossing * size
+    assert fields["completion_tokens_received"] == crossing
     assert h.upstream.closed.is_set()
     assert h.upstream.taken == crossing - 1  # `first` is not taken from the iterator
     assert h.upstream.queue.qsize() == 20 - crossing  # the next event was never read
