@@ -2,9 +2,9 @@
 
 The engine sends usage on every chunk (the gateway forces `continuous_usage_stats`) and
 a final usage-only chunk (`choices: []`). The gateway tracks the usage of what it
-forwarded (`UsageTracker`), so a stream cut at any point is billed the engine's own
-counts, and shows the
-client only what it asked for (contracts §9): no usage at all, the final usage chunk
+received from the engine (`UsageTracker`), whether or not it reached the client, so a
+stream cut at any point is billed the engine's own counts, and shows the client only
+what it asked for (contracts §9): no usage at all, the final usage chunk
 (`include_usage`, with `cost_micros` added, §12), or per-chunk usage as well.
 """
 
@@ -119,13 +119,14 @@ def _choice_indices(choices: Any) -> tuple[int, ...]:
 
 
 class UsageTracker:
-    """The engine usage of what was forwarded to the client.
+    """The engine usage of a set of events: the gateway keeps one for every event
+    received from the engine (what is billed) and one for those sent to the client.
 
     The final usage chunk (no choices) is the engine's total and wins once seen. Before
     it, vLLM's continuous usage on a chunk counts the prompt and **that chunk's own
     choice** only (with `n > 1` the choices interleave, each with its own running
     count), so a stream cut early is billed the prompt once plus, per choice index, the
-    highest count forwarded. Cached tokens are only in the final chunk (0 before it).
+    highest count received. Cached tokens are only in the final chunk (0 before it).
     """
 
     def __init__(self) -> None:

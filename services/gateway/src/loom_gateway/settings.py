@@ -58,7 +58,7 @@ class GatewaySettings(PlatformSettings):
 
     # Shutdown (SIGTERM, contracts §6 "Shutdown"): in-flight requests get this long to
     # finish on their own; then open streams are cut (an error chunk and [DONE], billed
-    # for the tokens streamed, status aborted) and anything else still running is
+    # for the tokens received, status aborted) and anything else still running is
     # cancelled (settled, releasing its reservation). The process exits within about
     # this + SHUTDOWN_SETTLE_S + 2 s; the orchestrator's stop timeout must be longer.
     shutdown_grace_s: Annotated[float, Field(ge=0)] = 10.0
@@ -73,6 +73,12 @@ class GatewaySettings(PlatformSettings):
     # (below any model's measured decode rate at its SLO, so it errs toward the client).
     # 0 turns estimating off: such a request is billed nothing (contracts §6).
     timeout_bill_tokens_per_s: Annotated[float, Field(ge=0)] = 10.0
+
+    # A stream's upstream is read as fast as the engine sends, whatever the client does;
+    # events not yet handed to the client wait in a backlog of at most this many bytes.
+    # A stream whose backlog would go over it while the engine is still sending is cut
+    # (`client_too_slow`, contracts §9 "Stream reading"). Billing counts what was received.
+    stream_backlog_bytes: Annotated[int, Field(ge=4096)] = 262_144
 
     redis_max_connections: Annotated[int, Field(gt=0)] = 256
     pg_pool_max: Annotated[int, Field(gt=0)] = 10
