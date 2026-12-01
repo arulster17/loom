@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+import struct
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -177,6 +178,26 @@ def test_min_rtt_without_tcp_info_is_none(
     """T3: a platform without `socket.TCP_INFO` (macOS, Windows) reports nothing, never 0."""
     monkeypatch.delattr(socket, "TCP_INFO")
     assert min_rtt_s(response_over(tcp_pair)) is None
+
+
+@pytest.mark.parametrize("platform", ["freebsd14", "darwin"])
+def test_min_rtt_off_linux_is_none_even_with_tcp_info(
+    platform: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T3: another POSIX platform may expose `socket.TCP_INFO` with its own struct
+    (FreeBSD does). The Linux layout is read only on Linux, so off Linux: no value."""
+
+    class LinuxLayout:
+        def getsockopt(self, *args: Any) -> bytes:
+            buf = bytearray(256)
+            struct.pack_into("I", buf, 148, 1234)  # tcpi_min_rtt, µs
+            return bytes(buf)
+
+    monkeypatch.setattr(socket, "TCP_INFO", 11, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert min_rtt_s(response_over(LinuxLayout())) == pytest.approx(0.001234)
+    monkeypatch.setattr(sys, "platform", platform)
+    assert min_rtt_s(response_over(LinuxLayout())) is None
 
 
 def test_min_rtt_when_getsockopt_fails_is_none() -> None:

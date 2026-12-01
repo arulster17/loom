@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import socket
 import struct
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -70,8 +71,10 @@ def min_rtt_s(response: Any) -> float | None:
     closed connection). Never raises: it runs in the request path. Under uvloop the
     socket is a cached PseudoSocket whose getsockopt raises ValueError, not OSError,
     once its connection is closed."""
-    tcp_info = getattr(socket, "TCP_INFO", None)  # looked up per call: Linux only
-    if tcp_info is None:
+    # Both looked up per call. The offset is Linux's struct tcp_info: another platform
+    # that has TCP_INFO (FreeBSD) lays it out differently, so off Linux there is no value.
+    tcp_info = getattr(socket, "TCP_INFO", None)
+    if sys.platform != "linux" or tcp_info is None:
         return None
     try:
         stream = response.extensions.get("network_stream")

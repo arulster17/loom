@@ -173,9 +173,12 @@ gateway-to-pod round trip is reported next to it, not hidden in it. The gateway 
 the round trip as `loom_gateway_upstream_rtt_seconds{model, replica}` (the kernel's
 minimum TCP RTT of the connection, Linux `TCP_INFO` min_rtt: a floor, no queueing) and
 new-connection setup as `loom_gateway_upstream_connect_seconds{model, replica, phase}`
-(`tcp`, `tls`); contracts §9 "Network timing". If `tls` minus RTT is well above a few
-ms, the TCP peer may be a RunPod relay rather than the pod, and the `tls` time is the
-upper bound to report. Neither has been measured on real pods yet (M4 does).
+(`tcp`, `tls`); contracts §9 "Network timing". `tls` is wall time on the gateway's event
+loop, so it also holds the loop's delay and the pod proxy's handshake work. Read the
+relay check at low load (before the load window, or from the fastest `tls` samples, not
+p50 under load): if `tls` minus RTT is still well above a few ms, the TCP peer may be a
+RunPod relay rather than the pod, and the low-load `tls` time is the upper bound to
+report. Neither has been measured on real pods yet (M4 does).
 
 ## 5. Replica lifecycle
 
@@ -304,7 +307,7 @@ that vLLM 0.30.0 honours it.
 
 | Metric | Source | Notes |
 |---|---|---|
-| Requests/s, errors by code, gateway overhead p50/p99, gateway-to-pod RTT | Gateway (Prometheus client) | Overhead and RTT reported separately. RTT: `loom_gateway_upstream_rtt_seconds` (kernel min_rtt, a floor) and `loom_gateway_upstream_connect_seconds` (new connections, `tcp`/`tls`; `tls - rtt` is the relay check) |
+| Requests/s, errors by code, gateway overhead p50/p99, gateway-to-pod RTT | Gateway (Prometheus client) | Overhead and RTT reported separately. RTT: `loom_gateway_upstream_rtt_seconds` (kernel min_rtt, a floor) and `loom_gateway_upstream_connect_seconds` (new connections, `tcp`/`tls`; `tls - rtt` at low load is the relay check) |
 | TTFT, TPOT, end-to-end latency per model and replica | Gateway timings, and vLLM's `vllm:time_to_first_token_seconds` / `vllm:e2e_request_latency_seconds` histograms | Compared with the Lab's measured percentiles at the same load |
 | Running and waiting requests, KV-cache use, preemptions, prefix-cache hit rate, prompt and generation token counters | vLLM `/metrics` through the proxy, scraped every 15 s | The same metrics the Lab records server-side |
 | GPU utilisation and memory | RunPod API pod runtime (per-GPU utilisation, as the console shows) | No exporter in the pod; to verify the fields in M4 |
