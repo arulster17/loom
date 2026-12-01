@@ -161,7 +161,7 @@ uv run bench site build                              # results site in site/_bui
   teardown) has not run: it spends money and needs a separate yes with its cap
   ([docs/phase1-m3-acceptance.md](docs/phase1-m3-acceptance.md)).
 - **Perf track (profiling and roofline, speculative decoding): runs done**
-  (2026-11-03 to 2026-11-05), results above. Open follow-up, not approved or run:
+  (2026-11-02 to 2026-11-04), results above. Open follow-up, not approved or run:
   settling the EAGLE3 IFEval gate.
 - The public results site is built but not published.
 
@@ -196,7 +196,7 @@ flowchart LR
     PP --> PD["engine pod"]
     PM["pool manager: replicas, idle stop"] --> PD
     GW --> RD[("Redis")]
-    GW --> BL["billing: usage stream, double-entry ledger, Stripe stub"]
+    GW --> BL["billing: usage stream, double-entry ledger, Stripe Checkout (local stub in dev and tests)"]
     BL --> PG[("Postgres")]
     WB["web app: signup, keys, usage"] --> PG
     TF["Terraform + deploy tooling for AWS (built, not applied)"]
