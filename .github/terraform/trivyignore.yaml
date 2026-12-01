@@ -56,8 +56,8 @@ misconfigurations:
   - id: AWS-0098
     paths: ["secrets.tf"]
     statement: >-
-      The eleven secrets use the AWS-managed key; a customer-managed key would add cost and a
-      second policy to every reader.
+      The fourteen secrets (eleven from M3, three added for M4) use the AWS-managed key; a
+      customer-managed key would add cost and a second policy to every reader.
   - id: AWS-0104
     paths: ["network.tf"]
     statement: >-
@@ -77,8 +77,10 @@ misconfigurations:
   - id: AWS-0143
     paths: ["iam.tf"]
     statement: >-
-      The SES SMTP user holds its policy directly (spec §5.2; a test reads
-      aws_iam_user_policy.ses_smtp); it is the only IAM user.
+      The two IAM users hold their policies directly: the SES SMTP user (spec §5.2; a test
+      reads aws_iam_user_policy.ses_smtp) and, for M4, the pool manager's lease writer
+      loom-poolmgr-lease-writer (docs/phase1-m4-spec.md §9 Q2 (b), the user's choice of
+      2026-12-01: one user, one inline policy limited to the lease prefix).
   - id: AWS-0178
     paths: ["network.tf"]
     statement: >-

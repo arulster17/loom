@@ -1,8 +1,9 @@
 # Loom platform stack (AWS control plane)
 
 Terraform for the M3 control plane: one EC2 box, RDS, Secrets Manager containers, IAM,
-ECR, S3, DNS and SES, the serving reaper (disabled), CloudWatch alarms and an AWS budget.
-Spec: `docs/phase1-m3-spec.md` §4, §5 (this stack is §5.1-§5.6). The remote-state bucket
+ECR, S3, DNS and SES, the serving reaper (disabled), CloudWatch alarms and an AWS budget,
+plus M4's prerequisites (see "M4" below). Spec: `docs/phase1-m3-spec.md` §4, §5 (this stack
+is §5.1-§5.6); M4: `docs/phase1-m4-spec.md` §2. The remote-state bucket
 is a separate bootstrap stack, `infra/aws/state`. `infra/aws/bench` is unrelated and keeps
 its local state.
 
@@ -13,15 +14,15 @@ its local state.
 | `network.tf` | VPC `10.42.0.0/16`, one public subnet (the box), two private subnets (RDS), internet gateway, route tables, security groups (box: 80/443 in; RDS: 5432 from the box only). No NAT gateway |
 | `ec2.tf`, `user_data.sh.tftpl`, `dlm.tf` | `t4g.medium` Amazon Linux 2023 arm64 box (IMDSv2, hop limit 1, no key pair, SSM only), 30 GB root and a separate 20 GB data volume at `/var/lib/loom` (`prevent_destroy`), Elastic IP, log groups `/loom/platform` and `/loom/platform/prometheus`, daily snapshots of the data volume (7 kept) |
 | `rds.tf` | PostgreSQL 16 `db.t4g.micro`, 20 GB gp3, encrypted, single AZ, 7-day backups, `rds.force_ssl = 1`, TCP keepalives, master user `loom_owner` with an RDS-managed secret |
-| `secrets.tf` | Eleven secret containers under `loom/platform/` (no values, ever) with resource policies that deny `secretsmanager:GetSecretValue` to every principal except the secret's one reader role (the instance role, or the serving reaper role for `serving-runpod-key`) and allow that role |
-| `iam.tf` | Instance role, GitHub OIDC role for `images.yml`, serving reaper role, SES SMTP user `loom-ses-smtp` (spec §5.6 lists every grant) |
+| `secrets.tf` | Fourteen secret containers under `loom/platform/` (no values, ever; M4 added `poolmgr-runpod-key`, `poolmgr-ssh`, `poolmgr-lease-writer`) with resource policies that deny `secretsmanager:GetSecretValue` to every principal except the secret's one reader role (the instance role, or the serving reaper role for `serving-runpod-key`) and allow that role |
+| `iam.tf` | Instance role, GitHub OIDC role for `images.yml`, serving reaper role, SES SMTP user `loom-ses-smtp` (spec §5.6 lists every grant), and (M4) the lease writer `loom-poolmgr-lease-writer` |
 | `ecr.tf` | Repositories `loom/gateway`, `billing`, `web`, `poolmgr`, `devstack`, `caddy` (immutable tags, scan on push, last 20 images) |
 | `s3.tf` | Lease bucket (M4) and releases bucket (`var.releases_bucket`): private, SSE, TLS-only policy, versioning off |
 | `dns.tf`, `ses.tf` | A records (apex, `api`, `hooks`), CAA, SES Easy DKIM, custom MAIL FROM (MX and SPF), DMARC; SES identity and configuration set |
-| `reaper_serving.tf` | `loom-serving-runpod-reaper` Lambda (dry run, schedule **disabled**) |
+| `reaper_serving.tf` | `loom-serving-runpod-reaper` Lambda (by default dry run and schedule **disabled**; M4 turns both live, see "M4") |
 | `alarms.tf`, `healthcheck.tf` | SNS topic `loom-platform-alerts` and every §5.3 alarm; the Route 53 health check on `hooks.<domain>` and alarm H3 (created through the `aws.us_east_1` provider) |
 | `budget.tf` | Monthly AWS budget, mail at 50%, 80%, 100% actual and 100% forecast |
-| `site.tf` | SSM parameter `/loom/platform/site` (domain, product name and the keys `loom-deploy` reads) |
+| `site.tf` | SSM parameter `/loom/platform/site` (domain, product name and the keys `loom-deploy` reads; M4 added `elastic_ip` and `lease_bucket`) |
 
 ## Variables
 
@@ -34,6 +35,7 @@ its local state.
 | `budget_usd` | none | Monthly budget in USD (the plan: 75) |
 | `route53_zone_id` | `null` | When set, Terraform writes the DNS records; when `null`, they are the `dns_records` output |
 | `serving_reaper_enabled` | `false` | Turns on the reaper's schedule and the P1 alarms' actions (M4) |
+| `serving_reaper_dry_run` | `true` | The reaper's `LOOM_RUNPOD_REAPER_DRY_RUN`; `false` lets it terminate pods (M4) |
 | `instance_type` | `t4g.medium` | Graviton only: the images are arm64 |
 | `db_deletion_protection` | `true` | Set `false` and apply before `terraform destroy` |
 | `create_github_oidc_provider` | `true` | Set `false` when the account already has the GitHub OIDC provider |
@@ -72,12 +74,108 @@ Never run these against AWS without the user's go-ahead (spec §5.5, Stage B, co
 4. `terraform apply`. Until the first deploy is healthy, H1 and H3 and the alarms whose
    missing data is breaching (P3, G3, S5) are in ALARM: expected (spec §5.3, runbook).
 
+## M4 (`docs/phase1-m4-spec.md` §2)
+
+What this stack holds for M4's prerequisites. The apply that brings them to the live stack
+is covered by the user's one yes for M4's `terraform apply` and `images` dispatch (spec §9
+Q1, 2026-12-01); ask before any other apply.
+
+- **P6, P7, P9: three secret containers**, each read by the instance role only (its
+  `PlatformSecrets` grant on `loom/platform/*`, `iam.tf:56-66`; the resource policy denies
+  `GetSecretValue` to every other principal, `secrets.tf`):
+  `loom/platform/poolmgr-runpod-key` (the manager's RunPod key for the serving account,
+  plain string), `poolmgr-ssh` (the manager's SSH key; `secrets init` makes it once P7's
+  `deploy.py` change lands) and `poolmgr-lease-writer` (the lease writer's access key,
+  JSON `access_key_id`, `secret_access_key`). The reaper's `serving-runpod-key` stays the
+  serving reaper's alone and denied to the instance role (`iam.tf:76-80`).
+- **P9: the IAM user `loom-poolmgr-lease-writer`** (Q2 (b)): `s3:PutObject`,
+  `s3:GetObject` and `s3:DeleteObject` on `<lease bucket>/serving/leases/*`, and
+  `s3:ListBucket` on the lease bucket with `s3:prefix` like `serving/leases/*`; nothing
+  else (`iam.tf:287-331`). As for `loom-ses-smtp`, Terraform makes no access key.
+- **P10: site keys** `elastic_ip` (the EIP's address, as output `elastic_ip`) and
+  `lease_bucket` (the lease bucket's name) in `/loom/platform/site`. `loom-deploy` ignores
+  keys it does not read, so they are harmless before the M4 deploy change.
+- **P11: the serving reaper live.** `LOOM_RUNPOD_REAPER_DRY_RUN` follows
+  `serving_reaper_dry_run`, the schedule and the P1 alarms' actions follow
+  `serving_reaper_enabled`. The defaults (`true`, `false`) are the M3 state, so an apply
+  without the M4 values changes neither. `LOOM_RUNPOD_REAPER_PREFIX` stays unset: the
+  serving rule matches `loom-serve-` names whatever the prefix.
+
+The M4 values, in `terraform.tfvars`. They stay after M4 (spec §9 Q1):
+
+```
+serving_reaper_enabled = true
+serving_reaper_dry_run = false
+```
+
+Put the reaper's key into `loom/platform/serving-runpod-key` before an apply with these:
+with no value the first scheduled run fails and P1a fires.
+
+Operator steps after the apply, from your laptop with your own credentials (your principal
+may `PutSecretValue`; the secrets' policies deny only `GetSecretValue`):
+
+1. The two RunPod keys of the serving account (P5): the reaper's into `serving-runpod-key`
+   and the manager's into `poolmgr-runpod-key`, each a plain string read at the prompt
+   and piped on stdin, as the runbook's Stripe step (`docs/runbook-platform.md` §4 step 2):
+
+   ```sh
+   read -rs KEY   # paste the key, press Enter
+   printf %s "$KEY" | aws secretsmanager put-secret-value --region $AWS_REGION \
+     --secret-id loom/platform/poolmgr-runpod-key --secret-string file:///dev/stdin
+   unset KEY
+   ```
+
+2. The lease writer's key, piped from IAM straight into its secret, so it is never
+   printed, pasted or written to a file:
+
+   ```sh
+   aws iam create-access-key --user-name loom-poolmgr-lease-writer \
+     --query '{access_key_id: AccessKey.AccessKeyId, secret_access_key: AccessKey.SecretAccessKey}' \
+     --output json \
+     | aws secretsmanager put-secret-value --region $AWS_REGION \
+         --secret-id loom/platform/poolmgr-lease-writer --secret-string file:///dev/stdin
+   ```
+
+   If the pipe fails after the key was created, delete that key (`aws iam
+   list-access-keys --user-name loom-poolmgr-lease-writer`, then `aws iam
+   delete-access-key --user-name loom-poolmgr-lease-writer --access-key-id <id>`) and run
+   it again (IAM allows two keys per user). After a rotation, delete the old key.
+   Rendering the key for the poolmgr container (`AWS_SHARED_CREDENTIALS_FILE`, 0400) is
+   P9's `deploy.py` change, not this stack.
+
+Live check, in the free rehearsal before any paid pod: as the lease writer, a get of a
+missing record must fail with `NoSuchKey` (404), which `S3LeaseRecords.get` reads as "no
+record" (`services/poolmgr/src/loom_poolmgr/leases.py:146-149`). S3 answers 404 for a
+missing key only to a caller allowed `s3:ListBucket`, else 403 `AccessDenied`, and
+whether the prefix-conditioned grant counts for that has not been checked against AWS. On
+the box, with the rendered credentials file:
+
+```sh
+AWS_SHARED_CREDENTIALS_FILE=<file> aws s3api get-object --bucket <lease bucket> \
+  --key serving/leases/m4-check-missing /dev/null
+```
+
+`NoSuchKey` passes; `AccessDenied` means the grant must change before M4 runs (for
+example `s3:ListBucket` without the condition: the bucket holds only lease records),
+which is the user's call.
+
+Monthly cost of the M4 additions (us-east-1 list prices):
+
+| Item | Per month |
+|---|---|
+| Three secret containers at $0.40 each (the stack's total goes from 11 to 14, $4.40 to $5.60) | $1.20 |
+| Secrets Manager API calls ($0.05 per 10,000; a few per deploy) | under $0.01 |
+| IAM user, the two site keys (Standard parameter) | free |
+| Serving reaper live: 2,880 runs at 128 MB for a few seconds each | under $0.02 (inside Lambda's free tier where it applies) |
+| Lease records: S3 puts, gets and deletes ($0.005 per 1,000 puts) while serving pods run | cents |
+
 ## Outputs
 
 `releases_bucket`, `lease_bucket`, `dns_records` (create these at your DNS host when
 `route53_zone_id` is null), `elastic_ip`, `instance_id`, `rds_endpoint`,
 `rds_master_secret_arn`, `ecr_repository_urls`, `github_images_role_arn`,
-`alerts_topic_arn`, `site_parameter`, `ses_smtp_user`, `serving_reaper_function`.
+`alerts_topic_arn`, `site_parameter`, `ses_smtp_user`, `poolmgr_lease_writer_user`,
+`serving_reaper_function`.
 
 ## Accepted findings
 
@@ -97,26 +195,27 @@ step passes. Spend and the spec's own choices drive most of them.
 | AWS-0017 | LOW | `aws_cloudwatch_log_group.platform`, `.prometheus`, `.serving_reaper` | Log groups use the default encryption, not a customer-managed key |
 | AWS-0027 | LOW | `aws_ebs_volume.data` | Encrypted with the AWS-managed key, not a customer-managed one |
 | AWS-0033 | LOW | `aws_ecr_repository.loom` (six) | Same, for the repositories |
-| AWS-0098 | LOW | `aws_secretsmanager_secret.platform` (ten) | Secrets use the AWS-managed key; a customer-managed key would add cost and a second policy to every reader |
-| AWS-0143 | LOW | `aws_iam_user.ses_smtp` | The SES SMTP user holds its policy directly (spec §5.2, and a test reads `aws_iam_user_policy.ses_smtp`); it is the only user |
+| AWS-0098 | LOW | `aws_secretsmanager_secret.platform` (fourteen) | Secrets use the AWS-managed key; a customer-managed key would add cost and a second policy to every reader |
+| AWS-0143 | LOW | `aws_iam_user.ses_smtp`, `aws_iam_user.poolmgr_lease_writer` | Each user holds its one policy directly: the SES SMTP user (spec §5.2, and a test reads `aws_iam_user_policy.ses_smtp`) and the M4 lease writer (`docs/phase1-m4-spec.md` §9 Q2 (b), the user's choice of 2026-12-01; its policy is the lease prefix only) |
 | AWS-0133 | LOW | `aws_db_instance.platform` | Performance Insights is off: the spec does not ask for it, and support on `db.t4g.micro` is unverified without AWS access |
 | AWS-0066 | LOW | `aws_lambda_function.serving_reaper` | No X-Ray tracing: its role is an exact allowlist (spec §5.6, A6) with no tracing permission |
 
 ## Resource count and names (spec A28)
 
 Counted from the code with the default variables (`route53_zone_id = null`,
-`create_github_oidc_provider = true`): `grep -h '^resource' *.tf` gives **89 resource
-blocks**; four of them fan out (`aws_secretsmanager_secret` and `_secret_policy`: 10 each;
+`create_github_oidc_provider = true`): `grep -h '^resource' *.tf` gives **91 resource
+blocks**; four of them fan out (`aws_secretsmanager_secret` and `_secret_policy`: 14 each;
 `aws_ecr_repository` and `aws_ecr_lifecycle_policy`: 6 each) and `aws_route53_record` has
-none without a zone id, so a plan with defaults has **116 resource instances**. Per type
+none without a zone id, so a plan with defaults has **126 resource instances**. Per type
 (block count; instances where different): `aws_cloudwatch_metric_alarm` 25 (24 in
 `alarms.tf`, H3 in `healthcheck.tf`); `aws_secretsmanager_secret` and
-`aws_secretsmanager_secret_policy` 1 block each (10 instances each);
+`aws_secretsmanager_secret_policy` 1 block each (14 instances each);
 `aws_ecr_repository` and `aws_ecr_lifecycle_policy` 1 block each (6 instances each);
 `aws_route53_record` 1 block (0 instances with defaults); `aws_iam_role` 4 (`instance`,
 `github_images`, `serving_reaper`, `dlm`); `aws_iam_role_policy` 3;
 `aws_iam_role_policy_attachment` 2; `aws_iam_openid_connect_provider` 1;
-`aws_iam_instance_profile` 1; `aws_iam_user` and `aws_iam_user_policy` 1 each;
+`aws_iam_instance_profile` 1; `aws_iam_user` and `aws_iam_user_policy` 2 each (`ses_smtp`,
+`poolmgr_lease_writer`);
 `aws_cloudwatch_log_group` 3 (`/loom/platform`, `/loom/platform/prometheus`, the serving
 reaper's); `aws_s3_bucket`, `_policy`, `_public_access_block` and
 `_server_side_encryption_configuration` 2 each (`leases`, `releases`); `aws_subnet` 3;
@@ -174,9 +273,9 @@ directory. Replace `<region>` with `us-east-1`.
    `loom/platform/*` cannot be reused for 7 days; to reuse them sooner run `aws
    secretsmanager delete-secret --force-delete-without-recovery --secret-id <name>` for
    each. The Elastic IP is released and the DNS records (when Terraform owns them) are
-   removed; remove records you created by hand at your DNS host. The SMTP user
-   `loom-ses-smtp` has `force_destroy`, so its access key (created outside Terraform) is
-   deleted with it; no separate key step is needed.
+   removed; remove records you created by hand at your DNS host. The users `loom-ses-smtp`
+   and `loom-poolmgr-lease-writer` have `force_destroy`, so their access keys (created
+   outside Terraform) are deleted with them; no separate key step is needed.
 8. Optional: the state stack. B22 keeps the state bucket and D8 plans a re-apply in M4, so
    normally leave it. If you do remove it, do it last: empty `infra/aws/state`'s bucket including every object version
    AND every delete marker (`aws s3api list-object-versions` and `delete-objects`; both
