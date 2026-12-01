@@ -99,6 +99,8 @@ def test_check_release() -> None:
 
 def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
     for phase in ("8b", "70b"):
+        # #37: the guard's cap is M4's $35 less two FP8 smoke caps, exactly C0's ceiling.
+        assert serving(phase).spend.monthly_cap_usd == float(m4.MONTHLY_CAP_CEILING_USD) == 32.5
         assert (
             m4.check_serving(serving(phase), phase, elastic_ip=EIP, earlier_months_micros=0) == []
         )
@@ -351,7 +353,7 @@ def box_ready(
 
 CONFIRM = {"cap_usd": 35, "balance_usd": 23.5, "auto_pay_off": True, "auto_reload_off": True}
 LEASE_OK = {
-    "caller_arn": "arn:aws:iam::123456789012:user/loom-poolmgr-lease-writer",
+    "caller": "user/loom-poolmgr-lease-writer",
     "credentials_method": "shared-credentials-file",
     "steps": {"put": "ok", "get": "ok", "delete": "ok", "delete_again": "ok"},
     "problems": [],
@@ -368,6 +370,8 @@ def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.Mon
     assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == 23.5
     assert res.numbers["runpod_pods"] == 0 and res.numbers["c3_csr"]["key"] == "EC P-256"
     assert res.numbers["plan"]["ok"] is True
+    # The lease writer as the user: its name, never the ARN with the account id.
+    assert res.numbers["lease_writer"]["caller"] == "user/loom-poolmgr-lease-writer"
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
     assert start.started_at == T0  # before the first create
     # Nothing secret went into an argv: every exec is the script name or a CLI word.
@@ -472,8 +476,8 @@ def mutate_lab_reps(ctx: SessionCtx, k: Kit) -> None:
 
 
 def mutate_lease_writer(ctx: SessionCtx, k: Kit) -> None:
-    doc = {**LEASE_OK, "caller_arn": "arn:aws:sts::1:assumed-role/loom-platform/i-0"}
-    doc["problems"] = [f"the caller is {doc['caller_arn']}, not the IAM user"]
+    doc = {**LEASE_OK, "caller": "assumed-role/loom-platform/i-0"}
+    doc["problems"] = [f"the caller is {doc['caller']}, not the IAM user"]
     k.runner.scripts["lease-check"] = lambda a, s: json.dumps(doc)
 
 

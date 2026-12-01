@@ -68,8 +68,8 @@ M4_CAP_REASON = (
     "models, the rest retry headroom); plan about $25 (spec §6, worst case $23.22)"
 )
 # runpod-smoke-fp8's cap (`bench plan`, runbook-runpod.md:111): held out of the open cap
-# for each smoke run still allowed, because the bench account pays it (§3, §6; branch
-# m4-cap-35): the smoke and at most one retry, so $2.50 before the first run.
+# for each smoke run still allowed, because the bench account pays it (§3, §6;
+# PR #37): the smoke and at most one retry, so $2.50 before the first run.
 FP8_SMOKE_CAP_USD = Decimal("1.25")
 MAX_SMOKE_RUNS = 2
 # The serving files' `monthly_cap_usd` ceiling in M4's first month: the cap less two smoke
@@ -94,7 +94,7 @@ WARM_EVERY_S = 15.0  # as ensure_ready (acceptance.py:505); a wake lives 600 s
 POLL_S = 1.0  # §3: "polls serving_pods every second"
 FALLBACK_SETTLE_S = 120.0  # after the fallback terminate: wait for the rows to settle
 # On a signal stop the container's stop grace bounds the whole exit path: `loom-deploy
-# acceptance --driver m4` gives it 720 s (`M4_STOP_TIMEOUT_S`, branch m4-acceptance-plumbing),
+# acceptance --driver m4` gives it 720 s (`deploy.M4_STOP_TIMEOUT_S`, PR #38),
 # so the settle after the fallback terminate at 630 s is shorter, the report is saved right
 # after the stop, and C18 is left to `loom-m4-acceptance teardown` (§7).
 SIGNAL_SETTLE_S = 45.0

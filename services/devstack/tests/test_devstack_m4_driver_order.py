@@ -150,7 +150,7 @@ def smoke(*pairs: tuple[str, str]) -> list[str]:
 
 
 def test_the_fp8_smoke_comes_in_pairs_one_per_run_at_most_two() -> None:
-    """§3 (branch m4-cap-35): one pair per smoke run, the failed one too; a third run is
+    """§3 (PR #37): one pair per smoke run, the failed one too; a third run is
     not allowed (two failed runs stop M4 before the 70B)."""
     assert "pairs" in usage_error(*RUN_70B, *C3, "--fp8-smoke", "r1")
     assert "pairs" in usage_error(*RUN_70B, *C3, *smoke(("r1", "1.1")), "--fp8-smoke", "r2")

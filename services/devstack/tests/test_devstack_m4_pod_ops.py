@@ -187,7 +187,8 @@ def test_lease_check_passes_as_the_writer(
     s3 = FakeS3()
     fake_boto3(monkeypatch, s3)
     doc = json.loads(run_ops(monkeypatch, capsys, ["lease-check"]))
-    assert doc["problems"] == [] and doc["caller_arn"] == WRITER
+    assert doc["problems"] == [] and doc["caller"] == "user/loom-poolmgr-lease-writer"
+    assert "123456789012" not in json.dumps(doc) and "arn:" not in json.dumps(doc)
     assert doc["steps"] == {
         "put": "ok",
         "get": "ok",
@@ -223,12 +224,15 @@ def test_lease_check_reports_each_problem(
     why: str,
 ) -> None:
     """The instance role keeps M3's lease rights, so only the caller's ARN proves the
-    writer's key is in use (branch m4-cap-35, infra/aws/platform/README.md)."""
+    writer's key is in use (infra/aws/platform/README.md). The output never holds the
+    account id."""
     s3 = FakeS3(outside=setup.get("outside", "AccessDenied"), fail=setup.get("fail"))
     fake_boto3(monkeypatch, s3, setup.get("arn", WRITER))
     if "env" in setup:
         monkeypatch.setenv(*setup["env"])
-    doc = json.loads(run_ops(monkeypatch, capsys, ["lease-check"]))
+    out = run_ops(monkeypatch, capsys, ["lease-check"])
+    doc = json.loads(out)
     assert any(why in p for p in doc["problems"]), doc
+    assert "123456789012" not in out and "::1:" not in out
     if setup.get("outside") == "ok":
         assert "m4-check-outside" not in s3.objects  # deleted again

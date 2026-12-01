@@ -1,5 +1,5 @@
 """`loom-m4-acceptance`'s money rules (docs/phase1-m4-spec.md §3 "Stop rules", §6, as
-branch m4-cap-35 has them): M4's cap ($35, CLAUDE.md 2026-12-01), M4-to-date since
+PR #37 has them): M4's cap ($35, CLAUDE.md 2026-12-01), M4-to-date since
 `m4-start.json` with every FP8 smoke run, the open cap $35 − M4-to-date − $1.25 x r (r the
 smoke runs still allowed: 2 before the first, the smoke and one retry), the
 before-each-step rule (live pods x (planned length + lease_ttl_s)), and `plan`'s exit 3.

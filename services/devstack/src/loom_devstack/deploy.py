@@ -2777,6 +2777,13 @@ def m4_args(extra: Sequence[str]) -> M4Args:
     return M4Args(command, None, items)
 
 
+def m4_driver_args(extra: Sequence[str], report: str, site_args: Sequence[str]) -> list[str]:
+    """loom-m4-acceptance's arguments on the box: the operator's (after `--`), then the
+    report (`--json`) and `m4_site_args`'. The driver's parser takes the options `--driver
+    m4` sets after any subcommand's own (test_devstack_m4_driver_deploy_args.py)."""
+    return [*extra, "--json", f"/var/lib/loom/acceptance/{report}", *site_args]
+
+
 def m4_container() -> str:
     """The detached driver's container name: one per compose project."""
     return f"{project()}-m4-acceptance"
@@ -2897,8 +2904,7 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
         say(f"moved the earlier report {report} to {moved.name}")
     cmd = [
         "--profile", "acceptance", "run", "-d", "--name", name, "acceptance",
-        "loom-m4-acceptance", *extra, "--json", f"/var/lib/loom/acceptance/{report}",
-        *site_args,
+        "loom-m4-acceptance", *m4_driver_args(extra, report, site_args),
     ]  # fmt: skip
     r = compose.run(*cmd, check=False)
     if r.returncode != 0:

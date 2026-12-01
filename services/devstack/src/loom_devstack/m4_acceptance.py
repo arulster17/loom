@@ -27,7 +27,7 @@ at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock
 
 The cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-12-01; the
 plan stays about $25); M4's open cap is $35 − M4-to-date − $1.25 x the FP8 smoke runs still
-allowed (branch m4-cap-35). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
+allowed (PR #37). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
 cap), every exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no
 live pod with a 630 s fallback terminate from the poolmgr container, a failed or
@@ -717,7 +717,7 @@ def check_before_70b(
 
 
 def check_lease_writer(doc: dict[str, Any]) -> list[str]:
-    """§4 C0 (branch m4-cap-35): `m4_pod_ops lease-check`'s problems."""
+    """§4 C0: `m4_pod_ops lease-check`'s problems."""
     return [f"lease writer (P9): {p}" for p in doc.get("problems") or []]
 
 
@@ -762,7 +762,8 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         try:
             lease = json.loads(ctx.poolmgr.module("m4_pod_ops", "lease-check", timeout=120))
             res.numbers["lease_writer"] = {
-                "caller_arn": lease.get("caller_arn"),
+                # `user/loom-poolmgr-lease-writer`: never the ARN (its account id)
+                "caller": lease.get("caller"),
                 "credentials_method": lease.get("credentials_method"),
                 "steps": lease.get("steps"),
             }

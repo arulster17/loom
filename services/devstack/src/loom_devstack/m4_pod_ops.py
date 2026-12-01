@@ -13,12 +13,13 @@ there and prints only what is not secret: counts, pod ids and names, booleans.
 travels in argv. Standard library only, except `loom_bench`'s `RunpodApi`, `pydantic` and
 `boto3`, which the poolmgr image has (the manager uses them).
 
-`lease-check` is `infra/aws/platform/README.md`'s "Live check" (branch m4-cap-35, spec §4
-C0): with the manager's own environment (the writer's credentials file, no instance
-metadata, no key variables), STS `GetCallerIdentity` must name the IAM user
-`loom-poolmgr-lease-writer` (the instance role keeps M3's lease rights, so only the caller
-proves whose key it is), a put, get, delete and second delete of `serving/leases/m4-check`
-succeed, and a put outside the prefix is refused. It prints the caller's ARN, the steps
+`lease-check` is `infra/aws/platform/README.md`'s "Live check" (spec §4 C0): with the
+manager's own environment (the writer's credentials file, no instance metadata, no key
+variables), STS `GetCallerIdentity` must name the IAM user `loom-poolmgr-lease-writer`
+(the instance role keeps M3's lease rights, so only the caller proves whose key it is), a
+put, get, delete and second delete of `serving/leases/m4-check` succeed, and a put outside
+the prefix is refused. It prints the caller (the ARN's resource part,
+`user/loom-poolmgr-lease-writer`: never the ARN, which holds the account id), the steps
 and the problems; never a key.
 """
 
@@ -72,15 +73,22 @@ def preflight() -> dict[str, Any]:
     }
 
 
-LEASE_WRITER = ":user/loom-poolmgr-lease-writer"
+LEASE_WRITER = "user/loom-poolmgr-lease-writer"
 LEASE_CHECK_KEY = "serving/leases/m4-check"
 LEASE_CHECK_OUTSIDE = "m4-check-outside"
 CREDENTIALS_FILE = "/run/loom/secrets/poolmgr/aws-credentials"
 
 
+def arn_resource(arn: str) -> str:
+    """The ARN's resource part (`user/<name>`, `assumed-role/<role>/<session>`): what the
+    report records of the caller, without the partition, service or account id."""
+    parts = arn.split(":", 5)
+    return parts[5] if len(parts) == 6 else "<not an ARN>"
+
+
 def lease_check() -> dict[str, Any]:
     problems: list[str] = []
-    out: dict[str, Any] = {"caller_arn": None, "steps": {}, "problems": problems}
+    out: dict[str, Any] = {"caller": None, "steps": {}, "problems": problems}
     env = os.environ
     if env.get("AWS_EC2_METADATA_DISABLED") != "true":
         problems.append("AWS_EC2_METADATA_DISABLED is not true in the poolmgr container")
@@ -110,9 +118,10 @@ def lease_check() -> dict[str, Any]:
     except (BotoCoreError, ClientError) as e:
         problems.append(f"sts get-caller-identity: {type(e).__name__}")
         return out
-    out["caller_arn"] = arn
-    if not arn.endswith(LEASE_WRITER):
-        problems.append(f"the caller is {arn}, not the IAM user loom-poolmgr-lease-writer")
+    caller = arn_resource(arn)
+    out["caller"] = caller
+    if caller != LEASE_WRITER or not arn.startswith("arn:") or ":iam::" not in arn:
+        problems.append(f"the caller is {caller}, not the IAM user loom-poolmgr-lease-writer")
         return out
     s3 = session.client("s3")
     steps = (
