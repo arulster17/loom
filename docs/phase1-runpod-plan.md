@@ -414,7 +414,8 @@ runs before M3 Stage B; if not, the order stays M3 → M4 → M5. The site stays
 M3 Stage B (no teardown). M4 and M5 have the user's standing approval within their caps
 (CLAUDE.md, "Spending money: ask first").
 The check's result: [m4-local-gateway-check.md](m4-local-gateway-check.md) (works with
-changes; the order is the user's decision).
+changes). **The user chose M3 Stage B first (2026-12-01)**, so the order is M3 Stage B →
+M4 → M5, with M4 run on the AWS box; the home variant is not built.
 
 | # | What | Paid? | Acceptance (§8.4 item in brackets) |
 |---|---|---|---|
