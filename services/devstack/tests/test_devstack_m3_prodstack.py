@@ -798,10 +798,14 @@ def test_m4_1_the_manager_runs_with_its_ca_bundle(stack: Stack) -> None:
 
 
 def container_env(stack: Stack, svc: str) -> dict[str, str]:
+    """The environment the service's process runs with (/proc/1/environ). Not `docker
+    inspect`'s Config.Env: a name compose.prod.yml lists without a value and compose.env
+    does not set is kept there as a bare `NAME`, which the daemon leaves out of the
+    process."""
     cid = stack.compose("ps", "-q", svc, timeout=60).stdout.strip()
     assert cid, f"no {svc} container"
-    env = json.loads(sh("docker", "inspect", "-f", "{{json .Config.Env}}", cid).stdout)
-    return dict(str(e).split("=", 1) for e in env)
+    raw = sh("docker", "exec", cid, "cat", "/proc/1/environ").stdout
+    return dict(e.split("=", 1) for e in raw.split("\0") if e)
 
 
 def test_m4_the_stack_runs_in_the_serving_mode_m3(stack: Stack) -> None:
