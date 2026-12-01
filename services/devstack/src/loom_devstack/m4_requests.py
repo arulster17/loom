@@ -15,7 +15,10 @@ from the Hub. The box only reads the result (`loom-deploy apply` places it under
 
 Each set is the Lab's run exactly, rebuilt with the bench's own code: the experiment spec
 expanded with the registry (`expand`; the cell's config hash must equal the leaderboard
-row's, or `build` refuses), the row's load value, and per repetition the seed the runner
+row's, or `build` refuses), the experiment's seed and the workload's profile hash as the
+Lab ran them (`Target.seed`, `Target.profile_hash`: a changed seed, profile file or
+generator refuses, as `bench reproduce` warns on a changed profile hash), the row's load
+value, and per repetition the seed the runner
 derives (`derive_seed(exp.seed, workload, value, rep)`, the one `bench reproduce` checks,
 `loom_bench/runner.py`), the `LoadJob` the runner builds and `prepare_load` (`loom_bench/
 loadgen/base.py`): the same Poisson arrival offsets and the same request bodies, the
@@ -23,13 +26,20 @@ model's `chat_template_kwargs` merged as the runner merges them. Every repetitio
 requests are kept: warmup (arrivals before `warmup_s`) and the measured window; drain sends
 nothing new.
 
-Files: `requests-<phase>.jsonl`, one line per request in send order (repetition, then
-arrival), `{"rep", "i", "request_id", "arrival_s", "warmup", "endpoint", "path",
-"expected_prompt_tokens", "max_tokens", "meta", "body"}`, `body` ready to POST to the
-gateway (`model` the registry id, `stream` and `stream_options.include_usage` as the bench's
-client sets them); and `manifest.json`, each set's sha256, sizes, counts, seeds, window and
-sources (experiment, Lab row, tokenizer and dataset revisions, the commit). The output is a
-function of its inputs: no timestamps, sorted keys.
+Files (the interface `loom-m4-acceptance` reads, docs/phase1-m4-spec.md §7 "Layout"):
+
+- `<workload>-<phase>.jsonl` (`chat-sharegpt-8b.jsonl`, `fixed-1k-1k-70b.jsonl`), one line
+  per request in send order (repetition, then arrival), `{"rep", "i", "request_id",
+  "arrival_s", "warmup", "endpoint", "path", "expected_prompt_tokens", "max_tokens",
+  "meta", "body"}`, `body` ready to POST to the gateway (`model` the registry id, `stream`
+  and `stream_options.include_usage` as the bench's client sets them);
+- `sets.json`: `{"format", "source_commit", "sets": {<phase>: ...}}`, each set's sha256,
+  size, counts, seeds, window and sources (experiment, seed, profile hash, Lab row,
+  tokenizer and dataset revisions);
+- `manifest.json`: a flat `{<file name>: <sha256>}` of every other file (the sets and
+  `sets.json`), what the driver's C0 checks.
+
+The output is a function of its inputs: no timestamps, sorted keys.
 """
 
 from __future__ import annotations
@@ -38,6 +48,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -50,13 +61,17 @@ from loom_bench.client.openai_stream import API_PATHS, Endpoint, PreparedRequest
 from loom_bench.experiment import Cell, derive_seed, expand, load_experiment
 from loom_bench.jobs import LoadJob, TokenizerSpec
 from loom_bench.loadgen.base import OpenLoopPlan, prepare_load
+from loom_bench.provenance import config_hash
 from loom_bench.records import LoadMode
 from loom_bench.registry import load_registry
 from loom_bench.workloads.profiles import ChatDatasetProfile, DatasetDownload, WorkloadProfile
 from loom_devstack import m4_lab
 
 FORMAT = "loom-m4-requests/1"
-MANIFEST = "manifest.json"
+MANIFEST = "manifest.json"  # {file name: sha256}
+SETS = "sets.json"  # the sets' provenance (FORMAT)
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 REQUESTS_DIR_ENV = "LOOM_M4_REQUESTS_DIR"
 DEFAULT_REQUESTS_DIR = "/var/lib/loom/acceptance/requests"
 # The base URL the generator uses on the box (§5: in the compose network, past Caddy).
@@ -72,6 +87,11 @@ class Target:
     variant: str  # the cell (and the leaderboard's `config`)
     workload: str
     leaderboard: str  # repository-relative (loom_devstack.m4_lab)
+    # As the Lab ran them: the experiment's seed, and `config_hash` of the resolved workload
+    # profile, the `workload.profile_hash` the Lab's stored runs recorded (8B at 8a4bdb15,
+    # 70B at 7374a4b6; bench/tests/workloads/test_profile_hashes.py pins the same values).
+    seed: int
+    profile_hash: str
 
 
 TARGETS = {
@@ -81,6 +101,8 @@ TARGETS = {
         "bf16",
         "chat-sharegpt",
         m4_lab.LEADERBOARD_8B,
+        seed=0,
+        profile_hash="334a484887e52c9dfe1c416f715a192d7b186c8eec10550b867f82fe4fb457b4",
     ),
     "70b": Target(
         "70b",
@@ -88,6 +110,8 @@ TARGETS = {
         "vllm-tp2-fp8",
         "fixed-1k-1k",
         m4_lab.LEADERBOARD_70B,
+        seed=0,
+        profile_hash="75c5407fe717f2ffcdc83872292afe7dc5bacb51b585f4ea0948f62c8a20500f",
     ),
 }
 
@@ -97,7 +121,8 @@ class RequestSetError(Exception):
 
 
 def set_file(phase: str) -> str:
-    return f"requests-{phase}.jsonl"
+    """`<workload>-<phase>.jsonl`: the driver finds a phase's set by its workload's name."""
+    return f"{TARGETS[phase].workload}-{phase}.jsonl"
 
 
 def sha256_file(path: Path) -> str:
@@ -153,6 +178,18 @@ def build_set(
     if len(entries) != 1:
         raise RequestSetError(f"{target.experiment}: no single workload {target.workload!r}")
     entry = entries[0]
+    if exp.seed != target.seed:
+        raise RequestSetError(
+            f"{target.experiment}: seed {exp.seed}, the Lab ran seed {target.seed}: the "
+            "requests would not be the Lab's"
+        )
+    profile_hash = config_hash(entry.resolve())
+    if profile_hash != target.profile_hash:
+        raise RequestSetError(
+            f"{target.workload} resolves to profile hash {profile_hash[:12]}, the Lab ran "
+            f"{target.profile_hash[:12]}: the profile changed since the Lab and its requests "
+            "would not be the Lab's"
+        )
     load = entry.load
     if load.mode is not LoadMode.OPEN_LOOP or load.duration_s is None:
         raise RequestSetError(f"{target.experiment}: {target.workload} is not an open-loop load")
@@ -277,6 +314,7 @@ def build_set(
             "seed": exp.seed,
             "variant": target.variant,
             "config_hash": cell.config_hash,
+            "profile_hash": profile_hash,
         },
         "lab": {
             "leaderboard": target.leaderboard,
@@ -298,8 +336,8 @@ def build(
     tokenizer: TokenizerSpec | None = None,
     source_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Write `requests-<phase>.jsonl` for each phase and `manifest.json` into `out` (absent
-    or empty). Returns the manifest."""
+    """Write each phase's `<workload>-<phase>.jsonl`, `sets.json` and `manifest.json` into
+    `out` (absent or empty). Returns the sets document (`sets.json`)."""
     if out.exists() and any(out.iterdir()):
         raise RequestSetError(f"{out} is not empty")
     unknown = [p for p in phases if p not in TARGETS]
@@ -319,9 +357,13 @@ def build(
         info["sha256"] = hashlib.sha256(data).hexdigest()
         info["bytes"] = len(data)
         sets[phase] = info
-    manifest = {"format": FORMAT, "source_commit": source_commit, "sets": sets}
-    (out / MANIFEST).write_bytes(_line(manifest))
-    return manifest
+    doc = {"format": FORMAT, "source_commit": source_commit, "sets": sets}
+    sets_bytes = _line(doc)
+    (out / SETS).write_bytes(sets_bytes)
+    files = {info["file"]: info["sha256"] for info in sets.values()}
+    files[SETS] = hashlib.sha256(sets_bytes).hexdigest()
+    (out / MANIFEST).write_bytes(_line(files))
+    return doc
 
 
 # ---------------------------------------------------------------------------- reading (the box)
@@ -332,34 +374,61 @@ def requests_dir() -> Path:
     return Path(os.environ.get(REQUESTS_DIR_ENV) or DEFAULT_REQUESTS_DIR)
 
 
-def read_manifest(d: Path) -> dict[str, Any]:
+def _read_json(path: Path) -> Any:
     try:
-        doc = json.loads((d / MANIFEST).read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        raise RequestSetError(f"{d / MANIFEST}: {e}") from None
-    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
-        raise RequestSetError(f"{d / MANIFEST} is not a {FORMAT} manifest")
-    if not isinstance(doc.get("sets"), dict) or not doc["sets"]:
-        raise RequestSetError(f"{d / MANIFEST} names no sets")
+        raise RequestSetError(f"{path}: {e}") from None
+
+
+def read_manifest(d: Path) -> dict[str, str]:
+    """`manifest.json`: `{<file name>: <sha256>}`, naming `sets.json` and at least one set."""
+    doc = _read_json(d / MANIFEST)
+    if (
+        not isinstance(doc, dict)
+        or not all(isinstance(v, str) and SHA256.match(v) for v in doc.values())
+        or not all(FILE_NAME.match(k) and k != MANIFEST for k in doc)
+    ):
+        raise RequestSetError(f"{d / MANIFEST} is not a {{file name: sha256}} map")
+    if SETS not in doc or len(doc) < 2:
+        raise RequestSetError(f"{d / MANIFEST} names no {SETS} or no set")
     return doc
 
 
+def _check(d: Path, name: str, want: str) -> None:
+    path = d / name
+    if not path.is_file():
+        raise RequestSetError(f"{path} is missing")
+    if sha256_file(path) != want:
+        raise RequestSetError(f"{path} does not match the manifest's sha256")
+
+
 def verify(d: Path, phases: Sequence[str] | None = None) -> dict[str, Any]:
-    """The manifest, after checking each set's file (or those of `phases`) against its
-    sha256 and size (C0: "the request sets match their sha256")."""
-    doc = read_manifest(d)
+    """The sets document (`sets.json`), after checking each file `manifest.json` names (with
+    `phases`: `sets.json` and those phases' sets) against its sha256, and each checked set
+    against its entry in `sets.json` (C0: "the request sets match their sha256")."""
+    manifest = read_manifest(d)
+    _check(d, SETS, manifest[SETS])
+    doc = _read_json(d / SETS)
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        raise RequestSetError(f"{d / SETS} is not a {FORMAT} document")
+    if not isinstance(doc.get("sets"), dict) or not doc["sets"]:
+        raise RequestSetError(f"{d / SETS} names no sets")
+    if phases is None:
+        for name, want in sorted(manifest.items()):
+            _check(d, name, want)
     for phase in phases if phases is not None else list(doc["sets"]):
         info = doc["sets"].get(phase)
-        if not isinstance(info, dict):
-            raise RequestSetError(f"{d / MANIFEST} has no set for phase {phase!r}")
+        if phase not in TARGETS or not isinstance(info, dict):
+            raise RequestSetError(f"{d / SETS} has no set for phase {phase!r}")
         name = str(info.get("file"))
         if name != set_file(phase):
             raise RequestSetError(f"set {phase} names file {name!r}, not {set_file(phase)}")
-        path = d / name
-        if not path.is_file():
-            raise RequestSetError(f"{path} is missing")
-        if path.stat().st_size != info.get("bytes") or sha256_file(path) != info.get("sha256"):
-            raise RequestSetError(f"{path} does not match the manifest's sha256 and size")
+        if manifest.get(name) != info.get("sha256"):
+            raise RequestSetError(f"{d / MANIFEST} and {SETS} disagree on {name}'s sha256")
+        _check(d, name, manifest[name])
+        if (d / name).stat().st_size != info.get("bytes"):
+            raise RequestSetError(f"{d / name} is not the {info.get('bytes')} bytes {SETS} says")
     return doc
 
 

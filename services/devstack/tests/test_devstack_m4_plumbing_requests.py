@@ -16,8 +16,10 @@ bench's primitives, not from `prepare_load`, which the builder itself calls.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -91,11 +93,12 @@ def test_the_manifest_names_each_set_with_its_sha256_and_sources(
 ) -> None:
     out, manifest = built
     assert sorted(p.name for p in out.iterdir()) == [
+        "chat-sharegpt-8b.jsonl",
+        "fixed-1k-1k-70b.jsonl",
         "manifest.json",
-        "requests-70b.jsonl",
-        "requests-8b.jsonl",
+        "sets.json",
     ]
-    assert json.loads((out / "manifest.json").read_text()) == manifest
+    assert json.loads((out / "sets.json").read_text()) == manifest
     assert manifest["format"] == mr.FORMAT and manifest["source_commit"] == "ab" * 20
     for phase in PHASES:
         info = manifest["sets"][phase]
@@ -127,6 +130,10 @@ def test_the_manifest_names_each_set_with_its_sha256_and_sources(
     assert s8["rate_req_s"] == pytest.approx(2.2134, abs=1e-4) and s70["rate_req_s"] == 2.0
     assert s8["experiment"]["config_hash"].startswith("7a203a3f")
     assert s70["experiment"]["config_hash"].startswith("0381825d")
+    # The profile hashes the Lab's stored runs recorded, and its seed.
+    assert s8["experiment"]["profile_hash"].startswith("334a4848")
+    assert s70["experiment"]["profile_hash"].startswith("75c5407f")
+    assert s8["experiment"]["seed"] == s70["experiment"]["seed"] == 0
     assert s8["dataset"]["sha256"] and s8["dataset"]["revision"] and s70["dataset"] is None
 
 
@@ -189,8 +196,8 @@ def test_a_build_is_a_function_of_its_inputs(
     out, manifest = built
     again = build(tmp_path / "again", dataset, ("70b",))
     assert again["sets"]["70b"] == manifest["sets"]["70b"]
-    assert (tmp_path / "again" / "requests-70b.jsonl").read_bytes() == (
-        out / "requests-70b.jsonl"
+    assert (tmp_path / "again" / mr.set_file("70b")).read_bytes() == (
+        out / mr.set_file("70b")
     ).read_bytes()
 
 
@@ -215,7 +222,7 @@ def copy_of(built: tuple[Path, dict[str, Any]], tmp_path: Path) -> Iterator[Path
 
 
 def test_verify_refuses_a_changed_file(copy_of: Path) -> None:
-    p = copy_of / "requests-8b.jsonl"
+    p = copy_of / mr.set_file("8b")
     data = bytearray(p.read_bytes())
     data[10] ^= 1
     p.write_bytes(bytes(data))
@@ -226,12 +233,51 @@ def test_verify_refuses_a_changed_file(copy_of: Path) -> None:
 
 
 def test_verify_refuses_a_missing_file_and_a_missing_manifest(copy_of: Path) -> None:
-    (copy_of / "requests-70b.jsonl").unlink()
+    (copy_of / mr.set_file("70b")).unlink()
     with pytest.raises(mr.RequestSetError, match="missing"):
         mr.verify(copy_of)
     (copy_of / "manifest.json").unlink()
     with pytest.raises(mr.RequestSetError, match=r"manifest\.json"):
         mr.verify(copy_of)
+
+
+def test_verify_refuses_a_changed_sets_document(copy_of: Path) -> None:
+    """`sets.json` is checked against `manifest.json` too: a set's file, size or sha256
+    edited there (and the file swapped to match) does not verify."""
+    doc = json.loads((copy_of / "sets.json").read_text())
+    doc["sets"]["70b"]["rate_req_s"] = 3.0
+    (copy_of / "sets.json").write_text(json.dumps(doc))
+    with pytest.raises(mr.RequestSetError, match="sha256"):
+        mr.verify(copy_of, ["70b"])
+
+
+def test_verify_refuses_a_manifest_that_is_not_a_flat_map(copy_of: Path) -> None:
+    (copy_of / "manifest.json").write_text(json.dumps({"format": mr.FORMAT, "sets": {}}))
+    with pytest.raises(mr.RequestSetError, match="file name: sha256"):
+        mr.verify(copy_of)
+
+
+# The driver's C0 check of the request sets (branch m4-driver, m4_acceptance.py
+# `check_request_sets`, `WORKLOAD`), restated: what `loom-m4-acceptance` relies on.
+DRIVER_WORKLOAD = {"8b": "chat-sharegpt", "70b": "fixed-1k-1k", "rehearse": "chat-sharegpt"}
+
+
+def test_the_layout_is_what_the_drivers_c0_reads(built: tuple[Path, dict[str, Any]]) -> None:
+    """`requests/manifest.json` maps each file name to its sha256 (nothing else at its top
+    level), every file it names is there with that sha256, and each phase's workload (the
+    rehearsal's is the 8B's) has a set whose file name starts with the workload's name."""
+    out, _ = built
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert isinstance(manifest, dict) and manifest
+    for name, want in manifest.items():
+        assert re.fullmatch(r"[0-9a-f]{64}", want), name
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == want, name
+    assert sorted(manifest) == sorted(p.name for p in out.iterdir() if p.name != "manifest.json")
+    for phase, workload in DRIVER_WORKLOAD.items():
+        assert any(n.startswith(workload) for n in manifest), f"no {workload} set for {phase}"
+    for phase, target in mr.TARGETS.items():
+        assert target.workload == DRIVER_WORKLOAD[phase]
+        assert mr.set_file(phase).startswith(target.workload)
 
 
 def test_verify_cli_reads_the_requests_dir_setting(
@@ -279,6 +325,37 @@ def test_build_refuses_when_the_spec_no_longer_expands_to_the_lab_cell(tmp_path:
     )
     with pytest.raises(mr.RequestSetError, match="config hash"):
         mr.build(repo, tmp_path / "out", ["70b"], tokenizer=SIMPLE)
+
+
+def test_build_refuses_another_seed_than_the_labs(tmp_path: Path) -> None:
+    repo = fake_repo(tmp_path)
+    spec = repo / mr.TARGETS["70b"].experiment
+    text = spec.read_text()
+    assert "\nseed: 0\n" in text
+    spec.write_text(text.replace("\nseed: 0\n", "\nseed: 1\n"))
+    with pytest.raises(mr.RequestSetError, match="seed 1, the Lab ran seed 0"):
+        mr.build(repo, tmp_path / "out", ["70b"], tokenizer=SIMPLE)
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_build_refuses_a_profile_that_is_not_the_labs(
+    tmp_path: Path, dataset: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    """A profile file, its defaults or the generator changed since the Lab moves the
+    profile hash: here the pinned value stands in for the moved one."""
+    moved = dataclasses.replace(mr.TARGETS[phase], profile_hash="0" * 64)
+    monkeypatch.setitem(mr.TARGETS, phase, moved)
+    with pytest.raises(mr.RequestSetError, match="profile hash"):
+        build(tmp_path / "out", dataset, (phase,))
+
+
+def test_the_pins_are_the_stored_runs_profile_hashes() -> None:
+    """The values `bench/tests/workloads/test_profile_hashes.py` pins as recorded by the
+    Lab's stored runs (chat-sharegpt: 7a8237d0 and the 8B sweep; fixed-1k-1k: 9f0853d7)."""
+    text = (REPO / "bench" / "tests" / "workloads" / "test_profile_hashes.py").read_text()
+    for target in mr.TARGETS.values():
+        assert f'"{target.workload}": "{target.profile_hash}"' in text
+        assert target.seed == 0
 
 
 def test_build_refuses_a_leaderboard_without_the_row(tmp_path: Path) -> None:
