@@ -91,7 +91,7 @@ Q1, 2026-12-01); ask before any other apply.
 - **P9: the IAM user `loom-poolmgr-lease-writer`** (Q2 (b)): `s3:PutObject`,
   `s3:GetObject` and `s3:DeleteObject` on `<lease bucket>/serving/leases/*`, and
   `s3:ListBucket` on the lease bucket with `s3:prefix` like `serving/leases/*`; nothing
-  else (`iam.tf:287-331`). As for `loom-ses-smtp`, Terraform makes no access key.
+  else (`iam.tf:287-333`). As for `loom-ses-smtp`, Terraform makes no access key.
 - **P10: site keys** `elastic_ip` (the EIP's address, as output `elastic_ip`) and
   `lease_bucket` (the lease bucket's name) in `/loom/platform/site`. `loom-deploy` ignores
   keys it does not read, so they are harmless before the M4 deploy change.
@@ -143,21 +143,34 @@ may `PutSecretValue`; the secrets' policies deny only `GetSecretValue`):
    Rendering the key for the poolmgr container (`AWS_SHARED_CREDENTIALS_FILE`, 0400) is
    P9's `deploy.py` change, not this stack.
 
-Live check, in the free rehearsal before any paid pod: as the lease writer, a get of a
-missing record must fail with `NoSuchKey` (404), which `S3LeaseRecords.get` reads as "no
-record" (`services/poolmgr/src/loom_poolmgr/leases.py:146-149`). S3 answers 404 for a
-missing key only to a caller allowed `s3:ListBucket`, else 403 `AccessDenied`, and
-whether the prefix-conditioned grant counts for that has not been checked against AWS. On
-the box, with the rendered credentials file:
+What the manager does with its records: it writes them (`put`,
+`services/poolmgr/src/loom_poolmgr/manager.py:1502`) and deletes them when a pod is
+terminated (`delete`, `manager.py:1607`). Nothing in it reads one: `S3LeaseRecords.get`
+(`leases.py:144-154`) has no caller outside tests, and
+`services/poolmgr/tests/test_poolmgr_m4_lease_calls.py` fails if one is added. S3 answers
+a delete of a missing key with 204 whether or not the caller has `s3:ListBucket`. The
+conditional `s3:ListBucket` is there because spec §9 Q2 (b) lists it; it would matter only
+to a future caller of `get` (a get of a missing key answers 404 `NoSuchKey` to a caller
+with `s3:ListBucket`, else 403 `AccessDenied`). The serving reaper, the one reader that
+needs the 404, has unconditional `s3:ListBucket` on the bucket (`iam.tf:240-245`).
+
+Live check, in the free rehearsal before any paid pod: on the box, as the lease writer
+(the rendered credentials file), put a record, get it, delete it, and delete it again.
+All four must succeed:
 
 ```sh
-AWS_SHARED_CREDENTIALS_FILE=<file> aws s3api get-object --bucket <lease bucket> \
-  --key serving/leases/m4-check-missing /dev/null
+export AWS_SHARED_CREDENTIALS_FILE=<file>
+B=<lease bucket>; K=serving/leases/m4-check
+aws s3api put-object --bucket $B --key $K   # no --body: an empty object
+aws s3api get-object --bucket $B --key $K /dev/null
+aws s3api delete-object --bucket $B --key $K
+aws s3api delete-object --bucket $B --key $K   # missing now: 204 all the same
 ```
 
-`NoSuchKey` passes; `AccessDenied` means the grant must change before M4 runs (for
-example `s3:ListBucket` without the condition: the bucket holds only lease records),
-which is the user's call.
+Then, for information only (not a gate; the manager makes no such call), a get of the
+missing key: `aws s3api get-object --bucket $B --key $K /dev/null`. Note whether it
+answers `NoSuchKey` or `AccessDenied`: that says whether the prefix-conditioned grant is
+enough for a future caller of `S3LeaseRecords.get`.
 
 Monthly cost of the M4 additions (us-east-1 list prices):
 

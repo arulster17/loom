@@ -304,7 +304,8 @@ resource "aws_iam_user_policy" "poolmgr_lease_writer" {
     Version = "2012-10-17"
     Statement = [
       {
-        # Put, read and release a pod's record serving/leases/<pod id> (leases.py).
+        # Put and release a pod's record serving/leases/<pod id> (leases.py); GetObject is
+        # spec §9 Q2 (b)'s, for S3LeaseRecords.get, which the manager does not call.
         Sid    = "LeaseRecords"
         Effect = "Allow"
         Action = [
@@ -315,9 +316,10 @@ resource "aws_iam_user_policy" "poolmgr_lease_writer" {
         Resource = ["${aws_s3_bucket.leases.arn}/serving/leases/*"]
       },
       {
-        # The lease prefix only. S3 answers a get of a missing key with 404 NoSuchKey (read
-        # as "no record", leases.py:146-149) only to a caller with s3:ListBucket, else 403;
-        # README.md, "M4", has the live check that this conditional grant is enough.
+        # The lease prefix only, as spec §9 Q2 (b) lists it. The manager only writes and
+        # deletes records (manager.py:1502, 1607), and a delete of a missing key needs no
+        # ListBucket. This grant matters only to a get of a missing record (404 NoSuchKey
+        # with ListBucket, else 403), which nothing in the manager does; README.md, "M4".
         Sid      = "ListTheLeasePrefix"
         Effect   = "Allow"
         Action   = ["s3:ListBucket"]
