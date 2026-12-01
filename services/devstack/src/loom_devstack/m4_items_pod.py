@@ -1,14 +1,230 @@
 """M4 acceptance items on the pod itself: C7, C9 (a companion of C10), C12, C13, C14 and
-its renewal half (a companion of C10), C16, C18 (docs/phase1-m4-spec.md §4).
+its renewal half (a companion of C10), C16, C18 (docs/phase1-m4-spec.md §4, §5).
 
-Stubs: each raises NotImplementedError with its item id until it is built. The contract
-is `m4_session.py`'s; the driver registers these in `m4_acceptance.default_table()`.
+Everything that needs the manager's SSH key, a pod token, its client certificate, the
+RunPod key or the lease writer's credentials runs in the poolmgr container through
+`m4_pod_checks` (piped on stdin, `PoolmgrExec.module`); RunPod's pod list and the
+`m4_pod_ops preflight` flags come from `m4_pod_ops`. The pod scripts below print only
+what the report records: counts, sizes, versions, modes, epochs, metric names. Never log
+text, an environment value other than `PATH`, a key or a token. C12's patterns reach the
+pod in a heredoc inside the script on ssh's stdin (grep reads them from its stdin), never
+in an argv, and never include a value the driver holds as secret (`poolmgr.forbidden`).
 """
 
 from __future__ import annotations
 
-from loom_devstack.acceptance import ItemResult
-from loom_devstack.m4_session import Lead, SessionCtx
+import contextlib
+import datetime as dt
+import json
+import math
+import re
+import secrets
+import shlex
+from collections.abc import Iterable, Sequence
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from loom_devstack.acceptance import AcceptanceError, ItemResult, check
+from loom_devstack.m4_session import (
+    Lead,
+    PodRow,
+    SessionCtx,
+    billed_micros,
+    usd,
+    usd_micros,
+)
+
+PROBE = "m4_pod_checks"  # the piped script (loom_devstack/m4_pod_checks.py)
+POD_OPS = "m4_pod_ops"
+
+# The pod's layout (loom_poolmgr.bootstrap, loom_bench.providers.runpod_layout).
+LEASE_FILE = "/run/loom/lease"
+ENGINE_LOG = "/var/log/loom/engine.log"
+PROXY_UID = 10002  # loomproxy (bootstrap.PROXY_UID)
+ENGINE_UID = 10003  # loomengine (bootstrap.ENGINE_UID)
+ENGINE_PORT = 8000
+PROXY_FILES = ("server.crt", "server.key", "ca.crt", "token", "allow")
+PYTHON = ("CPython", "3.12")  # the proxy bundle is cp312 (bundle.py:63-72)
+
+# §5 "Cold start (C7)": the stages, in order, and plan §5's ranges (seconds).
+STAGES = (
+    "pod_created",
+    "pod_running",
+    "ssh_online",
+    "sshd_ready",
+    "weights_ready",
+    "engine_started",
+    "engine_healthy",
+    "first_token",
+)
+PLAN_COLD_START_S: dict[str, dict[str, tuple[float, float]]] = {
+    "8b": {"image cached": (162, 221), "image not cached": (245, 421)},
+    "70b": {"estimate": (5.1 * 60, 7.5 * 60), "up to": (0, 13.5 * 60)},
+}
+
+# C9 (§4, §5): nvidia-smi every 5 s, RunPod's runtime every 15 s.
+SMI_EVERY_S = 5.0
+API_EVERY_S = 15.0
+API_FAILURES_TO_GIVE_UP = 3
+# C14: the renewal half polls the lease file this often.
+LEASE_POLL_S = 20.0
+# C16 (§4): the vLLM metric names the health and drain rules and the load test read.
+REQUIRED_VLLM = (
+    "vllm:num_requests_running",
+    "vllm:generation_tokens_total",
+    "vllm:prompt_tokens_total",
+    "vllm:num_requests_waiting",
+    "vllm:time_to_first_token_seconds",
+    "vllm:e2e_request_latency_seconds",
+)
+# C18: how long RunPod's list and the lease prefix may take to empty after the stop.
+SETTLE_S = 120.0
+SETTLE_POLL_S = 10.0
+C18_MANUAL_PROMPT = (
+    "C18's MANUAL half, with your credentials and the RunPod console: network volumes in "
+    'the serving account; invoke the serving reaper with {"dry_run": true}; check the P1a '
+    "and P1b alarms; the RunPod balance drop{since} and the billing line items. Answer "
+    '{"volumes": <n>, "reaper_error": <bool>, "reaper_targets": <n>, "p1a_ok": <bool>, '
+    '"p1b_ok": <bool>, "balance_drop_usd": "<usd>", "data_transfer_line": <bool>, '
+    '"line_items": ["<item> <usd>", ...]} (line_items when the drop differs from the '
+    "spend below)."
+)
+
+
+# ---------------------------------------------------------------------------- the poolmgr side
+
+
+def probe(ctx: SessionCtx, cmd: str, data: Any = None, *, timeout: float = 120) -> Any:
+    """One `m4_pod_checks` command in the poolmgr container; its JSON line."""
+    out = ctx.poolmgr.module(PROBE, cmd, data=data, timeout=timeout)
+    lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+    if not lines:
+        raise AcceptanceError(f"{PROBE} {cmd}: no output")
+    return json.loads(lines[-1])
+
+
+def pod_ops(ctx: SessionCtx, *args: str) -> Any:
+    out = ctx.poolmgr.module(POD_OPS, *args, timeout=120)
+    lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+    if not lines:
+        raise AcceptanceError(f"{POD_OPS} {' '.join(args)}: no output")
+    return json.loads(lines[-1])
+
+
+def target(row: PodRow) -> dict[str, Any]:
+    """Where the poolmgr container reaches the pod's sshd (the row's public endpoints)."""
+    if not row.pod_id or not row.public_ip or not row.ssh_port:
+        raise AcceptanceError(
+            f"pod {row.pod_id or row.pod_name}: no public SSH endpoint in serving_pods"
+        )
+    return {"pod_id": row.pod_id, "host": row.public_ip, "port": row.ssh_port}
+
+
+def pod_sh(ctx: SessionCtx, row: PodRow, script: str, *, timeout_s: float = 60) -> str:
+    """`script` on the pod as root over SSH (the manager's key, the pinned host key);
+    its stdout. A non-zero exit raises (255: no connection)."""
+    data = {**target(row), "script": script, "timeout_s": timeout_s}
+    r = probe(ctx, "pod-ssh", data, timeout=timeout_s + 60)
+    if r.get("rc") != 0:
+        raise AcceptanceError(
+            f"ssh to pod {row.pod_id}: exit {r.get('rc')}: {str(r.get('stderr_tail'))[-200:]}"
+        )
+    return str(r.get("stdout") or "")
+
+
+def fields(stdout: str) -> dict[str, list[str]]:
+    """`<head> <rest>` lines grouped by head, in order."""
+    out: dict[str, list[str]] = {}
+    for line in stdout.splitlines():
+        head, _, rest = line.strip().partition(" ")
+        if head:
+            out.setdefault(head, []).append(rest.strip())
+    return out
+
+
+def first(f: dict[str, list[str]], head: str, default: str = "none") -> str:
+    values = f.get(head) or []
+    return values[0] if values else default
+
+
+def poolmgr_samples(
+    ctx: SessionCtx, names: Sequence[str]
+) -> list[tuple[str, dict[str, str], float]]:
+    """The manager's own Prometheus samples of `names` (`http://poolmgr:9102/metrics`)."""
+    doc = probe(ctx, "poolmgr-metrics", list(names), timeout=60)
+    return [(str(n), dict(lb), float(v)) for n, lb, v in doc.get("samples") or []]
+
+
+def metric_sum(
+    samples: Iterable[tuple[str, dict[str, str], float]], name: str, **labels: str
+) -> float | None:
+    """The sum over the samples of `name` whose labels include `labels`; None if none."""
+    hits = [
+        v for n, lb, v in samples if n == name and all(lb.get(k) == w for k, w in labels.items())
+    ]
+    return math.fsum(hits) if hits else None
+
+
+def row_of(ctx: SessionCtx, pod_id: str) -> PodRow:
+    for r in ctx.rows():
+        if r.pod_id == pod_id:
+            return r
+    raise AcceptanceError(f"no serving_pods row for pod {pod_id}")
+
+
+def secs(a: dt.datetime | None, b: dt.datetime | None) -> float | None:
+    return None if a is None or b is None else round((b - a).total_seconds(), 1)
+
+
+# ---------------------------------------------------------------------------- C7
+
+
+def cold_start_numbers(row: PodRow) -> dict[str, Any]:
+    """§5: create to first token (`stages['first_token']`, comparable with the Lab and
+    plan §5), create to routable (`ready_at - created_at`), every stage offset."""
+    stages = {k: round(v, 1) for k, v in sorted(row.stages.items(), key=lambda kv: kv[1])}
+    return {
+        "pod_id": row.pod_id,
+        "data_center": row.data_center,
+        "gpu_type_id": row.gpu_type_id,
+        "gpu_count": row.gpu_count,
+        "cost_per_hr_usd": None if row.cost_per_hr_micros is None else usd(row.cost_per_hr_micros),
+        "created_at": row.created_at.isoformat(),
+        "ready_at": None if row.ready_at is None else row.ready_at.isoformat(),
+        "create_to_first_token_s": stages.get("first_token"),
+        "create_to_routable_s": secs(row.created_at, row.ready_at),
+        "stages_s": stages,
+        "stages_missing": [s for s in STAGES if s not in stages],
+    }
+
+
+def plan_comparison(phase: str, first_token_s: float | None) -> str | None:
+    """Where the cold start falls in plan §5's ranges (§5 "Compared with plan §5")."""
+    ranges = PLAN_COLD_START_S.get(phase)
+    if ranges is None or first_token_s is None:
+        return None
+    inside = [
+        f"{k} {lo:.0f}-{hi:.0f} s" for k, (lo, hi) in ranges.items() if lo <= first_token_s <= hi
+    ]
+    if inside:
+        return f"create to first token {first_token_s:.0f} s: within plan §5's " + ", ".join(inside)
+    top = max(hi for _, hi in ranges.values())
+    side = "above" if first_token_s > top else "below"
+    return f"create to first token {first_token_s:.0f} s: {side} plan §5's ranges {ranges}"
+
+
+def cold_start_histogram(ctx: SessionCtx) -> dict[str, Any]:
+    """`loom_poolmgr_cold_start_seconds{model, stage}`: count and sum per stage."""
+    names = ("loom_poolmgr_cold_start_seconds_count", "loom_poolmgr_cold_start_seconds_sum")
+    got = poolmgr_samples(ctx, names)
+    out: dict[str, Any] = {}
+    for n, lb, v in got:
+        if lb.get("model") != ctx.model:
+            continue
+        stage = lb.get("stage", "?")
+        key = "count" if n.endswith("_count") else "sum_s"
+        out.setdefault(stage, {})[key] = round(v, 1)
+    return out
 
 
 def c7(ctx: SessionCtx, res: ItemResult) -> None:
@@ -16,45 +232,990 @@ def c7(ctx: SessionCtx, res: ItemResult) -> None:
     with §3's stop rules) before this runs: record the row's stages, `ready_at`, the
     manager's histogram, the wake's `Retry-After` (`ctx.shared["wake"]`). Also used for
     C6's replacement on the 8B (a second sample)."""
-    raise NotImplementedError("c7")
+    row = ctx.ready_pod()
+    n = cold_start_numbers(row)
+    res.numbers.update(n)
+    wake = ctx.shared.get("wake")
+    res.numbers["wake"] = wake
+    retry_after: float | None = None
+    if wake is None:
+        res.notes.append("no wake request recorded (the driver sent none)")
+    else:
+        with contextlib.suppress(TypeError, ValueError):
+            retry_after = float(wake.get("retry_after_s"))
+        if wake.get("status") != 503 or wake.get("code") != "model_unavailable":
+            res.notes.append(
+                f"the wake got {wake.get('status')} {wake.get('code')}, not 503 "
+                "model_unavailable (the model was not cold?)"
+            )
+    estimate = None
+    with contextlib.suppress(AttributeError, KeyError, TypeError):
+        estimate = int(ctx.serving.models[ctx.model].cold_start_estimate_s)
+    res.numbers["cold_start_estimate_s"] = estimate
+    res.numbers["retry_after_s"] = retry_after
+    try:
+        res.numbers["manager_histogram"] = cold_start_histogram(ctx)
+    except Exception as e:  # recorded, not gated (§4 C7)
+        res.notes.append(f"the manager's cold start histogram: {type(e).__name__}: {e}"[:300])
+    if "pod_running" in n["stages_s"]:
+        res.notes.append(
+            f"pod_running at {n['stages_s']['pod_running']} s after the create: the image "
+            "pull is in it (an uncached image makes it minutes); RunPod does not say which"
+        )
+    cmp = plan_comparison(ctx.phase, n["create_to_first_token_s"])
+    if cmp:
+        res.notes.append(cmp)
+    routable = n["create_to_routable_s"]
+    if estimate is not None and routable is not None:
+        off = routable - estimate
+        res.numbers["routable_minus_estimate_s"] = round(off, 1)
+        if abs(off) > 0.5 * estimate:
+            res.notes.append(
+                f"cold_start_estimate_s {estimate} (the gateway's Retry-After) is off by "
+                f"{off:+.0f} s from this cold start: consider changing it"
+            )
+    check(row.ready_at is not None, f"pod {row.pod_id}: ready but no ready_at")
+    check(
+        routable is not None and routable <= ctx.timing.bootstrap_timeout_s,
+        f"create to routable {routable} s > bootstrap_timeout_s {ctx.timing.bootstrap_timeout_s}",
+    )
+
+
+# ---------------------------------------------------------------------------- C9
+
+
+def smi_script() -> str:
+    from loom_bench.metrics.gpu import NVIDIA_SMI_ARGS
+
+    return shlex.join(NVIDIA_SMI_ARGS) + "\n"
+
+
+TOPO_SCRIPT = "nvidia-smi topo -m 2>&1 | head -n 40 | tr -cd '\\11\\12\\40-\\176'\n"
+
+
+def in_windows(at: dt.datetime, windows: Sequence[Sequence[dt.datetime]]) -> bool:
+    return any(w[0] <= at <= w[1] for w in windows)
+
+
+def _mean(values: Iterable[float | None]) -> float | None:
+    v = [x for x in values if x is not None]
+    return round(math.fsum(v) / len(v), 2) if v else None
 
 
 def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
     """C9, during C10: nvidia-smi over SSH every 5 s and the RunPod GraphQL runtime every
     15 s, until `lead.done` is set."""
-    raise NotImplementedError("c9")
+    from loom_bench.metrics.gpu import GpuSample, parse_nvidia_smi
+
+    row = ctx.ready_pod()
+    script = smi_script()
+    start = ctx.clock.now()
+    t0 = ctx.clock.monotonic()
+    smi: list[tuple[dt.datetime, GpuSample]] = []
+    api: list[tuple[dt.datetime, list[dict[str, Any]]]] = []
+    errors: list[str] = []
+    api_state: dict[str, Any] = {"available": None, "error": None, "failures": 0}
+    if (row.gpu_count or 0) > 1:
+        try:
+            res.numbers["topology"] = pod_sh(ctx, row, TOPO_SCRIPT).splitlines()
+        except Exception as e:
+            res.notes.append(f"nvidia-smi topo -m: {type(e).__name__}: {e}"[:300])
+    next_smi = next_api = t0
+    while True:
+        now = ctx.clock.monotonic()
+        if now >= next_smi:
+            at = ctx.clock.now()
+            try:
+                for s in parse_nvidia_smi(pod_sh(ctx, row, script)):
+                    smi.append((at, s))
+            except Exception as e:  # counted; C9 fails only with no sample at all
+                errors.append(f"{type(e).__name__}: {e}"[:200])
+            next_smi = max(next_smi + SMI_EVERY_S, ctx.clock.monotonic())
+        if api_state["available"] is not False and now >= next_api:
+            at = ctx.clock.now()
+            try:
+                doc = probe(ctx, "gpu-runtime", {"pod_id": row.pod_id}, timeout=60)
+            except Exception as e:
+                doc = {"available": False, "error": f"{type(e).__name__}: {e}"}
+            if doc.get("available"):
+                api_state.update(available=True, failures=0)
+                api.append((at, list(doc.get("gpus") or [])))
+            else:
+                api_state["failures"] += 1
+                api_state["error"] = str(doc.get("error"))[:300]
+                if api_state["failures"] >= API_FAILURES_TO_GIVE_UP and not api:
+                    api_state["available"] = False
+            next_api = max(next_api + API_EVERY_S, ctx.clock.monotonic())
+        if lead.done.is_set() or (lead.standalone and len({a for a, _ in smi}) >= 3):
+            break
+        wake_at = next_smi if api_state["available"] is False else min(next_smi, next_api)
+        ctx.sleep(max(0.0, min(wake_at - ctx.clock.monotonic(), SMI_EVERY_S)))
+    windows = list(ctx.shared.get("c10_windows") or [])
+    loaded = [(a, s) for a, s in smi if in_windows(a, windows)] if windows else list(smi)
+    if not windows:
+        res.notes.append("C10 recorded no measured windows: every sample counts as under load")
+    api_loaded = [(a, g) for a, g in api if in_windows(a, windows)] if windows else list(api)
+
+    def offset(at: dt.datetime) -> float:
+        return round((at - start).total_seconds(), 1)
+
+    res.numbers["samples"] = [
+        [offset(a), s.index, s.utilization_pct, s.memory_used_mib, s.memory_total_mib, s.power_w]
+        for a, s in smi
+    ]
+    res.numbers["sample_fields"] = [
+        "t_s",
+        "gpu",
+        "util_pct",
+        "mem_used_mib",
+        "mem_total_mib",
+        "power_w",
+    ]
+    res.numbers["errors"] = len(errors)
+    if errors:
+        res.notes.append(f"{len(errors)} nvidia-smi samples failed; the first: {errors[0]}")
+    indices = sorted({s.index for _, s in smi})
+    expected = list(range(row.gpu_count)) if row.gpu_count else indices
+    per_gpu: dict[str, Any] = {}
+    for i in sorted(set(indices) | set(expected)):
+        mine = [s for _, s in loaded if s.index == i]
+        utils = [s.utilization_pct for s in mine if s.utilization_pct is not None]
+        mem = [s.memory_used_mib for s in mine if s.memory_used_mib is not None]
+        total = [s.memory_total_mib for s in mine if s.memory_total_mib is not None]
+        per_gpu[str(i)] = {
+            "samples_under_load": len(mine),
+            "util_mean_pct": _mean(utils),
+            "util_max_pct": max(utils) if utils else None,
+            "mem_used_peak_mib": max(mem) if mem else None,
+            "mem_total_mib": max(total) if total else None,
+            "mem_used_fraction": round(max(mem) / max(total), 3) if mem and total else None,
+            "power_mean_w": _mean(s.power_w for s in mine),
+        }
+    res.numbers["per_gpu"] = per_gpu
+    res.numbers["api"] = {
+        "available": bool(api),
+        "error": None if api else api_state["error"],
+        "samples": [
+            [
+                offset(a),
+                [g.get("gpu_util_percent") for g in gs],
+                [g.get("memory_util_percent") for g in gs],
+            ]
+            for a, gs in api
+        ],
+    }
+    if api:
+        diffs: dict[str, Any] = {}
+        for pos, i in enumerate(expected or indices):
+            api_mean = _mean(
+                gs[pos].get("gpu_util_percent") if pos < len(gs) else None for _, gs in api_loaded
+            )
+            smi_mean = per_gpu.get(str(i), {}).get("util_mean_pct")
+            diffs[str(i)] = {
+                "api_util_mean_pct": api_mean,
+                "smi_util_mean_pct": smi_mean,
+                "api_minus_smi_pct": None
+                if api_mean is None or smi_mean is None
+                else round(api_mean - smi_mean, 2),
+            }
+        res.numbers["api_vs_smi"] = diffs
+    else:
+        res.notes.append(
+            "RunPod's runtime.gpus is not available (recorded, not gated): "
+            f"{api_state['error'] or 'no answer'}"
+        )
+    check(smi, "no nvidia-smi sample parsed")
+    if row.gpu_count:
+        check(
+            set(indices) == set(expected),
+            f"nvidia-smi saw GPUs {indices}, the pod has {row.gpu_count}",
+        )
+    idle = [i for i in expected if not (per_gpu[str(i)]["util_max_pct"] or 0) > 0]
+    check(not idle, f"GPU utilisation never above 0 under load on GPUs {idle}")
+
+
+# ---------------------------------------------------------------------------- C12
+
+
+def pod_patterns(ctx: SessionCtx, patterns: Iterable[str]) -> tuple[list[str], int]:
+    """The patterns that may go to the pod: no secret the driver holds, one line each.
+    Returns them and how many were dropped."""
+    secret = {s for s in ctx.poolmgr.forbidden if s}
+    if ctx.tenant is not None:
+        secret.add(ctx.tenant.key)
+    keep: list[str] = []
+    dropped = 0
+    for p in patterns:
+        if not p or "\n" in p or "\r" in p or any(s in p or p in s for s in secret):
+            dropped += 1
+            continue
+        keep.append(p)
+    return sorted(set(keep)), dropped
+
+
+# C12's pod side: file sizes, then `grep -r -c -F -f -` over the logs with the patterns
+# in a heredoc (grep's stdin, never an argv). Prints `size <bytes> <path>`,
+# `count <path>:<n>` and `grep_rc <rc>`.
+GREP_SCRIPT = r"""set -u
+files=()
+for f in /var/log/loom/*.log /opt/loom/proxy-venv.log /var/lib/loom/*.log; do
+  if [ -f "$f" ]; then files+=("$f"); fi
+done
+if [ -d /var/lib/loom/ctl ]; then files+=(/var/lib/loom/ctl); fi
+if [ "${#files[@]}" -eq 0 ]; then echo "grep_rc nofiles"; exit 0; fi
+find "${files[@]}" -type f -printf 'size %s %p\n' 2>/dev/null
+grep -r -a -c -H -F -f - -- "${files[@]}" 2>/dev/null <<'@END@' | sed 's/^/count /'
+@PATTERNS@
+@END@
+echo "grep_rc ${PIPESTATUS[0]}"
+"""
+
+
+def grep_script(patterns: Sequence[str]) -> str:
+    """`GREP_SCRIPT` with `patterns` (one per line, no newline in any) and a heredoc
+    terminator none of them contains."""
+    end = f"M4PATTERNS_{secrets.token_hex(8)}"
+    while any(end in p for p in patterns):
+        end = f"M4PATTERNS_{secrets.token_hex(8)}"
+    # The terminator first: a pattern may hold "@END@" itself.
+    return GREP_SCRIPT.replace("@END@", end).replace("@PATTERNS@", "\n".join(patterns))
+
+
+def parse_grep(stdout: str) -> dict[str, Any]:
+    """`grep_script`'s output: per file its size and matches, the total, grep's rc."""
+    files: dict[str, dict[str, int | None]] = {}
+    rc: str | None = None
+    for line in stdout.splitlines():
+        head, _, rest = line.partition(" ")
+        if head == "size":
+            size, _, path = rest.partition(" ")
+            files.setdefault(path, {"bytes": None, "matches": 0})["bytes"] = int(size)
+        elif head == "count":
+            path, _, n = rest.rpartition(":")
+            files.setdefault(path, {"bytes": None, "matches": 0})["matches"] = int(n)
+        elif head == "grep_rc":
+            rc = rest.strip()
+    total = sum(int(f["matches"] or 0) for f in files.values())
+    return {"files": files, "total_matches": total, "grep_rc": rc}
+
+
+def docker(ctx: SessionCtx, *args: str, timeout: float = 300) -> str:
+    """A docker command from the `acceptance` container (it has the socket), through the
+    same runner as the poolmgr exec; nothing secret goes in its argv."""
+    code, out, err = ctx.poolmgr.runner(["docker", *args], None, timeout)
+    if code != 0:
+        raise AcceptanceError(f"docker {' '.join(args[:2])}: exit {code}: {err[-300:]}")
+    return out
+
+
+def container_scan(ctx: SessionCtx, patterns: Sequence[str]) -> dict[str, Any]:
+    """M3's m3-i (M1's item i) with C12's patterns: every container of the project, its
+    whole log, searched here. Counts per container only."""
+    ids = docker(
+        ctx, "ps", "-aq", "--filter", f"label=com.docker.compose.project={ctx.poolmgr.project}"
+    ).split()
+    hits: dict[str, int] = {}
+    lines = 0
+    for cid in ids:
+        code, out, err = ctx.poolmgr.runner(["docker", "logs", cid], None, 300)
+        if code != 0:
+            raise AcceptanceError(f"docker logs {cid}: exit {code}")
+        text = out + err
+        lines += text.count("\n")
+        name = docker(ctx, "inspect", "-f", "{{.Name}}", cid).strip().lstrip("/") or cid
+        n = sum(1 for p in patterns if p and p in text)
+        if n:
+            hits[name] = n
+    return {"containers": len(ids), "log_lines": lines, "hits": hits}
+
+
+def snapshot(values: Iterable[str]) -> list[str]:
+    """A copy of a set other threads may add to (the trickle registers canaries)."""
+    for _ in range(10):
+        with contextlib.suppress(RuntimeError):
+            return list(values)
+    return list(values)
+
+
+def refused_request(ctx: SessionCtx) -> dict[str, Any]:
+    """§4 C12: one canaried request the engine refuses with a 4xx (`min_tokens` above
+    `max_tokens`, which the gateway passes through and vLLM rejects)."""
+    prompt = f"{ctx.canary()} Reply with ok."
+    r = ctx.http.post(
+        "/chat/completions",
+        json={
+            "model": ctx.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 2,
+            "min_tokens": 8,
+        },
+    )
+    return {"status": r.status_code}
 
 
 def c12(ctx: SessionCtx, res: ItemResult) -> None:
     """C12: no prompt text in any log: the canaries (`ctx.report.canaries`) and C10's
     substrings (`ctx.shared["c10_substrings"]`) on stdin to a grep over SSH; counts only."""
-    raise NotImplementedError("c12")
+    if ctx.http is not None:
+        refused = refused_request(ctx)
+        res.numbers["refused_request"] = refused
+        if not 400 <= refused["status"] < 500:
+            res.notes.append(f"the request meant to be refused got {refused['status']}, not a 4xx")
+    canaries = snapshot(ctx.report.canaries)
+    substrings = [str(s) for s in ctx.shared.get("c10_substrings") or []]
+    patterns, dropped = pod_patterns(ctx, [*canaries, *substrings])
+    res.numbers.update(
+        canaries=len(canaries), c10_substrings=len(substrings), pod_patterns=len(patterns)
+    )
+    if dropped:
+        res.notes.append(f"{dropped} patterns not sent to the pod (secret or multi-line)")
+    check(patterns, "nothing to look for: no canary and no C10 substring")
+    row = ctx.ready_pod()
+    pod = parse_grep(pod_sh(ctx, row, grep_script(patterns), timeout_s=300))
+    res.numbers["pod"] = pod
+    engine = pod["files"].get(ENGINE_LOG, {}).get("bytes")
+    earlier = ctx.shared.get("pod_engine_log_bytes") or {}
+    before = earlier.get("bytes") if earlier.get("pod_id") == row.pod_id else None
+    res.numbers["engine_log_bytes"] = engine
+    res.numbers["engine_log_bytes_at_c13"] = before
+    box = container_scan(ctx, snapshot(ctx.report.canaries) + substrings)
+    res.numbers["containers"] = box
+    hit_files = {p: f["matches"] for p, f in pod["files"].items() if f["matches"]}
+    check(pod["grep_rc"] in ("0", "1"), f"grep on the pod: rc {pod['grep_rc']}")
+    check(not hit_files, f"prompt text in pod logs (matching lines per file): {hit_files}")
+    check(engine is not None and engine > 0, f"{ENGINE_LOG} is missing or empty ({engine})")
+    if before is None:
+        res.notes.append(
+            "engine.log's size before the run is unknown (C13 did not run on this pod)"
+        )
+    else:
+        check(engine > before, f"{ENGINE_LOG} did not grow during the run ({before} -> {engine})")
+    check(not box["hits"], f"prompt text in container logs (patterns per container): {box['hits']}")
+
+
+# ---------------------------------------------------------------------------- C13
+
+# Listening TCP sockets from /proc/net/tcp{,6}: `listen <addr:port> <pid> <user>`. The
+# user is the socket's own uid column. `ss -p` (and this pid lookup) needs to read other
+# users' /proc/<pid>/fd, which root in a container without CAP_SYS_PTRACE cannot: the pid
+# is best effort, the user is not.
+LISTEN_PY = r"""
+import os, pwd, socket
+def addr(h, v6):
+    ip, port = h.split(":")
+    raw = bytes.fromhex(ip)
+    if v6:
+        raw = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+        return "[%s]:%d" % (socket.inet_ntop(socket.AF_INET6, raw), int(port, 16))
+    return "%s:%d" % (socket.inet_ntop(socket.AF_INET, raw[::-1]), int(port, 16))
+owner = {}
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        fds = os.listdir("/proc/%s/fd" % pid)
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            t = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+        except OSError:
+            continue
+        if t.startswith("socket:["):
+            owner.setdefault(t[8:-1], pid)
+for name, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+    try:
+        rows = open(name).read().splitlines()[1:]
+    except OSError:
+        continue
+    for row in rows:
+        f = row.split()
+        if len(f) > 9 and f[3] == "0A":
+            try:
+                user = pwd.getpwuid(int(f[7])).pw_name
+            except (KeyError, ValueError):
+                user = f[7]
+            print("listen", addr(f[1], v6), owner.get(f[9], "none"), user)
+"""
+# C13's pod side (README 1-3). Environment reads are filtered on the pod: PID 1's holds
+# the pod-scoped RunPod key, so only its `PATH=` line is read; the engine's is only
+# counted for `HF_HUB_OFFLINE=1`. Nothing here reads the script's own stdin.
+SETUP_SCRIPT = r"""set -u
+py_ver='import platform, sys
+print(platform.python_implementation(), "%d.%d.%d" % sys.version_info[:3])'
+pyv() { "$1" -c "$py_ver" </dev/null 2>/dev/null || echo none; }
+p="$(command -v python3 2>/dev/null || true)"
+echo "sshd_path $PATH"
+echo "sshd_python ${p:-none}"
+if [ -n "$p" ]; then echo "sshd_python_version $(pyv "$p")"; fi
+p1="$(tr '\0' '\n' </proc/1/environ 2>/dev/null | grep '^PATH=' | head -n 1 || true)"
+p1="${p1#PATH=}"
+echo "pid1_path ${p1:-none}"
+q="$(PATH="$p1" && command -v python3 2>/dev/null || true)"
+echo "pid1_python ${q:-none}"
+if [ -n "$q" ]; then echo "pid1_python_version $(pyv "$q")"; fi
+v=/opt/loom/proxy-venv
+echo "venv_python_version $(pyv "$v/bin/python")"
+"$v/bin/loom-podproxy" --help </dev/null >/dev/null 2>&1
+echo "podproxy_help_rc $?"
+for u in loomproxy loomengine; do
+  echo "uid $u $(id -u "$u" 2>/dev/null || echo none) $(id -g "$u" 2>/dev/null || echo none)"
+done
+for f in /etc/loom/proxy/*; do
+  if [ -e "$f" ]; then stat -c 'file %n %a %U' "$f"; fi
+done
+echo "listen_tool proc"
+"${p:-python3}" - <<'M4LISTENPY'
+@LISTEN_PY@
+M4LISTENPY
+ep="$(cat /var/lib/loom/engine.pid 2>/dev/null || true)"
+if [[ "$ep" =~ ^[0-9]+$ ]] && [ -d "/proc/$ep" ]; then
+  echo "engine_user $(stat -c %U "/proc/$ep" 2>/dev/null || echo none)"
+  # Read as the engine's own uid: another uid's environ needs CAP_SYS_PTRACE.
+  eu="$(stat -c %u "/proc/$ep")"
+  eg="$(stat -c %g "/proc/$ep")"
+  n="$(setpriv --reuid="$eu" --regid="$eg" --clear-groups \
+    grep -cxz 'HF_HUB_OFFLINE=1' "/proc/$ep/environ" 2>/dev/null || true)"
+  echo "engine_hf_offline ${n:-none}"
+else
+  echo "engine_user none"
+  echo "engine_hf_offline none"
+fi
+pp="$(cat /opt/loom/proxy-venv.pid 2>/dev/null || true)"
+if [[ "$pp" =~ ^[0-9]+$ ]] && [ -d "/proc/$pp" ]; then
+  echo "proxy_user $(stat -c %U "/proc/$pp" 2>/dev/null || echo none)"
+  n="$(tr '\0' '\n' <"/proc/$pp/cmdline" | grep -c '^/opt/loom/proxy-venv/' || true)"
+  echo "proxy_from_venv $n"
+else
+  echo "proxy_user none"
+  echo "proxy_from_venv 0"
+fi
+if [ -f /etc/loom/proxy/allow ]; then
+  while IFS= read -r l || [ -n "$l" ]; do echo "allow $l"; done </etc/loom/proxy/allow
+else
+  echo "allow_missing 1"
+fi
+echo "engine_log_bytes $(stat -c %s /var/log/loom/engine.log 2>/dev/null || echo none)"
+"""
+
+
+def setup_script() -> str:
+    return SETUP_SCRIPT.replace("@LISTEN_PY@", LISTEN_PY.strip())
+
+
+def python_of(text: str) -> tuple[str, str] | None:
+    """('CPython', '3.12') from `CPython 3.12.3`."""
+    parts = text.split()
+    if len(parts) != 2:
+        return None
+    return parts[0], ".".join(parts[1].split(".")[:2])
+
+
+def listeners(lines: Sequence[str]) -> list[dict[str, Any]]:
+    """`<addr:port> <pid> <user>` lines (ss's or /proc's) as dicts."""
+    out: list[dict[str, Any]] = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        addr, _, port = parts[0].rpartition(":")
+        if not port.isdigit():
+            continue
+        addr = addr.strip("[]").split("%")[0]
+        out.append({"addr": addr, "port": int(port), "pid": parts[1], "user": parts[2]})
+    return out
+
+
+ANY_ADDR = ("0.0.0.0", "*", "::")
 
 
 def c13(ctx: SessionCtx, res: ItemResult) -> None:
     """C13: pod setup (README 1-3) over SSH."""
-    raise NotImplementedError("c13")
+    row = ctx.ready_pod()
+    f = fields(pod_sh(ctx, row, setup_script(), timeout_s=120))
+    proxy_port = 8443
+    with contextlib.suppress(AttributeError, TypeError, ValueError):
+        proxy_port = int(ctx.serving.network.proxy_port)
+    sshd_py, pid1_py = first(f, "sshd_python_version"), first(f, "pid1_python_version")
+    uids = {}
+    for v in f.get("uid", []):
+        name, *ids = v.split()
+        uids[name] = ids
+    files = {}
+    for v in f.get("file", []):
+        path, mode, owner = [*v.rsplit(" ", 2), "", ""][:3]
+        files[path] = {"mode": mode, "owner": owner}
+    socks = listeners(f.get("listen", []))
+    engine_socks = [s for s in socks if s["port"] == ENGINE_PORT]
+    proxy_socks = [s for s in socks if s["port"] == proxy_port]
+    allow = f.get("allow", [])
+    hf = first(f, "engine_hf_offline")
+    log_bytes = first(f, "engine_log_bytes")
+    if log_bytes.isdigit():
+        ctx.shared["pod_engine_log_bytes"] = {"pod_id": row.pod_id, "bytes": int(log_bytes)}
+    res.numbers.update(
+        pod_id=row.pod_id,
+        sshd_path=first(f, "sshd_path"),
+        sshd_python=first(f, "sshd_python"),
+        sshd_python_version=sshd_py,
+        pid1_path=first(f, "pid1_path"),
+        pid1_python=first(f, "pid1_python"),
+        pid1_python_version=pid1_py,
+        venv_python_version=first(f, "venv_python_version"),
+        podproxy_help_rc=first(f, "podproxy_help_rc"),
+        uids=uids,
+        proxy_files=files,
+        listen_tool=first(f, "listen_tool"),
+        listeners=socks,
+        engine_user=first(f, "engine_user"),
+        engine_hf_hub_offline=hf,
+        proxy_user=first(f, "proxy_user"),
+        proxy_from_venv=first(f, "proxy_from_venv", "0") not in ("0", "none"),
+        allow=allow,
+        engine_log_bytes=int(log_bytes) if log_bytes.isdigit() else None,
+        # Implied by readiness (§4 C13): the bootstrap fails without `engine_isolation
+        # ok` (bootstrap.py:373-376), and the proxy runs from the venv.
+        engine_isolation_ok=row.ready_at is not None,
+    )
+    problems: list[str] = []
+    if python_of(sshd_py) != PYTHON:
+        problems.append(
+            f"sshd's python3 is {sshd_py}, not {' '.join(PYTHON)} (the bundle is cp312)"
+        )
+    if python_of(pid1_py) != PYTHON:
+        if python_of(sshd_py) == PYTHON and res.numbers["proxy_from_venv"]:
+            res.notes.append(
+                f"PID 1's python3 is {pid1_py}, sshd's {sshd_py}: harmless, the proxy venv is "
+                "made with sshd's (it runs from /opt/loom/proxy-venv) and the engine and the "
+                "weights download use PID 1's, which installs no bundle wheel"
+            )
+        else:
+            problems.append(f"PID 1's python3 is {pid1_py}")
+    if res.numbers["podproxy_help_rc"] != "0":
+        problems.append(f"loom-podproxy --help from the venv: rc {res.numbers['podproxy_help_rc']}")
+    for name, uid in (("loomproxy", PROXY_UID), ("loomengine", ENGINE_UID)):
+        if uids.get(name, ["none"])[0] != str(uid):
+            problems.append(f"{name} uid {uids.get(name)}, not {uid}")
+    missing = [n for n in PROXY_FILES if f"/etc/loom/proxy/{n}" not in files]
+    if missing:
+        problems.append(f"/etc/loom/proxy lacks {missing}")
+    loose = {p: v for p, v in files.items() if v["mode"] != "600" or v["owner"] != "loomproxy"}
+    if loose:
+        problems.append(f"/etc/loom/proxy files not 600 loomproxy: {loose}")
+    if not engine_socks:
+        problems.append(f"nothing listens on port {ENGINE_PORT}")
+    elif {s["addr"] for s in engine_socks} != {"127.0.0.1"}:
+        problems.append(f"the engine listens on {sorted({s['addr'] for s in engine_socks})}")
+    if any(s["user"] != "loomengine" for s in engine_socks):
+        problems.append(f"port {ENGINE_PORT} is not held by loomengine: {engine_socks}")
+    if not any(s["addr"] in ANY_ADDR for s in proxy_socks):
+        problems.append(f"the proxy does not listen on 0.0.0.0:{proxy_port}: {proxy_socks}")
+    if any(s["user"] != "loomproxy" for s in proxy_socks):
+        problems.append(f"port {proxy_port} is not held by loomproxy: {proxy_socks}")
+    if res.numbers["engine_user"] != "loomengine":
+        problems.append(f"the engine runs as {res.numbers['engine_user']}")
+    if not hf.isdigit() or int(hf) < 1:
+        problems.append(f"HF_HUB_OFFLINE=1 not in the engine's environment ({hf})")
+    eip = getattr(ctx.args, "elastic_ip", None)
+    if allow != [f"{eip}/32"]:
+        problems.append(f"the allow file holds {allow}, not exactly ['{eip}/32']")
+    if not res.numbers["proxy_from_venv"]:
+        problems.append("the proxy does not run from /opt/loom/proxy-venv")
+    check(not problems, "; ".join(problems))
+
+
+# ---------------------------------------------------------------------------- C14
+
+
+def parse_time(value: Any) -> dt.datetime | None:
+    if not value:
+        return None
+    t = dt.datetime.fromisoformat(str(value))
+    return t if t.tzinfo is not None else t.replace(tzinfo=dt.UTC)
+
+
+def lease_epoch(ctx: SessionCtx, row: PodRow) -> int:
+    text = pod_sh(ctx, row, f"cat {LEASE_FILE}\n").strip()
+    if not text.isdigit():
+        raise AcceptanceError(f"{LEASE_FILE} does not hold an epoch")
+    return int(text)
+
+
+def epoch_of(t: dt.datetime | None) -> int | None:
+    return None if t is None else int(t.timestamp())
+
+
+def lease_snapshot(ctx: SessionCtx, row: PodRow) -> dict[str, Any]:
+    """The lease three ways: the pod's file, the row's `lease_until`, the S3 record."""
+    epoch = lease_epoch(ctx, row)
+    current = row_of(ctx, str(row.pod_id))
+    rec = probe(ctx, "lease-record", {"pod_id": row.pod_id}, timeout=60)
+    now = ctx.clock.now()
+    written = parse_time(rec.get("written_at"))
+    return {
+        "pod_epoch": epoch,
+        "row_lease_until": epoch_of(current.lease_until),
+        "record_available": bool(rec.get("available")),
+        "record_exists": rec.get("exists"),
+        "record_lease_until": epoch_of(parse_time(rec.get("lease_until"))),
+        "record_age_s": None if written is None else round((now - written).total_seconds(), 1),
+        "record_last_modified": rec.get("last_modified"),
+    }
 
 
 def c14(ctx: SessionCtx, res: ItemResult) -> None:
     """C14: sshd and lease (README 4a-b), the part before C10."""
-    raise NotImplementedError("c14")
+    row = ctx.ready_pod()
+    s = probe(ctx, "pod-sshd", target(row), timeout=180)
+    res.numbers.update(
+        pod_id=row.pod_id,
+        authorized_keys=s.get("authorized_keys"),
+        manager_key=s.get("manager_key"),
+        other_keys=s.get("other_keys"),
+        sshd_config=s.get("config"),
+        sshd_processes_with_config=s.get("sshd_procs"),
+        throwaway_login_rc=s.get("throwaway_rc"),
+    )
+    try:
+        res.numbers["lease"] = lease_snapshot(ctx, row)
+    except Exception as e:  # recorded here; C14's renewal half gates the lease
+        res.notes.append(f"lease snapshot: {type(e).__name__}: {e}"[:300])
+    check(s.get("rc") == 0, f"ssh to pod {row.pod_id}: exit {s.get('rc')}: {s.get('stderr_tail')}")
+    cfg = s.get("config") or {}
+    problems: list[str] = []
+    if s.get("authorized_keys") != 1 or not s.get("manager_key") or s.get("other_keys"):
+        problems.append(
+            f"authorized_keys: {s.get('authorized_keys')} keys, the manager's "
+            f"{'among them' if s.get('manager_key') else 'missing'}, {s.get('other_keys')} other"
+        )
+    if cfg.get("PasswordAuthentication", "").lower() != "no":
+        problems.append(f"PasswordAuthentication {cfg.get('PasswordAuthentication')!r}")
+    if cfg.get("AllowUsers") != "root":
+        problems.append(f"AllowUsers {cfg.get('AllowUsers')!r}")
+    if s.get("throwaway_rc") != 255:
+        problems.append(f"a throwaway key's login exited {s.get('throwaway_rc')}, not 255")
+    check(not problems, "; ".join(problems))
+
+
+def renewals(ctx: SessionCtx) -> dict[str, float]:
+    got = poolmgr_samples(ctx, ["loom_poolmgr_lease_renewals_total"])
+    return {
+        r: metric_sum(got, "loom_poolmgr_lease_renewals_total", result=r) or 0.0
+        for r in ("ok", "error")
+    }
 
 
 def c14_renewal(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
     """C14's renewal half, a companion of C10 (report item `c14-renewal`): read
     `/run/loom/lease` across one renewal, the renewal counter, the S3 record. Standalone
     (`lead.standalone`, C10 not selected) it waits for one renewal itself."""
-    raise NotImplementedError("c14-renewal")
+    row = ctx.ready_pod()
+    t = ctx.timing
+    bound = t.lease_renew_every_s + t.reconcile_every_s + 30  # §4 C14: 345 s
+    before = renewals(ctx)
+    e0 = lease_epoch(ctx, row)
+    t0 = ctx.clock.monotonic()
+    res.numbers.update(pod_id=row.pod_id, epoch_before=e0, renewals_before=before)
+    e1 = e0
+    while e1 == e0:
+        if ctx.clock.monotonic() - t0 > bound:
+            raise AcceptanceError(f"{LEASE_FILE} did not move within {bound:.0f} s ({e0})")
+        ctx.sleep(LEASE_POLL_S)
+        e1 = lease_epoch(ctx, row)
+    moved_after = round(ctx.clock.monotonic() - t0, 1)
+    # The manager writes the row and the record right after the pod's file.
+    snap: dict[str, Any] = {}
+    for _ in range(4):
+        snap = lease_snapshot(ctx, row)
+        if snap["pod_epoch"] == snap["row_lease_until"] == snap["record_lease_until"]:
+            break
+        ctx.sleep(5)
+    after = renewals(ctx)
+    res.numbers.update(
+        epoch_after=e1,
+        moved_by_s=e1 - e0,
+        moved_after_s=moved_after,
+        renewals_after=after,
+        lease=snap,
+    )
+    problems: list[str] = []
+    if snap["pod_epoch"] != snap["row_lease_until"]:
+        problems.append(
+            f"the pod's epoch {snap['pod_epoch']} != serving_pods.lease_until "
+            f"{snap['row_lease_until']}"
+        )
+    if not snap["record_available"]:
+        problems.append("the lease record cannot be read from the poolmgr container")
+    elif not snap["record_exists"]:
+        problems.append(f"no record serving/leases/{row.pod_id}")
+    else:
+        if snap["record_lease_until"] != snap["row_lease_until"]:
+            problems.append(
+                f"the record's lease_until {snap['record_lease_until']} != serving_pods' "
+                f"{snap['row_lease_until']}"
+            )
+        if snap["record_age_s"] is None or snap["record_age_s"] > bound:
+            problems.append(f"the record is {snap['record_age_s']} s old (> {bound:.0f} s)")
+    if before["error"] or after["error"]:
+        problems.append(f"lease renewal errors: {before['error']:.0f} then {after['error']:.0f}")
+    if after["ok"] <= before["ok"]:
+        problems.append(f"renewals ok did not move ({before['ok']:.0f} -> {after['ok']:.0f})")
+    check(not problems, "; ".join(problems))
+
+
+# ---------------------------------------------------------------------------- C16
+
+GPU_SCRIPT = (
+    "nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader 2>/dev/null"
+    " | sed 's/^/gpu /'\n"
+    "echo \"cuda $(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\\([0-9.]*\\).*/\\1/p'"
+    ' | head -n 1)"\n'
+)
+
+
+def has_metric(names: Iterable[str], want: str) -> bool:
+    """Whether Prometheus text with these sample and family names exposes `want` (a
+    counter's family drops `_total`, a histogram's samples add `_bucket`/`_count`)."""
+    got = set(names)
+    candidates = {want, f"{want}_bucket", f"{want}_count", f"{want}_sum"}
+    if want.endswith("_total"):
+        candidates.add(want.removesuffix("_total"))
+    return bool(got & candidates)
+
+
+def gpu_name_matches(smi_name: str, gpu_type_id: str | None) -> bool:
+    def norm(s: str) -> str:
+        return re.sub(r"\s+", " ", s.lower().replace("nvidia", "")).strip()
+
+    if not gpu_type_id:
+        return False
+    a, b = norm(smi_name), norm(gpu_type_id)
+    return a == b or a in b or b in a
 
 
 def c16(ctx: SessionCtx, res: ItemResult) -> None:
     """C16: metric names and GPU fields (README 5)."""
-    raise NotImplementedError("c16")
+    row = ctx.ready_pod()
+    m = probe(ctx, "proxy-metrics", {"model": ctx.model, "pod_id": row.pod_id}, timeout=60)
+    names = list(m.get("names") or [])
+    present = {n: has_metric(names, n) for n in REQUIRED_VLLM}
+    cache = sorted({n for n in names if "cache" in n})
+    f = fields(pod_sh(ctx, row, GPU_SCRIPT))
+    gpus: list[dict[str, Any]] = []
+    for line in f.get("gpu", []):
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 3 and parts[0].isdigit():
+            gpus.append({"index": int(parts[0]), "name": parts[1], "driver": parts[2]})
+    cuda = first(f, "cuda", "")
+    res.numbers.update(
+        pod_id=row.pod_id,
+        metrics_status=m.get("status"),
+        required_metrics=present,
+        cache_metrics=cache,
+        vllm_metric_names=len([n for n in names if n.startswith("vllm:")]),
+        gpus=gpus,
+        driver_version=gpus[0]["driver"] if gpus else None,
+        cuda_version=cuda or None,
+        gpu_type_id=row.gpu_type_id,
+        gpu_count=row.gpu_count,
+    )
+    if not cache:
+        res.notes.append("no KV-cache or prefix-cache metric names (M5 reads them)")
+    problems: list[str] = []
+    if not m.get("ok"):
+        problems.append(f"/metrics through the proxy: {m.get('status')} {m.get('error')}")
+    missing = [n for n, ok in present.items() if not ok]
+    if m.get("ok") and missing:
+        problems.append(f"vLLM metrics missing: {missing}")
+    if not gpus:
+        problems.append("nvidia-smi's GPU name and driver did not parse")
+    if not re.fullmatch(r"\d+\.\d+", cuda):
+        problems.append(f"the CUDA version did not parse ({cuda!r})")
+    if row.gpu_count is not None and len(gpus) != row.gpu_count:
+        problems.append(f"nvidia-smi lists {len(gpus)} GPUs, the pod has {row.gpu_count}")
+    wrong = [g["name"] for g in gpus if not gpu_name_matches(g["name"], row.gpu_type_id)]
+    if wrong:
+        problems.append(f"GPU names {wrong} do not match gpu_type_id {row.gpu_type_id!r}")
+    if len({g["driver"] for g in gpus}) > 1:
+        problems.append(f"different drivers per GPU: {gpus}")
+    check(not problems, "; ".join(problems))
+
+
+# ---------------------------------------------------------------------------- C18
+
+
+def session_since(ctx: SessionCtx) -> dt.datetime | None:
+    """Where this session's spend starts: its C0 (rows of earlier sessions are
+    terminated by then), else the first create; for the teardown command, M4's start."""
+    if ctx.phase == "teardown":
+        return ctx.start.started_at
+    if "c0" in ctx.windows:
+        return ctx.windows["c0"][0]
+    return ctx.first_create_at
+
+
+def spend_micros(rows: Sequence[PodRow], since: dt.datetime | None, now: dt.datetime) -> int:
+    if since is None:
+        return 0
+    return sum(billed_micros(r, since=since, now=now) for r in rows)
+
+
+def settle(ctx: SessionCtx, read: Any, empty: Any) -> tuple[Any, float]:
+    """`read()` until `empty(value)` or `SETTLE_S`; returns the last value and the wait."""
+    t0 = ctx.clock.monotonic()
+    value = read()
+    while not empty(value) and ctx.clock.monotonic() - t0 < SETTLE_S:
+        ctx.sleep(SETTLE_POLL_S)
+        value = read()
+    return value, round(ctx.clock.monotonic() - t0, 1)
+
+
+def earlier_evidence(ctx: SessionCtx, after: dt.datetime | None) -> dict[str, Any] | None:
+    """In mode m3 the poolmgr container holds neither the RunPod key nor the lease
+    writer's credentials (deploy.py, `m4_secrets`): the newest earlier C18 (the teardown
+    run before the switch, else a session's) that saw RunPod's pods and the lease prefix
+    empty, checked after the last row ended."""
+    best: dict[str, Any] | None = None
+    for name in ("m4-teardown.json", "m4-70b.json", "m4-8b.json"):
+        path = ctx.acceptance_dir / name
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        for item in doc.get("items") or []:
+            if item.get("item") != "c18":
+                continue
+            n = item.get("numbers") or {}
+            checked = parse_time(n.get("checked_at"))
+            if checked is None or n.get("runpod_pods") != [] or n.get("lease_keys") != []:
+                continue
+            if after is not None and checked < after:
+                continue
+            if best is None or checked > best["checked"]:
+                best = {"file": name, "checked": checked}
+    if best is None:
+        return None
+    return {"file": best["file"], "checked_at": best["checked"].isoformat()}
+
+
+def manual_half(ctx: SessionCtx, res: ItemResult, spend: int) -> None:
+    since = " since M4's funding" if ctx.phase == "teardown" else " over this session"
+    prompt = C18_MANUAL_PROMPT.replace("{since}", since)
+    prompt += f" Serving spend from serving_pods{since}: ${usd(spend)}."
+    a = ctx.manual("c18", prompt)
+    res.numbers["manual"] = a
+    problems: list[str] = []
+    if a.get("volumes") != 0:
+        problems.append(f"network volumes: {a.get('volumes')}")
+    if a.get("reaper_error") is not False or a.get("reaper_targets") != 0:
+        problems.append(
+            f"the reaper's dry run: error {a.get('reaper_error')}, "
+            f"targets {a.get('reaper_targets')}"
+        )
+    if a.get("p1a_ok") is not True or a.get("p1b_ok") is not True:
+        problems.append(f"P1a {a.get('p1a_ok')}, P1b {a.get('p1b_ok')}")
+    if a.get("data_transfer_line") is not False:
+        problems.append(f"a data-transfer line: {a.get('data_transfer_line')}")
+    try:
+        drop = usd_micros(Decimal(str(a.get("balance_drop_usd"))))
+    except (InvalidOperation, ValueError):
+        problems.append(f"balance_drop_usd {a.get('balance_drop_usd')!r} is not a number")
+    else:
+        diff = abs(drop - spend)
+        tolerance = max(usd_micros("0.05"), math.ceil(spend * 0.02))
+        res.numbers.update(balance_drop_usd=usd(drop), balance_minus_spend_usd=usd(drop - spend))
+        if diff > tolerance and not a.get("line_items"):
+            problems.append(
+                f"|balance drop ${usd(drop)} - spend ${usd(spend)}| > ${usd(tolerance)} and no "
+                "line items listed"
+            )
+        elif diff > tolerance:
+            res.notes.append(f"balance drop differs from the spend; line items: {a['line_items']}")
+    check(not problems, "C18 MANUAL: " + "; ".join(problems))
 
 
 def c18(ctx: SessionCtx, res: ItemResult) -> None:
     """C18: teardown verified. The driver has already run `ctx.stop_and_wait` (its result
     is `ctx.report.stopping`); `ctx.stopping` is True, so `checkpoint` never raises.
     Also the body of `loom-m4-acceptance teardown` (`ctx.phase == "teardown"`)."""
-    raise NotImplementedError("c18")
+    now = ctx.clock.now()
+    stopping = ctx.report.stopping or {}
+    rows = ctx.rows()
+    live = [r for r in rows if r.live]
+    unmarked = [r for r in rows if not r.live and (r.terminated_at is None or not r.terminated_by)]
+    spend = spend_micros(rows, session_since(ctx), now)
+    flags = pod_ops(ctx, "preflight")
+    mock = bool(flags.get("mock_backend"))
+    paid = ctx.phase in ("8b", "70b")
+    res.numbers.update(
+        checked_at=now.isoformat(),
+        stopped_after_s=stopping.get("stopped_after_s"),
+        fallback_terminated=stopping.get("fallback_terminated"),
+        still_live_after_stop=stopping.get("still_live"),
+        rows=len(rows),
+        live_rows=[r.pod_id or r.pod_name for r in live],
+        rows_without_termination=[r.pod_id or r.pod_name for r in unmarked],
+        session_spend_usd=usd(spend),
+        serving_mode="m3" if mock else "m4",
+        serving_yaml=flags.get("serving_yaml"),
+    )
+    problems: list[str] = []
+    if live:
+        problems.append(f"serving_pods rows still live: {res.numbers['live_rows']}")
+    if unmarked:
+        problems.append(
+            f"terminated rows without terminated_by/at: {res.numbers['rows_without_termination']}"
+        )
+    if ctx.rehearsal:
+        res.notes.append("rehearsal (mock backend): no RunPod list, lease prefix or MANUAL half")
+    elif flags.get("p6_runpod_key"):
+        pods, waited = settle(ctx, lambda: pod_ops(ctx, "list-pods"), lambda v: v == [])
+        res.numbers.update(runpod_pods=pods, runpod_settled_after_s=waited)
+        if pods:
+            problems.append(f"RunPod still lists pods: {pods}")
+    else:
+        res.numbers["runpod_pods"] = None
+        if paid:
+            problems.append("no RunPod key in the poolmgr container: RunPod's pods not listed")
+    if not ctx.rehearsal:
+        if flags.get("p10_lease_bucket"):
+            rec, waited = settle(
+                ctx,
+                lambda: probe(ctx, "lease-prefix", timeout=60),
+                lambda v: not v.get("available") or v.get("keys") == [],
+            )
+            res.numbers["lease_keys"] = rec.get("keys") if rec.get("available") else None
+            res.numbers["lease_settled_after_s"] = waited
+            if not rec.get("available"):
+                problems.append("the lease prefix cannot be listed from the poolmgr container")
+            elif rec.get("keys"):
+                problems.append(f"lease records left: {rec['keys']}")
+        else:
+            res.numbers["lease_keys"] = None
+            if paid:
+                problems.append("no lease bucket in the poolmgr container: prefix not listed")
+    if ctx.phase == "teardown":
+        if not mock:
+            problems.append(
+                "the box is not in mode m3 yet: run `loom-deploy apply --serving m3`, then "
+                "`loom-m4-acceptance teardown` again (this run checked RunPod and the lease "
+                "prefix; that one checks the mode)"
+            )
+        if res.numbers.get("runpod_pods") is None or res.numbers.get("lease_keys") is None:
+            ended = max((r.terminated_at for r in rows if r.terminated_at), default=None)
+            ev = earlier_evidence(ctx, ended)
+            res.numbers["earlier_c18"] = ev
+            if ev is None:
+                problems.append(
+                    "mode m3 cannot list RunPod's pods or the lease prefix, and no earlier C18 "
+                    "(m4-teardown.json, m4-70b.json, m4-8b.json) saw both empty after the last "
+                    "pod ended"
+                )
+            else:
+                res.notes.append(
+                    "RunPod's pods and the lease prefix: empty in "
+                    f"{ev['file']} at {ev['checked_at']}"
+                )
+    check(not problems, "; ".join(problems))
+    if not ctx.rehearsal:
+        manual_half(ctx, res, spend)
