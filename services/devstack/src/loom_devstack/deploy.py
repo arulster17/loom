@@ -2162,7 +2162,9 @@ def check_serving_switch(
     """Spec §3: a mode switch only after `serving_pods` shows no live pod (a pod of one
     mode must never meet a manager of another). The box may run release.json's mode or an
     unfinished apply's (the marker's `serving`). A marker that cannot be read, or one from
-    before M4, names none: the record alone guards then, as for the pod CA guards."""
+    before M4, names none: the record alone guards then, as for the pod CA guards.
+    `force` (--force-serving-switch) lets the switch go on only when serving_pods cannot be
+    read; live rows refuse it all the same."""
     olds = {recorded_serving(rec)}
     if marker:
         value = marker.get("serving")
@@ -2176,13 +2178,18 @@ def check_serving_switch(
     olds.discard(None)
     if olds <= {mode}:
         return
-    if force:
+    try:
+        live = live_pods(paths, rec)
+    except Refused as e:
+        if not force:
+            raise
+        # The operator checked `loom-poolmgr status` by hand: the override covers only a
+        # read that cannot be made, never rows the read shows.
         say(
             f"warning: --force-serving-switch: switching to the serving mode {mode} without "
-            "checking serving_pods for live pods"
+            f"checking serving_pods for live pods ({e})"
         )
         return
-    live = live_pods(paths, rec)
     if live:
         listed = ", ".join(" ".join(row) for row in live)
         raise Refused(
@@ -2241,8 +2248,10 @@ def apply_release(
 ) -> int:
     """`loom-deploy apply` (§6.6, §6.12). Returns the exit code. `force_ca_switch` lifts the
     pod CA rollover guards (M4-1; a compromised key). `serving` is the serving mode (M4;
-    None: the recorded one, else m3); `force_serving_switch` skips the live-pod check of a
-    switch (the operator checked `serving_pods` by hand)."""
+    None: the recorded one, else m3); `force_serving_switch` lets a switch go on when
+    serving_pods cannot be read (the operator checked `loom-poolmgr status` by hand). A
+    switch reads serving_pods twice: before anything is written, and again after the pull
+    and the migration, just before the first service is updated."""
     paths = Paths()
     log = DeployLog(paths, sha)
     try:
@@ -2337,6 +2346,22 @@ def apply_release(
         if r.returncode != 0:
             raise DeployError(f"loom-migrate exited {r.returncode}")
         log.record("migrate", "ok")
+
+        if before is not None:
+            # The old mode's gateway and manager served through the fetch, the pull and the
+            # migration: a wake then may have started a pod. Read again, as late as can be;
+            # what is left is the gateway's recreate and health wait (runbook §13).
+            try:
+                check_serving_switch(paths, before, pending, mode, force_serving_switch)
+            except Refused as e:
+                old = recorded_serving(before)
+                raise DeployError(
+                    f"{e} (read again after the pull and the migration). This apply has "
+                    f"rendered the {mode} files under /run/loom while the gateway and the "
+                    f"poolmgr still run {old}: stop the pods and run this apply again, or "
+                    f"put {old}'s files back with `loom-deploy apply --release "
+                    f"{recorded(before) or '<the current release>'} --serving {old}`"
+                ) from None
 
         names = [s[1] for s in steps if s[0] == "up"]
         forced = set(changed)
@@ -2626,8 +2651,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--force-serving-switch",
         action="store_true",
-        help="switch the serving mode without reading serving_pods for live pods (only "
-        "after checking `loom-poolmgr status` by hand)",
+        help="switch the serving mode when serving_pods cannot be read (only after checking "
+        "`loom-poolmgr status` by hand); live pods the read shows still refuse the switch",
     )
     sub.add_parser("status", help="the current release and the compose services")
     sub.add_parser("rollback", help="apply the previous release")

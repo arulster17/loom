@@ -714,9 +714,17 @@ if argv[:1] == ["compose"]:
         sys.exit(0)
     if sub == "exec":
         # M4: what the service's command prints (`exec_stdout`) and its exit code
-        # (`exec_exit`), by service; nothing and 0 when not configured.
+        # (`exec_exit`), by service; nothing and 0 when not configured. `exec_queue`, by
+        # service: [stdout, exit] pairs, one taken per exec before the fixed ones apply
+        # (a read whose answer changes between two execs).
         names = positional(rest, RUN_VALUED)
         svc = names[0] if names else ""
+        queue = cfg.get("exec_queue", {}).get(svc) or []
+        if queue:
+            text, code = queue.pop(0)
+            save()
+            sys.stdout.write(text)
+            sys.exit(int(code))
         sys.stdout.write(cfg.get("exec_stdout", {}).get(svc, ""))
         sys.exit(int(cfg.get("exec_exit", {}).get(svc, 0)))
     sys.exit(0)

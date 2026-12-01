@@ -45,6 +45,7 @@ from devstack_m4_kit import (
     m4_site,
     m4_store,
     publish_m4,
+    queue_live_pods,
     set_live_pods,
 )
 
@@ -355,14 +356,52 @@ def test_a_switch_that_cannot_read_serving_pods_is_refused(box: Box) -> None:
     assert "--force-serving-switch" in proc.stderr
 
 
-def test_force_serving_switch_skips_the_check(box: Box) -> None:
+def test_force_serving_switch_goes_on_when_serving_pods_cannot_be_read(box: Box) -> None:
     ok(box)
     set_live_pods(box, None, exit_code=1)
     mark = len(box.timeline())
     proc = ok(box, "--serving", "m4-70b", "--force-serving-switch")
-    assert "--force-serving-switch" in proc.stderr
-    assert not execs(box, mark)
+    assert "--force-serving-switch" in proc.stderr and "cannot check" in proc.stderr
+    assert execs(box, mark), "--force-serving-switch did not try the read"
     assert release_json(box).get("serving") == "m4-70b"
+
+
+def test_force_serving_switch_is_still_refused_while_a_pod_is_live(box: Box) -> None:
+    """The override covers a read that cannot be made, never rows the read shows: a live
+    RunPod pod must not be left to a manager of another mode."""
+    ok(box, "--serving", "m4-8b")
+    before = (box.run_loom / "compose.env").read_text()
+    set_live_pods(box, [["qwen3-8b", "pod-paid", "ready"]])
+    proc = refused(box, "--serving", "m3", "--force-serving-switch")
+    assert "pod-paid" in proc.stderr, ran(proc)
+    assert release_json(box).get("serving") == "m4-8b"
+    assert (box.run_loom / "compose.env").read_text() == before, "a refused switch rendered"
+
+
+def test_a_switch_reads_serving_pods_again_just_before_the_update(box: Box) -> None:
+    """A wake during the fetch, pull or migration may start a pod after the first read:
+    the second read, after the migration, stops the switch before any service changes."""
+    ok(box)
+    queue_live_pods(box, [], [["qwen3-8b", "pod-late", "creating"]])
+    mark = len(box.timeline())
+    proc = box.deploy("apply", "--release", SHA_A, "--serving", "m4-8b")
+    assert proc.returncode == 1, ran(proc)
+    assert "pod-late" in proc.stderr and "read again" in proc.stderr, ran(proc)
+    assert "--serving m3" in proc.stderr, ran(proc)
+    assert len(execs(box, mark)) == 2, execs(box, mark)
+    subs = [sub for n, _, sub, _ in compose_calls(box.timeline()) if n >= mark]
+    assert "run" in subs, "the second read came before the migration"
+    assert subs.index("run") < max(i for i, sub in enumerate(subs) if sub == "exec")
+    assert "up" not in subs, "a service was updated after the second read found a pod"
+    assert release_json(box).get("serving") == "m3"
+    assert not (box.var_lib / "apply-in-progress.json").exists()
+    # Both reads empty: the switch goes through, after two reads.
+    queue_live_pods(box, [], [])
+    set_live_pods(box, [])
+    mark = len(box.timeline())
+    ok(box, "--serving", "m4-8b")
+    assert len(execs(box, mark)) == 2, execs(box, mark)
+    assert release_json(box).get("serving") == "m4-8b"
 
 
 def test_an_unfinished_apply_in_another_mode_counts_as_a_switch(box: Box) -> None:

@@ -122,3 +122,15 @@ def set_live_pods(box: Box, rows: list[list[str]] | None, *, exit_code: int = 0)
     cfg.setdefault("exec_exit", {})["poolmgr"] = exit_code
     box.docker_cfg = cfg
     box.save_docker()
+
+
+def queue_live_pods(box: Box, *answers: list[list[str]] | None) -> None:
+    """The next reads of serving_pods, in order, each `rows` (exit 0) or `None` (nothing
+    printed, exit 1); after them, what `set_live_pods` set."""
+    cfg = box.load_docker()
+    cfg.setdefault("exec_queue", {})["poolmgr"] = [
+        ["", 1] if rows is None else ["loom-live-pods " + json.dumps(rows) + "\n", 0]
+        for rows in answers
+    ]
+    box.docker_cfg = cfg
+    box.save_docker()

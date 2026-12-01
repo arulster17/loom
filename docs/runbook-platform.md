@@ -509,9 +509,24 @@ loom_deploy apply --release $SHA --serving m4-8b
 /run/loom/compose.env`.) If the read cannot be made (the poolmgr is not running, or
 `/run/loom` was emptied by a reboot), the switch is refused too: apply the current mode
 first (`loom_deploy apply --release $SHA`, which starts the poolmgr), or check
-`loom-poolmgr status` by hand and add `--force-serving-switch`. A switch is a full apply
-(`--only` cannot switch) and recreates the gateway and the poolmgr. Switching to `m3`
-removes the pod proxy bundle and the manager's M4 files.
+`loom-poolmgr status` by hand and add `--force-serving-switch`. That flag only lets the
+switch go on when the read cannot be made: rows the read shows refuse the switch all the
+same. A switch is a full apply (`--only` cannot switch) and recreates the gateway and the
+poolmgr. Switching to `m3` removes the pod proxy bundle and the manager's M4 files.
+
+The old mode's gateway and poolmgr keep serving until the apply recreates them, so a
+request can wake a pod after the first read. A switch therefore reads `serving_pods`
+twice: before anything is written (a refusal, exit 2, changes nothing) and again after
+the pull and the migration, just before the first service is updated. A pod found by the
+second read fails the apply (exit 1) before any service is updated, but the new mode's
+files are already rendered under `/run/loom`: stop the pods and run the same apply
+again, or put the old mode's files back with `loom_deploy apply --release $SHA --serving
+<old mode>`; do one of them at once, since a restarted old poolmgr would read the new
+serving file. What is left after the second read is the gateway's recreate and health
+wait (up to `LOOM_DEPLOY_HEALTH_TIMEOUT_S`, default 300 s; `deploy.py` `health_timeout`):
+a wake then can still start a pod the new manager does not own. That pod costs at most
+its lease (1200 s) plus the reaper's delay until the reaper ends it. To close that
+window, make no client calls during a switch.
 
 **After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
 --serving m3`. `loom_deploy acceptance` (loom-m3-acceptance, which calls both models) is
