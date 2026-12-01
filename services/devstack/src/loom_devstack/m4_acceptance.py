@@ -1090,7 +1090,7 @@ def box_ctx(args: argparse.Namespace, phase: str) -> SessionCtx:
     project = args.project or own_project() or "loom"
     stack = Stack(
         web=f"https://{args.domain}",
-        gateway=f"https://api.{args.domain}/v1",
+        gateway=args.gateway_url or f"https://api.{args.domain}/v1",
         mailpit="",
         database_url=args.database_url or os.environ.get("LOOM_ACCEPT_DATABASE_URL", ""),
         redis_url=args.redis_url or os.environ.get("LOOM_ACCEPT_REDIS_URL", ""),
@@ -1307,6 +1307,11 @@ def _box_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--project", default=env("COMPOSE_PROJECT_NAME"))
     p.add_argument("--database-url", dest="database_url")
     p.add_argument("--redis-url", dest="redis_url")
+    p.add_argument(
+        "--gateway-url",
+        help="the public gateway URL (default https://api.<domain>/v1); another one only for"
+        " a local rehearsal on the dev stack (http://gateway:8080/v1)",
+    )
     p.add_argument("--gateway-metrics", default="http://gateway:9100/metrics")
     p.add_argument("--acceptance-dir", default=str(ACCEPTANCE_DIR))
     p.add_argument("--requests-dir", default=str(ACCEPTANCE_DIR / "requests"))
@@ -1382,8 +1387,10 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
             p.error("C3 needs --other-ip and --c3-csr (or leave c3 out with --only)")
         if phase == "70b" and (not args.fp8_smoke or args.fp8_smoke_usd is None):
             p.error("the 70B needs --fp8-smoke <run id> --fp8-smoke-usd <usd> (§3 step 3)")
-    if args.command in ("run", "rehearse") and not args.domain:
+    if args.command in ("run", "rehearse") and not (args.domain or args.gateway_url):
         p.error("--domain (or LOOM_DOMAIN) is required")
+    if args.command == "run" and args.gateway_url:
+        p.error("--gateway-url is for a local rehearsal: a paid session goes through the site")
     if args.command == "plan":
         sys.exit(cmd_plan(args))
     sys.exit(cmd_session(args, phase, table))

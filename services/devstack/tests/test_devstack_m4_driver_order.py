@@ -143,6 +143,15 @@ def test_the_70b_needs_the_fp8_smoke() -> None:
     )
 
 
+def test_gateway_url_is_for_a_local_rehearsal_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LOOM_DOMAIN", raising=False)
+    err = usage_error(*RUN_8B, *C3, "--gateway-url", "http://gateway:8080/v1")
+    assert "local rehearsal" in err
+    assert "--domain" in usage_error("rehearse")
+    args = m4.parser().parse_args(["rehearse", "--gateway-url", "http://gateway:8080/v1"])
+    assert args.gateway_url == "http://gateway:8080/v1" and args.domain is None
+
+
 @pytest.mark.parametrize(
     "argv",
     [
