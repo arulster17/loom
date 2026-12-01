@@ -408,6 +408,12 @@ is part of every benchmark config hash and changing it there would move them.
 
 Each milestone ends with a stop for the user's go-ahead before the next paid one.
 
+**Order from 2026-11-30 ([PLAN.md](PLAN.md), "Remaining Phase 1 order"):** a free check
+whether M4 can run against a gateway on the user's machine comes first. If it can, M4
+runs before M3 Stage B; if not, the order stays M3 → M4 → M5. The site stays up after
+M3 Stage B (no teardown). M4 and M5 have the user's standing approval within their caps
+(CLAUDE.md, "Spending money: ask first").
+
 | # | What | Paid? | Acceptance (§8.4 item in brackets) |
 |---|---|---|---|
 | M1 | Platform locally on the mock: gateway, billing worker, web app, Postgres, Redis, mock backend behind a local mTLS pod proxy, all in `docker compose up` | No | Sign up, free $5, create key, chat in the playground, call with the OpenAI Python SDK, see usage and balance drop [deliverable 1]; mock backend [deliverable 2]; unit tests for pricing, ledger, rate limiter, key hashing, reserve/settle; integration test request to usage to ledger including an aborted stream; cross-tenant tests; load test reporting TTFT and tokens/s [deliverable 4]; SDK unchanged, revoked key fails within 5 s, documented worst-case overshoot under concurrent load, gateway p50 overhead < 10 ms [acceptance] |
