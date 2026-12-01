@@ -181,8 +181,19 @@ How each was checked:
   Its first CI run (46724917201, one choice of 8,000 tokens) failed: the client broke
   out of a loop over a temporary generator, which closes httpx's response, so it hung
   up (`client_gone` after 0.2 s and 10 tokens) instead of stalling. The client now holds
-  the generator open while it waits for the cut. Not yet passed on the compose stack:
-  CI's `acceptance` job runs it on the branch.
+  the generator open while it waits for the cut. The next run (46742437097) was cut as
+  it should be and failed the prompt check, `prompt 31 != engine 248`: the engine counts
+  the prompt once per sequence (the mock at each sequence's first token,
+  `bench/src/loom_bench/mock/sim.py:367`, as vLLM v1 does for the child requests it fans
+  `n` out into) and billing once (contracts §9), so with 8 choices the check is now
+  engine prompt delta = 8 x billed (`engine_prompt_tokens`,
+  `services/devstack/src/loom_devstack/acceptance.py:678-685`). Passed on the compose
+  stack in CI run 46746974502 (2026-12-01, part 1b's `numbers.slow_reader`): the cut came
+  2.0 s after the client stopped reading, with the gateway at 3,420,336 bytes received
+  (3% of the 115 MB stream estimate) and 263,341 in its backlog; one `client_too_slow`
+  cut, row `aborted`; prompt 33 billed, 264 = 8 x 33 at the engine; the client saw 73
+  completion tokens, 1,932 billed, the engine generated 1,936, so 4 unbilled (bound
+  529, 7.6 ms per token); 149 completion tokens received and never forwarded.
 - **Pod killed mid-stream.** The client asked for `continuous_usage_stats`, so it saw the
   engine's own running usage on each chunk. The killed pod's counters die with it, so
   the reference is the last engine usage the client received: 12, billed 12. The client
