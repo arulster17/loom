@@ -1,7 +1,7 @@
 # Builds the Loom images (arm64: the box is a Graviton instance), pushes them to ECR by
 # digest and uploads the release manifest and the deploy bundle (with the pinned pod proxy
-# bundle, docs/phase1-m4-spec.md §2 P8) to the releases bucket (docs/phase1-m3-spec.md
-# §6.1, §6.12, §15 D1).
+# bundle and M4's acceptance request sets, docs/phase1-m4-spec.md §2 P8, P13) to the
+# releases bucket (docs/phase1-m3-spec.md §6.1, §6.12, §15 D1).
 #
 # Manual dispatch only, on a commit of `main`: the AWS role trusts the GitHub environment
 # `platform-images` (deployment branches: main only, set in the repository's settings, see
@@ -120,6 +120,35 @@ jobs:
           echo "PODPROXY_PATH=podproxy/$file" >> "$GITHUB_ENV"
           echo "PODPROXY_SHA256=$want" >> "$GITHUB_ENV"
 
+      # M4 P13 (docs/phase1-m4-spec.md §2): the request sets C10 sends, built here where
+      # the network is (the ShareGPT file is 673 MB, pinned by sha256, and the tokenizers
+      # come from the Hub at their registry revisions; the box sees neither) with
+      # `loom-m4-requests build` in the devstack image this run pushed, which carries the
+      # bench's code. The checkout is mounted read-only (experiment specs, registry, Lab
+      # leaderboards); no credential enters the container. The sets go into the deploy
+      # bundle at acceptance-requests/<file>; the manifest's acceptance_requests names each
+      # file's sha256, and `loom-deploy apply` places them in /var/lib/loom/acceptance/requests/.
+      - name: Acceptance request sets
+        run: |
+          set -euo pipefail
+          image=$(grep '^devstack=' out/images.txt | cut -d= -f2-)
+          docker pull --quiet "$image"
+          mkdir -p out/requests out/data
+          requests() {
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$PWD:/repo:ro" -v "$PWD/out/requests:/out" -v "$PWD/out/data:/data" \
+              "$image" loom-m4-requests "$@"
+          }
+          requests build --repo /repo --out /out/sets --download --cache-dir /data \
+            --source-commit "$GITHUB_SHA"
+          requests verify --dir /out/sets
+          mkdir -p deploy/acceptance-requests
+          cp out/requests/sets/* deploy/acceptance-requests/
+          files=$(cd deploy/acceptance-requests && sha256sum -- * \
+            | jq -cRn '[inputs | capture("^(?<sha>[0-9a-f]{64}) [ *](?<name>.+)$") | {(.name): .sha}] | add // error("no request set files")')
+          echo "$files" | jq .
+          echo "REQUESTS_FILES=$files" >> "$GITHUB_ENV"
+
       - name: Release manifest and bundle
         env:
           RELEASES_BUCKET: ${{ vars.LOOM_RELEASES_BUCKET }}
@@ -138,6 +167,7 @@ jobs:
             | tar --no-recursion --mtime=@0 --owner=0 --group=0 --numeric-owner -czf ../out/deploy.tar.gz -T -)
           tar -tzf out/deploy.tar.gz | grep -qx compose.prod.yml
           tar -tzf out/deploy.tar.gz | grep -qx "$PODPROXY_PATH"
+          tar -tzf out/deploy.tar.gz | grep -qx acceptance-requests/manifest.json
           migrations=$(find services/platform_common/src/loom_platform/migrations -name '*.sql' | wc -l)
           jq -n \
             --arg sha "$sha" \
@@ -148,6 +178,7 @@ jobs:
             --arg compose_sha "$(sha256sum deploy/compose.prod.yml | cut -d' ' -f1)" \
             --arg bundle_sha "$(sha256sum out/deploy.tar.gz | cut -d' ' -f1)" \
             --arg podproxy_path "$PODPROXY_PATH" --arg podproxy_sha "$PODPROXY_SHA256" \
+            --argjson requests "$REQUESTS_FILES" \
             '{sha: $sha,
               images: {gateway: $gateway, billing: $billing, web: $web, poolmgr: $poolmgr,
                        migrate: $devstack, caddy: $caddy,
@@ -155,7 +186,8 @@ jobs:
               migrations: $migrations,
               compose: {path: "releases/\($sha)/compose.prod.yml", sha256: $compose_sha},
               bundle: {path: "releases/\($sha)/deploy.tar.gz", sha256: $bundle_sha},
-              podproxy_bundle: {path: $podproxy_path, sha256: $podproxy_sha}}' \
+              podproxy_bundle: {path: $podproxy_path, sha256: $podproxy_sha},
+              acceptance_requests: {path: "acceptance-requests", files: $requests}}' \
             > out/manifest.json
           cat out/manifest.json
           # The files first, the manifest last: a manifest names only files that exist.

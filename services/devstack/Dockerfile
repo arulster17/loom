@@ -41,6 +41,15 @@ COPY services/devstack/src services/devstack/src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --package loom-devstack --extra acceptance
 
+# M4 (docs/phase1-m4-spec.md §2 P12): the Lab figures loom-m4-acceptance compares its load
+# test with, at their repository paths under /app, the image's checkout root
+# (LOOM_M4_LAB_DIR, loom_devstack.m4_lab; the driver's --lab-root defaults to /app).
+# .dockerignore lets exactly these files of reports/ through.
+ENV LOOM_M4_LAB_DIR=/app
+COPY reports/8b-config-sweep-v1/leaderboard.csv /app/reports/8b-config-sweep-v1/leaderboard.csv
+COPY reports/70b-h100-v2/leaderboard.csv /app/reports/70b-h100-v2/leaderboard.csv
+COPY docs/img/data/70b-h100-9f0853d7-load-sweep.csv /app/docs/img/data/70b-h100-9f0853d7-load-sweep.csv
+
 # The pod proxy's port; the engine stays on 127.0.0.1:8000 inside the container.
 EXPOSE 8443
 CMD ["loom-mockpod"]
