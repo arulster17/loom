@@ -35,6 +35,7 @@ from pathlib import Path
 
 import psycopg
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 from redis.asyncio import Redis
 
@@ -62,7 +63,7 @@ from loom_poolmgr.manager import (
 )
 from loom_poolmgr.metrics import PoolmgrMetrics
 from loom_poolmgr.metrics import serve as serve_metrics
-from loom_poolmgr.pki import Pki, write_dev_ca, write_new_ca
+from loom_poolmgr.pki import BACKDATE, Pki, write_dev_ca, write_new_ca
 from loom_poolmgr.provider import ServingProvider
 from loom_poolmgr.runpod import USER_AGENT, RunpodServing
 from loom_poolmgr.settings import PoolmgrSettings
@@ -158,12 +159,28 @@ async def _run(settings: PoolmgrSettings) -> int:
         if not (settings.poolmgr_client_cert and settings.poolmgr_client_key):
             print("loom-poolmgr: the CA needs LOOM_POOLMGR_CLIENT_CERT/KEY", file=sys.stderr)
             return 2
-        pki = Pki.load(
-            settings.poolmgr_ca_cert,
-            settings.poolmgr_ca_key,
-            settings.poolmgr_client_cert,
-            settings.poolmgr_client_key,
+        try:
+            pki = Pki.load(
+                settings.poolmgr_ca_cert,
+                settings.poolmgr_ca_key,
+                settings.poolmgr_client_cert,
+                settings.poolmgr_client_key,
+                ca_bundle=settings.poolmgr_ca_bundle,
+            )
+        except (OSError, ValueError) as e:
+            print(f"loom-poolmgr: the pod CA files: {e}", file=sys.stderr)
+            return 2
+        if pki.trust_count() > 1:
+            logging.getLogger("loom_poolmgr").warning(
+                "the trust bundle holds %d CAs: a pod CA rollover is in progress "
+                "(docs/runbook-pod-ca.md)",
+                pki.trust_count(),
+            )
+    elif settings.poolmgr_ca_bundle is not None:
+        print(
+            "loom-poolmgr: LOOM_POOLMGR_CA_BUNDLE needs LOOM_POOLMGR_CA_CERT/KEY", file=sys.stderr
         )
+        return 2
     else:
         pki = Pki.generate(state / "pki")  # dev only (production_problems requires the CA)
     if settings.poolmgr_ssh_key is not None:
@@ -312,7 +329,13 @@ async def _issuer_line(settings: PoolmgrSettings, replica: Replica) -> str | Non
         return f"certificate: not read ({type(e).__name__}: {e})"
     names = cert.issuer.get_attributes_for_oid(NameOID.COMMON_NAME)
     issuer = str(names[0].value) if names else cert.issuer.rfc4514_string()
-    line = f"certificate: issued by {issuer}, expires {cert.not_valid_after_utc:%Y-%m-%d %H:%M}Z"
+    # When the manager issued it (it backdates notBefore): the rollover's gates compare
+    # it with the new manager's start (docs/runbook-pod-ca.md).
+    issued = cert.not_valid_before_utc + BACKDATE
+    line = (
+        f"certificate: issued by {issuer}, issued {issued:%Y-%m-%d %H:%M:%S}Z, "
+        f"expires {cert.not_valid_after_utc:%Y-%m-%d %H:%M}Z"
+    )
     if settings.poolmgr_ca_cert:
         try:
             ca = x509.load_pem_x509_certificate(settings.poolmgr_ca_cert.read_bytes())
@@ -323,9 +346,37 @@ async def _issuer_line(settings: PoolmgrSettings, replica: Replica) -> str | Non
     return line
 
 
+def _bundle_line(settings: PoolmgrSettings) -> str | None:
+    """`status`'s line about the trust bundle (`LOOM_POOLMGR_CA_BUNDLE`): its CAs, the
+    signer marked, and whether a rollover is in progress (more than the signer)."""
+    if settings.poolmgr_ca_bundle is None:
+        return None if settings.poolmgr_ca_cert is None else "trust bundle: the signing CA alone"
+    try:
+        certs = x509.load_pem_x509_certificates(settings.poolmgr_ca_bundle.read_bytes())
+        signer = (
+            x509.load_pem_x509_certificate(settings.poolmgr_ca_cert.read_bytes())
+            if settings.poolmgr_ca_cert
+            else None
+        )
+    except (OSError, ValueError) as e:
+        return f"trust bundle: not read ({type(e).__name__}: {e})"
+    parts = []
+    for cert in certs:
+        names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        name = str(names[0].value) if names else cert.subject.rfc4514_string()
+        sha = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()[:8]
+        mark = ", signer" if cert == signer else ""
+        parts.append(f"{name} ({sha}{mark}, expires {cert.not_valid_after_utc:%Y-%m-%d}Z)")
+    count = f"{len(certs)} CA{'s' if len(certs) != 1 else ''}"
+    rollover = ", rollover in progress" if len(certs) > 1 else ""
+    return f"trust bundle: {count}{rollover}: {'; '.join(parts)}"
+
+
 async def _status(settings: PoolmgrSettings) -> int:
     config = load_serving(settings.poolmgr_serving_yaml, check_registry=False)
     now = dt.datetime.now(dt.UTC)
+    if line := _bundle_line(settings):
+        print(line)
     redis = Redis.from_url(settings.redis_url)
     try:
         async with await psycopg.AsyncConnection.connect(

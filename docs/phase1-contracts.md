@@ -120,7 +120,7 @@ Settings are `LOOM_*` environment variables, read by `loom_platform.settings.Pla
 | `LOOM_DEFAULT_ORG_RPM` / `_TPM` / `_CONCURRENCY` | 120 / 400000 / 16 | gateway |
 | `LOOM_SIGNUP_PROMO_MICROS` | 5000000 | web (admin approval) |
 | `LOOM_CLOUD` / `LOOM_REGION` | `local` / empty | gateway (usage events) |
-| `LOOM_GATEWAY_CLIENT_CERT` / `_KEY`, `LOOM_POD_CA_CERT` | none | gateway (mTLS to pods; required outside `LOOM_ENV=dev`). *(M3)* Reloaded: the gateway checks the files every 60 s and uses a changed set for new upstream connections (§9). `LOOM_POD_CA_CERT` may hold several CA certificates (old and new during a rollover; any of them is trusted). The client certificate and key may be the pool manager's combined file (key and certificate in one PEM, in `LOOM_POOLMGR_GATEWAY_CERT_DIR`) |
+| `LOOM_GATEWAY_CLIENT_CERT` / `_KEY`, `LOOM_POD_CA_CERT` | none | gateway (mTLS to pods; required outside `LOOM_ENV=dev`). *(M3)* Reloaded: the gateway checks the files every 60 s and uses a changed set for new upstream connections (§9). `LOOM_POD_CA_CERT` may hold several CA certificates (old and new during a rollover; any of them is trusted); *(M4-1)* on the box `loom-deploy` renders it from the secrets `pod-ca` and `pod-ca-next` (the trust bundle, `docs/m4-1-ca-rollover-spec.md`), and a change to it alone does not recreate the gateway. The client certificate and key may be the pool manager's combined file (key and certificate in one PEM, in `LOOM_POOLMGR_GATEWAY_CERT_DIR`) |
 | `LOOM_GATEWAY_CERT_CHECK_S` | 60 | *(M3)* gateway: how often (seconds, a positive number) it checks its client certificate file and `LOOM_POD_CA_CERT` for a change and reloads its TLS context for new upstream connections (§9); the checks run before an upstream request and at a metrics scrape, at most this often. Tests use 1 |
 | `LOOM_CORS_ORIGINS` | `http://localhost:3000` | gateway |
 | `LOOM_REDIS_SOCKET_TIMEOUT_S` / `LOOM_REDIS_CONNECT_TIMEOUT_S` | 2 / 1 | gateway, billing: a frozen or unreachable Redis fails a call within this (gateway: 503 `service_unavailable`, `/ready` 503); billing raises the read timeout to its blocking read + 3 s |
@@ -145,7 +145,8 @@ Settings are `LOOM_*` environment variables, read by `loom_platform.settings.Pla
 | `LOOM_PLAYGROUND_KEY_SECRET` / `LOOM_PLAYGROUND_KEY_TTL_S` | derived from `AUTH_SECRET` / 3600 | web: playground keys (§5) *(wave 2)* |
 | `LOOM_NOTIFY_STREAM` | `loom:notify` | billing: notifications outbox (§7) *(wave 2)* |
 | `LOOM_POOLMGR_SERVING_YAML` | unset: `LOOM_SERVING_YAML`, else the repo's `config/serving.yaml`; compose: `/loom-config/serving.yaml` (the committed file, `provider: local`) | pool manager |
-| `LOOM_POOLMGR_CA_CERT` / `LOOM_POOLMGR_CA_KEY` | none; compose: the dev CA in `.dev/certs` (`ca.crt`, `ca.key`), the one the gateway trusts as `LOOM_POD_CA_CERT` | pool manager: the Loom pod CA it issues pod server certificates from (SAN = pod id, `serving.yaml` `server_cert_days`). Required outside dev; dev without them: a CA generated in the state directory |
+| `LOOM_POOLMGR_CA_CERT` / `LOOM_POOLMGR_CA_KEY` | none; compose: the dev CA in `.dev/certs` (`ca.crt`, `ca.key`) | pool manager: the Loom pod CA it issues pod server certificates from (SAN = pod id, `serving.yaml` `server_cert_days`): the signer; the gateway trusts the bundle (`LOOM_POD_CA_CERT`), which holds it. Required outside dev; dev without them: a CA generated in the state directory |
+| `LOOM_POOLMGR_CA_BUNDLE` | none (the signing CA alone); box: `/run/loom/secrets/poolmgr/ca-bundle.crt` | *(M4-1)* pool manager: its trust bundle, one or more CA certificates (PEM): the CAs it trusts for pods' server certificates, and what it sends as each pod's `ca.crt` (the pod's client-trust bundle, §9). `loom-deploy` renders it from `pod-ca` plus `pod-ca-next`, the same bundle as the gateway's `LOOM_POD_CA_CERT`. The manager refuses to start when the file is empty, holds anything but CERTIFICATE blocks or a certificate that is not a CA, or lacks the signing CA; an expired CA is a warning. Optional everywhere |
 | `LOOM_POOLMGR_CLIENT_CERT` / `LOOM_POOLMGR_CLIENT_KEY` | none; compose: `.dev/certs/loom-poolmgr.{crt,key}` (`loom-devcerts --client loom-poolmgr`) | pool manager: its own client certificate (clientAuth, signed by that CA) for health checks and probes through each pod's proxy. Required with the CA |
 | `LOOM_POOLMGR_SSH_KEY` | none (dev: a key generated in the state directory) | pool manager: the private key serving pods authorize (`<key>.pub` next to it). Required outside dev |
 | `LOOM_POOLMGR_LEASE_BUCKET` | none (dev: lease records kept in memory) | pool manager: S3 bucket of the pod lease records `serving/leases/<pod id>`. Required outside dev |
@@ -993,7 +994,10 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   start does not stop the gateway (the manager, deployed after it, writes the file): until
   the files load, upstream requests fail as connect errors (502 `upstream_lost`), and each
   check retries the load. `LOOM_POD_CA_CERT` may hold several CA certificates (old and
-  new during a rollover) and the gateway trusts any of them. The gateway exports
+  new during a rollover) and the gateway trusts any of them. *(M4-1)* The pool manager
+  and every pod trust the same bundle: the manager's `LOOM_POOLMGR_CA_BUNDLE` is its own
+  trust root and each pod's `ca.crt`, its client-trust bundle, so a rollover makes no
+  handshake fail (`docs/m4-1-ca-rollover-spec.md`). The gateway exports
   `loom_gateway_client_cert_expiry_seconds` (alarm G3). `loom-poolmgr rekey [--model M]`
   re-issues every ready pod's server certificate now (the SIGHUP path below);
   `loom-poolmgr new-ca --out DIR` writes a new CA outside dev. The rollover steps are in
@@ -1020,7 +1024,8 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   in M1, so this is exact today). Non-streaming responses carry the engine's total.
 - **Proxy behaviour** (`loom_podproxy`, tests in `services/podproxy/tests`): source-address
   allowlist (`LOOM_PODPROXY_ALLOW_IPS`) checked before the TLS handshake; TLS 1.3 only; a
-  client certificate chaining to Loom's CA with `clientAuth` (a pod's own server
+  client certificate chaining to a CA in the pod's client-trust bundle (`ca.crt`; Loom's
+  CA, both CAs during a rollover) with `clientAuth` (a pod's own server
   certificate is refused); token checked before the route (403, then 404); HTTP/1.1 with
   keep-alive, ALPN `http/1.1` only (no HTTP/2 in M1). Its own errors are OpenAI-shaped and
   close the connection: 403 `forbidden`, 404 `not_found`, 413 `too_large` (body over
@@ -1040,7 +1045,9 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   ships it on SSH stdin, checks the sha256 and installs it into `/opt/loom/proxy-venv`
   with `pip install --no-index`.
 - **On a serving pod** the manager writes `/etc/loom/proxy/{server.crt,server.key,ca.crt,
-  token,allow}` (0600, owned by `loomproxy`, over SSH stdin only) and runs the proxy as
+  token,allow}` (0600, owned by `loomproxy`, over SSH stdin only; `ca.crt` is the pod's
+  client-trust bundle, the manager's `LOOM_POOLMGR_CA_BUNDLE` or else its signing CA,
+  *M4-1*) and runs the proxy as
   `loomproxy` on `:8443` with `--token-file` and `--allow-ip-file` (one CIDR or address
   per line: `serving.yaml` `gateway_egress_cidrs`). **SIGHUP** reloads certificate, key,
   CA, token and allowlist from those files for new connections; open connections are
