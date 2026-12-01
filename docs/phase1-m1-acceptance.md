@@ -170,6 +170,13 @@ How each was checked:
   gateway received from the engine, not what it forwarded, and a client that stops
   reading is cut (`client_too_slow`; contracts §9 "Stream reading"). The item now also
   bounds the unbilled residual and adds part 1b, a slow reader; this run predates both.
+  Part 1b only proves the cut if its stream (8,000 tokens with top-20 logprobs, about
+  14 MB on the mock) outgrows every buffer between the gateway and the client, so it
+  records how far in the cut fell: `gateway_received_bytes_at_cut` (the gateway's
+  `stream cut: client too slow` log line, `received_bytes`) against
+  `stream_bytes_estimate` (8,000 x the mean event size the client read), in
+  `numbers.slow_reader`. Not yet run on the compose stack: CI's `acceptance` job runs
+  it on the branch.
 - **Pod killed mid-stream.** The client asked for `continuous_usage_stats`, so it saw the
   engine's own running usage on each chunk. The killed pod's counters die with it, so
   the reference is the last engine usage the client received: 12, billed 12. The client

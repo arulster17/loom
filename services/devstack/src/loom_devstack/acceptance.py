@@ -610,6 +610,47 @@ def mean_interval(times: list[float]) -> float:
     return (times[-1] - times[0]) / (len(times) - 1)
 
 
+CUT_LOG_MSG = "stream cut: client too slow"  # the gateway's warning at each cut
+
+
+def cut_log_fields(logs: str, request_id: str) -> dict[str, Any] | None:
+    """The fields of the gateway's `stream cut: client too slow` line for this request
+    (contracts §9 "Stream reading", Metrics: `received_bytes`, `backlog_bytes`,
+    `completion_tokens_received`), from its JSON log lines; None if there is none."""
+    for line in logs.splitlines():
+        if CUT_LOG_MSG not in line or request_id not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            isinstance(obj, dict)
+            and obj.get("msg") == CUT_LOG_MSG
+            and obj.get("request_id") == request_id
+        ):
+            return obj
+    return None
+
+
+def gateway_cut_log(stack: Stack, request_id: str, timeout_s: float = 10) -> dict[str, Any]:
+    """`cut_log_fields` from the gateway container's log, polled until the line shows."""
+    gw = container(stack, "gateway")
+    t0 = time.monotonic()
+    while True:
+        r = subprocess.run(
+            ["docker", "logs", gw], capture_output=True, text=True, errors="replace", timeout=60
+        )
+        fields = cut_log_fields(r.stdout + r.stderr, request_id)
+        if fields is not None:
+            return fields
+        check(
+            time.monotonic() - t0 < timeout_s,
+            f"no `{CUT_LOG_MSG}` line for {request_id} in the gateway's log",
+        )
+        time.sleep(0.5)
+
+
 def residual_bound(tpot: float, n: int = 1) -> int:
     """The most tokens the engine may generate after the gateway's last read and still
     pass: n x ceil(RESIDUAL_BUDGET_S / tpot) + 1 (tpot floored at 1 ms: chunks that
@@ -1125,6 +1166,14 @@ class Acceptance:
         seen = 0
         last_seen: dict[str, Any] | None = None
         times: list[float] = []
+        event_bytes: list[int] = []  # the size of each data event the client read
+
+        def lines(it: Iterator[str]) -> Iterator[str]:
+            for line in it:
+                if line.startswith("data:") and line != "data: [DONE]":
+                    event_bytes.append(len(line.encode()) + 2)  # the event's "\n\n"
+                yield line
+
         transport = httpx.HTTPTransport(
             socket_options=[(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)]
         )
@@ -1136,7 +1185,7 @@ class Acceptance:
         ):
             check(r.status_code == 200, f"slow reader: {r.status_code}")
             rid = r.headers["x-loom-request-id"]
-            for ev in sse_events(r.iter_lines()):
+            for ev in sse_events(lines(r.iter_lines())):
                 if isinstance(ev, dict) and ev.get("choices"):
                     last_seen = ev.get("usage")
                     if ev["choices"][0].get("delta", {}).get("content"):
@@ -1191,7 +1240,24 @@ class Acceptance:
         check(cuts == 1, f"slow reader: {cuts} client_too_slow cuts, expected 1")
         unsent = self.sample("loom_gateway_unforwarded_completion_tokens_total", unforwarded) - u0
         check(unsent >= 1, f"slow reader: unforwarded completion tokens went up by {unsent}")
+        # How far into the stream the cut fell: the bytes the gateway had read when it
+        # cut (its log line), against the whole stream as the client's chunks size it.
+        # The margin is what keeps 1b meaningful: the stream must outgrow every buffer
+        # between the gateway and the client, or the cut never comes.
+        cut_line = gateway_cut_log(self.stack, rid)
+        received_bytes = int(cut_line["received_bytes"])
+        mean_event = sum(event_bytes) / len(event_bytes) if event_bytes else 0.0
+        stream_bytes = round(mean_event * SLOW_READER_TOKENS)
         res.numbers["slow_reader"] = {
+            "gateway_received_bytes_at_cut": received_bytes,
+            "gateway_backlog_bytes_at_cut": int(cut_line["backlog_bytes"]),
+            "gateway_completion_tokens_at_cut": int(cut_line["completion_tokens_received"]),
+            "client_mean_event_bytes": round(mean_event),
+            "stream_bytes_estimate": stream_bytes,
+            "cut_at_fraction_of_stream": (
+                round(received_bytes / stream_bytes, 3) if stream_bytes else None
+            ),
+            "billed_bytes_estimate": round(mean_event * row["completion_tokens"]),
             "client_received_completion_tokens": last_seen["completion_tokens"],
             "billed_completion_tokens": row["completion_tokens"],
             "engine_generated_completion_tokens": g1 - g0,

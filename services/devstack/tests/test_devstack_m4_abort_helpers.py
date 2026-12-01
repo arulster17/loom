@@ -5,6 +5,10 @@ labelled gateway metric read. No stack needed."""
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,6 +16,7 @@ import httpx
 import pytest
 
 from loom_devstack import acceptance as acc
+from loom_gateway.logs import JsonFormatter
 
 METRICS = """\
 # HELP loom_gateway_stream_aborts_total Streams that ended early
@@ -59,3 +64,52 @@ def test_sample_matches_the_exact_label_set(monkeypatch: pytest.MonkeyPatch) -> 
     assert sample(run, name, {"model": "qwen3-8b"}) == 0.0  # type: ignore[arg-type]
     unforwarded = "loom_gateway_unforwarded_completion_tokens_total"
     assert sample(run, unforwarded, {"model": "qwen3-8b"}) == 4321.0  # type: ignore[arg-type]
+
+
+def _cut_line(request_id: str, **fields: Any) -> str:
+    """A cut line as the gateway writes it (its JSON formatter, `_log_cut`'s fields)."""
+    record = logging.LogRecord(
+        "loom_gateway.request", logging.WARNING, "proxy.py", 1, acc.CUT_LOG_MSG, None, None
+    )
+    record.fields = {  # type: ignore[attr-defined]
+        "request_id": request_id,
+        "model": "qwen3-8b",
+        "received_bytes": 270_000,
+        "backlog_bytes": 263_000,
+        "completion_tokens_received": 150,
+        **fields,
+    }
+    return JsonFormatter().format(record)
+
+
+def test_cut_log_fields_finds_this_request_s_cut() -> None:
+    rid = "5b0c8f7e-0000-4000-8000-000000000001"
+    other = "5b0c8f7e-0000-4000-8000-000000000002"
+    logs = "\n".join(
+        [
+            "not json, " + acc.CUT_LOG_MSG + " " + rid,
+            _cut_line(other, received_bytes=1),
+            json.dumps({"msg": "request done", "request_id": rid}),
+            _cut_line(rid),
+            "",
+        ]
+    )
+    fields = acc.cut_log_fields(logs, rid)
+    assert fields is not None
+    assert fields["received_bytes"] == 270_000
+    assert fields["backlog_bytes"] == 263_000
+    assert fields["completion_tokens_received"] == 150
+    assert acc.cut_log_fields(logs.replace(_cut_line(rid), ""), rid) is None
+
+
+def test_cut_log_message_and_fields_match_the_gateway() -> None:
+    """The gateway's `_log_cut` logs the message and fields the driver reads (read as
+    text: importing loom_gateway.proxy needs fcntl)."""
+    spec = importlib.util.find_spec("loom_gateway")
+    assert spec is not None and spec.submodule_search_locations
+    source = (Path(next(iter(spec.submodule_search_locations))) / "proxy.py").read_text(
+        encoding="utf-8"
+    )
+    assert f'"{acc.CUT_LOG_MSG}"' in source
+    for name in ("received_bytes", "backlog_bytes", "completion_tokens_received"):
+        assert f'"{name}"' in source
