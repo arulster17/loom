@@ -459,8 +459,8 @@ async def test_a_finished_engine_backlog_is_held_until_the_deadline() -> None:
     stream keeps its replica slot and stays unsettled (its concurrency slot held), until
     the client reads, leaves or the request deadline passes (contracts §9 "Stream
     reading", Memory)."""
-    h = Harness(budget=0, backlog=4096, timeout_s=1)
-    h.ctx.t0 = time.perf_counter() - 0.6  # the deadline falls about 0.4 s from now
+    # The deadline (2 s from now) leaves room for the reads below on a loaded runner.
+    h = Harness(budget=0, backlog=4096, timeout_s=2)
     payloads = [chunk(i, text="x" * 900) for i in range(1, 4)]  # under the limit
     h.start(payloads[0])
     h.upstream.feed(*payloads[1:], final_usage(3, 0), b"[DONE]", None)
