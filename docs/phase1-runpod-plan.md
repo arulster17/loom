@@ -152,8 +152,11 @@ How it works:
    `GET /metrics`, flushes every streamed chunk immediately, logs no request bodies.
 6. **Gateway.** Connects to `<public ip>:<mapped port>` (read from the RunPod API, as
    `runpod_api.public_ssh` reads the SSH mapping), verifies the server certificate
-   against the CA **and** that its name is the expected pod id, and keeps a pooled
-   HTTP/2 connection per pod, so TLS handshakes stay off the request path.
+   against the CA **and** that its name is the expected pod id, and keeps pooled
+   HTTP/1.1 keep-alive connections (the proxy offers only `http/1.1`): one per concurrent
+   request, closed after httpx's default 5 s idle, so a request after an idle gap pays a
+   new TCP connect and TLS handshake. Keeping them longer (under the proxy's 75 s idle
+   timeout) is an open decision; `loom_gateway_upstream_connect_seconds` shows the cost.
 
 The gateway also adds a random per-pod request token header that the proxy checks.
 It costs nothing and keeps a mis-issued client certificate from being enough on its own.
@@ -166,8 +169,13 @@ IP. Both refuse anyone without our keys; a flood on either can still degrade tha
 token. The bench's pods landed in Sweden, Iceland and Missouri. Serving pods are pinned
 to US datacenters (`dataCenterIds`), which narrows stock (open question 7). The brief's
 "p50 gateway overhead < 10 ms" is measured as time spent inside the gateway; the
-gateway-to-pod round trip is reported next to it, not hidden in it. Neither has been
-measured yet (M4 does).
+gateway-to-pod round trip is reported next to it, not hidden in it. The gateway exports
+the round trip as `loom_gateway_upstream_rtt_seconds{model, replica}` (the kernel's
+minimum TCP RTT of the connection, Linux `TCP_INFO` min_rtt: a floor, no queueing) and
+new-connection setup as `loom_gateway_upstream_connect_seconds{model, replica, phase}`
+(`tcp`, `tls`); contracts §9 "Network timing". If `tls` minus RTT is well above a few
+ms, the TCP peer may be a RunPod relay rather than the pod, and the `tls` time is the
+upper bound to report. Neither has been measured on real pods yet (M4 does).
 
 ## 5. Replica lifecycle
 
@@ -296,7 +304,7 @@ that vLLM 0.30.0 honours it.
 
 | Metric | Source | Notes |
 |---|---|---|
-| Requests/s, errors by code, gateway overhead p50/p99, gateway-to-pod RTT | Gateway (Prometheus client) | Overhead and RTT reported separately |
+| Requests/s, errors by code, gateway overhead p50/p99, gateway-to-pod RTT | Gateway (Prometheus client) | Overhead and RTT reported separately. RTT: `loom_gateway_upstream_rtt_seconds` (kernel min_rtt, a floor) and `loom_gateway_upstream_connect_seconds` (new connections, `tcp`/`tls`; `tls - rtt` is the relay check) |
 | TTFT, TPOT, end-to-end latency per model and replica | Gateway timings, and vLLM's `vllm:time_to_first_token_seconds` / `vllm:e2e_request_latency_seconds` histograms | Compared with the Lab's measured percentiles at the same load |
 | Running and waiting requests, KV-cache use, preemptions, prefix-cache hit rate, prompt and generation token counters | vLLM `/metrics` through the proxy, scraped every 15 s | The same metrics the Lab records server-side |
 | GPU utilisation and memory | RunPod API pod runtime (per-GPU utilisation, as the console shows) | No exporter in the pod; to verify the fields in M4 |

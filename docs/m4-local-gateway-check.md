@@ -16,8 +16,9 @@ the host pulls the vLLM image), never the control plane. The allowlist is a conf
 as it stays the same during a session. The changes are config, a compose override run as
 its own project, a small script and runbook steps, about 1.5 to 2 days in all, no change
 to the serving design. Two gaps block M4 wherever it runs and are not home costs: the
-poolmgr image has no `ssh` binary, and there is no M4 driver or gateway-to-pod RTT metric
-yet. Nothing was built; the order is the user's decision (last section).
+poolmgr image has no `ssh` binary, and there is no M4 driver yet. (The gateway-to-pod
+RTT metric now exists: contracts §9 "Network timing".) Nothing was built; the order is
+the user's decision (last section).
 
 ## The allowlist and the "another IP is refused" check
 
@@ -84,7 +85,7 @@ must check on a real pod".
 | Refuses a request from another IP | Needs a change (runbook way (a)) |
 | Usage equals the engine's tokens, incl. client abort and pod terminated mid-stream | Runs as is once the stack runs |
 | Cold start recorded | Runs as is |
-| Gateway-to-pod RTT recorded | Weaker proof (home RTT, not us-east-1); the metric does not exist anywhere yet |
+| Gateway-to-pod RTT recorded | Weaker proof (home RTT, not us-east-1); the metric exists (`loom_gateway_upstream_rtt_seconds`, contracts §9 "Network timing") |
 | GPU metrics recorded | Runs as is |
 | Load test at the Lab's goodput within the Lab's intervals plus RTT | Weaker proof: home uplink, Wi-Fi jitter, shared CPU. Bandwidth is fine (about 1-2 Mbit/s down for the 8B, 3-6 for the 70B) |
 | Engine log holds no prompt text | Runs as is |
@@ -123,7 +124,8 @@ $2.67 at 1200 s. What else the TTL changes:
 
 Needed for M4 wherever it runs, so not counted above: `openssh-client` in
 `services/poolmgr/Dockerfile` (`OpenSshExec` runs `ssh`, `cli.py:192`; the slim image has
-none), about 1 h; a gateway-to-pod RTT metric and an M4 acceptance driver, 1-2 days; the
+none), about 1 h; an M4 acceptance driver, 1-2 days (it reads the RTT metric, contracts
+§9 "Network timing", from the gateway's `/metrics` before and after each load window); the
 RunPod serving account (the user). M4-1 is needed before real pods serve customers
 ([plan](phase1-runpod-plan.md):551), so before M5 or an AWS M4 run, not before a home run
 with no customer traffic; its deliverables are mostly AWS side. AWS only: dropping

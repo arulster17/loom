@@ -979,9 +979,11 @@ servable model: `mock-pod-1` serves `qwen3-8b`, `mock-pod-2` serves
 `llama-3.3-70b-instruct-fp8` (`loom-mockpod`). The compose service name is the pod id, so
 a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
 
-- **Transport**: `https://<replica url>` (from the pool state), TLS 1.3, HTTP/2 where
-  available, pooled connections. Client certificate `LOOM_GATEWAY_CLIENT_CERT` /
-  `_KEY`; the server certificate must chain to `LOOM_POD_CA_CERT` and name
+- **Transport**: `https://<replica url>` (from the pool state), TLS 1.3, HTTP/1.1
+  keep-alive (the client offers h2, the proxy only `http/1.1`, below), pooled
+  connections: one per concurrent request, closed after 5 s idle (httpx's default
+  keep-alive expiry; `upstream_client` sets none). Client certificate
+  `LOOM_GATEWAY_CLIENT_CERT` / `_KEY`; the server certificate must chain to `LOOM_POD_CA_CERT` and name
   `replica.server_name` (the pod id; `mock-pod-1` in M1).
 - **Client certificate rotation and CA bundle** *(M3)*: the pool manager issues the
   gateway's client certificate (`clientAuth`, 7 days) every 24 h, or at start when the
@@ -1002,6 +1004,18 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   re-issues every ready pod's server certificate now (the SIGHUP path below);
   `loom-poolmgr new-ca --out DIR` writes a new CA outside dev. The rollover steps are in
   `docs/runbook-pod-ca.md`.
+- **Network timing** *(M4)*: reported next to `loom_gateway_overhead_seconds`, never in
+  it (phase1-runpod-plan.md §4 "Latency"; `loom_gateway.upstream_timing`).
+  `loom_gateway_upstream_rtt_seconds{model, replica}` is observed once per upstream
+  response: the kernel's minimum TCP RTT (Linux `TCP_INFO` min_rtt) of the connection
+  that carried it, with no gateway or pod processing time. Being a minimum, it is a
+  floor and shows no queueing. `loom_gateway_upstream_connect_seconds{model, replica,
+  phase}` covers new connections only: `tcp` is the TCP connect (one round trip), `tls`
+  the TLS 1.3 handshake (one round trip plus handshake crypto); its `tcp` count is the
+  number of new connections. Both upstream requests (`_send` and `/tokenize`) are timed.
+  A failed connect or handshake records no sample (it counts in
+  `loom_gateway_upstream_failures_total`). Off Linux the RTT series is absent, never 0.
+  `tls` minus RTT well above a few ms suggests the TCP peer is a relay, not the pod.
 - **Header** `X-Loom-Pod-Token: <replica.token>`; the proxy refuses a request without
   it (403). No client headers are forwarded except `Content-Type` and `Accept`.
 - **Paths** the proxy forwards: `POST /v1/chat/completions`, `POST /v1/completions`,
