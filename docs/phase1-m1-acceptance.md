@@ -170,13 +170,19 @@ How each was checked:
   gateway received from the engine, not what it forwarded, and a client that stops
   reading is cut (`client_too_slow`; contracts §9 "Stream reading"). The item now also
   bounds the unbilled residual and adds part 1b, a slow reader; this run predates both.
-  Part 1b only proves the cut if its stream (8,000 tokens with top-20 logprobs, about
-  14 MB on the mock) outgrows every buffer between the gateway and the client, so it
-  records how far in the cut fell: `gateway_received_bytes_at_cut` (the gateway's
-  `stream cut: client too slow` log line, `received_bytes`) against
-  `stream_bytes_estimate` (8,000 x the mean event size the client read), in
-  `numbers.slow_reader`. Not yet run on the compose stack: CI's `acceptance` job runs
-  it on the branch.
+  Part 1b only proves the cut if its stream outgrows every buffer between the gateway
+  and the client, so it records how far in the cut fell: `gateway_received_bytes_at_cut`
+  (the gateway's `stream cut: client too slow` log line, `received_bytes`) against
+  `stream_bytes_estimate` (n x 8,000 x the bytes per token the client read), in
+  `numbers.slow_reader`, and notes a cut more than half way in. Its stream is 8 choices
+  x 8,000 tokens with top-20 logprobs, about 115 MB on the mock, 7 times the most every
+  buffer on the compose path can hold together (about 16 MB at the Linux maxima; the
+  table is at `SLOW_READER_CHOICES`, `services/devstack/src/loom_devstack/acceptance.py`).
+  Its first CI run (46724917201, one choice of 8,000 tokens) failed: the client broke
+  out of a loop over a temporary generator, which closes httpx's response, so it hung
+  up (`client_gone` after 0.2 s and 10 tokens) instead of stalling. The client now holds
+  the generator open while it waits for the cut. Not yet passed on the compose stack:
+  CI's `acceptance` job runs it on the branch.
 - **Pod killed mid-stream.** The client asked for `continuous_usage_stats`, so it saw the
   engine's own running usage on each chunk. The killed pod's counters die with it, so
   the reference is the last engine usage the client received: 12, billed 12. The client
