@@ -1006,16 +1006,24 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   `docs/runbook-pod-ca.md`.
 - **Network timing** *(M4)*: reported next to `loom_gateway_overhead_seconds`, never in
   it (phase1-runpod-plan.md §4 "Latency"; `loom_gateway.upstream_timing`).
-  `loom_gateway_upstream_rtt_seconds{model, replica}` is observed once per upstream
-  response: the kernel's minimum TCP RTT (Linux `TCP_INFO` min_rtt) of the connection
-  that carried it, with no gateway or pod processing time. Being a minimum, it is a
-  floor and shows no queueing. `loom_gateway_upstream_connect_seconds{model, replica,
-  phase}` covers new connections only: `tcp` is the TCP connect (one round trip), `tls`
-  the TLS 1.3 handshake (one round trip plus handshake crypto); its `tcp` count is the
-  number of new connections. Both upstream requests (`_send` and `/tokenize`) are timed.
-  A failed connect or handshake records no sample (it counts in
-  `loom_gateway_upstream_failures_total`). Off Linux the RTT series is absent, never 0.
-  `tls` minus RTT well above a few ms suggests the TCP peer is a relay, not the pod.
+  `loom_gateway_upstream_rtt_seconds{model, replica}` is observed once per `_send`
+  response (generation requests, a context-fit resend included), read when its headers
+  arrive: the kernel's minimum TCP RTT (Linux `TCP_INFO` min_rtt) of the connection that
+  carried it, with no gateway or pod processing time. Being a minimum, it is a floor and
+  shows no queueing. `loom_gateway_upstream_connect_seconds{model, replica, phase}`
+  covers new connections only: `tcp` is the TCP connect (one round trip), `tls` the TLS
+  1.3 handshake (one round trip plus handshake crypto). Both `_send` and the context
+  fit's `/tokenize` add to it; `/tokenize` adds no RTT sample. A failed TCP connect
+  records nothing; a failed handshake records its `tcp` sample but no `tls`. So the `tcp`
+  count is the number of TCP connects, those whose handshake then failed included, and
+  on an https replica `tcp` count minus `tls` count is the failed handshakes. A failed
+  `_send` counts in `loom_gateway_upstream_failures_total`; a failed `/tokenize` does
+  not (the engine's 400 stands). Off Linux the RTT series is absent, never 0. `tls` minus RTT well above a few
+  ms suggests the TCP peer is a relay, not the pod. Both series are labelled by pod id,
+  which changes at every wake (§10): when a model's pool changes, the gateway drops the
+  series of its replicas that left (`Router.pool`, `GatewayMetrics.forget_replicas`). A
+  request still in flight on a dropped replica can add its series back; the next pool
+  change drops it again.
 - **Header** `X-Loom-Pod-Token: <replica.token>`; the proxy refuses a request without
   it (403). No client headers are forwarded except `Content-Type` and `Accept`.
 - **Paths** the proxy forwards: `POST /v1/chat/completions`, `POST /v1/completions`,

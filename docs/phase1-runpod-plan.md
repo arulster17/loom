@@ -70,8 +70,8 @@ AWS us-east-1, one EC2 instance (t4g.medium) ----------------------------+
 |  Caddy -> web (Next.js) / gateway (FastAPI) / Grafana (admin only)      |
 |  billing worker, pool manager, Redis (AOF), Prometheus                  |
 +--------------------------------------------------------------------------+
-        |  TLS (rds.force_ssl)              |  mTLS over the internet, HTTP/2,
-        v                                   |  pooled connections
+        |  TLS (rds.force_ssl)              |  mTLS over the internet, HTTP/1.1
+        v                                   |  keep-alive, pooled connections
 RDS PostgreSQL (db.t4g.micro)               v
                                RunPod Secure Cloud pods (US datacenters)
                                +---------------------------------------+

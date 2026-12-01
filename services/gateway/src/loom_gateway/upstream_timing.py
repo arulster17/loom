@@ -5,12 +5,13 @@ Measured beside `loom_gateway_overhead_seconds`, never inside it:
 - `connect_trace` is the httpcore `trace` extension of one upstream request. For each new
   connection it observes `loom_gateway_upstream_connect_seconds`: phase `tcp` (connect)
   and `tls` (handshake), each from `.started` to its `.complete`. A reused keep-alive
-  connection fires neither, and a `.failed` is already counted by
-  `loom_gateway_upstream_failures`.
+  connection fires neither, and a `.failed` records nothing (a failed handshake still
+  has its `tcp` sample: the connect completed).
 - `min_rtt_s` reads the kernel's minimum TCP RTT (Linux `TCP_INFO` min_rtt) of the
   connection that carried a response, for `loom_gateway_upstream_rtt_seconds`. It holds
   no gateway or pod processing time; being a minimum, it is a floor that shows no
-  queueing.
+  queueing. Read it before the body: a response with `connection: close` closes its
+  connection once the body is read.
 """
 
 from __future__ import annotations
@@ -65,7 +66,10 @@ def connect_trace(
 
 def min_rtt_s(response: Any) -> float | None:
     """The kernel's minimum TCP RTT, in seconds, of the connection that carried
-    `response`; None where it cannot be read (not Linux, no socket, no sample yet)."""
+    `response`; None where it cannot be read (not Linux, no socket, no sample yet, a
+    closed connection). Never raises: it runs in the request path. Under uvloop the
+    socket is a cached PseudoSocket whose getsockopt raises ValueError, not OSError,
+    once its connection is closed."""
     tcp_info = getattr(socket, "TCP_INFO", None)  # looked up per call: Linux only
     if tcp_info is None:
         return None
@@ -75,7 +79,7 @@ def min_rtt_s(response: Any) -> float | None:
         if sock is None:
             return None
         buf = sock.getsockopt(socket.IPPROTO_TCP, tcp_info, _TCP_INFO_LEN)
-    except (OSError, AttributeError):
+    except Exception:
         return None
     if len(buf) < _MIN_RTT_OFFSET + 4:
         return None

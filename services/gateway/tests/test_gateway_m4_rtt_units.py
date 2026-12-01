@@ -7,7 +7,9 @@
   raises into the request.
 - `min_rtt_s(response)` reads the kernel's minimum TCP RTT (Linux `TCP_INFO` min_rtt) of
   the connection that carried a response: `extensions["network_stream"]`, then
-  `get_extra_info("socket")`. None when there is nothing to read.
+  `get_extra_info("socket")`. None when there is nothing to read; it never raises.
+- `GatewayMetrics.forget_replicas(model, keep)` drops both histograms' series of the
+  model's replicas not in `keep` (the router calls it when a model's pool changes).
 
 No timing asserts: the clock is injected, and kernel RTTs are only checked to be in (0, 1) s.
 """
@@ -24,6 +26,11 @@ import httpx
 import pytest
 import uvloop
 from gateway_testkit import SERVER_NAME, Certs, FakeEngine, mtls_server_config, serve
+from prometheus_client import generate_latest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from loom_gateway.metrics import GatewayMetrics
 from loom_gateway.upstream_timing import connect_trace, min_rtt_s
@@ -217,3 +224,101 @@ def test_min_rtt_through_httpx_over_mtls_under_uvloop(certs: Certs) -> None:
     rtt = uvloop.run(_rtt_through_httpx_under_uvloop(certs))
     assert rtt is not None
     assert 0 < rtt < 1
+
+
+def _models_then_close() -> Starlette:
+    """200 keep-alive to the first request; from the second on, 502 with `connection:
+    close`, as the pod proxy answers a lost engine, a refusal or a 503
+    (loom_podproxy.proxy `_send_simple`)."""
+    calls = 0
+
+    async def models(request: Request) -> Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return JSONResponse({"object": "list", "data": []})
+        return JSONResponse(
+            {"error": {"message": "engine lost"}}, status_code=502, headers={"connection": "close"}
+        )
+
+    return Starlette(routes=[Route("/v1/models", models, methods=["GET"])])
+
+
+async def _rtt_after_the_server_closes(certs: Certs) -> tuple[float | None, float | None]:
+    ctx = ssl.create_default_context(cafile=str(certs.ca))
+    ctx.load_cert_chain(str(certs.client_cert), str(certs.client_key))
+    async with (
+        serve(_models_then_close(), **mtls_server_config(certs)) as port,
+        httpx.AsyncClient(verify=ctx, timeout=10, trust_env=False) as client,
+    ):
+        url = f"https://127.0.0.1:{port}/v1/models"
+        ext = {"sni_hostname": SERVER_NAME}
+        first = await client.get(url, extensions=ext)
+        assert first.status_code == 200
+        kept = min_rtt_s(first)  # uvloop caches the connection's PseudoSocket here
+        second = await client.get(url, extensions=ext)  # same connection, then closed
+        assert second.status_code == 502
+        return kept, min_rtt_s(second)
+
+
+@linux_tcp_info
+def test_min_rtt_of_a_closed_connection_under_uvloop_is_none(certs: Certs) -> None:
+    """T4b: once httpcore closed the connection (the server sent `connection: close`),
+    uvloop's cached PseudoSocket has fd -1 and its getsockopt raises ValueError, not
+    OSError. min_rtt_s reports nothing and never raises into `Proxy._send`."""
+    kept, closed = uvloop.run(_rtt_after_the_server_closes(certs))
+    assert kept is not None and 0 < kept < 1
+    assert closed is None
+
+
+def test_min_rtt_never_raises() -> None:
+    """T3: any error reading the socket (here a ValueError, as uvloop raises for a closed
+    connection) reports nothing."""
+
+    class Closed:
+        def getsockopt(self, *args: Any) -> bytes:
+            raise ValueError("negative file descriptor")
+
+    assert min_rtt_s(response_over(Closed())) is None
+
+
+# ------------------------------------------------------------------ series pruning (T9)
+
+
+def _series(m: GatewayMetrics, model: str, replica: str) -> list[str]:
+    """The sample names of the RTT and connect histograms labelled (model, replica)."""
+    return [
+        s.name
+        for metric in (m.upstream_rtt, m.upstream_connect)
+        for family in metric.collect()
+        for s in family.samples
+        if s.labels.get("model") == model and s.labels.get("replica") == replica
+    ]
+
+
+def test_forget_replicas_drops_the_series_of_replicas_that_left() -> None:
+    """T9: pod ids change at every wake (contracts §10), so the series of a replica that
+    left a model's pool are removed: the gateway's /metrics does not grow by one set of
+    histograms per pod ever served. Other models' series with the same replica id stay."""
+    m = GatewayMetrics()
+    for model, rid in ((MODEL, "gone"), (MODEL, REPLICA), ("other", "gone")):
+        m.upstream_rtt.labels(model, rid).observe(0.02)
+        for phase in ("tcp", "tls"):
+            m.upstream_connect.labels(model, rid, phase).observe(0.03)
+
+    m.forget_replicas(MODEL, {REPLICA})
+
+    assert _series(m, MODEL, "gone") == []
+    assert _series(m, MODEL, REPLICA) != []
+    assert _series(m, "other", "gone") != []
+    assert f'model="{MODEL}",replica="gone"'.encode() not in generate_latest(m.registry)
+    assert b'model="other",replica="gone"' in generate_latest(m.registry)
+    assert connect_sample(m, "tcp") == 1
+
+
+def test_forget_replicas_with_no_series_is_a_no_op() -> None:
+    """T9: a model whose replicas never served has nothing to remove."""
+    m = GatewayMetrics()
+    m.forget_replicas(MODEL, set())
+    m.forget_replicas(MODEL, {REPLICA})
+    assert connect_sample(m, "tcp") is None

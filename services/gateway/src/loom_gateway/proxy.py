@@ -307,10 +307,18 @@ class Proxy:
             },
             extensions=self._upstream_extensions(ctx, replica),
         )
-        resp = await self.client.send(request, stream=stream)
+        resp = await self.client.send(request, stream=True)
+        # Before the body: a response with `connection: close` (the pod proxy's own 502,
+        # 503 and 403) closes its connection once the body is read.
         rtt = min_rtt_s(resp)
         if rtt is not None:
             self.metrics.upstream_rtt.labels(ctx.model_id, replica.id).observe(rtt)
+        if not stream:
+            try:  # what httpx's send(stream=False) does
+                await resp.aread()
+            except BaseException:
+                await resp.aclose()
+                raise
         return resp
 
     def _upstream_extensions(self, ctx: RequestCtx, replica: Replica) -> dict[str, Any]:

@@ -3,7 +3,8 @@ never on the public port)."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+import contextlib
+from collections.abc import Callable, Collection, Iterator
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from prometheus_client.core import GaugeMetricFamily
@@ -211,6 +212,25 @@ class GatewayMetrics:
             ["model", "state", "reason"],
             registry=r,
         )
+
+    def forget_replicas(self, model: str, keep: Collection[str]) -> None:
+        """Remove the RTT and connect series of `model`'s replicas not in `keep`. Pod
+        ids change at every wake (contracts §10), so without this /metrics would hold
+        one set of histograms per pod ever served. The router calls it when a model's
+        pool changes."""
+        for metric, names in (
+            (self.upstream_rtt, ("model", "replica")),
+            (self.upstream_connect, ("model", "replica", "phase")),
+        ):
+            stale = {
+                tuple(s.labels[n] for n in names)
+                for family in metric.collect()
+                for s in family.samples
+                if s.labels.get("model") == model and s.labels.get("replica") not in keep
+            }
+            for values in stale:
+                with contextlib.suppress(KeyError):  # removed already: nothing to do
+                    metric.remove(*values)
 
     def set_client_cert_expiry(self, read: Callable[[], float | None]) -> None:
         """Export the client certificate's time left, as `read` reports it per scrape."""
