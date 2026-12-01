@@ -39,6 +39,14 @@ in memory.
 exits 1 if another manager holds it. Never run poolsim (compose profile `poolsim`) against
 the same Redis: both write the pool hashes.
 
+**The image** (`Dockerfile`) installs `openssh-client` (bookworm's OpenSSH 9.2, amd64 and
+arm64). With `provider: runpod` the manager bootstraps each pod over SSH: `OpenSshExec`
+runs `ssh` (`bench/src/loom_bench/providers/runpod_ssh.py:136`). That is the only program
+it starts besides its own Python. Its dev key comes from `cryptography`
+(`manager.py:213`), not `ssh-keygen`. It runs as root, so ssh finds its passwd entry, and
+accepts a key file of mode `0600` or `0400`. `tests/test_poolmgr_image_ssh.py` pins all of
+this: a new program on that path fails it until the Dockerfile installs it.
+
 ### The local backend (`provider: local`, compose, dev only)
 
 Each "pod" is a subprocess pair inside the poolmgr container: the bench mock engine

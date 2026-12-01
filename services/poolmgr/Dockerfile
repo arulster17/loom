@@ -7,6 +7,15 @@
 # single-writer lock and has adopted its pods: the HEALTHCHECK reads it.
 FROM python:3.12-slim-bookworm
 
+# provider runpod: `OpenSshExec` runs `ssh` to bootstrap each pod (bench
+# providers/runpod_ssh.py); the slim image has no SSH client. The only program the manager
+# runs besides its own Python (test_poolmgr_image_ssh.py). Client only, no server; bookworm's
+# OpenSSH 9.2 has every option `ssh_argv` sets (accept-new needs 7.6). First, so code and
+# lock changes reuse this layer.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=ghcr.io/astral-sh/uv:0.11.2 /uv /usr/local/bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \

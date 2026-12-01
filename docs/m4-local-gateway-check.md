@@ -122,8 +122,9 @@ $2.67 at 1200 s. What else the TTL changes:
   1200/300 s, about 10 minutes of SSH trouble on the home line.
 
 Needed for M4 wherever it runs, so not counted above: `openssh-client` in
-`services/poolmgr/Dockerfile` (`OpenSshExec` runs `ssh`, `cli.py:192`; the slim image has
-none), about 1 h; a gateway-to-pod RTT metric and an M4 acceptance driver, 1-2 days; the
+`services/poolmgr/Dockerfile` (`OpenSshExec` runs `ssh`, `cli.py:209`; the slim image had
+none), done on branch `m4-poolmgr-ssh` (pinned by
+`services/poolmgr/tests/test_poolmgr_image_ssh.py`); a gateway-to-pod RTT metric and an M4 acceptance driver, 1-2 days; the
 RunPod serving account (the user). M4-1 is needed before real pods serve customers
 ([plan](phase1-runpod-plan.md):551), so before M5 or an AWS M4 run, not before a home run
 with no customer traffic; its deliverables are mostly AWS side. AWS only: dropping
