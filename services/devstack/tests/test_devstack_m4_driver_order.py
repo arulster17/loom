@@ -1,0 +1,171 @@
+"""`loom-m4-acceptance`'s step order and item selection (docs/phase1-m4-spec.md §3 "Steps
+within a session", "`--only` refuses a selection that leaves out an item it depends on")
+and its command line (§7): usage errors exit 2 before anything touches the box, and the
+`--external` modes reach the C3 module's laptop functions.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+from typing import Any
+
+import pytest
+
+from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_items_tls
+
+# §3, in order (C4 opens before C1 and closes after it; C10's companions follow it).
+ORDER_8B = [
+    "c0", "c7", "c13", "c14", "c4", "c1", "c2", "c5a", "c5b", "c16", "c17", "c11",
+    "c10", "c3", "c8", "c9", "c19", "c12", "c6", "c15", "c18",
+]  # fmt: skip
+ORDER_70B = [i for i in ORDER_8B if i != "c15"]
+
+
+def test_the_8b_session_order_is_the_specs() -> None:
+    assert m4.select_items("8b", None) == ORDER_8B
+    keys = [s.key for s in m4.session_steps("8b", ORDER_8B)]
+    assert keys[-2:] == ["c6", "c15"]  # C15 last, on C6's replacement
+    assert keys.index("c19") > keys.index("c10") and keys.index("c19") < keys.index("c12")
+
+
+def test_the_70b_session_order_ends_with_c6() -> None:
+    assert m4.select_items("70b", None) == ORDER_70B
+    keys = [s.key for s in m4.session_steps("70b", ORDER_70B)]
+    assert keys[-1] == "c6"
+    assert "c15" not in keys
+
+
+def test_counter_windows_pause_the_trickle_and_c10_has_its_companions() -> None:
+    steps = {s.key: s for s in m4.session_steps("8b", ORDER_8B)}
+    assert steps["c4"].inner == ("c1",) and steps["c4"].quiet
+    assert steps["c5a"].quiet and steps["c5b"].quiet
+    assert not steps["c10"].quiet
+    assert steps["c10"].companions == ("c3", "c8", "c9", m4.RENEWAL)
+    assert steps["c7"].creates and steps["c6"].creates
+    assert not {s.key: s for s in m4.session_steps("70b", ORDER_70B)}["c6"].creates
+
+
+def test_the_rehearsal_runs_no_pod_side_item() -> None:
+    assert m4.select_items("rehearse", None) == ["c0", "c7", "c4", "c1", "c5a", "c5b", "c10", "c18"]
+    assert all(not s.companions for s in m4.session_steps("rehearse", m4.REHEARSE_ITEMS))
+    with pytest.raises(m4.UsageError):
+        m4.select_items("rehearse", "c13")
+
+
+def test_only_always_adds_the_preflight_the_wake_and_the_teardown() -> None:
+    assert m4.select_items("8b", "c13") == ["c0", "c7", "c13", "c18"]
+    assert m4.select_items("8b", " C1 , c4 ") == ["c0", "c7", "c4", "c1", "c18"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "only", "needs"),
+    [
+        ("8b", "c4", "c4 needs c1"),
+        ("8b", "c15", "c15 needs c6"),
+        ("8b", "c3", "c3 needs c10"),
+        ("8b", "c8,c9", "c8 needs c10"),
+        ("70b", "c12", "c12 needs at least one of"),
+        ("8b", "c12,c13", "c12 needs at least one of"),
+    ],
+)
+def test_only_refuses_a_missing_dependency(phase: str, only: str, needs: str) -> None:
+    with pytest.raises(m4.UsageError, match=needs):
+        m4.select_items(phase, only)
+
+
+def test_only_accepts_a_selection_with_its_dependencies() -> None:
+    assert "c4" in m4.select_items("8b", "c1,c4")
+    assert "c15" in m4.select_items("8b", "c6,c15")
+    assert "c12" in m4.select_items("70b", "c1,c12")
+
+
+@pytest.mark.parametrize("only", ["", "c1,,c4", "c99", "m3-0"])
+def test_only_refuses_empty_and_unknown_items(only: str) -> None:
+    with pytest.raises(m4.UsageError):
+        m4.select_items("8b", only)
+
+
+def test_c15_is_not_a_70b_item() -> None:
+    with pytest.raises(m4.UsageError, match="not items of the 70b session"):
+        m4.select_items("70b", "c6,c15")
+
+
+def test_c14s_renewal_follows_c10_or_stands_in_its_place() -> None:
+    with_c10 = {s.key: s for s in m4.session_steps("8b", m4.select_items("8b", "c14,c10"))}
+    assert with_c10["c10"].companions == (m4.RENEWAL,)
+    alone = [s.key for s in m4.session_steps("8b", m4.select_items("8b", "c14"))]
+    assert alone == ["c7", "c14", m4.RENEWAL]
+    no_c14 = {s.key: s for s in m4.session_steps("8b", m4.select_items("8b", "c10"))}
+    assert no_c14["c10"].companions == ()
+
+
+def test_every_item_has_a_title_and_code() -> None:
+    table = m4.default_table()
+    for item in m4.ITEMS:
+        assert item in m4.TITLES
+        assert item in table.items or item in table.companions or item == "c4", (
+            f"{item} has no code"
+        )
+    assert m4.RENEWAL in table.companions
+
+
+# -- the command line
+
+
+def usage_error(*argv: str) -> str:
+    err = io.StringIO()
+    with pytest.raises(SystemExit) as exit_, contextlib.redirect_stderr(err):
+        m4.main(list(argv))
+    assert exit_.value.code == 2, f"exit {exit_.value.code}: {err.getvalue()}"
+    return err.getvalue()
+
+
+RUN_8B = ["run", "--phase", "8b", "--domain", "example.test"]
+C3 = ["--other-ip", "8.8.4.4", "--c3-csr", "AAAA"]
+
+
+def test_run_refuses_an_only_without_its_dependency() -> None:
+    assert "c4 needs c1" in usage_error(*RUN_8B, *C3, "--only", "c4")
+
+
+def test_run_needs_c3s_arguments_unless_c3_is_left_out() -> None:
+    assert "--other-ip" in usage_error(*RUN_8B)
+    assert "public IPv4" in usage_error(*RUN_8B, "--other-ip", "10.0.0.1", "--c3-csr", "AAAA")
+
+
+def test_the_70b_needs_the_fp8_smoke() -> None:
+    err = usage_error("run", "--phase", "70b", "--domain", "example.test", *C3)
+    assert "--fp8-smoke" in err
+    assert "outside" in usage_error(
+        "run", "--phase", "70b", "--domain", "d", *C3, "--fp8-smoke", "r", "--fp8-smoke-usd", "9"
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run", "--phase", "8b", "--onl", "c1"],
+        ["run", "--phase", "8b", "--doma", "x"],
+        ["run", "--phase", "20b"],
+        ["plan"],
+        ["--external", "--c3-dir", "d", "--pod", "1.2.3.4:5"],
+        ["--external", "--c3-prepare", "--c3-dir", "d", "--pod", "1.2.3.4:5"],
+    ],
+)
+def test_usage_errors(argv: list[str]) -> None:
+    usage_error(*argv)
+
+
+def test_external_modes_reach_the_c3_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, Any]] = []
+    monkeypatch.setattr(m4_items_tls, "external_prepare", lambda a: seen.append(("prep", a)) or 0)
+    monkeypatch.setattr(m4_items_tls, "external_probe", lambda a: seen.append(("probe", a)) or 4)
+    with pytest.raises(SystemExit) as e:
+        m4.main(["--external", "--c3-prepare", "--c3-dir", "/tmp/c3"])
+    assert e.value.code == 0 and seen[-1][0] == "prep" and seen[-1][1].c3_dir == "/tmp/c3"
+    argv = ["--external", "--c3-dir", "d", "--pod", "1.2.3.4:40001", "--server-name", "abc"]
+    with pytest.raises(SystemExit) as e:
+        m4.main([*argv, "--client-cert", "QUJD"])
+    assert e.value.code == 4 and seen[-1][0] == "probe" and seen[-1][1].server_name == "abc"

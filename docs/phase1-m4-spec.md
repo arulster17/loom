@@ -446,6 +446,27 @@ workload profiles and `summarize_run`.
 **Tests.** Offline, against fakes (`FakeRunpod`, a fake exec) and the local backend; fast
 and deterministic for CI's flake check. No test calls RunPod.
 
+**Layout (branch `m4-driver`).** `m4_acceptance.py` holds the CLI, `plan`, C0, the step
+order (`STEPS`), `--only` (`select_items`, `DEPENDS`), the session runner, the signal
+handlers and the report. `m4_session.py` holds the contract the items follow:
+`SessionCtx` with the stop rules as methods (`checkpoint`, `sleep`, `wait_ready`,
+`stop_and_wait`, `require_budget`, `manual`), `PoolmgrExec` (the `loom-poolmgr` CLI and
+stdin-piped scripts, data in the program text, never in argv), `Trickle`, the budget
+arithmetic, and the cap: `M4_CAP_USD` is $35, CLAUDE.md's standing approval as the user
+raised it on 2026-12-01 (the plan stays about $25; this spec's "$25" in §3 and §6 is the
+plan, and the driver's open cap is $35 − M4-to-date, less the smoke's $1.25 until it has
+run). `m4_pod_ops.py` is piped into the poolmgr container (`RunpodApi.list_pods`,
+`terminate_pod`, C0's prerequisite booleans). The items are in `m4_items_tls.py` (C1, C2,
+C3 and its `--external` side, C17), `m4_items_usage.py` (C4's window, C5a, C5b, C6, C15),
+`m4_items_pod.py` (C7, C9, C12, C13, C14 and its renewal half, C16, C18) and
+`m4_items_load.py` (C8, C10, C11, C19). MANUAL steps are answered by a JSON object the
+operator writes to `/var/lib/loom/acceptance/manual/<phase>-<step>.json` on the box.
+What `loom-deploy acceptance --driver m4` (P12) gives the driver: `--domain`,
+`--release`, `--elastic-ip`, a copy of `release.json` in the acceptance directory; the
+Lab CSVs at their repository paths under `/app` in the image; the request sets (P13) with
+`requests/manifest.json` mapping each file name to its sha256. Test fakes:
+`services/devstack/tests/devstack_m4_driver_kit.py`.
+
 ## 8. What stays manual
 
 - C3 on the laptop (the other IP): before each session `--external --c3-prepare` (its IP,
