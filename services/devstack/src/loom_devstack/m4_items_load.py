@@ -18,12 +18,14 @@ C19 (docs/phase1-m4-spec.md §4, §5).
   certificate issuer before and after the switch, and the trust-failure lines (B20's list)
   in the gateway's and the manager's logs, counted, never printed.
 
-The prepared request sets are read in the format branch `m4-acceptance-plumbing` writes
-(`loom-m4-requests/1`: `manifest.json` with `sets.<phase>` naming `requests-<phase>.jsonl`,
-its sha256, size, window and repetitions; one JSON line per request). `load_request_set`
-is a minimal reader of that format, kept here until `loom_devstack.m4_requests` is on this
-branch. The Lab CSVs are found under `--lab-root` (`ctx.args.lab_root`), else under
-`LOOM_M4_LAB_DIR` (the plumbing branch's image puts them under `/app/lab`).
+The prepared request sets are read in the layout `loom-m4-requests build` writes (branch
+`m4-acceptance-plumbing`, `loom_devstack.m4_requests`): `manifest.json`, a flat
+`{<file name>: <sha256>}` (what C0's `check_request_sets` checks), `sets.json`
+(`loom-m4-requests/1`: `sets.<phase>` naming `<workload>-<phase>.jsonl`, its sha256, size,
+window and repetitions), one JSON line per request. `load_request_set` is a minimal reader
+of that layout, kept here until `m4_requests.load_set` is on this branch. The Lab CSVs are
+found under `--lab-root` (`ctx.args.lab_root`, default `/app`, where the image puts them),
+else under `LOOM_M4_LAB_DIR`.
 
 Every number goes to `res.numbers`; nothing here prints or records a key, a token, the
 pool hash or log text. Scripts piped into the poolmgr container print counts, times,
@@ -65,6 +67,7 @@ from loom_devstack.m4_session import SERVING_MODE, Lead, NotRun, PodRow, Session
 GATEWAY_INTERNAL = "http://gateway:8080/v1"
 LAB_DIR_ENV = "LOOM_M4_LAB_DIR"
 REQUESTS_FORMAT = "loom-m4-requests/1"
+SETS_FILE = "sets.json"  # the sets' provenance; manifest.json names it with its sha256
 
 
 @dataclass(frozen=True)
@@ -312,23 +315,36 @@ class RequestSet:
     reps: list[Repetition]
 
 
-def load_request_set(d: Path, phase: str) -> RequestSet:
-    """`<d>/manifest.json` (`loom-m4-requests/1`) and the phase's JSONL, checked against
-    the manifest's sha256 and size."""
+def _read_json(path: Path) -> Any:
     try:
-        doc = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        raise RequestSetError(f"{d / 'manifest.json'}: {e}") from None
+        raise RequestSetError(f"{path}: {e}") from None
+
+
+def load_request_set(d: Path, phase: str) -> RequestSet:
+    """The phase's set: `<d>/manifest.json` (`{file name: sha256}`), `<d>/sets.json`
+    (`loom-m4-requests/1`) checked against it, and the phase's JSONL checked against both
+    (sha256) and `sets.json` (size)."""
+    manifest = _read_json(d / "manifest.json")
+    if not isinstance(manifest, dict) or not all(isinstance(v, str) for v in manifest.values()):
+        raise RequestSetError(f"{d / 'manifest.json'} is not a {{file name: sha256}} map")
+    sets_raw = (d / SETS_FILE).read_bytes() if (d / SETS_FILE).is_file() else None
+    if sets_raw is None or manifest.get(SETS_FILE) != hashlib.sha256(sets_raw).hexdigest():
+        raise RequestSetError(f"{d / SETS_FILE} is missing or does not match the manifest")
+    doc = _read_json(d / SETS_FILE)
     if not isinstance(doc, dict) or doc.get("format") != REQUESTS_FORMAT:
-        raise RequestSetError(f"{d / 'manifest.json'} is not a {REQUESTS_FORMAT} manifest")
+        raise RequestSetError(f"{d / SETS_FILE} is not a {REQUESTS_FORMAT} document")
     info = (doc.get("sets") or {}).get(phase)
     if not isinstance(info, dict):
-        raise RequestSetError(f"{d / 'manifest.json'} has no set for {phase}")
-    path = d / str(info.get("file"))
+        raise RequestSetError(f"{d / SETS_FILE} has no set for {phase}")
+    name = str(info.get("file"))
+    path = d / name
     if not path.is_file():
         raise RequestSetError(f"{path} is missing")
     data = path.read_bytes()
-    if len(data) != info.get("bytes") or hashlib.sha256(data).hexdigest() != info.get("sha256"):
+    sha = hashlib.sha256(data).hexdigest()
+    if len(data) != info.get("bytes") or sha != info.get("sha256") or manifest.get(name) != sha:
         raise RequestSetError(f"{path} does not match the manifest's sha256 and size")
     rows: dict[int, list[dict[str, Any]]] = {}
     for line in data.decode("utf-8").splitlines():
@@ -1477,7 +1493,7 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
                 k: answer.get(k) for k in ("done", "apply_exit", "gate", "poolmgr_started_at")
             }
             # The apply recreated the manager's container: look it up again.
-            ctx.poolmgr._cid = None
+            ctx.poolmgr.forget()
             entry["adopted_after_s"] = adopted = wait_adopted(ctx, pod.pod_id)
             new_rows = [r.pod_id or r.id for r in ctx.rows(ctx.model) if r.id not in rows_before]
             entry["new_rows"] = len(new_rows)

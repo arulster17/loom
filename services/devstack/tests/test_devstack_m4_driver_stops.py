@@ -309,6 +309,49 @@ def test_a_secret_never_reaches_argv(tmp_path: Path) -> None:
     assert not any("sk-loom-secret" in " ".join(c) for c in k.runner.calls)
 
 
+def test_a_recreated_container_is_looked_up_again() -> None:
+    """`loom-deploy apply` recreates the manager (C19): an exec on the cached id that says
+    the container is gone looks it up once more and retries; `forget()` drops the id."""
+    ids = iter(["old\n", "new\n", "newer\n"])
+    calls: list[list[str]] = []
+
+    def runner(argv: object, stdin: str | None, timeout: float) -> tuple[int, str, str]:
+        a = list(argv)  # type: ignore[call-overload]
+        calls.append(a)
+        if a[1] == "ps":
+            return 0, next(ids), ""
+        if a[2] == "old":
+            return 1, "", "Error response from daemon: No such container: old"
+        return 0, "ok\n", ""
+
+    ex = PoolmgrExec("loom", runner=runner)
+    assert ex.container() == "old"  # cached; then recreated behind the driver's back
+    assert ex.cli("status") == "ok\n" and ex.container() == "new"
+    assert [c[1:3] for c in calls] == [
+        ["ps", "-aq"],
+        ["exec", "old"],
+        ["ps", "-aq"],
+        ["exec", "new"],
+    ]
+    ex.forget()
+    assert ex.cat("/x") == "ok\n" and ex.container() == "newer"
+
+
+def test_a_failed_exec_on_a_fresh_lookup_is_not_retried() -> None:
+    calls: list[list[str]] = []
+
+    def runner(argv: object, stdin: str | None, timeout: float) -> tuple[int, str, str]:
+        a = list(argv)  # type: ignore[call-overload]
+        calls.append(a)
+        if a[1] == "ps":
+            return 0, "cid\n", ""
+        return 1, "", "No such container: cid"
+
+    with pytest.raises(AcceptanceError, match="No such container"):
+        PoolmgrExec("loom", runner=runner).cli("status")
+    assert len(calls) == 2
+
+
 def test_a_failed_exec_raises_without_its_stdin(tmp_path: Path) -> None:
     _, k = make_ctx(tmp_path)
     ex = PoolmgrExec("loom", runner=k.runner)

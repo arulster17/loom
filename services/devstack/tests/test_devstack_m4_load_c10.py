@@ -23,6 +23,7 @@ from loom_bench.client.openai_stream import PreparedRequest
 from loom_bench.loadgen.arrivals import poisson
 from loom_bench.loadgen.base import RunResult
 from loom_bench.records import LoadMode, RequestRecord, RequestStatus
+from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_items_load as load
 from loom_devstack.acceptance import AcceptanceError, ItemResult
 from loom_devstack.m4_session import MODEL_OF, M4Start, SessionCtx, SessionStop, Tenant
@@ -76,7 +77,7 @@ def write_set(
             lines.append(json.dumps(row, sort_keys=True))
         meta.append({"rep": rep, "seed": 100 + rep, "requests": len(arrivals)})
     data = ("\n".join(lines) + "\n").encode()
-    name = f"requests-{phase}.jsonl"
+    name = f"chat-sharegpt-{phase}.jsonl"
     (d / name).write_bytes(data)
     info = {
         "file": name,
@@ -92,8 +93,10 @@ def write_set(
         "repetitions": reps,
         "reps": meta,
     }
-    doc = {"format": "loom-m4-requests/1", "sets": {phase: info}}
-    (d / "manifest.json").write_text(json.dumps(doc))
+    doc = json.dumps({"format": "loom-m4-requests/1", "sets": {phase: info}}).encode()
+    (d / "sets.json").write_bytes(doc)
+    manifest = {name: info["sha256"], "sets.json": hashlib.sha256(doc).hexdigest()}
+    (d / "manifest.json").write_text(json.dumps(manifest))
 
 
 class FakeLoad:
@@ -295,11 +298,22 @@ def test_request_set_is_read_and_checked(tmp_path: Path) -> None:
     assert rset.reps[0].requests[0].payload["messages"][0]["content"] == prompt(0, 0)
     with pytest.raises(AcceptanceError, match="no set for 70b"):
         load.load_request_set(tmp_path, "70b")
-    path = tmp_path / "requests-8b.jsonl"
-    path.write_bytes(path.read_bytes().replace(b"Question", b"Questiom"))
+    # The driver's C0 accepts the same directory.
+    assert m4.check_request_sets(tmp_path, "8b") == []
+    path = tmp_path / "chat-sharegpt-8b.jsonl"
+    good = path.read_bytes()
+    path.write_bytes(good.replace(b"Question", b"Questiom"))
     with pytest.raises(AcceptanceError, match="sha256"):
         load.load_request_set(tmp_path, "8b")
-    (tmp_path / "manifest.json").write_text(json.dumps({"x": "y"}))
+    path.write_bytes(good)
+    sets = tmp_path / "sets.json"
+    sets.write_bytes(sets.read_bytes() + b" ")
+    with pytest.raises(AcceptanceError, match="does not match the manifest"):
+        load.load_request_set(tmp_path, "8b")
+    (tmp_path / "sets.json").write_text(json.dumps({"x": "y"}))
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    manifest["sets.json"] = hashlib.sha256(sets.read_bytes()).hexdigest()
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(AcceptanceError, match="loom-m4-requests/1"):
         load.load_request_set(tmp_path, "8b")
 

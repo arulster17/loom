@@ -1,8 +1,8 @@
 """`loom-m4-acceptance`'s session runner (docs/phase1-m4-spec.md §3, §7) with a fake item
 table: the order the items run in, C4's window around C1, C10's companions, the trickle
 paused in counter windows, C5b's gate, the stop on every exit path (an item's stop, a
-signal, the budget), C18 after the stop, the stubs' NotImplementedError recorded as a
-failure, and the JSON report.
+signal, the budget), C18 after the stop, the item table complete (no stub left), and the
+JSON report.
 """
 
 from __future__ import annotations
@@ -237,51 +237,41 @@ def test_a_signal_stops_the_model_and_waits(tmp_path: Path, name: str) -> None:
 
 
 def is_stub(fn: Any) -> bool:
-    """An item function not built yet (its body raises NotImplementedError); the item
-    modules replace their stubs one by one."""
+    """An item function not built (its body raises NotImplementedError)."""
     return "raise NotImplementedError(" in inspect.getsource(fn)
 
 
-def test_the_stubs_fail_with_their_item_id(tmp_path: Path) -> None:
+def test_the_item_table_is_complete_and_has_no_stub() -> None:
+    from loom_devstack import m4_items_tls
+
+    table = m4.default_table()
+    companions = set(m4.C10_COMPANIONS)
+    # Every item is either a plain item, a companion of C10, or C4 (its window).
+    plain = set(m4.ITEMS) - companions - {"c4"}
+    assert set(table.items) == plain
+    assert set(table.companions) == companions
+    fns = [
+        *table.items.values(),
+        *table.companions.values(),
+        table.c4_open,
+        table.c4_close,
+        m4_items_tls.external_prepare,
+        m4_items_tls.external_probe,
+    ]
+    assert [f.__qualname__ for f in fns if is_stub(f)] == []
+
+
+def test_the_items_fail_on_a_box_that_answers_nothing(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
     ready_box(ctx, k)
     table = m4.default_table()
     table.items["c0"] = lambda ctx, res: None
     m4.run_session(ctx, m4.select_items("8b", "c13,c1,c4"), table)
     got = {i.item: i for i in ctx.report.items}
-    fns = {**table.items, "c4": table.c4_open}
     for item in ("c7", "c13", "c1", "c4", "c18"):
-        assert got[item].status == "FAIL"  # built or not, nothing answers on this fake box
-        if is_stub(fns[item]):
-            assert any(f"NotImplementedError: {item}" in n for n in got[item].notes), got[
-                item
-            ].notes
+        assert got[item].status == "FAIL", (item, got[item].notes)
+        assert not any("NotImplementedError" in n for n in got[item].notes)
     assert ctx.report.stop is None and not ctx.report.passed
-
-
-def test_every_stub_raises_not_implemented_with_its_id(tmp_path: Path) -> None:
-    from loom_devstack import m4_items_tls
-
-    ctx, _ = make_ctx(tmp_path)
-    table = m4.default_table()
-    for item, fn in table.items.items():
-        if item == "c0" or not is_stub(fn):
-            continue
-        with pytest.raises(NotImplementedError, match=item):
-            fn(ctx, ItemResult(item, ""))
-    for item, comp in table.companions.items():
-        if not is_stub(comp):
-            continue
-        with pytest.raises(NotImplementedError, match=item):
-            comp(ctx, ItemResult(item, ""), m4.Lead("c10"))
-    if is_stub(table.c4_open):
-        with pytest.raises(NotImplementedError, match="c4"):
-            table.c4_open(ctx, ItemResult("c4", ""))
-    if is_stub(m4_items_tls.external_prepare):
-        with pytest.raises(NotImplementedError, match="c3"):
-            m4_items_tls.external_prepare(
-                m4.external_parser().parse_args(["--external", "--c3-dir", "d"])
-            )
 
 
 def test_the_report_is_json_without_the_tenants_key(tmp_path: Path) -> None:

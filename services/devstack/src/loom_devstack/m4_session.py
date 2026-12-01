@@ -449,13 +449,32 @@ class PoolmgrExec:
             self._cid = out[0]
         return self._cid
 
+    def forget(self) -> None:
+        """Look the container up again on the next call: `loom-deploy apply` recreates the
+        manager's container (C19's runbook steps), so a cached id goes stale."""
+        self._cid = None
+
+    def _exec(
+        self, build: Callable[[str], list[str]], stdin: str | None = None, timeout: float = 600
+    ) -> str:
+        """`docker exec` in the container; when the cached id names a container that is
+        gone (recreated since), look it up once more and retry."""
+        cached = self._cid is not None
+        try:
+            return self._run(build(self.container()), stdin=stdin, timeout=timeout)
+        except AcceptanceError as e:
+            if not cached or "No such container" not in str(e):
+                raise
+        self.forget()
+        return self._run(build(self.container()), stdin=stdin, timeout=timeout)
+
     def cli(self, *args: str, timeout: float = 120) -> str:
-        return self._run(["exec", self.container(), "loom-poolmgr", *args], timeout=timeout)
+        return self._exec(lambda cid: ["exec", cid, "loom-poolmgr", *args], timeout=timeout)
 
     def script(self, source: str, *args: str, data: Any = None, timeout: float = 600) -> str:
         program = with_data(source, data)
-        return self._run(
-            ["exec", "-i", self.container(), "python", "-", *args], stdin=program, timeout=timeout
+        return self._exec(
+            lambda cid: ["exec", "-i", cid, "python", "-", *args], stdin=program, timeout=timeout
         )
 
     def module(self, name: str, *args: str, data: Any = None, timeout: float = 600) -> str:
@@ -465,7 +484,7 @@ class PoolmgrExec:
     def cat(self, path: str) -> str:
         """A file in the container that holds no secret (the serving file, a log size is
         not this: logs go through a counting script)."""
-        return self._run(["exec", self.container(), "cat", path], timeout=60)
+        return self._exec(lambda cid: ["exec", cid, "cat", path], timeout=60)
 
     def printenv_set(self, *names: str) -> dict[str, bool]:
         """Which of these environment variables are set (non-empty) in the container;
