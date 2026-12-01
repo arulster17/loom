@@ -139,3 +139,23 @@ def test_the_options_deploy_sets_are_the_drivers_box_options() -> None:
         opts = {o for a in sp._actions for o in a.option_strings}
         assert set(deploy.M4_SET_OPTIONS) <= opts, name
     assert set(deploy.M4_COMMANDS) == set(sub.choices)
+
+
+def test_ci_rehearses_locally_after_m2() -> None:
+    """CI's `acceptance` job runs the local rehearsal on its stack after M2's acceptance,
+    even when an earlier step failed, and keeps its report."""
+    import yaml
+
+    root = Path(__file__).resolve().parents[3]
+    job = yaml.safe_load((root / ".github" / "workflows" / "ci.yml").read_text())["jobs"][
+        "acceptance"
+    ]
+    runs = [str(s.get("run") or "") for s in job["steps"]]
+    m2 = next(i for i, r in enumerate(runs) if "loom-m2-acceptance" in r)
+    m4_at = next(i for i, r in enumerate(runs) if "loom-m4-acceptance" in r)
+    assert m4_at > m2
+    words = runs[m4_at].split()
+    assert words[words.index("loom-m4-acceptance") + 1 :][:2] == ["rehearse", "--local"]
+    assert job["steps"][m4_at].get("if") == "always()"
+    upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
+    assert "m4-rehearse.json" in upload["with"]["path"]

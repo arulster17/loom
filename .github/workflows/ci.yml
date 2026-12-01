@@ -277,8 +277,7 @@ jobs:
         if: always()
         run: |
           set -o pipefail
-          uv run loom-m4-acceptance rehearse --local --json m4-rehearse.json 2>&1 \
-            | tee m4-rehearse.log
+          uv run loom-m4-acceptance rehearse --local --json m4-rehearse.json 2>&1 | tee m4-rehearse.log
       - name: Stack state and logs
         if: always()
         run: |
