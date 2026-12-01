@@ -8,6 +8,7 @@
     loom-deploy status                    the current release and the compose services
     loom-deploy rollback                  apply the previous release
     loom-deploy acceptance --p4-release <sha> [-- <loom-m3-acceptance options>]
+    loom-deploy acceptance --driver m4 -- <loom-m4-acceptance arguments>
 
 This is one module that uses **only the standard library** (a test enforces it), so it runs
 on the box with the host's Python 3.12 and no packages: `python3.12 -S loom-deploy.py <command>`
@@ -154,6 +155,12 @@ SERVING_ENV = (
 )
 S3_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
+# M4's driver (docs/phase1-m4-spec.md §7): its subcommands and phases, as `--driver m4` reads
+# the words after `--`.
+M4_COMMANDS = ("plan", "rehearse", "run", "teardown")
+M4_PHASES = ("8b", "70b")
+# A prepared request set's file name (P13): `manifest.json`, `requests-8b.jsonl`, ...
+REQUEST_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class Refused(Exception):
@@ -1175,6 +1182,67 @@ def serving_files(
         raise Refused(f"the pod proxy bundle {rel} does not match the manifest's sha256")
     files[PROXY_BUNDLE_FILE] = data
     return files
+
+
+def acceptance_requests(paths: Paths, manifest: dict[str, Any]) -> dict[str, bytes]:
+    """M4's prepared request sets (docs/phase1-m4-spec.md §2 P13), from the extracted
+    release: the manifest's `acceptance_requests` is `{"path": <directory in the bundle>,
+    "files": {<file name>: <sha256>}}` (the images workflow builds them with
+    `loom-m4-requests build`, its `manifest.json` among the files), each file checked
+    against its sha256. Empty when the release carries none (an M3 release). Refused when
+    the entry is malformed, a file is missing or its sha256 differs."""
+    entry = manifest.get("acceptance_requests")
+    if entry is None:
+        return {}
+    sha = str(manifest["sha"])
+    files = entry.get("files") if isinstance(entry, dict) else None
+    rel = entry.get("path") if isinstance(entry, dict) else None
+    if not (
+        isinstance(rel, str)
+        and rel
+        and isinstance(files, dict)
+        and files
+        and all(isinstance(v, str) for v in files.values())
+    ):
+        raise Refused("the manifest's acceptance_requests is not {path, files: {name: sha256}}")
+    if rel.startswith("/") or ".." in Path(rel).parts:
+        raise Refused(f"the manifest's acceptance_requests path {rel!r} is not a release path")
+    out: dict[str, bytes] = {}
+    for name, digest in sorted(files.items()):
+        if not REQUEST_FILE.fullmatch(name):
+            raise Refused(f"the manifest's acceptance_requests names a bad file {name!r}")
+        try:
+            data = (paths.var_lib / "releases" / sha / rel / name).read_bytes()
+        except OSError:
+            raise Refused(f"release {sha[:12]} has no request set file {rel}/{name}") from None
+        if sha256_hex(data) != digest.lower():
+            raise Refused(f"the request set file {rel}/{name} does not match its sha256")
+        out[name] = data
+    return out
+
+
+def write_acceptance_requests(paths: Paths, files: dict[str, bytes]) -> None:
+    """`<root>/var/lib/loom/acceptance/requests/` (mounted into `acceptance`, read by
+    loom-m4-acceptance) holds exactly `files` (0644): written beside it, then swapped in.
+    No files (a release without request sets): the directory is removed."""
+    target = paths.acceptance / "requests"
+    fresh = paths.acceptance / "requests.new"
+    old = paths.acceptance / "requests.old"
+    paths.acceptance.mkdir(parents=True, exist_ok=True)
+    for d in (fresh, old):
+        if d.exists():
+            shutil.rmtree(d)
+    if files:
+        fresh.mkdir(mode=0o755)
+        for name, data in files.items():
+            write_file(fresh / name, data, 0o644)
+        fresh.chmod(0o755)
+    if target.exists():
+        target.rename(old)
+    if files:
+        fresh.rename(target)
+    if old.exists():
+        shutil.rmtree(old)
 
 
 # Where each M4 secret comes from, for a refusal that names what to do (never a value).
@@ -2329,8 +2397,13 @@ def apply_release(
             force_ca_switch,
         )
         check_signer_left(rendered.signer, ("up", "poolmgr") in steps)
+        # M4 P13: the release's request sets, placed by a full apply (an `--only` apply
+        # keeps the current release's).
+        requests = acceptance_requests(paths, manifest) if only is None else None
         print_bundle(rendered)
         changed = write_render(paths, rendered)
+        if requests is not None:
+            write_acceptance_requests(paths, requests)
         log.record("render", "ok")
 
         compose = Compose(paths, sha)
@@ -2614,6 +2687,147 @@ def cmd_acceptance(p4_release: str, extra: list[str]) -> int:
     return 0 if ok else 1
 
 
+def m4_report(extra: Sequence[str]) -> tuple[str, str | None]:
+    """`loom-m4-acceptance`'s subcommand and phase in `extra` (the words after `--`), and so
+    its report `m4-<phase>.json` (docs/phase1-m4-spec.md §7): `run --phase P` writes
+    `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse` and `teardown` `m4-<command>.json`.
+    Refused: no subcommand or an unknown one, a `run`/`plan` without `--phase 8b|70b`,
+    `--external` (the laptop's mode, never through the box), and `--json` (set here)."""
+    command: str | None = None
+    phase: str | None = None
+    skip = False
+    for i, word in enumerate(extra):
+        if skip:
+            skip = False
+            continue
+        if word == "--external":
+            raise Refused(
+                "--external is loom-m4-acceptance's laptop mode (C3): run it on the laptop, "
+                "not through loom-deploy"
+            )
+        if word == "--json" or word.startswith("--json="):
+            raise Refused(
+                "loom-deploy sets --json itself (/var/lib/loom/acceptance/m4-<phase>.json): "
+                "leave it out after --"
+            )
+        if word == "--phase" and i + 1 < len(extra):
+            phase = extra[i + 1]
+            skip = True
+        elif word.startswith("--phase="):
+            phase = word.split("=", 1)[1]
+        elif command is None and not word.startswith("-"):
+            command = word
+    if command not in M4_COMMANDS:
+        raise Refused(
+            f"give loom-m4-acceptance's subcommand after -- ({', '.join(M4_COMMANDS)}), e.g. "
+            "`loom-deploy acceptance --driver m4 -- run --phase 8b ...`"
+        )
+    if command in ("run", "plan"):
+        if phase not in M4_PHASES:
+            raise Refused(f"{command} needs --phase {'|'.join(M4_PHASES)} after --")
+        return command, phase
+    return command, None
+
+
+def m4_container() -> str:
+    """The detached driver's container name: one per compose project."""
+    return f"{project()}-m4-acceptance"
+
+
+def container_status(name: str) -> str | None:
+    """`docker inspect`'s `.State.Status` of the container `name`, None when there is none."""
+    r = run_cmd(["docker", "inspect", "-f", "{{.State.Status}}", name], check=False)
+    return (r.stdout.strip() or None) if r.returncode == 0 else None
+
+
+def cmd_acceptance_m4(extra: list[str]) -> int:
+    """`loom-deploy acceptance --driver m4 -- <loom-m4-acceptance arguments>` (docs/phase1-m4-
+    spec.md §2 P12, §7): the driver in the `acceptance` service, started **detached** as
+    container `<project>-m4-acceptance`, then its log followed. A dropped SSM session (or
+    Ctrl-C) ends only the follow: the driver keeps running and `docker logs -f <container>`
+    follows it again; `docker stop <container>` stops it (SIGTERM: it stops the model first,
+    §3). Its arguments go through as given, then `--json /var/lib/loom/acceptance/m4-
+    <phase>.json`; none of M3's options, no m3-p. Refused (exit 2) while another driver's
+    container runs, and for a phase the serving mode does not serve: `rehearse` only in mode
+    m3 (the mock backend, free), `run --phase P` only in mode m4-P. Exits with the driver's
+    exit code (3: its plan refused), 1 when it did not start or its code cannot be read."""
+    paths = Paths()
+    word = help_word(extra)
+    if word is not None:
+        say(
+            f"refused: {word!r} after -- would make loom-m4-acceptance print its help and run "
+            "nothing; its options are in `loom-m4-acceptance --help`, e.g. `uv run "
+            "loom-m4-acceptance --help` in a checkout of the release"
+        )
+        return 2
+    try:
+        command, phase = m4_report(extra)
+        check_tmpfs(paths)
+    except Refused as e:
+        say(f"refused: {e}")
+        return 2
+    rec = load_release(paths)
+    marker = read_marker(paths)
+    if marker is not None:
+        say(f"refused: {marker_reason(paths, marker, rec, 'acceptance')}")
+        return 2
+    if not rec or not SHA.fullmatch(str(rec.get("release"))):
+        say("failed: no current release recorded (release.json): apply one first")
+        return 1
+    mode = recorded_serving(rec)
+    need = {"rehearse": "m3", "run": f"m4-{phase}"}.get(command)
+    if need is not None and mode != need:
+        say(
+            f"refused: loom-m4-acceptance {command}{f' --phase {phase}' if phase else ''} runs "
+            f"in the serving mode {need}, the box runs {mode}: apply --serving {need} first "
+            "(docs/phase1-m4-spec.md §3)"
+        )
+        return 2
+    name = m4_container()
+    status = container_status(name)
+    if status is not None and status not in ("exited", "dead"):
+        say(
+            f"refused: container {name} is {status}: a driver is still running; follow it "
+            f"with `docker logs -f {name}`, or stop it with `docker stop {name}`"
+        )
+        return 2
+    if status is not None:  # an earlier driver's, ended: its report is on disk
+        run_cmd(["docker", "rm", name], check=False)
+    report = {"run": f"m4-{phase}.json", "plan": f"m4-plan-{phase}.json"}.get(
+        command, f"m4-{command}.json"
+    )
+    compose = Compose(paths, str(rec["release"]))
+    paths.acceptance.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "--profile", "acceptance", "run", "-d", "--name", name, "acceptance",
+        "loom-m4-acceptance", *extra, "--json", f"/var/lib/loom/acceptance/{report}",
+    ]  # fmt: skip
+    r = compose.run(*cmd, check=False)
+    if r.returncode != 0:
+        tail = (r.stderr or "").strip()[-400:]
+        say(f"failed: the acceptance container did not start (exit {r.returncode}) {tail}")
+        return 1
+    say(
+        f"loom-m4-acceptance runs detached in container {name} (report "
+        f"/var/lib/loom/acceptance/{report}). A dropped session ends only this log: follow "
+        f"it again with `docker logs -f {name}`; `docker stop {name}` stops the driver"
+    )
+    try:
+        run_cmd(["docker", "logs", "-f", name], check=False, inherit=True)
+    except KeyboardInterrupt:
+        say(f"stopped following; the driver keeps running in {name}")
+        return 130
+    w = run_cmd(["docker", "wait", name], check=False)
+    try:
+        code = int(w.stdout.strip())
+    except ValueError:
+        say(f"failed: cannot read the exit code of {name} (docker wait exited {w.returncode})")
+        return 1
+    run_cmd(["docker", "rm", name], check=False)
+    say(f"loom-m4-acceptance exited {code}")
+    return code
+
+
 # ---------------------------------------------------------------------------- the command line
 
 
@@ -2658,11 +2872,21 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("rollback", help="apply the previous release")
     cp = sub.add_parser(
         "acceptance",
-        help="run loom-m3-acceptance on the box, then m3-p's host-side refusal",
-        description="loom-deploy acceptance --p4-release <sha> [-- <loom-m3-acceptance options>]",
+        help="run loom-m3-acceptance on the box, then m3-p's host-side refusal; or, with "
+        "--driver m4, loom-m4-acceptance detached",
+        description="loom-deploy acceptance --p4-release <sha> [-- <loom-m3-acceptance "
+        "options>] | loom-deploy acceptance --driver m4 -- <loom-m4-acceptance arguments>",
     )
     cp.add_argument(
-        "--p4-release", required=True, help="any release but the current one (m3-p's refusal)"
+        "--driver",
+        choices=("m3", "m4"),
+        default="m3",
+        help="m3 (default): loom-m3-acceptance and m3-p; m4: loom-m4-acceptance, detached, "
+        "its report /var/lib/loom/acceptance/m4-<phase>.json (docs/phase1-m4-spec.md §7)",
+    )
+    cp.add_argument(
+        "--p4-release",
+        help="m3 only, required there: any release but the current one (m3-p's refusal)",
     )
     return p
 
@@ -2696,6 +2920,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "rollback":
             return cmd_rollback()
         if args.command == "acceptance":
+            if args.driver == "m4":
+                if args.p4_release is not None:
+                    parser().error(
+                        "--p4-release is m3-p's, the m3 driver's; --driver m4 takes only "
+                        "loom-m4-acceptance's arguments, after --"
+                    )
+                return cmd_acceptance_m4(extra)
+            if args.p4_release is None:
+                parser().error("the following arguments are required: --p4-release")
             if not SHA.fullmatch(args.p4_release):
                 parser().error("--p4-release must be a 40-character git sha")
             return cmd_acceptance(args.p4_release, extra)

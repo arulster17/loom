@@ -429,6 +429,32 @@ B26 runs m3-i's CloudWatch half (the only place it is checked) and repeats m3-p
 independently, by hand with your own credentials and plain `aws` commands, not through
 `loom-deploy acceptance` (spec §13).
 
+**M4's driver** (docs/phase1-m4-spec.md §7) runs through the same command with `--driver
+m4` and its own arguments after `--`, e.g.:
+
+```sh
+loom_deploy acceptance --driver m4 -- rehearse                   # serving mode m3 only
+loom_deploy acceptance --driver m4 -- run --phase 8b --other-ip <ip> --c3-csr <base64>
+```
+
+It starts `loom-m4-acceptance` **detached** in container `<project>-m4-acceptance` (`loom`
+on the box) and follows its log: a dropped session, or Ctrl-C, ends only the follow, and
+`sudo docker logs -f loom-m4-acceptance` follows it again; `sudo docker stop
+loom-m4-acceptance` stops the driver (it stops the model first). `loom-deploy` adds `--json
+/var/lib/loom/acceptance/m4-<phase>.json` (`m4-8b.json`, `m4-70b.json`, `m4-rehearse.json`,
+`m4-teardown.json`, `m4-plan-<phase>.json`), passes none of M3's options, runs no m3-p, and
+exits with the driver's exit code (3: its plan refused). Refused (exit 2, nothing started):
+`-h`/`--help`, `--external` (the laptop's C3 mode) or `--json` after `--`; no subcommand
+(`plan`, `rehearse`, `run`, `teardown`) or a `run`/`plan` without `--phase 8b|70b`;
+`rehearse` outside serving mode m3 and `run --phase P` outside mode m4-P; a driver container
+still running; `--p4-release` (m3's). The prepared request sets C10 sends (P13) are in
+`/var/lib/loom/acceptance/requests/` (`manifest.json`, `requests-8b.jsonl`,
+`requests-70b.jsonl`): every full apply places the release's (built by the `images`
+workflow with `loom-m4-requests build`, each file checked against the sha256 the release
+manifest's `acceptance_requests` records) and removes them for a release without;
+`loom-m4-requests verify` checks them against their own manifest. The Lab figures C10 is
+compared with are in the devstack image under `/app/lab` (`LOOM_M4_LAB_DIR`).
+
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS

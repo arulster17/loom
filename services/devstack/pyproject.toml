@@ -25,6 +25,8 @@ loom-loadtest = "loom_devstack.loadtest:main"
 loom-m1-acceptance = "loom_devstack.acceptance:main"
 loom-m2-acceptance = "loom_devstack.m2_acceptance:main"
 loom-m3-acceptance = "loom_devstack.m3_acceptance:main"
+loom-m4-acceptance = "loom_devstack.m4_acceptance:main"
+loom-m4-requests = "loom_devstack.m4_requests:main"
 loom-deploy = "loom_devstack.deploy:main"
 
 [build-system]

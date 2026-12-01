@@ -14,6 +14,9 @@
 **/.next
 results
 reports
+# ...but the Lab CSVs the devstack image carries for loom-m4-acceptance (M4 P12).
+!reports/8b-config-sweep-v1/leaderboard.csv
+!reports/70b-h100-v2/leaderboard.csv
 site/_build
 bench/results
 bench/.cache
