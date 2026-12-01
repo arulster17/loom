@@ -80,6 +80,18 @@
       "gridPos": { "h": 6, "w": 12, "x": 12, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "loom-prometheus" },
       "targets": [ { "refId": "A", "legendFormat": "{{job}}", "expr": "up" } ]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "Gateway-to-pod RTT and new-connection setup, p50",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 30 },
+      "datasource": { "type": "prometheus", "uid": "loom-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "legendFormat": "RTT p50 {{replica}}",
+          "expr": "histogram_quantile(0.5, sum by (le, replica) (rate(loom_gateway_upstream_rtt_seconds_bucket[5m])))" },
+        { "refId": "B", "legendFormat": "new connection {{phase}} p50",
+          "expr": "histogram_quantile(0.5, sum by (le, phase) (rate(loom_gateway_upstream_connect_seconds_bucket[5m])))" }
+      ]
     }
   ]
 }

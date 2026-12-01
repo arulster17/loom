@@ -359,6 +359,7 @@ class Router:
             metrics.set_client_cert_expiry(lambda: tls_source(settings).expiry_seconds())
         self._pools: dict[str, tuple[float, PoolState]] = {}
         self._stats: dict[str, _ReplicaStats] = {}
+        self._replica_ids: dict[str, frozenset[str]] = {}  # per model, as last loaded
 
     def cold_start_estimate(self, model_id: str) -> int:
         return self.cold_start_s.get(model_id, DEFAULT_COLD_START_S)
@@ -373,6 +374,11 @@ class Router:
         )
         if self.settings.pool_cache_ttl_s > 0:
             self._pools[model_id] = (now + self.settings.pool_cache_ttl_s, pool)
+        ids = frozenset(r.id for r in pool.replicas)
+        if self._replica_ids.get(model_id) != ids:
+            # Replicas that left take their network-timing series with them.
+            self._replica_ids[model_id] = ids
+            self.metrics.forget_replicas(model_id, ids)
         return pool
 
     async def check_routable(self, pool: PoolState) -> None:

@@ -50,6 +50,9 @@ class Behavior:
     cached_tokens: int = 3
     fail_status: int | None = None  # answer this status (with an error body) instead
     fail_message: str = "engine failure"
+    # Send `connection: close` with the failure, as the pod proxy's own answers do
+    # (loom_podproxy.proxy `_send_simple`): the client's connection ends with it.
+    fail_close: bool = False
     drop_after: int | None = None  # stream: kill the connection after this many tokens
     continuous_usage: bool = True  # honour stream_options.continuous_usage_stats
 
@@ -98,6 +101,7 @@ class FakeEngine:
                     }
                 },
                 status_code=b.fail_status,
+                headers={"connection": "close"} if b.fail_close else None,
             )
         return body, None
 

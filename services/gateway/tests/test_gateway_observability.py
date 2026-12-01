@@ -57,5 +57,9 @@ async def test_metrics_and_logs(stack, caplog):
         'loom_gateway_overhead_seconds_count{phase="pre_dispatch"} 2.0',
         'loom_gateway_overhead_seconds_count{phase="settle"} 2.0',
         f'loom_gateway_tokens_total{{kind="completion",model="{m}"}} 10.0',
+        # Gateway-to-pod RTT (plan §4 "Latency"): both responses; one new connection,
+        # the stream reused it.
+        f'loom_gateway_upstream_rtt_seconds_count{{model="{m}",replica="e1"}} 2.0',
+        f'loom_gateway_upstream_connect_seconds_count{{model="{m}",phase="tls",replica="e1"}} 1.0',
     ):
         assert needle in text, needle
