@@ -1,6 +1,7 @@
 # Identities of the platform stack (docs/phase1-m3-spec.md §5.2 iam, §5.6): the instance
-# role, the GitHub OIDC role for the image workflow, the serving reaper's role and the SES
-# SMTP user. Policies are jsonencode() locals (§5.1) so tests can read their exact content.
+# role, the GitHub OIDC role for the image workflow, the serving reaper's role, the SES
+# SMTP user and (M4) the pool manager's lease writer. Policies are jsonencode() documents
+# (§5.1) so tests can read their exact content.
 # §5.2 plus §5.6 is the whole allowlist; the optional grants of §5.6 are left out except
 # those marked below.
 
@@ -280,5 +281,51 @@ resource "aws_iam_user_policy" "ses_smtp" {
         StringEquals = { "ses:FromAddress" = "no-reply@${var.domain}" }
       }
     }]
+  })
+}
+
+# ---- the pool manager's lease writer (M4) ------------------------------------------
+
+# docs/phase1-m4-spec.md §2 P9, Q2 (b): IMDS hop limit 1 keeps the poolmgr container off
+# the instance role, so the manager writes lease records as this user. Its access key is
+# created by the operator, not Terraform (as for loom-ses-smtp above), and stored in
+# loom/platform/poolmgr-lease-writer, which only the instance role reads (secrets.tf).
+resource "aws_iam_user" "poolmgr_lease_writer" {
+  name = "loom-poolmgr-lease-writer"
+
+  # The operator's access key is not in Terraform, so destroy must delete it too.
+  force_destroy = true
+}
+
+resource "aws_iam_user_policy" "poolmgr_lease_writer" {
+  name = "lease-records"
+  user = aws_iam_user.poolmgr_lease_writer.name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # Put, read and release a pod's record serving/leases/<pod id> (leases.py).
+        Sid    = "LeaseRecords"
+        Effect = "Allow"
+        Action = [
+          "s3:DeleteObject",
+          "s3:GetObject",
+          "s3:PutObject",
+        ]
+        Resource = ["${aws_s3_bucket.leases.arn}/serving/leases/*"]
+      },
+      {
+        # The lease prefix only. S3 answers a get of a missing key with 404 NoSuchKey (read
+        # as "no record", leases.py:146-149) only to a caller with s3:ListBucket, else 403;
+        # README.md, "M4", has the live check that this conditional grant is enough.
+        Sid      = "ListTheLeasePrefix"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = [aws_s3_bucket.leases.arn]
+        Condition = {
+          StringLike = { "s3:prefix" = ["serving/leases/*"] }
+        }
+      },
+    ]
   })
 }

@@ -61,9 +61,15 @@ variable "route53_zone_id" {
 }
 
 variable "serving_reaper_enabled" {
-  description = "Turns on the serving reaper's 15-minute schedule and the P1 alarms' actions. Stays false until M4; the reaper runs in dry-run mode either way."
+  description = "Turns on the serving reaper's 15-minute schedule and the P1 alarms' actions. False until M4 (docs/phase1-m4-spec.md P11 sets it true); dry run is serving_reaper_dry_run."
   type        = bool
   default     = false
+}
+
+variable "serving_reaper_dry_run" {
+  description = "The serving reaper's LOOM_RUNPOD_REAPER_DRY_RUN: true logs what it would terminate and terminates nothing. True until M4 (docs/phase1-m4-spec.md P11 sets it false)."
+  type        = bool
+  default     = true
 }
 
 variable "instance_type" {

@@ -58,7 +58,12 @@ output "ses_smtp_user" {
   value       = aws_iam_user.ses_smtp.name
 }
 
+output "poolmgr_lease_writer_user" {
+  description = "The IAM user whose access key the operator creates for the pool manager's lease records (M4; stored in loom/platform/poolmgr-lease-writer)."
+  value       = aws_iam_user.poolmgr_lease_writer.name
+}
+
 output "serving_reaper_function" {
-  description = "The serving reaper Lambda (dry run, schedule disabled until M4)."
+  description = "The serving reaper Lambda (dry run and schedule follow serving_reaper_dry_run and serving_reaper_enabled)."
   value       = aws_lambda_function.serving_reaper.function_name
 }

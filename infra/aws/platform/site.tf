@@ -16,5 +16,10 @@ resource "aws_ssm_parameter" "site" {
     db_host              = aws_db_instance.platform.address
     db_port              = aws_db_instance.platform.port
     db_master_secret_arn = aws_db_instance.platform.master_user_secret[0].secret_arn
+
+    # M4 (docs/phase1-m4-spec.md §2 P10): the box's address, rendered into the serving
+    # file's gateway_egress_cidrs, and the lease bucket, LOOM_POOLMGR_LEASE_BUCKET.
+    elastic_ip   = aws_eip.platform.public_ip
+    lease_bucket = aws_s3_bucket.leases.bucket
   })
 }
