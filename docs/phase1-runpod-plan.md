@@ -425,6 +425,11 @@ M4 → M5, with M4 run on the AWS box; the home variant is not built.
 | M4 | Serving smoke on RunPod: one 8B pod, then one 70B FP8 pod, through the real gateway | Cap $20 | mTLS path works and refuses a request without our client certificate and from another IP; usage equals the engine's tokens exactly, including a client abort and a pod terminated mid-stream [acceptance]; cold start, gateway-to-pod RTT and GPU metrics recorded; load test through the gateway at the Lab's goodput reports TTFT and tokens/s within the Lab's intervals plus the RTT [deliverable 4]; engine log holds no prompt text; teardown verified |
 | M5 | Go-live in the chosen mode (invite-only preview unless decided otherwise) | Cap $35 for the window, then the mode's cost | Both models live, Stripe test mode [deliverable 3]; dashboards show cost per 1M served next to the Lab prediction; the M4 checks pass again on both models; a written acceptance note like `phase0-acceptance.md` |
 
+**M4 spec (draft, 2026-12-01):** [phase1-m4-spec.md](phase1-m4-spec.md): prerequisites,
+run sequence and stop rules, acceptance items C0-C19, the load test against the Lab's
+rows, cost under the $20 cap, the driver `loom-m4-acceptance` (not built), and the open
+questions for the user.
+
 **M2 status (2026-11-16; merged into `main` the same day, PR #8):** built on branch `phase1-m2-pool` to
 [phase1-m2-spec.md](phase1-m2-spec.md): `services/poolmgr` (lifecycle, health rules,
 leases and the pod watchdog, spend guard and alerts, restart and adoption), the reaper's
