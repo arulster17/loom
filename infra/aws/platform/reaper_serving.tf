@@ -1,9 +1,12 @@
 # A second instance of bench's runpod_reaper_lambda.py for the serving RunPod account
 # (docs/phase1-m3-spec.md §5.2 reaper_serving). The bench reaper holds the bench account's
 # key and cannot see serving pods, so the serving rule needs its own function, key and
-# role. Dry run stays on and the schedule is disabled until M4 (var.serving_reaper_enabled).
-# M4 note: LOOM_RUNPOD_REAPER_PREFIX is left at the code's default; M4 sets the serving
-# pods' prefix when it turns the reaper on.
+# role. Dry run (var.serving_reaper_dry_run) and the schedule (var.serving_reaper_enabled)
+# follow variables whose defaults keep the M3 state: dry run on, schedule disabled. M4 sets
+# both (docs/phase1-m4-spec.md P11; values in README.md).
+# LOOM_RUNPOD_REAPER_PREFIX stays at the code's default: it names the bench pods' TTL rule
+# only, and the serving rule matches `loom-serve-` names whatever the prefix
+# (runpod_reaper_lambda.py:22-24, 64-65).
 
 data "archive_file" "serving_reaper" {
   type        = "zip"
@@ -32,7 +35,7 @@ resource "aws_lambda_function" "serving_reaper" {
       LOOM_RUNPOD_KEY_SECRET_ID       = aws_secretsmanager_secret.platform["serving-runpod-key"].arn
       LOOM_RUNPOD_REAPER_SERVING      = "true"
       LOOM_RUNPOD_REAPER_LEASE_BUCKET = aws_s3_bucket.leases.bucket
-      LOOM_RUNPOD_REAPER_DRY_RUN      = "true"
+      LOOM_RUNPOD_REAPER_DRY_RUN      = var.serving_reaper_dry_run ? "true" : "false"
     }
   }
 

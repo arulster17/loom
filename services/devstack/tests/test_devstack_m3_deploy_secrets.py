@@ -63,6 +63,11 @@ CONTAINERS = (
     "ses-smtp",
     "grafana",
     "serving-runpod-key",
+    # M4 (phase1-m4-spec.md §2 P6, P7, P9). `secrets init` does not touch them yet; P7's
+    # deploy change makes it generate poolmgr-ssh.
+    "poolmgr-runpod-key",
+    "poolmgr-ssh",
+    "poolmgr-lease-writer",
 )
 GENERATED = (
     "internal-token",
@@ -73,7 +78,7 @@ GENERATED = (
     "poolmgr-client",
     "grafana",
 )
-USERS = ("stripe", "ses-smtp", "serving-runpod-key")
+USERS = ("stripe", "ses-smtp", "serving-runpod-key", "poolmgr-runpod-key", "poolmgr-lease-writer")
 
 # The option parser (`parse_aws_argv`, which knows the AWS CLI's switches such as
 # `--no-cli-pager`) is the kit's, shared with the other fake `aws`.
