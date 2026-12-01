@@ -1,7 +1,9 @@
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 from fake_server import BASE_URL, FakeServer
@@ -175,6 +177,32 @@ async def test_open_loop_cancels_stragglers_after_drain_timeout():
     assert [r.status for r in res.records] == [RequestStatus.ABORTED] * 2
     assert all(r.finished_at_s is not None and r.first_token_at_s is None for r in res.records)
     assert server.inflight == 0
+
+
+async def test_open_loop_sends_the_api_key_only_when_given():
+    # M4's load test (docs/phase1-m4-spec.md §7, P12) goes through the gateway, which
+    # wants a tenant key; the Lab's runs against an engine send none, as before.
+    seen: list[str | None] = []
+    server = FakeServer(tokens=2)
+
+    async def handle(request):
+        seen.append(request.headers.get("authorization"))
+        return await server.handle(request)
+
+    transport = httpx.MockTransport(handle)
+    kw = {
+        "duration_s": 0.2, "warmup_s": 0.0, "max_inflight": 4, "drain_timeout_s": 1.0,
+        "request_timeout_s": 5.0, "transport": transport,
+    }  # fmt: skip
+    keyed = await run_open_loop(
+        BASE_URL, make_requests(2), [0.0, 0.0], api_key="loom_sk_test", **kw
+    )
+    plain = await run_open_loop(BASE_URL, make_requests(2), [0.0, 0.0], **kw)
+    assert all(r.ok for r in keyed.records + plain.records)
+    assert seen == ["Bearer loom_sk_test"] * 2 + [None] * 2
+    # The key is a header only: never in a body or a record.
+    assert all("loom_sk_test" not in json.dumps(b) for b in server.bodies)
+    assert all("loom_sk_test" not in repr(r) for r in keyed.records)
 
 
 async def test_open_loop_validates_inputs():
