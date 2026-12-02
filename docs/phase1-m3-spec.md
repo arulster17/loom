@@ -173,7 +173,7 @@ Prometheus scraping (§6.9), namespace `Loom/Platform`, only the series listed h
 | P2a | Spend-cap refusal | counter (below) | `loom_poolmgr_creates_total{result="spend_cap"}` increased (> 0 over 5 min) | not breaching |
 | P2b | Model held at the cap | Maximum | new gauge `loom_poolmgr_pool_reason{model,reason="spend_cap"}` = 1 for 5 consecutive minutes | not breaching |
 | P3 | Pod CA near expiry | Minimum | new gauge `loom_poolmgr_ca_expiry_seconds` < 2,592,000 (30 days), 1-h period | **breaching** (a manager that refuses to start publishes nothing) |
-| H1 | Platform heartbeat | Minimum | `up{job="gateway"}`, `up{job="billing"}`, `up{job="poolmgr"}` (the agent's scrape result) < 1 for 5 min | **breaching** (box or agent down) |
+| H1 | Platform heartbeat | SampleCount | per scrape job, the number of datapoints of one gauge its service samples from the moment its metrics endpoint answers: gateway `loom_gateway_settle_spool_depth`, billing `loom_billing_stripe_unapplied_stale_events`, poolmgr `loom_poolmgr_ca_expiry_seconds` (each scrape sends one) < 1 in each of 5 consecutive 1-min periods. Until 2026-12-02 H1 read `up{job=...}`, which never arrives: the CloudWatch agent drops Prometheus' internal series that have no metadata type, `up` among them (found live in Stage B) | **breaching** (service, box or agent down) |
 | H2 | Instance health | Maximum | `AWS/EC2 StatusCheckFailed_System` -> EC2 **recover** action; `StatusCheckFailed_Instance` -> notify | breaching |
 | H3 | Webhook endpoint unreachable from the internet | Minimum | `AWS/Route53 HealthCheckStatus` (dimension `HealthCheckId` = the `hooks.` health check, §8.5) Minimum < 1 for 5 consecutive 1-min periods; the alarm is in us-east-1, created through `aws.us_east_1` (Route 53 publishes health-check metrics only there) | **breaching** |
 | G1 | Settle spool | Maximum | `loom_gateway_settle_spool_depth` > 0 for 5 min (contracts §6) | not breaching |
@@ -194,10 +194,12 @@ Prometheus scraping (§6.9), namespace `Loom/Platform`, only the series listed h
 X in a period counts for that period, so an alarm over N consecutive periods means the
 value was high in each of them (Minimum there would let one low sample a period hide a
 value that stays high, e.g. a spool that drains and refills). A health alarm or one on a
-value below a threshold (H1 and H3 "below 1", P3, G3, R1's free storage) reads the
-**Minimum**: one failed scrape or check, or one low sample, in a period counts. P1 reads
-the Lambda metrics' Sum, S5 the Maximum of `m` inside its metric math, and an alarm on a
-counter ("counter (below)") uses the counter math below. A8 checks each alarm's statistic.
+value below a threshold (H3 "below 1", P3, G3, R1's free storage) reads the
+**Minimum**: one failed check, or one low sample, in a period counts. H1 counts its
+gauge's datapoints (**SampleCount**, 2026-12-02): a period with none is a missed scrape,
+whatever the gauge's value. P1 reads the Lambda metrics' Sum, S5 the Maximum of `m` inside
+its metric math, and an alarm on a counter ("counter (below)") uses the counter math below.
+A8 checks each alarm's statistic.
 
 Every Prometheus counter an alarm reads is initialised to 0 for each label value at
 process start, so the series exists before its first increment. Whether the agent sends
@@ -489,14 +491,17 @@ gateway needs no change: it reaches the local pods' proxies over mTLS as in comp
 - The CloudWatch agent (`deploy/cloudwatch-agent.json`) scrapes the same three endpoints
   and sends only the series §5.3 names (an allowlist of metric names and jobs), each with
   only the dimension sets an alarm reads (P2a `{result}`, P2b `{reason}`, S2a and S2b
-  `{result}`, H1 `{job}`, the others none; user, 2026-12-02). Each set is a custom metric
+  `{result}`, the others none; user, 2026-12-02). Each set is a custom metric
   per label value, and the services create their series at 0 at start, so each bills all
-  month: 25 metrics at start, plus disk and memory (5). One set grows:
+  month: 22 metrics at start, plus disk and memory (5); 27 in all, as Stage B's
+  `list-metrics` showed on 2026-12-02. (The count was 25 while H1 read `up{job}`, 3 more;
+  the agent never sent them, §5.3 H1, and H1 now reads gauges the agent already sends,
+  so it adds none.) One set grows:
   `loom_billing_stripe_webhooks_total{result}` starts with 3 results and gains a metric
   (~$0.30 a month) the first time billing emits each of the 12 others (`credited`,
   `refunded`, `duplicate`, `ignored`, `not_paid`, `already_credited`, `already_refunded`,
   `unapplied`, `bad_event`, and `late_refunded`, `late_already_refunded`,
-  `late_unapplied`), so at most 37 metrics, plus the 5. The per-model, per-type,
+  `late_unapplied`), so at most 34 metrics, plus the 5. The per-model, per-type,
   per-status and per-path breakdowns stay in Prometheus and Grafana.
 
 ### 6.10 Backups and teardown
@@ -842,9 +847,13 @@ order, runs m3-0, m3-b and m3-d in the `acceptance` service, and removes the pro
   through a log group, which `deploy/cloudwatch-agent.json` names under `/loom/platform`
   so §5.2's logs grant covers it (the `PutMetricData` namespace condition governs only
   direct calls). Not checked against AWS in Stage A; Stage B's m3-a checks it (B10-B19).
-- **H1** reads `up{job=...}` as §5.3 says; whether the CloudWatch agent publishes `up` for
-  its Prometheus targets is not checked in Stage A; Stage B's m3-a (B10-B19) checks that
-  every §5.3 metric, `up` included, is in CloudWatch.
+- **H1** read `up{job=...}` until 2026-12-02; whether the CloudWatch agent publishes `up`
+  was not checked in Stage A. Settled in Stage B (2026-12-02): it does not. The agent lets
+  Prometheus' internal series with no metadata type through its type handler and then its
+  filter drops every series that is not a gauge, counter or summary, so `up` never
+  reaches CloudWatch and all three H1 alarms stayed in ALARM with the services healthy.
+  H1 now counts the datapoints of one always-sampled gauge per job (§5.3), and the agent
+  config no longer declares `up`.
 
 ## 7. Pod PKI: CA expiry, gateway client-certificate rotation (P3)
 
@@ -1756,7 +1765,9 @@ Endpoint health check
 - B10-B19 [B] `loom-m3-acceptance` items m3-0, m3-b, m3-d, m3-g, m3-s, m3-h, m3-i, m3-p,
   m3-x pass; m3-a done by hand, which also settles two Stage A unknowns (§6.13): the
   CloudWatch agent's metrics arrive through its log group under `/loom/platform`, and
-  every §5.3 metric, `up{job=...}` (H1) included, is in CloudWatch. The box items' evidence
+  every §5.3 metric is in CloudWatch (`up{job=...}`, which H1 read then, is not: §6.13,
+  2026-12-02; H1 now reads gauges that are), and H1's three alarms are OK with the
+  services up. The box items' evidence
   comes from one **full** run of `loom-deploy acceptance` (no `--only`): its `report.json`
   holds every box item and its `host.json` has m3-p `ok: true`; a run with `--only` (m3-p
   `ok: null`, "not selected", when it is left out) is not B10-B19 evidence, and a partial
@@ -1809,20 +1820,23 @@ Monthly at us-east-1 list prices (check at apply), recounted on 2026-12-02 from 
 plan (`docs/phase1-m3-acceptance.md`, "A28"), M4's secrets included: EC2 t4g.medium
 $24.53, 30 + 20 GB gp3 $4.00, public IPv4 $3.65, RDS db.t4g.micro $11.68 + 20 GB $2.30,
 Secrets Manager 15 secrets $6.00 (the 14 `loom/platform/*` containers, M3's 11 with
-`pod-ca-next` and M4's 3, plus the master secret RDS manages), CloudWatch 30 custom
-metrics at start $9.00 (§6.9: 25 service series and 5 disk and memory series; at most 42,
-$12.60, once billing has emitted every webhook result) + 25 alarms $2.50 (24 in
+`pod-ca-next` and M4's 3, plus the master secret RDS manages), CloudWatch 27 custom
+metrics at start $8.10 (§6.9: 22 service series and 5 disk and memory series, as Stage B
+found live on 2026-12-02; at most 39, $11.70, once billing has emitted every webhook
+result; the first recount had 30 and 42, with H1's three `up{job}` metrics, which the
+agent never sends, §6.13) + 25 alarms $2.50 (24 in
 `alarms.tf` and H3; S5's metric math reads one metric) + logs ~$1 (a guess: the agent
 also writes every series it scrapes from the three jobs to `/loom/platform/prometheus` as
 EMF log events, so the volume is unmeasured), the `hooks.` health check with HTTPS and
 string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53 bills it as a non-AWS
 endpoint), no Route 53 zone (`route53_zone_id` unset, DNS at Porkbun; a zone adds $0.50),
-ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0. **About $69 a month** ($68.56; at most
-about $72 with all 42 metrics), ~$0.094 an hour, ~$2.25 a day. CloudWatch's always-free
+ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0. **About $68 a month** ($67.66; at most
+about $71 with all 39 metrics), ~$0.093 an hour, ~$2.22 a day (the "about $69", $68.56,
+quoted elsewhere counted the three `up` metrics). CloudWatch's always-free
 10 metrics and 10 alarms, if nothing else in the account uses them, take about $4 off.
 The domain registration is the user's (~$10-15 a year).
 
-At about $69 the $75 budget's 50% and 80% actual-spend emails ($37.50, $60) are expected
+At about $68 the $75 budget's 50% and 80% actual-spend emails ($37.50, $60) are expected
 every month; the 100% ones (actual and forecast) are not. Stage B checks the count: after
 a day, read the `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` and
 the number of `Loom/Platform` metrics, and correct this section

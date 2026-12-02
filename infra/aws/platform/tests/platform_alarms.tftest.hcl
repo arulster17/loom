@@ -258,19 +258,21 @@ run "p2_p3_pool_manager" {
 run "h1_h2_heartbeat_and_instance" {
   command = plan
 
-  # H1: up{job=...} < 1 for 5 min, breaching; one alarm per job.
+  # H1: the SampleCount of one always-sampled gauge per service < 1 for 5 min, breaching;
+  # one alarm per job. Not up{job=...}: the CloudWatch agent never sends `up` (§5.3,
+  # 2026-12-02). Each gauge is read with no dimensions, the set the agent sends it with.
   assert {
     condition = alltrue([
-      for job, a in {
-        gateway = aws_cloudwatch_metric_alarm.h1_gateway
-        billing = aws_cloudwatch_metric_alarm.h1_billing
-        poolmgr = aws_cloudwatch_metric_alarm.h1_poolmgr
+      for metric, a in {
+        loom_gateway_settle_spool_depth            = aws_cloudwatch_metric_alarm.h1_gateway
+        loom_billing_stripe_unapplied_stale_events = aws_cloudwatch_metric_alarm.h1_billing
+        loom_poolmgr_ca_expiry_seconds             = aws_cloudwatch_metric_alarm.h1_poolmgr
       } :
-      contains(compact(concat([a.metric_name], [for q in a.metric_query : try(q.metric[0].metric_name, "")])), "up")
+      toset(compact(concat([a.metric_name], [for q in a.metric_query : try(q.metric[0].metric_name, "")]))) == toset([metric])
       && toset(compact(concat([a.namespace], [for q in a.metric_query : try(q.metric[0].namespace, "")]))) == toset(["Loom/Platform"])
-      && anytrue([for d in concat([a.dimensions], [for q in a.metric_query : try(q.metric[0].dimensions, null)]) : lookup(coalesce(d, {}), "job", "") == job])
+      && alltrue([for d in concat([a.dimensions], [for q in a.metric_query : try(q.metric[0].dimensions, null)]) : length(coalesce(d, {})) == 0])
     ])
-    error_message = "H1 reads Loom/Platform up with job = gateway, billing and poolmgr (h1_<job>)."
+    error_message = "H1 reads Loom/Platform loom_gateway_settle_spool_depth (h1_gateway), loom_billing_stripe_unapplied_stale_events (h1_billing) and loom_poolmgr_ca_expiry_seconds (h1_poolmgr), with no dimensions."
   }
 
   assert {
@@ -288,7 +290,7 @@ run "h1_h2_heartbeat_and_instance" {
       && coalesce(a.datapoints_to_alarm, a.evaluation_periods) == a.evaluation_periods
       && a.treat_missing_data == "breaching"
     ])
-    error_message = "H1: for 5 min (every datapoint), missing data breaching (box or agent down)."
+    error_message = "H1: for 5 min (every datapoint), missing data breaching (service, box or agent down)."
   }
 
   # H2: AWS/EC2 StatusCheckFailed_System -> recover (platform_instance), _Instance -> notify; breaching.

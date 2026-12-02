@@ -16,6 +16,12 @@ every counter alarm sums deltas (`statistic`/`stat = "Sum"`, no metric math) or 
 uses `RATE()`/`DIFF()` metric math on cumulative values; if the agent config says which it
 sends (a key or value naming `delta` or `cumulative`), the alarms agree with it.
 
+H1 (§5.3, the platform heartbeat) has one alarm per scrape job that counts the datapoints
+of an unlabelled gauge the job's service samples from the moment its endpoint answers, so a
+period with none is a failed scrape. It cannot read Prometheus' `up`: the CloudWatch agent
+drops untyped internal series and never sends it (live in Stage B, 2026-12-02), so nothing
+here declares or reads `up`.
+
 Conversely, every metric an alarm reads in `Loom/Platform` is one of §5.3's series or one
 of the CloudWatch agent's host metrics (`disk_used_percent`, `mem_used_percent`: the
 instance role may put metrics only in that namespace, §5.2 iam, so the agent's disk and
@@ -101,7 +107,7 @@ NAMESPACE = "Loom/Platform"
 # role may put metrics only in Loom/Platform (§5.2 iam), so they live there too, and an
 # alarm on the data volume's disk (§5.3) reads one of them.
 HOST_METRICS = {"disk_used_percent", "mem_used_percent"}
-EXPORTED = {*SERIES, "up", *HOST_METRICS}
+EXPORTED = {*SERIES, *HOST_METRICS}
 
 
 def strip_comments(text: str) -> str:
@@ -249,7 +255,7 @@ def alarm_dimension_sets(metric: str) -> set[frozenset[str]]:
     }
 
 
-@pytest.mark.parametrize("metric", [*sorted(SERIES), "up"])
+@pytest.mark.parametrize("metric", sorted(SERIES))
 def test_an_alarm_reads_it_in_the_loom_platform_namespace(metric: str) -> None:
     found = alarms_reading(metric)
     assert found, f"no alarm in alarms.tf reads {metric}"
@@ -269,7 +275,7 @@ def test_an_alarm_reads_it_in_the_loom_platform_namespace(metric: str) -> None:
 
 def test_every_loom_platform_metric_an_alarm_reads_is_a_section_5_3_series() -> None:
     """The reverse direction: no alarm in Loom/Platform reads a name that is neither a
-    series the services export (§5.3's, plus `up`) nor one of the CloudWatch agent's host
+    series the services export (§5.3's) nor one of the CloudWatch agent's host
     metrics (`disk_used_percent`, `mem_used_percent`, §6.9): a typo, or a series §5.3
     does not list."""
     values = simple_values()
@@ -367,7 +373,7 @@ def selectors() -> list[str]:
     return found
 
 
-@pytest.mark.parametrize("metric", [*sorted(SERIES), "up"])
+@pytest.mark.parametrize("metric", sorted(SERIES))
 def test_the_agent_allowlist_lets_it_through(metric: str) -> None:
     assert any(re.fullmatch(s, metric) or re.match(s, metric) for s in selectors()), (
         f"{metric} matches no metric_selectors entry"
@@ -375,9 +381,15 @@ def test_the_agent_allowlist_lets_it_through(metric: str) -> None:
 
 
 def test_the_allowlist_is_narrow() -> None:
-    """Only §5.3's series (custom-metric cost, §6.9): no catch-all selector."""
+    """Only §5.3's series (custom-metric cost, §6.9): no catch-all selector. Nor `up`: the
+    agent never sends it (an untyped internal series), so a selector for it is dead."""
     for s in selectors():
-        for probe in ("loom_gateway_requests_total", "loom_billing_usage_lag", "go_goroutines"):
+        for probe in (
+            "loom_gateway_requests_total",
+            "loom_billing_usage_lag",
+            "go_goroutines",
+            "up",
+        ):
             assert not re.match(s, probe), f"selector {s!r} also sends {probe}"
 
 
@@ -390,13 +402,8 @@ def test_the_prometheus_section_names_its_cluster() -> None:
     assert isinstance(prom.get("cluster_name"), str) and prom["cluster_name"], prom
 
 
-# The scrape jobs of `deploy/cloudwatch-prometheus.yml`, named after SERIES' owners; `up`
-# comes from every job.
+# The scrape jobs of `deploy/cloudwatch-prometheus.yml`, named after SERIES' owners.
 JOBS = ("gateway", "billing", "poolmgr")
-
-
-def owning_jobs(metric: str) -> tuple[str, ...]:
-    return JOBS if metric == "up" else (SERIES[metric][0],)
 
 
 def declaration_applies(decl: dict[str, Any], job: str) -> bool:
@@ -437,7 +444,7 @@ def agent_dimension_sets(metric: str, job: str) -> set[frozenset[str]]:
     return found
 
 
-@pytest.mark.parametrize("metric", [*sorted(SERIES), "up"])
+@pytest.mark.parametrize("metric", sorted(SERIES))
 def test_the_agent_sends_exactly_the_dimension_sets_the_alarms_read(metric: str) -> None:
     """Each dimension set in a declaration is its own CloudWatch custom metric for every
     label value (or combination) the service exports, billed at $0.30 a month, and the
@@ -449,12 +456,12 @@ def test_the_agent_sends_exactly_the_dimension_sets_the_alarms_read(metric: str)
     not aggregate across dimensions, so the `[]` rollup must be sent to be read."""
     wanted = alarm_dimension_sets(metric)
     assert wanted, f"no alarm in alarms.tf reads {metric}"
-    for job in owning_jobs(metric):
-        sent = agent_dimension_sets(metric, job)
-        assert sent == wanted, (
-            f"{metric} (job {job}): the agent sends dimension sets "
-            f"{sorted(map(sorted, sent))}, the alarms read {sorted(map(sorted, wanted))}"
-        )
+    job = SERIES[metric][0]
+    sent = agent_dimension_sets(metric, job)
+    assert sent == wanted, (
+        f"{metric} (job {job}): the agent sends dimension sets "
+        f"{sorted(map(sorted, sent))}, the alarms read {sorted(map(sorted, wanted))}"
+    )
 
 
 # ---------------------------------------------------------------- the services export it
@@ -523,3 +530,49 @@ def test_the_owning_service_exports_it_with_its_labels(metric: str) -> None:
         )
     elif not labels:
         assert re.search(rf"^{re.escape(metric)} ", text, re.M), f"{metric} has no sample"
+
+
+# ---------------------------------------------------------------- H1, the heartbeat
+
+# H1's gauge per scrape job (alarm `h1_<job>`): unlabelled, owned by the job's service and
+# sampled from the moment its metrics endpoint answers. The gateway and billing create
+# theirs (a plain `Gauge`, 0 until set) before their endpoint starts; the pool manager
+# serves its endpoint only after `start()` has set the CA expiry. Not the client
+# certificate's expiry (SAMPLED_ONCE_LOADED): no sample before a certificate loads. A
+# plain unlabelled `Gauge` always has a sample (0 until set), and
+# test_the_owning_service_exports_it_with_its_labels already scrapes each one, so the
+# guard here is the (owner, kind, labels) check plus the SAMPLED_ONCE_LOADED exclusion.
+HEARTBEATS = {
+    "gateway": "loom_gateway_settle_spool_depth",
+    "billing": "loom_billing_stripe_unapplied_stale_events",
+    "poolmgr": "loom_poolmgr_ca_expiry_seconds",
+}
+
+
+def test_every_scrape_job_has_a_heartbeat() -> None:
+    assert set(HEARTBEATS) == set(JOBS)
+
+
+@pytest.mark.parametrize("job", JOBS)
+def test_h1_counts_the_datapoints_of_a_gauge_its_job_samples_from_start(job: str) -> None:
+    """`h1_<job>` reads the SampleCount of the job's heartbeat gauge with no dimensions
+    (the set the agent sends it with): one datapoint per scrape, none when the scrape
+    fails or nothing scrapes."""
+    metric = HEARTBEATS[job]
+    owner, kind, labels, _ = SERIES[metric]
+    assert (owner, kind, labels) == (job, "gauge", set()), (
+        f"{metric}: H1's gauge for {job} must be an unlabelled gauge {job} owns"
+    )
+    assert metric not in SAMPLED_ONCE_LOADED, f"{metric} has no sample until something loads"
+    body = alarm_blocks().get(f"h1_{job}")
+    assert body is not None, f"alarms.tf has no h1_{job}"
+    pat = reads(metric)
+    scopes = [s for s in metric_scopes(body) if pat.search(s)]
+    assert scopes, f"h1_{job} does not read {metric}"
+    assert {dimension_keys(s) for s in scopes} == {frozenset()}, (
+        f"h1_{job} reads {metric} with dimensions; the agent sends it with none"
+    )
+    assert re.search(r'\b(statistic|stat)\s*=\s*"SampleCount"', body), (
+        f"h1_{job} does not count datapoints (SampleCount)"
+    )
+    assert not reads("up").search(body), f"h1_{job} reads up, which the agent never sends"

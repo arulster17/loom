@@ -375,9 +375,20 @@ clears its marker. M3 has no boot unit (LM10).
 
 The CloudWatch agent was installed in section 5. For each alarm: `aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM
 --state-reason test` and check the mail; the alarm re-evaluates on its own. Every §5.3
-metric, `up` included, must be present in CloudWatch (`aws cloudwatch list-metrics
---namespace Loom/Platform`). Whether the agent publishes `up` and the empty dimension sets
-is not checked before this step.
+metric must be present in CloudWatch (`aws cloudwatch list-metrics --namespace
+Loom/Platform`: 22 service metrics plus 5 disk and memory at start, spec §6.9). There is
+no `up`: the agent never sends Prometheus' `up` (spec §6.13, 2026-12-02), so H1 counts
+the datapoints of one gauge per service instead (spec §5.3). With the services up, H1's
+three alarms (`loom-platform-h1-*-down`) are OK.
+
+**H1 end to end.** m3-s (section 10) covers billing's H1: it stops `billing`, and its H1
+mail arrives with H3's. To check H1 on its own, use the pool manager, the least
+customer-facing service (the API stays up; no pod starts or stops while it is down). In a
+session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
+ALARM mail arrives after about 5-7 minutes (5 of 5 one-minute periods, plus the scrape
+interval and CloudWatch's evaluation delay; record the minutes), and no other alarm
+fires. Then `sudo docker start <the poolmgr container>` and wait for its OK mail (a few
+minutes, once a scrape reaches CloudWatch) before going on.
 
 **H3 end to end (B25).** With the stack up, stop Caddy (`sudo docker stop <the caddy container>` in a session): H3's
 ALARM mail arrives (record the minutes); start it: the OK mail arrives.
