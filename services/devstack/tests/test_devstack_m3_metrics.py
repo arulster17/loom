@@ -207,13 +207,35 @@ def metric_scopes(text: str) -> list[str]:
     return [flat, *(scope for body in nested for scope in metric_scopes(body))]
 
 
+# One `key = value` of a `dimensions` map literal: the key a name or a quoted name, the
+# value a quoted string or a plain reference (`var.x`, `aws_instance.platform.id`).
+DIMENSION_PAIR = re.compile(
+    r'\s*(?:"([A-Za-z_][\w-]*)"|([A-Za-z_][\w-]*))\s*=\s*(?:"(?:[^"\\]|\\.)*"|[A-Za-z_][\w.]*)'
+    r"\s*,?"
+)
+
+
 def dimension_keys(scope: str) -> frozenset[str]:
-    """The keys of the scope's `dimensions = { ... }` map; empty when it has none."""
-    m = re.search(r"\bdimensions\s*=\s*\{", scope)
-    if not m:
+    """The keys of the scope's `dimensions = { ... }` map; empty when it has none. A
+    `dimensions` that is not a plain map literal (a `merge(...)`, a local, a `for`
+    expression) fails the test rather than reading as no dimensions."""
+    attrs = list(re.finditer(r"\bdimensions\s*=", scope))
+    if not attrs:
         return frozenset()
-    keys = re.sub(r'=\s*"(?:[^"\\]|\\.)*"', "=", body_at(scope, m.end()))
-    return frozenset(re.findall(r'"?([A-Za-z_][\w-]*)"?\s*=', keys))
+    snippet = scope[attrs[0].start() :].splitlines()[0]
+    assert len(attrs) == 1, f"more than one dimensions attribute in one block: {snippet!r}"
+    m = re.compile(r"dimensions\s*=\s*\{").match(scope, attrs[0].start())
+    assert m, f"dimensions is not a map literal this test can read: {snippet!r}"
+    body = body_at(scope, m.end())
+    keys, i = set(), 0
+    while body[i:].strip():
+        pair = DIMENSION_PAIR.match(body, i)
+        assert pair and pair.end() > i, (
+            f"dimensions map has an entry this test cannot read: {body[i:].strip()!r}"
+        )
+        keys.add(pair.group(1) or pair.group(2))
+        i = pair.end()
+    return frozenset(keys)
 
 
 def alarm_dimension_sets(metric: str) -> set[frozenset[str]]:
@@ -359,15 +381,41 @@ def test_the_allowlist_is_narrow() -> None:
             assert not re.match(s, probe), f"selector {s!r} also sends {probe}"
 
 
-def agent_dimension_sets(metric: str) -> set[frozenset[str]]:
-    """The dimension sets of every agent `metric_declaration` whose selectors match."""
+# The scrape jobs of `deploy/cloudwatch-prometheus.yml`, named after SERIES' owners; `up`
+# comes from every job.
+JOBS = ("gateway", "billing", "poolmgr")
+
+
+def owning_jobs(metric: str) -> tuple[str, ...]:
+    return JOBS if metric == "up" else (SERIES[metric][0],)
+
+
+def declaration_applies(decl: dict[str, Any], job: str) -> bool:
+    """Whether an agent `metric_declaration` applies to a series of scrape job `job`: no
+    `label_matcher` means every series; otherwise its `source_labels` (only `job` is
+    understood here) must match it."""
+    matcher = decl.get("label_matcher")
+    if matcher is None:
+        return True
+    labels = decl.get("source_labels")
+    assert labels == ["job"], (
+        f"a declaration matches on source_labels {labels}; this test reads only ['job']"
+    )
+    return re.search(matcher, job) is not None
+
+
+def agent_dimension_sets(metric: str, job: str) -> set[frozenset[str]]:
+    """The dimension sets of every agent `metric_declaration` whose selectors match
+    `metric` and whose job matcher matches `job`."""
     found: set[frozenset[str]] = set()
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             sels = node.get("metric_selectors")
-            if isinstance(sels, list) and any(
-                re.fullmatch(s, metric) or re.match(s, metric) for s in sels
+            if (
+                isinstance(sels, list)
+                and any(re.fullmatch(s, metric) or re.match(s, metric) for s in sels)
+                and declaration_applies(node, job)
             ):
                 found.update(frozenset(d) for d in node.get("dimensions", []))
             for v in node.values():
@@ -392,11 +440,12 @@ def test_the_agent_sends_exactly_the_dimension_sets_the_alarms_read(metric: str)
     not aggregate across dimensions, so the `[]` rollup must be sent to be read."""
     wanted = alarm_dimension_sets(metric)
     assert wanted, f"no alarm in alarms.tf reads {metric}"
-    sent = agent_dimension_sets(metric)
-    assert sent == wanted, (
-        f"{metric}: the agent sends dimension sets {sorted(map(sorted, sent))}, "
-        f"the alarms read {sorted(map(sorted, wanted))}"
-    )
+    for job in owning_jobs(metric):
+        sent = agent_dimension_sets(metric, job)
+        assert sent == wanted, (
+            f"{metric} (job {job}): the agent sends dimension sets "
+            f"{sorted(map(sorted, sent))}, the alarms read {sorted(map(sorted, wanted))}"
+        )
 
 
 # ---------------------------------------------------------------- the services export it

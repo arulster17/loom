@@ -491,8 +491,13 @@ gateway needs no change: it reaches the local pods' proxies over mTLS as in comp
   only the dimension sets an alarm reads (P2a `{result}`, P2b `{reason}`, S2a and S2b
   `{result}`, H1 `{job}`, the others none; user, 2026-12-02). Each set is a custom metric
   per label value, and the services create their series at 0 at start, so each bills all
-  month: 25 metrics, plus disk and memory (5). The per-model, per-type, per-status and
-  per-path breakdowns stay in Prometheus and Grafana.
+  month: 25 metrics at start, plus disk and memory (5). One set grows:
+  `loom_billing_stripe_webhooks_total{result}` starts with 3 results and gains a metric
+  (~$0.30 a month) the first time billing emits each of the 12 others (`credited`,
+  `refunded`, `duplicate`, `ignored`, `not_paid`, `already_credited`, `already_refunded`,
+  `unapplied`, `bad_event`, and `late_refunded`, `late_already_refunded`,
+  `late_unapplied`), so at most 37 metrics, plus the 5. The per-model, per-type,
+  per-status and per-path breakdowns stay in Prometheus and Grafana.
 
 ### 6.10 Backups and teardown
 
@@ -1547,8 +1552,9 @@ Terraform
 - A9 [A] Metric names agree: every metric an alarm in `alarms.tf` reads is in the
   CloudWatch agent allowlist (`deploy/cloudwatch-agent.json`) and exported by the service
   that owns it (a test scrapes each service's `/metrics` in-process and finds the name
-  and labels); the counter math (cumulative vs delta, §5.3) matches the agent config.
-  *pytest.*
+  and labels); the counter math (cumulative vs delta, §5.3) matches the agent config; the
+  agent sends each series with exactly the dimension sets the alarms read, from the
+  declarations whose job matches the series' owner (§6.9, §14). *pytest.*
 - A10 [A] DNS/SES: records of §5.2 when `route53_zone_id` is set, the same list as an
   output when not; CAA present. *tftest.*
 - A11 [A] `tflint` and `trivy config` run in CI; every finding fixed or listed with a
@@ -1804,14 +1810,23 @@ plan (`docs/phase1-m3-acceptance.md`, "A28"), M4's secrets included: EC2 t4g.med
 $24.53, 30 + 20 GB gp3 $4.00, public IPv4 $3.65, RDS db.t4g.micro $11.68 + 20 GB $2.30,
 Secrets Manager 15 secrets $6.00 (the 14 `loom/platform/*` containers, M3's 11 with
 `pod-ca-next` and M4's 3, plus the master secret RDS manages), CloudWatch 30 custom
-metrics $9.00 (§6.9: 25 service series and 5 disk and memory series) + 25 alarms $2.50
-(24 in `alarms.tf` and H3; S5's metric math reads one metric) + logs ~$1, the `hooks.`
-health check with HTTPS and string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53
-bills it as a non-AWS endpoint), no Route 53 zone (`route53_zone_id` unset, DNS at
-Porkbun; a zone adds $0.50), ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0. **About $69
-a month** ($68.56), ~$0.094 an hour, ~$2.25 a day. CloudWatch's always-free 10 metrics
-and 10 alarms, if nothing else in the account uses them, take about $4 off. The domain
-registration is the user's (~$10-15 a year).
+metrics at start $9.00 (§6.9: 25 service series and 5 disk and memory series; at most 42,
+$12.60, once billing has emitted every webhook result) + 25 alarms $2.50 (24 in
+`alarms.tf` and H3; S5's metric math reads one metric) + logs ~$1 (a guess: the agent
+also writes every series it scrapes from the three jobs to `/loom/platform/prometheus` as
+EMF log events, so the volume is unmeasured), the `hooks.` health check with HTTPS and
+string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53 bills it as a non-AWS
+endpoint), no Route 53 zone (`route53_zone_id` unset, DNS at Porkbun; a zone adds $0.50),
+ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0. **About $69 a month** ($68.56; at most
+about $72 with all 42 metrics), ~$0.094 an hour, ~$2.25 a day. CloudWatch's always-free
+10 metrics and 10 alarms, if nothing else in the account uses them, take about $4 off.
+The domain registration is the user's (~$10-15 a year).
+
+At about $69 the $75 budget's 50% and 80% actual-spend emails ($37.50, $60) are expected
+every month; the 100% ones (actual and forecast) are not. Stage B checks the count: after
+a day, read the `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` and
+the number of `Loom/Platform` metrics, and correct this section
+(`docs/phase1-m3-acceptance.md`, "Stage B", the cost check).
 
 The first count, which the user approved (D16, 2026-11-18), was about $63 (~15 metrics,
 ~20 alarms, 13 secrets, a zone). The A28 review found that the agent's dimension sets

@@ -480,10 +480,12 @@ client-certificate rotation, `rekey`, `new-ca`). It is tested offline: Terraform
 (`terraform plan` with the user's read-only credentials, spec §5.5 and §13) passed on
 2026-12-01 ([phase1-m3-acceptance.md](phase1-m3-acceptance.md)).
 The final verification at the branch head passed (2a2c23e) and Stage A was merged into
-`main` on 2026-11-20 (PR #15, merge commit eabdc7e, every CI job passing). Stage B (`terraform apply`, DNS, deploy, the live acceptance
-B1-B26, teardown) needs the user's separate yes with its cap ($25 over a 14-day window; a
-$75 a month AWS budget). The spec's estimate of the running cost is about $69 a month (its
-§14, recounted on 2026-12-02 after the CloudWatch metrics trim; first about $63). Results so far are in [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
+`main` on 2026-11-20 (PR #15, merge commit eabdc7e, every CI job passing). Stage B
+(`terraform apply`, DNS, deploy, the live acceptance B1-B26, teardown) needs the user's
+separate yes with its cap ($25 over a 14-day window; a $75 a month AWS budget). The spec's
+estimate of the running cost is about $69 a month (its §14, recounted on 2026-12-02 after
+the CloudWatch metrics trim; first about $63). Results so far are in
+[phase1-m3-acceptance.md](phase1-m3-acceptance.md).
 P1-P4 below are done in M3 (spec §5.3, §6.6, §7): P1 by the alarms
 `loom-platform-p1a-serving-reaper-errors` and `loom-platform-p1b-serving-reaper-not-running`
 and the reaper role's `s3:ListBucket` on the lease bucket (with `s3:GetObject` on `serving/leases/*` only); P2 by the alarms

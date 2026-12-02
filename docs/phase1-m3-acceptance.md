@@ -137,8 +137,11 @@ at start (the `[model,*]` sets of the pool manager's counters and billing's per-
 per-status and per-path sets, all created at 0), about $18 a month, which put the stack
 near $74-78 against the $75 account budget. **Settled on 2026-12-02: the user chose the
 trim.** The agent now sends each series only with the dimension sets an alarm reads (spec
-§6.9; `test_devstack_m3_metrics.py` pins it): 30 metrics, $9.00 a month. Spec §14's
-recount, M4's secrets included, is about $69 a month ($68.56).
+§6.9; `test_devstack_m3_metrics.py` pins it): 30 metrics at start, $9.00 a month. One
+of them grows: `loom_billing_stripe_webhooks_total{result}` gains a metric (~$0.30 a
+month) for each of the 12 further results billing can emit, so at most 42 metrics, $12.60.
+Spec §14's recount, M4's secrets included, is about $69 a month ($68.56), at most about
+$72; Stage B checks it (the cost row below).
 
 ## Known gaps accepted for M3
 
@@ -180,6 +183,7 @@ whether it was automated or manual and who did it.
 | B10-B19: m3-x | Containers cannot reach the instance metadata service | not run | not run | not run | not run |
 | m3-a | Alarm routes: `set-alarm-state` on each alarm; each metric present | not run | not run | not run | not run |
 | B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | not run | not run | not run | not run |
+| Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | not run | not run | not run | not run |
 | B21 | (optional) RDS point-in-time restore | not run | not run | not run | not run |
 | B22 | Teardown or keep (D8) | not run | not run | not run | not run |
 | B23 | Webhook secret roll (T15) | not run | not run | not run | not run |
