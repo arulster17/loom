@@ -63,7 +63,13 @@ def test_it_runs_before_the_manifest_and_the_manifest_names_it() -> None:
     run = step("Release manifest and bundle")["run"]
     assert '--arg podproxy_path "$PODPROXY_PATH" --arg podproxy_sha "$PODPROXY_SHA256"' in run
     assert "podproxy_bundle: {path: $podproxy_path, sha256: $podproxy_sha}" in run
-    assert 'tar -tzf out/deploy.tar.gz | grep -qx "$PODPROXY_PATH"' in run
+    # The bundle is listed once and each file grepped from the listing: a `tar -tzf |
+    # grep -q` pipeline fails under pipefail once the listing is long (run 46886749511).
+    assert "listing=$(tar -tzf out/deploy.tar.gz)" in run
+    assert re.search(r'^\s*for f in .*"\$PODPROXY_PATH".*; do$', run, re.M), run
+    assert 'grep -qxF -- "$f" <<<"$listing"' in run
+    code = "\n".join(ln for ln in run.splitlines() if not ln.lstrip().startswith("#"))
+    assert not re.search(r"\|\s*grep -q", code), "a `| grep -q` pipeline fails under pipefail"
     # The deploy bundle is the deploy/ directory, which now holds podproxy/<file>.
     assert "(cd deploy && find . -type f" in run
 

@@ -69,7 +69,13 @@ def test_the_manifest_names_the_sets_and_the_bundle_carries_them() -> None:
     run = step("Release manifest and bundle")["run"]
     assert '--argjson requests "$REQUESTS_FILES"' in run
     assert 'acceptance_requests: {path: "acceptance-requests", files: $requests}' in run
-    assert "tar -tzf out/deploy.tar.gz | grep -qx acceptance-requests/manifest.json" in run
+    # The bundle is listed once and each file grepped from the listing: a `tar -tzf |
+    # grep -q` pipeline fails under pipefail once the listing is long (run 46886749511).
+    assert "listing=$(tar -tzf out/deploy.tar.gz)" in run
+    assert re.search(r"^\s*for f in .*acceptance-requests/manifest\.json.*; do$", run, re.M), run
+    assert 'grep -qxF -- "$f" <<<"$listing"' in run
+    code = "\n".join(ln for ln in run.splitlines() if not ln.lstrip().startswith("#"))
+    assert not re.search(r"\|\s*grep -q", code), "a `| grep -q` pipeline fails under pipefail"
     assert "(cd deploy && find . -type f" in run, "the bundle is no longer the deploy/ dir"
 
 
