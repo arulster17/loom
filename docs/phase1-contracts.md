@@ -945,8 +945,10 @@ information.
    out after the whole request and the connection ends cleanly (sent while Caddy was still
    forwarding the body, the refusal could reach the client cut off). The drop is bounded:
    at most `LOOM_MAX_BODY_BYTES` and 2 s (`loom_gateway.app.DISCARD_BODY_S`); past either
-   the rest stays unread and the refusal goes out at once, as before. The declared-size
-   413 and a bad `Content-Length` (400) are not drained. Unknown keys are cached like
+   the rest stays unread and the refusal goes out at once, as before. A routing refusal
+   (404 for a path the gateway lacks, such as `/v1/embeddings`; 405 for a wrong method,
+   such as a POST to `/v1/models`) is drained the same way. The declared-size 413 and a
+   bad `Content-Length` (400) are not drained. Unknown keys are cached like
    known ones (`{"found":false}`, §6), so one invalid key costs one Postgres lookup per
    4 s; Postgres key lookups are capped at 4 concurrent per gateway, so a flood of
    distinct random keys cannot starve balance loads of connections. **M3**: Caddy's per-IP request limit (the

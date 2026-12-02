@@ -1,7 +1,8 @@
 """The public API (docs/phase1-contracts.md §8 request order):
 
-1. body size (413), bearer token format (401), auth record (401 / 403); a refusal here
-   first reads and drops the unread body, within bounds (`Gateway.discard_body`);
+1. body size (413), bearer token format (401), auth record (401 / 403); a refusal here,
+   or a routing 404 / 405, first reads and drops the unread body, within bounds
+   (`Gateway.discard_body`);
 2. model (404), request validation (400);
 3. pool state: not routable -> 503 `model_unavailable`, no reservation;
 4. reserve (402 / 429), loading the org from Postgres and retrying once on `noinit`;
@@ -552,7 +553,12 @@ def create_app(
     )
 
     @app.exception_handler(StarletteHTTPException)
-    async def _http_error(_: Request, exc: StarletteHTTPException) -> Response:
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        # A routing refusal (404 unknown path, 405 wrong method) comes before anything
+        # read the body: drop it first, as §8 step 1's refusals do. A route that read its
+        # body already leaves the stream consumed (RuntimeError): nothing left to drop.
+        with contextlib.suppress(RuntimeError):
+            await gw.discard_body(request)
         code = "not_found" if exc.status_code == 404 else "invalid_request"
         e = ApiError(exc.status_code, "invalid_request_error", code, str(exc.detail))
         return error_response(e, {})

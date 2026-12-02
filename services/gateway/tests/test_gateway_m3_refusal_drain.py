@@ -5,7 +5,8 @@ the client cut off).
 Raw HTTP/1.1 over one socket against the gateway under uvicorn: the refusal comes only
 once the whole body is in, complete, and the connection takes a second request. Past
 LOOM_MAX_BODY_BYTES or `DISCARD_BODY_S` the refusal goes out without the rest; a declared
-length over the cap (413) is not drained at all.
+length over the cap (413) is not drained at all. A routing refusal (404 unknown path, 405
+wrong method) is drained like an auth refusal.
 """
 
 from __future__ import annotations
@@ -91,6 +92,49 @@ async def test_an_early_refusal_waits_for_the_body_and_keeps_the_connection(stac
         writer.close()
     assert stack.engine.requests == []
     assert await stack.events() == []
+
+
+@pytest.mark.parametrize(
+    ("path", "want"),
+    [("/v1/embeddings", (404, "not_found")), ("/v1/models", (405, "invalid_request"))],
+)
+async def test_a_routing_refusal_waits_for_the_body_and_keeps_the_connection(stack, path, want):
+    """A path the gateway lacks (404) or a wrong method (405) is refused by routing, before
+    the handler: it too comes only once the whole body is in."""
+    reader, writer = await connect(stack)
+    try:
+        writer.write(head(generate_api_key().plaintext, len(BODY), path) + BODY[:100])
+        await writer.drain()
+        assert await nothing_yet(reader), "refused before the body was in"
+        writer.write(BODY[100:])
+        await writer.drain()
+        status, headers, body = await response(reader)
+        assert status == want[0]
+        assert headers.get("connection", "").lower() != "close"
+        assert json.loads(body)["error"]["code"] == want[1]
+        writer.write(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
+        await writer.drain()
+        status, _, body = await response(reader)
+        assert status == 200 and json.loads(body)["object"] == "list"
+    finally:
+        writer.close()
+    assert stack.engine.requests == []
+    assert await stack.events() == []
+
+
+async def test_a_routing_refusal_without_a_body_is_at_once(stack, monkeypatch):
+    monkeypatch.setattr(gateway_app, "DISCARD_BODY_S", 30)
+    reader, writer = await connect(stack)
+    try:
+        t0 = time.monotonic()
+        writer.write(b"GET /v1/embeddings HTTP/1.1\r\nHost: x\r\n\r\n")
+        await writer.drain()
+        status, _, body = await response(reader, timeout_s=20)
+        took = time.monotonic() - t0
+    finally:
+        writer.close()
+    assert status == 404 and json.loads(body)["error"]["code"] == "not_found"
+    assert took < 10, took  # well under the 30 s bound
 
 
 async def test_a_stalled_body_is_waited_for_only_the_time_bound(stack, monkeypatch):
