@@ -940,10 +940,16 @@ information.
 1. Declared body size (413, from `Content-Length`), bearer token format (401), auth
    record (401 unknown/revoked, 403 org not active), and only then the body is read
    (413 when a body without `Content-Length` passes the cap): an unknown key is refused
-   without reading or buffering up to 1 MiB. Unknown keys are cached like known ones
-   (`{"found":false}`, §6), so one invalid key costs one Postgres lookup per 4 s; Postgres
-   key lookups are capped at 4 concurrent per gateway, so a flood of distinct random keys
-   cannot starve balance loads of connections. **M3**: Caddy's per-IP request limit (the
+   without buffering or parsing up to 1 MiB. **M3**: before a 401/403 here (or a 503 from
+   the key lookup) the gateway reads and drops the rest of the body, so the refusal goes
+   out after the whole request and the connection ends cleanly (sent while Caddy was still
+   forwarding the body, the refusal could reach the client cut off). The drop is bounded:
+   at most `LOOM_MAX_BODY_BYTES` and 2 s (`loom_gateway.app.DISCARD_BODY_S`); past either
+   the rest stays unread and the refusal goes out at once, as before. The declared-size
+   413 and a bad `Content-Length` (400) are not drained. Unknown keys are cached like
+   known ones (`{"found":false}`, §6), so one invalid key costs one Postgres lookup per
+   4 s; Postgres key lookups are capped at 4 concurrent per gateway, so a flood of
+   distinct random keys cannot starve balance loads of connections. **M3**: Caddy's per-IP request limit (the
    pinned rate-limit module on `api.<domain>`, §2) is in front of the gateway for such
    floods; the gateway itself has no per-IP limit. `api_keys.last_used_at` is written off the request path, at most once a minute
    per key.

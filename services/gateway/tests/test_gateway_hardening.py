@@ -10,6 +10,7 @@ import httpx
 import psycopg
 import pytest
 
+import loom_gateway.app as gateway_app
 import loom_gateway.authn as authn
 from loom_platform.apikeys import generate_api_key
 
@@ -85,8 +86,10 @@ async def test_allowlisted_parameters_pass_through(stack):
     assert r.status_code == 400 and r.json()["error"]["param"] == "chat_template_kwargs"
 
 
-async def test_unknown_key_is_refused_before_the_body_is_read(stack):
-    """A 1 MB body announced but never sent: the 401 comes back at once."""
+async def test_unknown_key_is_refused_before_the_body_is_read(stack, monkeypatch):
+    """A 1 MB body announced but never sent: the 401 comes back without it, once the
+    drop of the unread body gives up (`DISCARD_BODY_S`, test_gateway_m3_refusal_drain)."""
+    monkeypatch.setattr(gateway_app, "DISCARD_BODY_S", 0.5)
     host, port = stack.url.removeprefix("http://").split(":")
     reader, writer = await asyncio.open_connection(host, int(port))
     unknown = generate_api_key().plaintext

@@ -1,6 +1,7 @@
 """The public API (docs/phase1-contracts.md §8 request order):
 
-1. body size (413), bearer token format (401), auth record (401 / 403);
+1. body size (413), bearer token format (401), auth record (401 / 403); a refusal here
+   first reads and drops the unread body, within bounds (`Gateway.discard_body`);
 2. model (404), request validation (400);
 3. pool state: not routable -> 503 `model_unavailable`, no reservation;
 4. reserve (402 / 429), loading the org from Postgres and retrying once on `noinit`;
@@ -33,6 +34,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response
 
 from loom_bench.registry import ModelSpec, Registry, load_registry
@@ -70,6 +72,10 @@ from loom_platform.usage import UsageEvent
 log = logging.getLogger("loom_gateway")
 
 RELEASE_CAP = 1000  # background releases of lost reserves running at once
+# How long a refusal before the body (contracts §8 step 1) waits for the rest of the body
+# to drop it. Caddy forwards a body as the client sends it; one not in by then is left
+# unread, and the refusal goes out at once, as before.
+DISCARD_BODY_S = 2.0
 
 
 def _unsent(error: BaseException) -> bool:
@@ -236,6 +242,20 @@ class Gateway:
             except ValueError:
                 raise errors.invalid_request("Bad Content-Length.") from None
 
+    async def discard_body(self, request: Request) -> None:
+        """Read and drop the rest of the body before an early refusal (contracts §8 step
+        1), never buffering or parsing it: a refusal sent while a proxy was still
+        forwarding the body could reach the client cut off (Caddy aborted it, M3 Stage B).
+        At most LOOM_MAX_BODY_BYTES and DISCARD_BODY_S; past either, the rest stays unread."""
+        limit = self.settings.max_body_bytes
+        seen = 0
+        with contextlib.suppress(TimeoutError, ClientDisconnect):
+            async with asyncio.timeout(DISCARD_BODY_S):
+                async for chunk in request.stream():
+                    seen += len(chunk)
+                    if seen > limit:
+                        return
+
     async def read_body(self, request: Request) -> bytes:
         limit = self.settings.max_body_bytes
         self.check_declared_length(request)
@@ -382,9 +402,15 @@ class Gateway:
         unroutable: PoolState | None = None
         try:
             # The key before the body: an unknown or malformed key is refused without
-            # reading (and buffering) up to LOOM_MAX_BODY_BYTES first.
+            # buffering or parsing up to LOOM_MAX_BODY_BYTES first. Its refusal (and a
+            # 503 from the lookup) drops the unread body first; a declared length over
+            # the cap (413) or a bad one (400) does not.
             self.check_declared_length(request)
-            record = await self.auth.authenticate(request.headers.get("authorization"))
+            try:
+                record = await self.auth.authenticate(request.headers.get("authorization"))
+            except (ApiError, RedisError, OSError, psycopg.OperationalError):
+                await self.discard_body(request)
+                raise
             body = await self.read_body(request)
             data = parse_json_object(body)
             model_id = model_field(data)
