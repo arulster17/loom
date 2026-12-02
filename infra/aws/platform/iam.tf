@@ -141,7 +141,12 @@ locals {
   # IAM cannot test a branch and an event together, so the trust names the GitHub
   # environment `platform-images`: its deployment-branch rule (main only) is set in GitHub,
   # and images.yml, the only workflow naming it, runs on workflow_dispatch only (§5.6).
-  github_subject = "repo:arulster17/loom:environment:platform-images"
+  #
+  # The repository uses GitHub's immutable OIDC subject (`use_immutable_subject`,
+  # repos/arulster17/loom/actions/oidc/customization/sub): owner and repository are named
+  # with their numeric ids, so a renamed or re-created `arulster17/loom` cannot assume the
+  # role. The name-only form was refused at Stage B (2026-12-02).
+  github_subject = "repo:arulster17@43119840/loom@1405157455:environment:platform-images"
 }
 
 resource "aws_iam_role" "github_images" {
