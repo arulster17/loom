@@ -37,6 +37,7 @@ REPO = Path(__file__).resolve().parents[3]
 DEPLOY = REPO / "deploy"
 EIP = "44.212.10.20"
 RELEASE = "a" * 40
+PUBLIC = "https://api.example.test/v1"  # box_args' domain
 
 
 def serving(phase: str, **spend: Any) -> ServingConfig:
@@ -330,7 +331,14 @@ def box_ready(
     )
     gate = {"cut_fired": True, "bytes_at_cut": 2_000_000}
     (acc / "m4-rehearse.json").write_text(
-        json.dumps({"release": RELEASE, "passed": True, "stop": None, "session": {"c5b": gate}})
+        json.dumps(
+            {
+                "release": RELEASE,
+                "passed": True,
+                "stop": None,
+                "session": {"c5b": gate, "gateway_url": PUBLIC},
+            }
+        )
     )
     (acc / "m4-8b.json").write_text(
         json.dumps({"release": RELEASE, "passed": True, "session": {"c5b": gate}})
@@ -669,10 +677,70 @@ def test_a_local_rehearsal_c0_needs_no_release_json_and_notes_other_orgs(
 
 
 def test_a_paid_c0_refuses_a_local_rehearsal_report() -> None:
-    local = {"release": RELEASE, "passed": True, "stop": None, "session": {"local": True}}
-    got = m4.check_rehearsal(local, RELEASE)
+    session = {"local": True, "gateway_url": PUBLIC}
+    local = {"release": RELEASE, "passed": True, "stop": None, "session": session}
+    got = m4.check_rehearsal(local, RELEASE, "example.test")
     assert got == ["the rehearsal report is a local one (--local, the dev stack), not the box's"]
-    assert m4.check_rehearsal({**local, "session": {}}, RELEASE) == []
+    box = {**local, "session": {"gateway_url": PUBLIC}}
+    assert m4.check_rehearsal(box, RELEASE, "example.test") == []
+
+
+@pytest.mark.parametrize(
+    "gateway", ["http://gateway:8080/v1", "http://localhost:18080/v1", None, PUBLIC + "/"]
+)
+def test_a_paid_c0_refuses_a_rehearsal_that_skipped_the_public_url(gateway: str | None) -> None:
+    """§3 step 1: the rehearsal's C5a and C5b go through Caddy, Docker's NAT and the
+    public URL, the path the paid runs use; a report that went elsewhere (or does not say)
+    cannot gate the paid C5b."""
+    doc = {"release": RELEASE, "passed": True, "stop": None, "session": {"gateway_url": gateway}}
+    got = m4.check_rehearsal(doc, RELEASE, "example.test")
+    assert got == [f"the rehearsal went through {gateway}, not the public URL {PUBLIC} (§3 step 1)"]
+
+
+def test_c0_refuses_a_rehearsal_through_the_internal_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    path = ctx.acceptance_dir / "m4-rehearse.json"
+    doc = json.loads(path.read_text())
+    doc["session"]["gateway_url"] = "http://gateway:8080/v1"
+    path.write_text(json.dumps(doc))
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("not the public URL" in n for n in res.notes)
+    assert not ctx.report.manual
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["rehearse", "--domain", "example.org", "--gateway-url", "http://gateway:8080/v1"],
+        ["rehearse", "--gateway-url=http://gateway:8080/v1"],
+    ],
+)
+def test_the_box_rehearsal_refuses_another_gateway_url(argv: list[str]) -> None:
+    """`--gateway-url` is `--local`'s: the box's rehearsal must measure the public path."""
+    with pytest.raises(SystemExit) as e:
+        m4.main(argv)
+    assert e.value.code == 2
+
+
+def test_the_box_rehearsal_records_its_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The report says which URL the session used (`box_ctx`), as C0 reads it back."""
+    import redis as redis_lib
+
+    from loom_devstack import acceptance, m4_session
+
+    def no_docker(*a: Any, **kw: Any) -> str:
+        raise AssertionError("no docker in this test")
+
+    monkeypatch.setattr(m4_session.PoolmgrExec, "module", no_docker)
+    monkeypatch.setattr(acceptance, "Db", lambda url: object())
+    monkeypatch.setattr(redis_lib.Redis, "from_url", classmethod(lambda cls, url: object()))
+    args = m4.parser().parse_args(["rehearse", "--domain", "example.test", "--project", "p"])
+    m4.resolve_defaults(args)
+    ctx = m4.box_ctx(args, "rehearse")
+    assert ctx.report.session["gateway_url"] == PUBLIC == ctx.stack.gateway
 
 
 def test_local_is_the_rehearsals_only_and_takes_the_dev_stacks_defaults(
@@ -720,9 +788,20 @@ def test_the_standin_request_set_is_built_once_and_reads_as_the_8bs(tmp_path: Pa
     assert (d / "manifest.json").read_bytes() == before
 
 
+DEV_FLAGS = {"mock_backend": False, "dev_env": True, "serving_yaml": "/loom-config/serving.yaml"}
+
+
+def dev_serving() -> ServingConfig:
+    return ServingConfig.model_validate(
+        yaml.safe_load((REPO / "config" / "serving.yaml").read_text())
+    )
+
+
 def test_local_prepare_stops_an_earlier_runs_mock_pods(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, phase="rehearse", local=True)
     k.platform.add_row("mock-old", ready=True)
+    k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(DEV_FLAGS)
+    ctx.serving = dev_serving()
     ctx.args.requests_dir = str(tmp_path / "requests")
     m4.local_prepare(ctx)
     assert ctx.report.session["local"] is True
@@ -730,6 +809,36 @@ def test_local_prepare_stops_an_earlier_runs_mock_pods(tmp_path: Path) -> None:
     assert ctx.report.session["request_set"]["standin"] is True
     assert not ctx.live_rows()
     assert k.runner.cli_count("stop") == 1
+
+
+@pytest.mark.parametrize(
+    ("flags", "provider", "why"),
+    [
+        (GOOD_FLAGS, "runpod", "neither the mock backend nor LOOM_ENV=dev"),
+        (DEV_FLAGS, "runpod", "provider is runpod"),
+        ({**GOOD_FLAGS, "mock_backend": True}, "runpod", "provider is runpod"),
+        (DEV_FLAGS, None, "serving file could not be read"),
+        (None, "local", "flags could not be read"),
+    ],
+)
+def test_local_prepare_stops_nothing_on_a_box_with_real_pods(
+    tmp_path: Path, flags: dict[str, Any] | None, provider: str | None, why: str
+) -> None:
+    """`rehearse --local` by mistake in the box's acceptance container in mode m4-8b (it
+    takes no lock there, its directory being the dev stack's): the paid session's live
+    pod is left alone, and C0 refuses the runpod provider."""
+    ctx, k = make_ctx(tmp_path, phase="rehearse", local=True)
+    k.platform.add_row("paid-pod", ready=True)
+    if flags is not None:
+        k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(flags)
+    ctx.serving = None if provider is None else serving("8b")
+    if provider == "local":
+        ctx.serving = dev_serving()
+    ctx.args.requests_dir = str(tmp_path / "requests")
+    m4.local_prepare(ctx)
+    assert why in ctx.report.session["cleared_mock_pods"]["skipped"]
+    assert k.runner.cli_count("stop") == 0 and not k.platform.wakes_deleted
+    assert [r.pod_id for r in ctx.live_rows()] == ["paid-pod"]
 
 
 def test_the_local_load_goes_to_the_published_port(tmp_path: Path) -> None:

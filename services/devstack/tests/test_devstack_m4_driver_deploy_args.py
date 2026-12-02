@@ -141,6 +141,22 @@ def test_the_options_deploy_sets_are_the_drivers_box_options() -> None:
     assert set(deploy.M4_COMMANDS) == set(sub.choices)
 
 
+@pytest.mark.parametrize("opt", deploy.M4_LOCAL_OPTIONS)
+@pytest.mark.parametrize("command", ["rehearse", "run --phase 8b", "teardown", "plan --phase 8b"])
+def test_deploy_refuses_the_drivers_dev_stack_options(opt: str, command: str) -> None:
+    """`--local` (the dev stack: no lock on the box, stops pods before C0),
+    `--acceptance-dir` (moves m4-start.json and the lock: M4-to-date would restart at 0)
+    and `--gateway-url` (a rehearsal off the public path would gate C5b) never reach the
+    box's driver, in either spelling."""
+    for words in ([opt, "x"], [f"{opt}=x"]) if opt != "--local" else ([opt],):
+        with pytest.raises(deploy.Refused, match=f"{opt} is for a rehearsal on the dev stack"):
+            deploy.m4_args([*command.split(), *words])
+    # Each is one of the driver's own options, so the refusal is not of a typo.
+    p = m4.parser()
+    sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+    assert opt in {o for a in sub.choices["rehearse"]._actions for o in a.option_strings}
+
+
 def test_ci_rehearses_locally_after_m2() -> None:
     """CI's `acceptance` job runs the local rehearsal on its stack after M2's acceptance,
     even when an earlier step failed, and keeps its report."""

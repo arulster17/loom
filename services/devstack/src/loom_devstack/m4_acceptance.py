@@ -688,18 +688,32 @@ def memory_numbers() -> dict[str, Any]:
     return out
 
 
-def check_rehearsal(rehearsal: dict[str, Any] | None, release: str | None) -> list[str]:
+def public_gateway(domain: str | None) -> str:
+    """The gateway's public URL, the path the paid runs use (§3 step 1, §4 C5)."""
+    return f"https://api.{domain}/v1"
+
+
+def check_rehearsal(
+    rehearsal: dict[str, Any] | None, release: str | None, domain: str | None
+) -> list[str]:
     """§4 C0, §3 step 1: a paid session needs the free rehearsal's report for this
     release, passed and not stopped (it covers the driver and the control-plane paths on
-    the same commit)."""
+    the same commit), run on the box (not `--local`) through the public URL (its C5a and
+    C5b measure Caddy, Docker's NAT and both TCP legs: the C5b gate rests on it)."""
     if rehearsal is None:
         return ["no rehearsal report (m4-rehearse.json): run `loom-m4-acceptance rehearse`"]
     got = str(rehearsal.get("release") or "")
     if not release or got != release:
         return [f"the rehearsal report is for release {got[:12] or None}, not {str(release)[:12]}"]
     out = []
-    if (rehearsal.get("session") or {}).get("local"):
+    session = rehearsal.get("session") or {}
+    if session.get("local"):
         out.append("the rehearsal report is a local one (--local, the dev stack), not the box's")
+    if session.get("gateway_url") != public_gateway(domain):
+        out.append(
+            f"the rehearsal went through {session.get('gateway_url')}, not the public URL"
+            f" {public_gateway(domain)} (§3 step 1)"
+        )
     if rehearsal.get("passed") is not True:
         out.append("the rehearsal of this release did not pass")
     if rehearsal.get("stop"):
@@ -817,7 +831,7 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
     rehearsal = read_json(ctx.acceptance_dir / "m4-rehearse.json")
     eight_b = read_json(ctx.acceptance_dir / "m4-8b.json")
     if paid:
-        problems += check_rehearsal(rehearsal, ctx.report.release)
+        problems += check_rehearsal(rehearsal, ctx.report.release, args.domain)
     if phase == "70b":
         problems += check_before_70b(eight_b, ctx.report.release, ctx.start)
     ctx.c5b_enabled, why = c5b_gate(phase, ctx.report.release, rehearsal, eight_b)
@@ -1258,7 +1272,7 @@ def box_ctx(args: argparse.Namespace, phase: str) -> SessionCtx:
     project = args.project or own_project() or "loom"
     stack = Stack(
         web=f"https://{args.domain}",
-        gateway=args.gateway_url or f"https://api.{args.domain}/v1",
+        gateway=args.gateway_url or public_gateway(args.domain),
         mailpit="",
         database_url=args.database_url or os.environ.get("LOOM_ACCEPT_DATABASE_URL", ""),
         redis_url=args.redis_url or os.environ.get("LOOM_ACCEPT_REDIS_URL", ""),
@@ -1279,6 +1293,7 @@ def box_ctx(args: argparse.Namespace, phase: str) -> SessionCtx:
         model = sorted(serving.models)[0]
     acceptance_dir = Path(args.acceptance_dir)
     report = M4Report(phase, model)
+    report.session["gateway_url"] = stack.gateway  # C0 of a paid session checks it (§3 step 1)
     return SessionCtx(
         phase=phase,
         model=model,
@@ -1452,7 +1467,31 @@ def local_prepare(ctx: SessionCtx) -> None:
         )
     except Exception as e:  # C0 then reports the missing set
         ctx.report.session["request_set"] = {"error": f"{type(e).__name__}: {e}"[:300]}
-    ctx.report.session["cleared_mock_pods"] = clear_mock_pods(ctx)
+    # Stop nothing before C0 unless the manager runs mock pods: `--local` given by mistake
+    # on the box in an m4 mode would otherwise stop a paid session's model (it takes no
+    # lock there: its acceptance directory is the dev stack's). C0 then refuses.
+    why = local_clear_refused(ctx)
+    if why is None:
+        ctx.report.session["cleared_mock_pods"] = clear_mock_pods(ctx)
+    else:
+        ctx.report.session["cleared_mock_pods"] = {"skipped": why}
+
+
+def local_clear_refused(ctx: SessionCtx) -> str | None:
+    """Why `local_prepare` must not stop anything (None: the manager runs mock pods: the
+    dev stack's local provider or the mock backend, and a serving file that is not
+    RunPod's)."""
+    try:
+        flags = json.loads(ctx.poolmgr.module("m4_pod_ops", "preflight"))
+    except Exception as e:
+        return f"the poolmgr container's flags could not be read: {type(e).__name__}"
+    if not (flags.get("mock_backend") or flags.get("dev_env")):
+        return "the poolmgr runs neither the mock backend nor LOOM_ENV=dev"
+    if ctx.serving is None:
+        return "the serving file could not be read"
+    if ctx.serving.provider == "runpod":
+        return "the serving file's provider is runpod"
+    return None
 
 
 def _session(args: argparse.Namespace, phase: str, table: ItemTable | None) -> int:
@@ -1704,6 +1743,13 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
         p.error("--domain (or LOOM_DOMAIN) is required")
     if args.command == "run" and args.gateway_url:
         p.error("--gateway-url is for a local rehearsal: a paid session goes through the site")
+    if args.command == "rehearse" and args.gateway_url and not args.local:
+        # §3 step 1: the box's rehearsal measures the path the paid runs use (Caddy,
+        # Docker's NAT, the public URL); a report that skipped it must not gate C5b.
+        p.error(
+            "--gateway-url is for a local rehearsal (--local): the box's rehearsal goes"
+            " through the public URL, https://api.<domain>/v1 (§3 step 1)"
+        )
     if args.command == "plan":
         sys.exit(cmd_plan(args))
     sys.exit(cmd_session(args, phase, table))
