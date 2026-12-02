@@ -142,7 +142,8 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    python3.12 -S - <<'EOF'
    import getpass, json, subprocess
    def aws(*a, **k):
-       return subprocess.run(["aws", "secretsmanager", *a], check=True, text=True, **k)
+       return subprocess.run(["aws", "secretsmanager", *a, "--region", "us-east-1"],
+                             check=True, text=True, **k)
    cur = json.loads(aws("get-secret-value", "--secret-id", "loom/platform/auth",
                         "--query", "SecretString", "--output", "text",
                         stdout=subprocess.PIPE).stdout)
@@ -152,6 +153,14 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
        "--secret-string", "file:///dev/stdin", input=json.dumps(cur))
    EOF
    ```
+
+   **Operator on Windows.** The laptop puts here (Stripe above, `ses-smtp-password` below,
+   which also puts with `file:///dev/stdin`) need a POSIX shell: Git Bash has no `jq`, and
+   the Windows `aws.exe` cannot read `--secret-string file:///dev/stdin`. Run them from
+   WSL, or do a put on the box in an interactive session as root with the Google block's
+   `getpass` pattern (for Stripe: `json.dumps` of the two keys read with `getpass`, no
+   `get-secret-value`). The `ses-smtp-password` pipe starts with `aws iam
+   create-access-key`, which the instance role cannot call, so it stays off the box: use WSL.
 3. **SES SMTP**: two steps, because only your own (operator) credentials may call IAM; the
    instance role has no `iam:` action.
    a. Get `loom-deploy.py` onto your laptop (any Python 3.9 or later; it uses only the
@@ -374,7 +383,12 @@ clears its marker. M3 has no boot unit (LM10).
 ## 8. Alarm test (m3-a)
 
 The CloudWatch agent was installed in section 5. For each alarm: `aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM
---state-reason test` and check the mail; the alarm re-evaluates on its own. Every §5.3
+--state-reason test` and check the mail; the alarm re-evaluates on its own.
+`loom-platform-h2-system-status-check` is different: its ALARM action is EC2 `recover` as
+well as the mail, so setting it to ALARM may recover the instance (`/run/loom` emptied,
+section 7). Fire it last; then check the box (`loom_deploy status` in a session, the
+public URL) and, if the services came back without their secret files, run section 7's
+same-release apply. Every §5.3
 metric must be present in CloudWatch (`aws cloudwatch list-metrics --namespace
 Loom/Platform`: 22 service metrics plus 5 disk and memory at start, spec §6.9). There is
 no `up`: the agent never sends Prometheus' `up` (spec §6.13, 2026-12-02), so H1 counts
@@ -383,8 +397,12 @@ three alarms (`loom-platform-h1-*-down`) are OK.
 
 **H1 end to end.** m3-s (section 10) covers billing's H1: it stops `billing`, and its H1
 mail arrives with H3's. To check H1 on its own, use the pool manager, the least
-customer-facing service (the API stays up; no pod starts or stops while it is down). In a
-session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
+customer-facing service (the API's other routes stay up). In the serving mode m3 the mock
+pods are processes inside the poolmgr container, so stopping it stops them too: model
+calls fail until the manager is back and has started the model again (502
+`upstream_lost` for a model that was warm, whose pool still lists the stopped pods; 503
+`model_unavailable` for a cold one). In the m4 modes no pod starts or stops while it is
+down. In a session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
 ALARM mail arrives after about 5-7 minutes (5 of 5 one-minute periods, plus the scrape
 interval and CloudWatch's evaluation delay; record the minutes), and no other alarm
 fires. Then `sudo docker start <the poolmgr container>` and wait for its OK mail (a few
@@ -439,6 +457,21 @@ B26 runs it by hand. Manual items (m3-g, m3-s) wait for the operator (Stripe tes
 checkout of the release. Do not pass, after `--`, the options `loom-deploy acceptance` sets
 itself: `--domain`, `--release`, `--json`, `--deploy-log`, `--admin-email` and
 `--webhook-secret-file`.
+
+**If the session drops during m3-s.** m3-s stops `billing` (`docker stop`) for the alarm
+wait (`--alarm-wait-s`, 660 s) and starts it again only when the item itself finishes. If
+the session drops and the run dies with it, billing stays stopped (`restart:
+unless-stopped` does not restart a stopped container), and H1 and H3 stay in ALARM. In a
+new session, start it and wait for `healthy`:
+
+```sh
+sudo docker start $(sudo docker ps -aq -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" \
+  -f label=com.docker.compose.service=billing)
+loom_deploy status
+```
+
+A payment made meanwhile arrives by Stripe's retry or a resend from the dashboard. Then
+run the acceptance again in full (a run cut short is not B10-B19 evidence).
 
 B26 runs m3-i's CloudWatch half (the only place it is checked) and repeats m3-p
 independently, by hand with your own credentials and plain `aws` commands, not through

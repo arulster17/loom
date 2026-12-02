@@ -121,19 +121,30 @@ GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-lo
    the timing part itself: it refuses until the gateway's `pod-ca.crt` holds the new CA
    and is older than 2 x `LOOM_GATEWAY_CERT_CHECK_S` (120 s).
 
-2. **Switch: sign with the new CA.** Put three secrets, in this order:
+2. **Switch: sign with the new CA.** Put three secrets, in this order. (a) reads `pod-ca`,
+   which only the instance role may read (each secret's policy denies `GetSecretValue` to
+   every other principal), so it runs on the box, as root in an interactive session
+   (`aws ssm start-session --region us-east-1 --target <instance id>`, then `sudo -i`);
+   (b) and (c) are puts, from the machine that holds `pod-ca-new`:
 
    ```bash
-   # (a) pod-ca-next = the current (old) pod-ca's certificate, never its key
-   aws secretsmanager get-secret-value --region us-east-1 --secret-id loom/platform/pod-ca \
-       --query SecretString --output text | jq '{crt: .crt}' \
-     | aws secretsmanager put-secret-value --region us-east-1 \
-       --secret-id loom/platform/pod-ca-next --secret-string file:///dev/stdin
-   # (b) pod-ca = the new CA
+   # (a) on the box, as root: pod-ca-next = the current (old) pod-ca's certificate, never its key
+   python3.12 -S - <<'EOF'
+   import json, subprocess
+   def aws(*a, **k):
+       return subprocess.run(["aws", "secretsmanager", *a, "--region", "us-east-1"],
+                             check=True, text=True, **k)
+   cur = json.loads(aws("get-secret-value", "--secret-id", "loom/platform/pod-ca",
+                        "--query", "SecretString", "--output", "text",
+                        stdout=subprocess.PIPE).stdout)
+   aws("put-secret-value", "--secret-id", "loom/platform/pod-ca-next",
+       "--secret-string", "file:///dev/stdin", input=json.dumps({"crt": cur["crt"]}))
+   EOF
+   # (b) on your machine: pod-ca = the new CA
    jq -n --rawfile crt pod-ca-new/ca.crt --rawfile key pod-ca-new/ca.key '{crt: $crt, key: $key}' \
      | aws secretsmanager put-secret-value --region us-east-1 \
        --secret-id loom/platform/pod-ca --secret-string file:///dev/stdin
-   # (c) poolmgr-client = the client certificate new-ca issued from it
+   # (c) on your machine: poolmgr-client = the client certificate new-ca issued from it
    jq -n --rawfile crt pod-ca-new/loom-poolmgr.crt --rawfile key pod-ca-new/loom-poolmgr.key '{crt: $crt, key: $key}' \
      | aws secretsmanager put-secret-value --region us-east-1 \
        --secret-id loom/platform/poolmgr-client --secret-string file:///dev/stdin
