@@ -1,0 +1,1027 @@
+"""`loom-m4-acceptance`'s C0 (docs/phase1-m4-spec.md §4 C0, §3 steps 1 and 4): the
+release and its serving mode, the serving file as §3 has it (against the committed M4
+templates), the poolmgr container's prerequisites as booleans, the lease writer check,
+the gateway's P4/P15 metrics, the Lab files and request sets (C10's inputs: the set, its
+3 repetitions and §5's window, the Lab row's rate), no live pod, no hold, no other org's
+key, RunPod empty, the rehearsal of this release, the 8B before the 70B, the C5b gate,
+C3's CSR, the FP8 smoke runs before the 70B, the plan, the operator's MANUAL
+confirmation, and M4's start written only when everything passed. All on fakes.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from devstack_m4_driver_kit import T0, Kit, answer_manual, make_ctx
+
+from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_items_load as load
+from loom_devstack import m4_lab, m4_local, m4_requests
+from loom_devstack.acceptance import AcceptanceError
+from loom_devstack.m4_session import START_FILE, M4Start, SessionCtx, SmokeRun
+from loom_platform.serving import ServingConfig
+
+REPO = Path(__file__).resolve().parents[3]
+DEPLOY = REPO / "deploy"
+EIP = "44.212.10.20"
+RELEASE = "a" * 40
+PUBLIC = "https://api.example.test/v1"  # box_args' domain
+
+
+def items_of(phase: str, **status: str) -> list[dict[str, Any]]:
+    """A report's `items` as `M4Report.to_json` writes them: every item of the phase PASS
+    unless `status` says otherwise."""
+    return [
+        {"item": i, "title": i, "status": status.get(i, "PASS"), "numbers": {}, "notes": []}
+        for i in m4.run_order(phase)
+    ]
+
+
+def serving(phase: str, **spend: Any) -> ServingConfig:
+    text = (DEPLOY / f"serving.m4-{phase}.yaml").read_text().replace("__LOOM_ELASTIC_IP__", EIP)
+    doc = yaml.safe_load(text)
+    doc["spend"].update(spend)
+    return ServingConfig.model_validate(doc)
+
+
+def csr_b64(curve: ec.EllipticCurve | None = None, *, pem: bool = False) -> str:
+    key = ec.generate_private_key(curve or ec.SECP256R1())
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "laptop")]))
+        .sign(key, hashes.SHA256())
+    )
+    enc = serialization.Encoding.PEM if pem else serialization.Encoding.DER
+    return base64.b64encode(csr.public_bytes(enc)).decode()
+
+
+# -- the pure checks
+
+
+def test_check_csr_accepts_ec_p256_der_or_pem() -> None:
+    got = m4.check_csr(csr_b64())
+    assert got["key"] == "EC P-256" and len(got["spki_sha256"]) == 64
+    assert m4.check_csr(csr_b64(pem=True))["key"] == "EC P-256"
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        (None, "missing"),
+        ("not base64!", "not base64"),
+        (base64.b64encode(b"hello").decode(), "does not parse"),
+        ("p384", "not EC P-256"),
+        ("tampered", "self-signature"),
+    ],
+)
+def test_check_csr_refuses(value: str | None, why: str) -> None:
+    if value == "p384":
+        value = csr_b64(ec.SECP384R1())
+    elif value == "tampered":
+        der = bytearray(base64.b64decode(csr_b64()))
+        der[-1] ^= 0x01  # the signature's last byte
+        value = base64.b64encode(bytes(der)).decode()
+    with pytest.raises(AcceptanceError, match=why):
+        m4.check_csr(value)
+
+
+def test_check_release() -> None:
+    doc = {"release": RELEASE, "serving": "m4-8b", "manifest": {"podproxy_bundle": {"path": "p"}}}
+    assert m4.check_release(doc, RELEASE, "8b") == []
+    assert m4.check_release(None, RELEASE, "8b")
+    assert any("m4-70b" in p for p in m4.check_release(doc, RELEASE, "70b"))
+    assert any("--release" in p for p in m4.check_release(doc, "b" * 40, "8b"))
+    assert any("P8" in p for p in m4.check_release({**doc, "manifest": {}}, None, "8b"))
+    assert m4.check_release({"release": RELEASE}, None, "rehearse") == []  # m3 by default
+
+
+def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
+    for phase in ("8b", "70b"):
+        # #37: the guard's cap is M4's $35 less two FP8 smoke caps, exactly C0's ceiling.
+        assert serving(phase).spend.monthly_cap_usd == float(m4.MONTHLY_CAP_CEILING_USD) == 32.5
+        assert (
+            m4.check_serving(serving(phase), phase, elastic_ip=EIP, earlier_months_micros=0) == []
+        )
+    wrong = m4.check_serving(serving("8b"), "70b", elastic_ip=EIP, earlier_months_micros=0)
+    assert any("not exactly llama-3.3-70b-instruct-fp8" in p for p in wrong)
+    other_ip = m4.check_serving(serving("8b"), "8b", elastic_ip="3.3.3.3", earlier_months_micros=0)
+    assert any("gateway_egress_cidrs" in p for p in other_ip)
+
+
+def test_monthly_cap_leaves_room_for_two_smoke_runs_and_earlier_months() -> None:
+    # $35 − 2 x $1.25 = $32.50 is the most the guard may allow in M4's first month
+    # (the smoke and one retry run in the bench account, where it cannot see them).
+    assert (
+        m4.check_serving(
+            serving("8b", monthly_cap_usd=32.5), "8b", elastic_ip=EIP, earlier_months_micros=0
+        )
+        == []
+    )
+    for over_cap in (32.51, 33.75):
+        over = m4.check_serving(
+            serving("8b", monthly_cap_usd=over_cap), "8b", elastic_ip=EIP, earlier_months_micros=0
+        )
+        assert any("monthly_cap_usd" in p and "2 FP8 smoke caps" in p for p in over), over
+    # $10 spent in an earlier UTC month: the guard cannot see it, so at most $22.50.
+    later = m4.check_serving(
+        serving("8b", monthly_cap_usd=25), "8b", elastic_ip=EIP, earlier_months_micros=10_000_000
+    )
+    assert any("earlier UTC months" in p for p in later)
+
+
+GOOD_FLAGS = {
+    "p3_ssh_client": True,
+    "p6_runpod_key": True,
+    "p7_ssh_key_mode": "0o400",
+    "p8_proxy_bundle": True,
+    "p9_lease_credentials_mode": "0o400",
+    "p10_lease_bucket": True,
+    "mock_backend": False,
+    "serving_yaml": "/etc/loom/serving/serving.yaml",
+}
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "code"),
+    [
+        ("mock_backend", True, "P10"),
+        ("p3_ssh_client", False, "P3"),
+        ("p6_runpod_key", False, "P6"),
+        ("p7_ssh_key_mode", "0o644", "P7"),
+        ("p8_proxy_bundle", False, "P8"),
+        ("p9_lease_credentials_mode", None, "P9"),
+        ("p10_lease_bucket", False, "P10"),
+    ],
+)
+def test_check_poolmgr_env(flag: str, value: Any, code: str) -> None:
+    assert m4.check_poolmgr_env(GOOD_FLAGS, "8b") == []
+    got = m4.check_poolmgr_env({**GOOD_FLAGS, flag: value}, "70b")
+    assert len(got) == 1 and code in got[0]
+
+
+def test_the_rehearsal_needs_the_mock_backend() -> None:
+    assert m4.check_poolmgr_env({"mock_backend": True}, "rehearse") == []
+    assert m4.check_poolmgr_env(GOOD_FLAGS, "rehearse")
+
+
+def test_check_gateway_metrics() -> None:
+    text = "\n".join(f"# HELP {n} x" for n in m4.GATEWAY_METRICS)
+    assert m4.check_gateway_metrics(text) == []
+    got = m4.check_gateway_metrics(text.replace("loom_gateway_stream_aborts_total", "x"))
+    assert got == ["the gateway has no loom_gateway_stream_aborts_total (P4/P15)"]
+
+
+def write_lab_set(
+    d: Path,
+    phase: str,
+    *,
+    reps: int = 3,
+    window: tuple[float, float, float] | None = None,
+    rate: float | None = None,
+    workload: str | None = None,
+    source_commit: str | None = RELEASE,
+) -> None:
+    """A `loom-m4-requests/1` set for `phase` as C10 reads it (`m4_requests.load_set`): the
+    Lab row's rate, §5's window and 3 repetitions unless overridden (two requests a
+    repetition: C0 reads the layout, not the load), built from `source_commit`."""
+    d.mkdir(parents=True, exist_ok=True)
+    duration, warmup, drain = window or load.LAB_WINDOW[phase]
+    lines, meta = [], []
+    for rep in range(reps):
+        for i in range(2):
+            row = {
+                "rep": rep,
+                "i": i,
+                "request_id": f"r{rep}-{i}",
+                "arrival_s": 50.0 + i,
+                "warmup": False,
+                "endpoint": "chat",
+                "expected_prompt_tokens": 1,
+                "max_tokens": 16,
+                "meta": {},
+                "body": {"model": "m", "messages": [{"role": "user", "content": "x"}]},
+            }
+            lines.append(json.dumps(row))
+        meta.append({"rep": rep, "seed": 100 + rep, "requests": 2})
+    data = ("\n".join(lines) + "\n").encode()
+    name = m4_requests.set_file(phase)
+    (d / name).write_bytes(data)
+    info = {
+        "file": name,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "workload": workload or load.LAB[phase].workload,
+        "rate_req_s": rate if rate is not None else load.lab_figures(phase, [REPO]).rate_req_s,
+        "duration_s": duration,
+        "warmup_s": warmup,
+        "drain_timeout_s": drain,
+        "repetitions": reps,
+        "reps": meta,
+    }
+    doc = json.dumps(
+        {"format": m4_requests.FORMAT, "source_commit": source_commit, "sets": {phase: info}}
+    ).encode()
+    (d / "sets.json").write_bytes(doc)
+    manifest = {name: info["sha256"], "sets.json": hashlib.sha256(doc).hexdigest()}
+    (d / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize("phase", ["8b", "70b"])
+def test_check_load_inputs_passes_a_set_as_c10_reads_it(phase: str, tmp_path: Path) -> None:
+    write_lab_set(tmp_path, phase)
+    assert load.check_load_inputs(tmp_path, phase, [REPO]) == []
+
+
+@pytest.mark.parametrize(
+    ("over", "why"),
+    [
+        ({"reps": 2}, "2 repetitions, not the Lab's 3"),
+        ({"window": (180.0, 30.0, 90.0)}, "not §5's (255.0, 45.0, 60.0)"),
+        ({"rate": 2.449}, "not the Lab row's 2.2133"),
+        ({"workload": "fixed-1k-1k"}, "workload 'fixed-1k-1k', not chat-sharegpt"),
+    ],
+)
+def test_check_load_inputs_refuses_what_c10_would(
+    tmp_path: Path, over: dict[str, Any], why: str
+) -> None:
+    write_lab_set(tmp_path, "8b", **over)
+    got = load.check_load_inputs(tmp_path, "8b", [REPO])
+    assert any(why in p for p in got), got
+
+
+def test_check_load_inputs_refuses_a_missing_set_or_lab_row(tmp_path: Path) -> None:
+    write_lab_set(tmp_path, "8b")
+    got = load.check_load_inputs(tmp_path, "70b", [REPO])  # no 70B set in sets.json
+    assert any("has no set for phase '70b'" in p for p in got), got
+    got = load.check_load_inputs(tmp_path, "8b", [tmp_path / "nowhere"])
+    assert any("Lab row 8b" in p and "P12" in p for p in got), got
+
+
+def test_check_request_sets(tmp_path: Path) -> None:
+    """C0's P13 check is `m4_requests.verify` (every file's sha256), the phase's set (the
+    rehearsal's is the 8B's) and the sets' `source_commit` against the release."""
+    d = tmp_path / "requests"
+    got = m4.check_request_sets(d, "8b", RELEASE)
+    assert len(got) == 1 and "manifest.json" in got[0] and "(P13)" in got[0]
+    write_lab_set(d, "8b")
+    assert m4.check_request_sets(d, "8b", RELEASE) == []
+    assert m4.check_request_sets(d, "rehearse", RELEASE) == []
+    assert m4.check_request_sets(d, "rehearse", None) == []  # a local rehearsal: no release
+    assert m4.check_request_sets(d, "70b", RELEASE) == [
+        "no fixed-1k-1k-70b.jsonl request set (P13)"
+    ]
+    got = m4.check_request_sets(d, "8b", "b" * 40)
+    assert got == [
+        f"the request sets were built from {RELEASE[:12]}, not the release {'b' * 12} (P13)"
+    ]
+    (d / "chat-sharegpt-8b.jsonl").write_text("changed" + chr(10))
+    got = m4.check_request_sets(d, "8b", RELEASE)
+    assert len(got) == 1 and "sha256" in got[0], got
+
+
+@pytest.mark.parametrize(
+    ("rehearsal", "enabled", "why"),
+    [
+        (None, False, "no rehearsal report"),
+        ({"release": "b" * 40}, False, "for release"),
+        ({"release": RELEASE, "session": {"c5b": {"cut_fired": False}}}, False, "not cut"),
+        (
+            {
+                "release": RELEASE,
+                "session": {"c5b": {"cut_fired": True, "bytes_at_cut": 7_000_000}},
+            },
+            False,
+            "not under 6 MB",
+        ),
+        (
+            {
+                "release": RELEASE,
+                "session": {"c5b": {"cut_fired": True, "bytes_at_cut": 5_999_999}},
+            },
+            True,
+            "rehearsal cut",
+        ),
+    ],
+)
+def test_the_c5b_gate(rehearsal: dict[str, Any] | None, enabled: bool, why: str) -> None:
+    got, reason = m4.c5b_gate("8b", RELEASE, rehearsal, None)
+    assert got is enabled and why in reason
+
+
+# -- C0 on the fakes
+
+
+def box_ready(
+    tmp_path: Path, ctx: SessionCtx, k: Kit, phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A box on which C0 passes for `phase`."""
+    acc = ctx.acceptance_dir
+    acc.mkdir(parents=True, exist_ok=True)
+    (acc / "release.json").write_text(
+        json.dumps(
+            {
+                "release": RELEASE,
+                "serving": f"m4-{phase}",
+                "manifest": {"podproxy_bundle": {"path": "b"}},
+            }
+        )
+    )
+    gate = {"cut_fired": True, "bytes_at_cut": 2_000_000}
+    (acc / "m4-rehearse.json").write_text(
+        json.dumps(
+            {
+                "release": RELEASE,
+                "passed": True,
+                "stop": None,
+                "items": items_of("rehearse"),
+                "session": {"c5b": {**gate, "measured": True}, "gateway_url": PUBLIC},
+            }
+        )
+    )
+    (acc / "m4-8b.json").write_text(
+        json.dumps(
+            {
+                "release": RELEASE,
+                "passed": True,
+                "items": items_of("8b"),
+                "session": {"c5b": gate, "c5b_gate": {"enabled": True}},
+            }
+        )
+    )
+    for rel in m4_lab.LAB_FILES:
+        f = Path(ctx.args.lab_root) / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes((REPO / rel).read_bytes())
+    write_lab_set(Path(ctx.args.requests_dir), "8b" if phase == "rehearse" else phase)
+    ctx.serving = serving(phase)
+    k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(GOOD_FLAGS)
+    k.runner.scripts["list-pods"] = lambda args, stdin: "[]"
+    k.runner.scripts["lease-check"] = lambda args, stdin: json.dumps(LEASE_OK)
+    k.platform.orgs = [("org-old", "m4 acceptance 1a2b")]  # the driver's own tenant
+    monkeypatch.setattr(m4, "fetch_text", lambda url: "\n".join(m4.GATEWAY_METRICS))
+    ctx.args.release = RELEASE
+    ctx.args.c3_csr = csr_b64()
+    ctx.args.selected = tuple(m4.select_items(phase, None))
+
+
+CONFIRM = {"cap_usd": 35, "balance_usd": 23.5, "auto_pay_off": True, "auto_reload_off": True}
+LEASE_OK = {
+    "caller": "user/loom-poolmgr-lease-writer",
+    "credentials_method": "shared-credentials-file",
+    "steps": {"put": "ok", "get": "ok", "delete": "ok", "delete_again": "ok"},
+    "problems": [],
+}
+
+
+def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert ctx.c5b_enabled and ctx.report.session["c5b_gate"]["enabled"]
+    assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == 23.5
+    assert res.numbers["runpod_pods"] == 0 and res.numbers["c3_csr"]["key"] == "EC P-256"
+    assert res.numbers["plan"]["ok"] is True
+    # The lease writer as the user: its name, never the ARN with the account id.
+    assert res.numbers["lease_writer"]["caller"] == "user/loom-poolmgr-lease-writer"
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert start.started_at == T0  # before the first create
+    # Nothing secret went into an argv: every exec is the script name or a CLI word.
+    for call in k.runner.calls:
+        assert "sk-" not in " ".join(call)
+
+
+def test_c0_before_the_70b_records_the_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    answer_manual(
+        ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
+    )
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert start.fp8_smoke_runs == [SmokeRun("smoke-run-7", Decimal("0.93"))]
+    assert start.fp8_smoke_passed and start.smoke_micros == 930_000
+    assert res.numbers["plan"]["m4_to_date_usd"] == "0.9300"
+    assert res.numbers["plan"]["fp8_smoke_held_out"] is False
+    assert ctx.start.smoke_runs_left == 0  # the session's budget holds no smoke out
+
+
+def test_c0_before_the_70b_records_a_retried_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§3: a failed first run and a passed retry both count in M4-to-date."""
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke = ["smoke-run-7", "smoke-run-8"]
+    ctx.args.fp8_smoke_usd = [Decimal("1.19"), Decimal("0.93")]
+    answer_manual(
+        ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
+    )
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert [r.run_id for r in start.fp8_smoke_runs] == ["smoke-run-7", "smoke-run-8"]
+    assert res.numbers["plan"]["m4_to_date_usd"] == "2.1200"
+    assert res.numbers["plan"]["open_cap_usd"] == "32.8800"
+
+
+def test_c0_refuses_a_third_smoke_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = [SmokeRun("smoke-run-1", Decimal("1.2")), SmokeRun("smoke-run-2", Decimal("1.1"))]
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0, fp8_smoke_runs=runs))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-3"], [Decimal("0.93")]
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("at most 2" in n for n in res.notes), res.notes
+    assert not ctx.report.manual
+
+
+def mutate_live_row(ctx: SessionCtx, k: Kit) -> None:
+    k.platform.add_row("stray", ready=True)
+
+
+def mutate_other_org(ctx: SessionCtx, k: Kit) -> None:
+    k.platform.orgs.append(("org-m3", "m3 acceptance tenant"))
+
+
+def mutate_runpod(ctx: SessionCtx, k: Kit) -> None:
+    k.runner.scripts["list-pods"] = lambda a, s: json.dumps([{"id": "zzz", "name": "loom-serve-x"}])
+
+
+def mutate_hold(ctx: SessionCtx, k: Kit) -> None:
+    k.platform.pools[ctx.model] = {"state": "unavailable", "reason": "crash_loop"}
+
+
+def mutate_mode(ctx: SessionCtx, k: Kit) -> None:
+    (ctx.acceptance_dir / "release.json").write_text(
+        json.dumps({"release": RELEASE, "serving": "m3"})
+    )
+
+
+def mutate_csr(ctx: SessionCtx, k: Kit) -> None:
+    ctx.args.c3_csr = csr_b64(ec.SECP384R1())
+
+
+def mutate_no_rehearsal(ctx: SessionCtx, k: Kit) -> None:
+    (ctx.acceptance_dir / "m4-rehearse.json").unlink()
+
+
+def mutate_old_rehearsal(ctx: SessionCtx, k: Kit) -> None:
+    path = ctx.acceptance_dir / "m4-rehearse.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "release": "b" * 40}))
+
+
+def mutate_failed_rehearsal(ctx: SessionCtx, k: Kit) -> None:
+    path = ctx.acceptance_dir / "m4-rehearse.json"
+    doc = json.loads(path.read_text())
+    path.write_text(json.dumps({**doc, "passed": False, "items": items_of("rehearse", c10="FAIL")}))
+
+
+def mutate_lab_rate(ctx: SessionCtx, k: Kit) -> None:
+    write_lab_set(Path(ctx.args.requests_dir), "8b", rate=2.449)
+
+
+def mutate_lab_reps(ctx: SessionCtx, k: Kit) -> None:
+    write_lab_set(Path(ctx.args.requests_dir), "8b", reps=1)
+
+
+def mutate_lease_writer(ctx: SessionCtx, k: Kit) -> None:
+    doc = {**LEASE_OK, "caller": "assumed-role/loom-platform/i-0"}
+    doc["problems"] = [f"the caller is {doc['caller']}, not the IAM user"]
+    k.runner.scripts["lease-check"] = lambda a, s: json.dumps(doc)
+
+
+def mutate_no_eip(ctx: SessionCtx, k: Kit) -> None:
+    ctx.args.elastic_ip = None
+
+
+@pytest.mark.parametrize(
+    ("mutate", "why"),
+    [
+        (mutate_live_row, "live serving_pods"),
+        (mutate_other_org, "other org"),
+        (mutate_runpod, "RunPod lists 1 pod"),
+        (mutate_hold, "held (crash_loop)"),
+        (mutate_mode, "serving mode m3"),
+        (mutate_csr, "not EC P-256"),
+        (mutate_no_rehearsal, "no rehearsal report"),
+        (mutate_old_rehearsal, "rehearsal report is for release bbbbbbbbbbbb"),
+        (mutate_failed_rehearsal, "rehearsal of this release did not pass"),
+        (mutate_lab_rate, "not the Lab row's"),
+        (mutate_lab_reps, "1 repetitions, not the Lab's 3"),
+        (mutate_lease_writer, "lease writer (P9): the caller is"),
+        (mutate_no_eip, "--elastic-ip"),
+    ],
+)
+def test_c0_refuses_before_asking_the_operator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutate: Callable[[SessionCtx, Kit], None],
+    why: str,
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    mutate(ctx, k)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL"
+    assert any(why in n for n in res.notes), res.notes
+    assert not ctx.report.manual  # refused before the MANUAL step
+    assert not (ctx.acceptance_dir / START_FILE).exists()
+
+
+def test_a_paid_c0_without_the_rehearsal_refuses_before_runpod_or_the_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§4 C0, §3 step 1: no paid pod on a release that was never rehearsed; nothing is
+    asked of the operator and M4 does not start."""
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    mutate_no_rehearsal(ctx, k)
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("no rehearsal report" in n for n in res.notes)
+    assert not ctx.report.manual and k.clock.t == 0
+    assert not (ctx.acceptance_dir / START_FILE).exists()
+    assert ctx.c5b_enabled is False  # the gate is still reported
+
+
+def mutate_no_8b(ctx: SessionCtx, k: Kit) -> None:
+    (ctx.acceptance_dir / "m4-8b.json").unlink()
+
+
+def mutate_failed_8b(ctx: SessionCtx, k: Kit) -> None:
+    path = ctx.acceptance_dir / "m4-8b.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "passed": False}))
+
+
+def mutate_8b_other_release(ctx: SessionCtx, k: Kit) -> None:
+    path = ctx.acceptance_dir / "m4-8b.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "release": "c" * 40}))
+
+
+def mutate_no_start(ctx: SessionCtx, k: Kit) -> None:
+    ctx.start = M4Start()
+
+
+@pytest.mark.parametrize(
+    ("mutate", "why"),
+    [
+        (mutate_no_8b, "no 8B report"),
+        (mutate_failed_8b, "the 8B session did not pass"),
+        (mutate_8b_other_release, "8B report is for release cccccccccccc"),
+        (mutate_no_start, "has no started_at"),
+    ],
+)
+def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutate: Callable[[SessionCtx, Kit], None],
+    why: str,
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    mutate(ctx, k)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any(why in n for n in res.notes), res.notes
+    assert not ctx.report.manual
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        ({**CONFIRM, "cap_usd": 25}, "cap is $25"),
+        ({**CONFIRM, "balance_usd": 40}, "balance $40"),
+        ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
+        ({"cap_usd": 35}, "lacks"),
+        (None, "no answer within 300 s"),
+    ],
+)
+def test_c0_refuses_on_the_operators_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any] | None, why: str
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    if answer is not None:
+        answer_manual(ctx, k.clock, "c0", answer, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL"
+    assert any(why in n for n in res.notes), res.notes
+    assert not (ctx.acceptance_dir / START_FILE).exists()
+
+
+def test_the_70b_c0_refuses_without_the_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b")
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("--fp8-smoke" in n for n in res.notes)
+
+
+def test_the_rehearsal_c0_needs_no_runpod_and_no_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="rehearse")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    (ctx.acceptance_dir / "release.json").write_text(
+        json.dumps({"release": RELEASE, "serving": "m3"})
+    )
+    k.runner.scripts["preflight"] = lambda args, stdin: json.dumps({"mock_backend": True})
+    k.runner.scripts.pop("list-pods")
+    ctx.serving = ServingConfig.model_validate(
+        yaml.safe_load((DEPLOY / "serving.m3.yaml").read_text())
+    )
+    ctx.args.selected = tuple(m4.select_items("rehearse", None))
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert not ctx.report.manual and not (ctx.acceptance_dir / START_FILE).exists()
+
+
+# -- rehearse --local (m4_local): the dev compose stack
+
+
+def test_a_local_rehearsal_c0_needs_no_release_json_and_notes_other_orgs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dev stack has no loom-deploy (no release.json), runs the local provider under
+    LOOM_ENV=dev, and may hold M1's and M2's tenants: C0 passes and notes them."""
+    ctx, k = make_ctx(tmp_path, phase="rehearse", local=True, release=None)
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    (ctx.acceptance_dir / "release.json").unlink()
+    ctx.args.release = None
+    k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(
+        {"mock_backend": False, "dev_env": True, "serving_yaml": "/loom-config/serving.yaml"}
+    )
+    k.runner.scripts.pop("list-pods")
+    k.platform.orgs = [("org-m1", "m1 tenant"), ("org-m4", "m4 acceptance 1a2b")]
+    ctx.serving = ServingConfig.model_validate(
+        yaml.safe_load((REPO / "config" / "serving.yaml").read_text())
+    )
+    ctx.args.selected = tuple(m4.select_items("rehearse", None))
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert res.numbers["local"] is True and ctx.report.release is None
+    assert any("1 other org(s)" in n and "not refused" in n for n in res.notes)
+    # Without --local the same box refuses (no release.json, no mock flag, another org).
+    ctx2, k2 = make_ctx(tmp_path / "box", phase="rehearse")
+    box_ready(tmp_path / "box", ctx2, k2, "8b", monkeypatch)
+    (ctx2.acceptance_dir / "release.json").unlink()
+    k2.runner.scripts["preflight"] = k.runner.scripts["preflight"]
+    k2.platform.orgs = k.platform.orgs
+    ctx2.serving = ctx.serving
+    ctx2.args.selected = ctx.args.selected
+    res2 = m4.run_item(ctx2, "c0", m4.c0)
+    assert res2.status == "FAIL"
+    assert any("release.json is missing" in n for n in res2.notes)
+    assert any("needs the mock backend" in n for n in res2.notes)
+    assert any("other org(s) hold an unrevoked API key" in n for n in res2.notes)
+
+
+def test_a_paid_c0_refuses_a_local_rehearsal_report() -> None:
+    session = {"local": True, "gateway_url": PUBLIC}
+    local = {
+        "release": RELEASE,
+        "passed": True,
+        "stop": None,
+        "items": items_of("rehearse"),
+        "session": session,
+    }
+    got = m4.check_rehearsal(local, RELEASE, "example.test")
+    assert got == ["the rehearsal report is a local one (--local, the dev stack), not the box's"]
+    box = {**local, "session": {"gateway_url": PUBLIC}}
+    assert m4.check_rehearsal(box, RELEASE, "example.test") == []
+
+
+@pytest.mark.parametrize(
+    "gateway", ["http://gateway:8080/v1", "http://localhost:18080/v1", None, PUBLIC + "/"]
+)
+def test_a_paid_c0_refuses_a_rehearsal_that_skipped_the_public_url(gateway: str | None) -> None:
+    """§3 step 1: the rehearsal's C5a and C5b go through Caddy, Docker's NAT and the
+    public URL, the path the paid runs use; a report that went elsewhere (or does not say)
+    cannot gate the paid C5b."""
+    doc = {
+        "release": RELEASE,
+        "passed": True,
+        "stop": None,
+        "items": items_of("rehearse"),
+        "session": {"gateway_url": gateway},
+    }
+    got = m4.check_rehearsal(doc, RELEASE, "example.test")
+    assert got == [f"the rehearsal went through {gateway}, not the public URL {PUBLIC} (§3 step 1)"]
+
+
+def test_c0_refuses_a_rehearsal_through_the_internal_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    path = ctx.acceptance_dir / "m4-rehearse.json"
+    doc = json.loads(path.read_text())
+    doc["session"]["gateway_url"] = "http://gateway:8080/v1"
+    path.write_text(json.dumps(doc))
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("not the public URL" in n for n in res.notes)
+    assert not ctx.report.manual
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["rehearse", "--domain", "example.org", "--gateway-url", "http://gateway:8080/v1"],
+        ["rehearse", "--gateway-url=http://gateway:8080/v1"],
+    ],
+)
+def test_the_box_rehearsal_refuses_another_gateway_url(argv: list[str]) -> None:
+    """`--gateway-url` is `--local`'s: the box's rehearsal must measure the public path."""
+    with pytest.raises(SystemExit) as e:
+        m4.main(argv)
+    assert e.value.code == 2
+
+
+def test_the_box_rehearsal_records_its_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The report says which URL the session used (`box_ctx`), as C0 reads it back."""
+    import redis as redis_lib
+
+    from loom_devstack import acceptance, m4_session
+
+    def no_docker(*a: Any, **kw: Any) -> str:
+        raise AssertionError("no docker in this test")
+
+    monkeypatch.setattr(m4_session.PoolmgrExec, "module", no_docker)
+    monkeypatch.setattr(acceptance, "Db", lambda url: object())
+    monkeypatch.setattr(redis_lib.Redis, "from_url", classmethod(lambda cls, url: object()))
+    args = m4.parser().parse_args(["rehearse", "--domain", "example.test", "--project", "p"])
+    m4.resolve_defaults(args)
+    ctx = m4.box_ctx(args, "rehearse")
+    assert ctx.report.session["gateway_url"] == PUBLIC == ctx.stack.gateway
+
+
+def test_local_is_the_rehearsals_only_and_takes_the_dev_stacks_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in ("LOOM_ACCEPT_GATEWAY_URL", "LOOM_ACCEPT_DATABASE_URL", "LOOM_ACCEPT_REDIS_URL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LOOM_GATEWAY_PORT", "18080")
+    monkeypatch.setenv("LOOM_GATEWAY_METRICS_PORT", "19100")
+    monkeypatch.setenv("LOOM_PG_PORT", "25432")
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", "loom-ci")
+    args = m4.parser().parse_args(["rehearse", "--local"])
+    m4.resolve_defaults(args)
+    assert args.gateway_url == "http://localhost:18080/v1"
+    assert args.gateway_metrics == "http://localhost:19100/metrics"
+    assert args.database_url == "postgresql://loom:loom@localhost:25432/loom_platform"
+    assert args.project == "loom-ci"
+    assert args.acceptance_dir == "results/m4-acceptance"
+    assert Path(args.requests_dir) == Path("results/m4-acceptance/requests")
+    assert Path(args.lab_root) == m4_lab.REPO_ROOT
+    box = m4.parser().parse_args(["rehearse", "--domain", "example.org"])
+    m4.resolve_defaults(box)
+    assert (box.gateway_url, box.gateway_metrics, box.lab_root) == (
+        None,
+        "http://gateway:9100/metrics",
+        "/app",
+    )
+    assert box.acceptance_dir == str(m4.ACCEPTANCE_DIR)
+    with pytest.raises(SystemExit) as e:
+        m4.parser().parse_args(["run", "--phase", "8b", "--local"])
+    assert e.value.code == 2
+
+
+def test_the_standin_request_set_is_built_once_and_reads_as_the_8bs(tmp_path: Path) -> None:
+    d = tmp_path / "requests"
+    got = m4_local.ensure_request_set(d, m4_lab.REPO_ROOT)
+    assert got["standin"] is True and got["file"] == "chat-sharegpt-8b.jsonl"
+    assert got["rate_req_s"] == pytest.approx(load.lab_figures("8b", [REPO]).rate_req_s)
+    assert m4.check_request_sets(d, "rehearse", None) == []
+    rset = m4_requests.load_set(d, "8b")
+    assert len(rset.reps) == 3 and load.plan_reps(rset, rehearsal=True)[0].requests
+    assert len(load.sample_substrings(rset.reps[0].requests)) == load.SUBSTRINGS  # for C12
+    before = (d / "manifest.json").read_bytes()
+    assert m4_local.ensure_request_set(d, m4_lab.REPO_ROOT) == {"standin": False, "dir": str(d)}
+    assert (d / "manifest.json").read_bytes() == before
+
+
+DEV_FLAGS = {"mock_backend": False, "dev_env": True, "serving_yaml": "/loom-config/serving.yaml"}
+
+
+def dev_serving() -> ServingConfig:
+    return ServingConfig.model_validate(
+        yaml.safe_load((REPO / "config" / "serving.yaml").read_text())
+    )
+
+
+def test_local_prepare_stops_an_earlier_runs_mock_pods(tmp_path: Path) -> None:
+    ctx, k = make_ctx(tmp_path, phase="rehearse", local=True)
+    k.platform.add_row("mock-old", ready=True)
+    k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(DEV_FLAGS)
+    ctx.serving = dev_serving()
+    ctx.args.requests_dir = str(tmp_path / "requests")
+    m4.local_prepare(ctx)
+    assert ctx.report.session["local"] is True
+    assert ctx.report.session["cleared_mock_pods"] == ["mock-old"]
+    assert ctx.report.session["request_set"]["standin"] is True
+    assert not ctx.live_rows()
+    assert k.runner.cli_count("stop") == 1
+
+
+@pytest.mark.parametrize(
+    ("flags", "provider", "why"),
+    [
+        (GOOD_FLAGS, "runpod", "neither the mock backend nor LOOM_ENV=dev"),
+        (DEV_FLAGS, "runpod", "provider is runpod"),
+        ({**GOOD_FLAGS, "mock_backend": True}, "runpod", "provider is runpod"),
+        (DEV_FLAGS, None, "serving file could not be read"),
+        (None, "local", "flags could not be read"),
+    ],
+)
+def test_local_prepare_stops_nothing_on_a_box_with_real_pods(
+    tmp_path: Path, flags: dict[str, Any] | None, provider: str | None, why: str
+) -> None:
+    """`rehearse --local` by mistake in the box's acceptance container in mode m4-8b (it
+    takes no lock there, its directory being the dev stack's): the paid session's live
+    pod is left alone, and C0 refuses the runpod provider."""
+    ctx, k = make_ctx(tmp_path, phase="rehearse", local=True)
+    k.platform.add_row("paid-pod", ready=True)
+    if flags is not None:
+        k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(flags)
+    ctx.serving = None if provider is None else serving("8b")
+    if provider == "local":
+        ctx.serving = dev_serving()
+    ctx.args.requests_dir = str(tmp_path / "requests")
+    m4.local_prepare(ctx)
+    assert why in ctx.report.session["cleared_mock_pods"]["skipped"]
+    assert k.runner.cli_count("stop") == 0 and not k.platform.wakes_deleted
+    assert [r.pod_id for r in ctx.live_rows()] == ["paid-pod"]
+
+
+def test_the_local_load_goes_to_the_published_port(tmp_path: Path) -> None:
+    """On the box C10 sends past Caddy inside the compose network (§5); run from the host
+    against the dev stack, that name does not resolve: the gateway's published port."""
+    from loom_devstack.acceptance import Stack
+
+    ctx, _ = make_ctx(tmp_path, phase="rehearse")
+    ctx.stack = Stack("", "http://localhost:18080/v1", "", "", "", "loom-ci", "", "")
+    assert load.load_url(ctx) == "http://gateway:8080/v1"
+    ctx.args.local = True
+    assert load.load_url(ctx) == "http://localhost:18080/v1"
+
+
+# -- the rehearsal's C5b and the 8B's NOT RUN items (§3 steps 1 and 4)
+
+
+def rehearsal_doc(record: dict[str, Any], **status: str) -> dict[str, Any]:
+    return {
+        "release": RELEASE,
+        "passed": all(v == "PASS" for v in status.values()),
+        "stop": None,
+        "items": items_of("rehearse", **status),
+        "session": {"c5b": record, "gateway_url": PUBLIC},
+    }
+
+
+NOT_CUT = {"measured": True, "cut_fired": False, "bytes_at_cut": 0}
+LATE_CUT = {"measured": True, "cut_fired": True, "bytes_at_cut": 7_000_000}
+EARLY_CUT = {"measured": True, "cut_fired": True, "bytes_at_cut": 2_000_000}
+
+
+@pytest.mark.parametrize(
+    ("c5b", "status", "ok", "gate"),
+    [
+        # §3 step 1: the cut did not fire, or not under 6 MB: the paid sessions run with
+        # C5b off (C5a still runs) rather than not at all.
+        (NOT_CUT, {"c5b": "FAIL"}, True, "was not cut"),
+        (LATE_CUT, {"c5b": "FAIL"}, True, "not under 6 MB"),
+        (EARLY_CUT, {}, True, "rehearsal cut at 2000000"),
+        # The cut fired under 6 MB but C5b failed (its billing): that is a real failure.
+        (EARLY_CUT, {"c5b": "FAIL"}, False, None),
+        # C5b failed before it knew whether the cut fired: not an excuse.
+        ({"cut_fired": False, "bytes_at_cut": 0}, {"c5b": "FAIL"}, False, None),
+        # Another item failed, or did not run: the rehearsal did not pass.
+        (NOT_CUT, {"c5b": "FAIL", "c5a": "FAIL"}, False, None),
+        (EARLY_CUT, {"c10": "NOT RUN"}, False, None),
+    ],
+)
+def test_a_rehearsal_whose_cut_did_not_fire_switches_c5b_off_and_lets_the_sessions_run(
+    c5b: dict[str, Any], status: dict[str, str], ok: bool, gate: str | None
+) -> None:
+    doc = rehearsal_doc(c5b, **status)
+    got = m4.check_rehearsal(doc, RELEASE, "example.test")
+    if not ok:
+        assert len(got) == 1 and "did not pass" in got[0], got
+        return
+    assert got == []
+    enabled, why = m4.c5b_gate("8b", RELEASE, doc, None)
+    assert enabled is (c5b is EARLY_CUT) and gate in why
+
+
+def test_the_8b_runs_with_c5b_off_after_a_rehearsal_that_did_not_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    (ctx.acceptance_dir / "m4-rehearse.json").write_text(
+        json.dumps(rehearsal_doc(NOT_CUT, c5b="FAIL"))
+    )
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert ctx.c5b_enabled is False and "was not cut" in ctx.c5b_gate["why"]
+
+
+def eight_b_with(path: Path, *, gate: bool = True, **status: str) -> None:
+    doc = json.loads(path.read_text())
+    doc["items"] = items_of("8b", **status)
+    doc["session"]["c5b_gate"] = {"enabled": gate}
+    path.write_text(json.dumps(doc))  # `passed` stays true: NOT RUN counts as passing
+
+
+@pytest.mark.parametrize(
+    ("status", "gate", "refused"),
+    [
+        ({"c19": "NOT RUN"}, True, "did not run c19"),  # mid-rollover after step 1's timeout
+        ({"c3": "NOT RUN"}, True, "did not run c3"),
+        ({"c5b": "NOT RUN"}, True, "did not run c5b"),  # the gate was on: not intended
+        ({"c5b": "NOT RUN"}, False, None),  # switched off by its gate: intended
+        ({"c5b": "NOT RUN", "c18": "NOT RUN"}, False, "did not run c18"),
+    ],
+)
+def test_the_70b_c0_refuses_an_8b_item_that_did_not_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: dict[str, str],
+    gate: bool,
+    refused: str | None,
+) -> None:
+    """§3 step 4: the 70B only after every 8B gate passed, and the 8B is the real-pod
+    smoke for the CA rollover (step 2): an 8B MANUAL step that timed out (recorded NOT
+    RUN, which `passed` counts as passing) refuses the 70B. Only C5b switched off by
+    its gate is an intended NOT RUN."""
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    eight_b_with(ctx.acceptance_dir / "m4-8b.json", gate=gate, **status)
+    answer_manual(ctx, k.clock, "c0", CONFIRM_70B, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    if refused is None:
+        assert res.status == "PASS", res.notes
+    else:
+        assert res.status == "FAIL" and any(refused in n for n in res.notes), res.notes
+        assert not ctx.report.manual
+
+
+# -- C0's 70B MANUAL gates (§4 C0, §6: P11 live, the FP8 smoke passed)
+
+CONFIRM_70B = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        ({k: v for k, v in CONFIRM_70B.items() if k != "p11_reaper_live"}, "lacks"),
+        ({k: v for k, v in CONFIRM_70B.items() if k != "fp8_smoke_passed"}, "lacks"),
+        ({**CONFIRM_70B, "p11_reaper_live": False}, "not confirmed: ['p11_reaper_live']"),
+        ({**CONFIRM_70B, "fp8_smoke_passed": False}, "not confirmed: ['fp8_smoke_passed']"),
+        ({**CONFIRM_70B, "fp8_smoke_passed": "yes"}, "not confirmed: ['fp8_smoke_passed']"),
+    ],
+)
+def test_the_70b_c0_needs_p11_live_and_the_smoke_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], why: str
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    answer_manual(ctx, k.clock, "c0", answer, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any(why in n for n in res.notes), res.notes
+    assert "p11_reaper_live" in ctx.report.manual[-1]["prompt"]
+    assert "fp8_smoke_passed" in ctx.report.manual[-1]["prompt"]
+    assert M4Start.load(ctx.acceptance_dir / START_FILE).fp8_smoke_runs == []  # not recorded
+
+
+def test_the_8b_c0_does_not_ask_for_the_70bs_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    prompt = ctx.report.manual[-1]["prompt"]
+    assert "p11_reaper_live" not in prompt and "fp8_smoke_passed" not in prompt

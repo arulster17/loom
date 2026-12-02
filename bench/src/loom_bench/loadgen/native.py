@@ -47,8 +47,13 @@ async def run_open_loop(
     keep_output: bool = False,
     load_value: float | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    api_key: str | None = None,
 ) -> RunResult:
     """Send `requests[i]` at `arrivals[i]` seconds after t0.
+
+    `api_key`, when given, goes in each request's `Authorization: Bearer` header (M4's
+    load test through the gateway, docs/phase1-m4-spec.md §7); the Lab's runs against
+    an engine send none.
 
     Arrivals before `warmup_s` are flagged warmup. When `max_inflight` requests
     are outstanding, dispatch waits for a slot; the lag shows up as
@@ -98,6 +103,7 @@ async def run_open_loop(
                     requests[i],
                     t0,
                     timeout_s=request_timeout_s,
+                    api_key=api_key,
                     keep_output=keep_output,
                     model=model,
                     record=rec,

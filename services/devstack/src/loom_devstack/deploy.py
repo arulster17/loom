@@ -2694,6 +2694,11 @@ def cmd_acceptance(p4_release: str, extra: list[str]) -> int:
 M4_STOP_TIMEOUT_S = 720
 # The options `--driver m4` sets on loom-m4-acceptance itself (refused after `--`).
 M4_SET_OPTIONS = ("--json", "--release", "--domain", "--elastic-ip")
+# The driver's options for the dev stack, never the box's (refused after `--`): `--local`
+# (the dev compose stack; it also moves the one-driver lock), `--acceptance-dir` (moves
+# m4-start.json and the lock: M4-to-date would restart at 0) and `--gateway-url` (the box's
+# sessions go through the public URL, the path the paid runs use; §3 step 1).
+M4_LOCAL_OPTIONS = ("--local", "--acceptance-dir", "--gateway-url")
 M4_ITEM = re.compile(r"^[a-z0-9]{1,16}$")
 
 
@@ -2725,7 +2730,8 @@ class M4Args:
 def m4_args(extra: Sequence[str]) -> M4Args:
     """Read `extra` (see `M4Args`). Refused: no subcommand or an unknown one, a `run`/`plan`
     without `--phase 8b|70b`, `--external` (the laptop's mode, never through the box), an
-    option `--driver m4` sets itself (`M4_SET_OPTIONS`), and an `--only` item that is not a
+    option `--driver m4` sets itself (`M4_SET_OPTIONS`), a dev-stack option
+    (`M4_LOCAL_OPTIONS`), and an `--only` item that is not a
     plain item name (it goes into the report's file name)."""
     command: str | None = None
     phase: str | None = None
@@ -2746,6 +2752,13 @@ def m4_args(extra: Sequence[str]) -> M4Args:
                     f"loom-deploy sets {opt} itself (--json /var/lib/loom/acceptance/m4-<phase>"
                     ".json; --release, --domain and --elastic-ip from release.json and the "
                     "site parameter): leave it out after --"
+                )
+        for opt in M4_LOCAL_OPTIONS:
+            if word == opt or word.startswith(opt + "="):
+                raise Refused(
+                    f"{opt} is for a rehearsal on the dev stack, never on the box: the box's "
+                    "sessions keep the acceptance directory (m4-start.json, the one-driver "
+                    "lock) and go through the public URL (docs/phase1-m4-spec.md §3)"
                 )
         if word in ("--phase", "--only") and i + 1 < len(extra):
             if word == "--phase":
@@ -2775,6 +2788,13 @@ def m4_args(extra: Sequence[str]) -> M4Args:
             raise Refused(f"{command} needs --phase {'|'.join(M4_PHASES)} after --")
         return M4Args(command, phase, items)
     return M4Args(command, None, items)
+
+
+def m4_driver_args(extra: Sequence[str], report: str, site_args: Sequence[str]) -> list[str]:
+    """loom-m4-acceptance's arguments on the box: the operator's (after `--`), then the
+    report (`--json`) and `m4_site_args`'. The driver's parser takes the options `--driver
+    m4` sets after any subcommand's own (test_devstack_m4_driver_deploy_args.py)."""
+    return [*extra, "--json", f"/var/lib/loom/acceptance/{report}", *site_args]
 
 
 def m4_container() -> str:
@@ -2897,8 +2917,7 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
         say(f"moved the earlier report {report} to {moved.name}")
     cmd = [
         "--profile", "acceptance", "run", "-d", "--name", name, "acceptance",
-        "loom-m4-acceptance", *extra, "--json", f"/var/lib/loom/acceptance/{report}",
-        *site_args,
+        "loom-m4-acceptance", *m4_driver_args(extra, report, site_args),
     ]  # fmt: skip
     r = compose.run(*cmd, check=False)
     if r.returncode != 0:
