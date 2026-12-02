@@ -98,7 +98,9 @@ GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-lo
    and `loom/platform/pod-ca-next` (`aws secretsmanager list-secret-version-ids --region
    us-east-1 --secret-id <id>`: the one with stage `AWSCURRENT`; `pod-ca-next` may have
    none). They are the way back. Each value below is a JSON object built with `jq` and put
-   with the same `put-secret-value` pattern as `aws-setup.md` step 8.
+   with the same `put-secret-value` pattern as `aws-setup.md` step 8. On native Windows (no
+   `jq`; `aws.exe` cannot read `file:///dev/stdin`) run the laptop puts from WSL
+   (runbook-platform.md §4, "Operator on Windows").
 
 1. **Add: trust the new CA beside the old one.** Put `pod-ca-next` = the new CA's
    certificate (never its key), then deploy:

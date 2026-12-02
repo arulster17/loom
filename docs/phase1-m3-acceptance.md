@@ -154,7 +154,8 @@ config no longer declares `up`: 27 metrics at start ($8.10), at most 39 ($11.70)
 apply` of the three H1 alarms alone (2026-12-02, B2 at 7704ad1; H1 OK since, B6): the live
 agent config already sent the three gauges with no dimensions (they are among the 27).
 Dropping the dead `up` declaration from the agent config changes nothing that is sent, so
-it rides along with the next release.
+it rode along with the next release (2b2c7fd, agent config reinstalled from it on
+2026-12-02, B6).
 
 ## Known gaps accepted for M3
 
@@ -176,7 +177,8 @@ The user gave Stage B its yes and cap (spec §14) on 2026-12-02. Every cell belo
 in when the item runs: the result, the numbers, the release sha, and whether it was
 automated or manual and who did it. "Claude" is the Claude Code session that drove the
 apply and the deploy with the user's operator profile; commands on the box went through
-SSM Run Command (no secret value on a command line or in output).
+SSM Run Command (no secret value on a command line or in output); the Google put (B4) ran
+in an interactive SSM session, values typed at hidden prompts.
 
 Fixes Stage B needed, each a PR merged with every CI check green:
 

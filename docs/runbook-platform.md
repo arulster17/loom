@@ -114,7 +114,8 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    (never a value) and never overwrites one. **Run it before you put Google values into
    `auth`**: a secret that already has a value is left whole, so an `auth` holding only the
    Google keys would lack `auth_secret` and `apply` would stop naming it.
-2. Put the Stripe values from **your laptop**, not Run Command and not the box (your
+2. Put the Stripe values from **your laptop** (or, on native Windows, the box as in the
+   note below), not Run Command (your
    principal may `PutSecretValue`; the secrets' policies deny only `GetSecretValue` to
    everyone but the reader role). Read both at the prompt (not echoed, not in shell
    history, not on a command line), build the JSON with `jq`, and pipe it on stdin. Anyone
@@ -459,10 +460,10 @@ itself: `--domain`, `--release`, `--json`, `--deploy-log`, `--admin-email` and
 `--webhook-secret-file`.
 
 **If the session drops during m3-s.** m3-s stops `billing` (`docker stop`) for the alarm
-wait (`--alarm-wait-s`, 660 s) and starts it again only when the item itself finishes. If
+wait (`--alarm-wait-s`, 660 s) and starts it again in a `finally` when the wait ends. If
 the session drops and the run dies with it, billing stays stopped (`restart:
 unless-stopped` does not restart a stopped container), and H1 and H3 stay in ALARM. In a
-new session, start it and wait for `healthy`:
+new session (section 5's helper defined again), start it and wait for `healthy`:
 
 ```sh
 sudo docker start $(sudo docker ps -aq -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" \
