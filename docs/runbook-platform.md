@@ -305,9 +305,11 @@ sudo /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-c
   -c file:$rel/cloudwatch-agent.json -s
 ```
 
-The agent scrapes `127.0.0.1:9100-9102` and sends only the series spec §5.3 names, plus
-disk (one series per `path`, no host or device dimension) and memory, in namespace
-`Loom/Platform` through the log group `/loom/platform/prometheus`.
+The agent scrapes `127.0.0.1:9100-9102` and sends only the series spec §5.3 names, with
+the dimension sets the alarms read, to namespace `Loom/Platform` through the log group
+`/loom/platform/prometheus`. It also sends `disk_used_percent` for `/` and
+`/var/lib/loom`, each with `{path, fstype}` and the `{path}` aggregate the alarms read
+(two metrics per path; no host or device dimension), and `mem_used_percent` with none.
 
 **B6 check.** `loom_deploy status`: every service healthy, `loom_app` created. No
 `LOOM_ENV` in any container, printing only the variable names (the values are secrets):

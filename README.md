@@ -158,7 +158,7 @@ uv run bench site build                              # results site in site/_bui
   merged into `main` on 2026-11-20 (PR #15). It is offline and mock: nothing is applied,
   nothing serves traffic. A28 (`terraform plan` with the user's read-only credentials)
   passed on 2026-12-01. **Stage B** (`terraform apply`, DNS, deploy, the live acceptance,
-  teardown) has not run: it spends money and needs a separate yes with its cap
+  teardown) has the user's yes with its cap (2026-12-02) and is in progress
   ([docs/phase1-m3-acceptance.md](docs/phase1-m3-acceptance.md)).
 - **Perf track (profiling and roofline, speculative decoding): runs done**
   (2026-11-02 to 2026-11-04), results above. Open follow-up, not approved or run:

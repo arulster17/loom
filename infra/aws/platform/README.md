@@ -78,12 +78,12 @@ Never run these against AWS without the user's go-ahead (spec §5.5, Stage B, co
 
 What this stack holds for M4's prerequisites. Whichever apply first runs this code creates
 them. The user's one yes for M4's `terraform apply` and `images` dispatch (spec §9 Q1,
-2026-12-01) covers M4's apply only. If this code is on `main` when M3 Stage B's first
-apply runs, that apply creates the three secret containers (+$1.20 a month), the IAM user
-`loom-poolmgr-lease-writer` and the two site keys too, so Stage B's bill is about $64.20 a
-month, not the $63 it was approved at (`docs/phase1-m3-spec.md` §14). So either merge this
-after Stage B's apply, or have the user confirm the $1.20 before Stage B runs. The reaper
-needs neither: its defaults (dry run on, disabled) keep the M3 behaviour.
+2026-12-01) covers M4's apply only. This code is on `main`, so M3 Stage B's first apply
+creates the three secret containers (+$1.20 a month), the IAM user
+`loom-poolmgr-lease-writer` and the two site keys too. The user agreed to the $1.20 on
+2026-12-01, and `docs/phase1-m3-spec.md` §14's recount (2026-12-02, about $69 a month)
+includes it. The reaper needs neither: its defaults (dry run on, disabled) keep the M3
+behaviour.
 
 - **P6, P7, P9: three secret containers**, each read by the instance role only (its
   `PlatformSecrets` grant on `loom/platform/*`, `iam.tf:56-66`; the resource policy denies

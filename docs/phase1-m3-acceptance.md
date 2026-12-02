@@ -8,9 +8,9 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
 - **Stage A** is free and offline: code, tests, runbooks and Terraform checked without
   AWS credentials. It is built and recorded below.
 - **Stage B** spends money: `terraform apply`, DNS, the deploy and the live acceptance
-  (B1-B26), then teardown or keep. It needs the user's separate yes with its cap (spec §14:
-  $25 over a 14-day window, inside a $75 a month AWS budget). It has **not run**. Its table
-  at the end is empty.
+  (B1-B26), then teardown or keep. The user gave its yes on 2026-12-02 with its cap (spec §14:
+  $25 over a 14-day window, inside a $75 a month AWS budget). It is in progress; its table
+  at the end fills as it runs.
 
 This note records the Stage A results and holds the places for Stage B. After this note,
 the final verification at the branch head (2a2c23e) passed and every CI job on PR #15
@@ -131,12 +131,17 @@ What the plan cannot show, and what Stage B checks instead:
 
 Cost (not an A28 criterion, found by the same review): M4's three secrets and the lease
 writer are in this plan, so Stage B's apply starts them (+$1.20 a month, about $64.20 in
-all by spec §14's count; the user agreed to that on 2026-12-01). Spec §14's "~15 custom
-metrics $4.50" is low: `deploy/cloudwatch-agent.json` publishes about 61 metrics at start
-(the `[model,*]` sets of the pool manager's counters and billing's per-type, per-status
-and per-path sets, all created at 0), about $18 a month, which puts the stack near $74-78
-against the $75 account budget. Settle that (trim the dimension sets no alarm reads, or
-restate the figure) before Stage B's yes.
+all by spec §14's count then; the user agreed to that on 2026-12-01). Spec §14's "~15
+custom metrics $4.50" was low: `deploy/cloudwatch-agent.json` published about 61 metrics
+at start (the `[model,*]` sets of the pool manager's counters and billing's per-type,
+per-status and per-path sets, all created at 0), about $18 a month, which put the stack
+near $74-78 against the $75 account budget. **Settled on 2026-12-02: the user chose the
+trim.** The agent now sends each series only with the dimension sets an alarm reads (spec
+§6.9; `test_devstack_m3_metrics.py` pins it): 30 metrics at start, $9.00 a month. One
+of them grows: `loom_billing_stripe_webhooks_total{result}` gains a metric (~$0.30 a
+month) for each of the 12 further results billing can emit, so at most 42 metrics, $12.60.
+Spec §14's recount, M4's secrets included, is about $69 a month ($68.56), at most about
+$72; Stage B checks it (the cost row below).
 
 ## Known gaps accepted for M3
 
@@ -178,6 +183,7 @@ whether it was automated or manual and who did it.
 | B10-B19: m3-x | Containers cannot reach the instance metadata service | not run | not run | not run | not run |
 | m3-a | Alarm routes: `set-alarm-state` on each alarm; each metric present | not run | not run | not run | not run |
 | B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | not run | not run | not run | not run |
+| Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | not run | not run | not run | not run |
 | B21 | (optional) RDS point-in-time restore | not run | not run | not run | not run |
 | B22 | Teardown or keep (D8) | not run | not run | not run | not run |
 | B23 | Webhook secret roll (T15) | not run | not run | not run | not run |

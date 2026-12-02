@@ -4,7 +4,7 @@
 For every Prometheus series an alarm of §5.3 reads:
 - `infra/aws/platform/alarms.tf` has an alarm on it in namespace `Loom/Platform`;
 - the CloudWatch agent's allowlist (`deploy/cloudwatch-agent.json`, its
-  `metric_selectors`) lets it through;
+  `metric_selectors`) lets it through, with exactly the dimension sets the alarms read;
 - the owning service exports it, with the alarm's labels: each service's registry is
   scraped in-process (gateway `GatewayMetrics`, pool manager `PoolmgrMetrics`, billing's
   module registry), and every counter an alarm reads with fixed label values is
@@ -47,10 +47,11 @@ STRIPE_TYPES = (
     "charge.dispute.created",
 )
 
-# name -> (owner, kind, label names the alarm needs, label values initialised at start)
+# name -> (owner, kind, label names the service must export (the dimensions an alarm
+# reads, or the labels whose values are initialised), label values initialised at start)
 SERIES: dict[str, tuple[str, str, set[str], dict[str, tuple[str, ...]]]] = {
-    "loom_poolmgr_creates_total": ("poolmgr", "counter", {"model", "result"}, {}),
-    "loom_poolmgr_pool_reason": ("poolmgr", "gauge", {"model", "reason"}, {}),
+    "loom_poolmgr_creates_total": ("poolmgr", "counter", {"result"}, {}),
+    "loom_poolmgr_pool_reason": ("poolmgr", "gauge", {"reason"}, {}),
     "loom_poolmgr_ca_expiry_seconds": ("poolmgr", "gauge", set(), {}),
     "loom_gateway_settle_spool_depth": ("gateway", "gauge", set(), {}),
     "loom_gateway_settle_failures_total": ("gateway", "counter", set(), {}),
@@ -174,9 +175,78 @@ def namespaces(body: str, values: dict[str, str]) -> list[str | None]:
     return found
 
 
+def reads(metric: str) -> re.Pattern[str]:
+    return re.compile(rf'\bmetric_name\s*=\s*"{re.escape(metric)}"')
+
+
 def alarms_reading(metric: str) -> dict[str, str]:
-    pat = re.compile(rf'\bmetric_name\s*=\s*"{re.escape(metric)}"')
+    pat = reads(metric)
     return {k: b for k, b in alarm_blocks().items() if pat.search(b)}
+
+
+def split_blocks(text: str) -> tuple[str, list[str]]:
+    """(`text` without its nested blocks, the nested blocks' bodies). A nested block is
+    `name {` (such as `metric_query {` or `metric {`); a map such as `dimensions = { ... }`
+    is an attribute and stays in the text."""
+    flat, nested, i = [], [], 0
+    for m in re.finditer(r"\b\w+\s*\{", text):
+        if m.start() < i:
+            continue
+        body = body_at(text, m.end())
+        flat.append(text[i : m.start()])
+        nested.append(body)
+        i = m.end() + len(body) + 1
+    flat.append(text[i:])
+    return "".join(flat), nested
+
+
+def metric_scopes(text: str) -> list[str]:
+    """Each block's own attributes: the alarm's and those of every nested block (so the
+    `dimensions` of a `metric_query { metric { ... } }` sit beside its `metric_name`)."""
+    flat, nested = split_blocks(text)
+    return [flat, *(scope for body in nested for scope in metric_scopes(body))]
+
+
+# One `key = value` of a `dimensions` map literal: the key a name or a quoted name, the
+# value a quoted string or a plain reference (`var.x`, `aws_instance.platform.id`).
+DIMENSION_PAIR = re.compile(
+    r'\s*(?:"([A-Za-z_][\w-]*)"|([A-Za-z_][\w-]*))\s*=\s*(?:"(?:[^"\\]|\\.)*"|[A-Za-z_][\w.]*)'
+    r"\s*,?"
+)
+
+
+def dimension_keys(scope: str) -> frozenset[str]:
+    """The keys of the scope's `dimensions = { ... }` map; empty when it has none. A
+    `dimensions` that is not a plain map literal (a `merge(...)`, a local, a `for`
+    expression) fails the test rather than reading as no dimensions."""
+    attrs = list(re.finditer(r"\bdimensions\s*=", scope))
+    if not attrs:
+        return frozenset()
+    snippet = scope[attrs[0].start() :].splitlines()[0]
+    assert len(attrs) == 1, f"more than one dimensions attribute in one block: {snippet!r}"
+    m = re.compile(r"dimensions\s*=\s*\{").match(scope, attrs[0].start())
+    assert m, f"dimensions is not a map literal this test can read: {snippet!r}"
+    body = body_at(scope, m.end())
+    keys, i = set(), 0
+    while body[i:].strip():
+        pair = DIMENSION_PAIR.match(body, i)
+        assert pair and pair.end() > i, (
+            f"dimensions map has an entry this test cannot read: {body[i:].strip()!r}"
+        )
+        keys.add(pair.group(1) or pair.group(2))
+        i = pair.end()
+    return frozenset(keys)
+
+
+def alarm_dimension_sets(metric: str) -> set[frozenset[str]]:
+    """The dimension names each alarm on `metric` reads it with."""
+    pat = reads(metric)
+    return {
+        dimension_keys(scope)
+        for body in alarms_reading(metric).values()
+        for scope in metric_scopes(body)
+        if pat.search(scope)
+    }
 
 
 @pytest.mark.parametrize("metric", [*sorted(SERIES), "up"])
@@ -305,10 +375,77 @@ def test_the_agent_allowlist_lets_it_through(metric: str) -> None:
 
 
 def test_the_allowlist_is_narrow() -> None:
-    """Only §5.3's series (custom-metric cost, ~15 metrics): no catch-all selector."""
+    """Only §5.3's series (custom-metric cost, §6.9): no catch-all selector."""
     for s in selectors():
         for probe in ("loom_gateway_requests_total", "loom_billing_usage_lag", "go_goroutines"):
             assert not re.match(s, probe), f"selector {s!r} also sends {probe}"
+
+
+# The scrape jobs of `deploy/cloudwatch-prometheus.yml`, named after SERIES' owners; `up`
+# comes from every job.
+JOBS = ("gateway", "billing", "poolmgr")
+
+
+def owning_jobs(metric: str) -> tuple[str, ...]:
+    return JOBS if metric == "up" else (SERIES[metric][0],)
+
+
+def declaration_applies(decl: dict[str, Any], job: str) -> bool:
+    """Whether an agent `metric_declaration` applies to a series of scrape job `job`: no
+    `label_matcher` means every series; otherwise its `source_labels` (only `job` is
+    understood here) must match it."""
+    matcher = decl.get("label_matcher")
+    if matcher is None:
+        return True
+    labels = decl.get("source_labels")
+    assert labels == ["job"], (
+        f"a declaration matches on source_labels {labels}; this test reads only ['job']"
+    )
+    return re.search(matcher, job) is not None
+
+
+def agent_dimension_sets(metric: str, job: str) -> set[frozenset[str]]:
+    """The dimension sets of every agent `metric_declaration` whose selectors match
+    `metric` and whose job matcher matches `job`."""
+    found: set[frozenset[str]] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            sels = node.get("metric_selectors")
+            if (
+                isinstance(sels, list)
+                and any(re.fullmatch(s, metric) or re.match(s, metric) for s in sels)
+                and declaration_applies(node, job)
+            ):
+                found.update(frozenset(d) for d in node.get("dimensions", []))
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(json.loads(AGENT.read_text()))
+    return found
+
+
+@pytest.mark.parametrize("metric", [*sorted(SERIES), "up"])
+def test_the_agent_sends_exactly_the_dimension_sets_the_alarms_read(metric: str) -> None:
+    """Each dimension set in a declaration is its own CloudWatch custom metric for every
+    label value (or combination) the service exports, billed at $0.30 a month, and the
+    services create their series at 0 at start, so each one bills all month even if
+    nothing happens. A set no alarm reads (such as `[model, result]` beside `[result]`)
+    only adds cost, so the agent sends exactly the sets the alarms read (user decision,
+    2026-12-02; §6.9, §14). The breakdowns stay in Prometheus and Grafana on the box.
+    A missing set would leave an alarm on a metric that never arrives: CloudWatch does
+    not aggregate across dimensions, so the `[]` rollup must be sent to be read."""
+    wanted = alarm_dimension_sets(metric)
+    assert wanted, f"no alarm in alarms.tf reads {metric}"
+    for job in owning_jobs(metric):
+        sent = agent_dimension_sets(metric, job)
+        assert sent == wanted, (
+            f"{metric} (job {job}): the agent sends dimension sets "
+            f"{sorted(map(sorted, sent))}, the alarms read {sorted(map(sorted, wanted))}"
+        )
 
 
 # ---------------------------------------------------------------- the services export it
@@ -361,7 +498,7 @@ def test_the_owning_service_exports_it_with_its_labels(metric: str) -> None:
         f"{owner} does not export {metric} as a {kind}"
     )
     found = label_names(text, reg, metric)
-    assert labels <= found, f"{metric}: labels {found}, the alarm needs {labels}"
+    assert labels <= found, f"{metric}: labels {found}, expected {labels}"
     for label, values in initialised.items():
         for value in values:
             sample = rf'^{re.escape(metric)}\{{[^}}]*{label}="{re.escape(value)}"[^}}]*\}} '
