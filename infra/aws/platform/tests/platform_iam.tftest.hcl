@@ -28,7 +28,8 @@
 #                  ecr:GetAuthorizationToken on *, s3:PutObject on the releases bucket's
 #                  releases/*; optional: ecr:BatchGetImage on repository/loom/*.
 #                  Trust: Condition StringEquals token.actions.githubusercontent.com:sub =
-#                  repo:arulster17/loom:environment:platform-images and :aud =
+#                  repo:arulster17@43119840/loom@1405157455:environment:platform-images
+#                  (GitHub's immutable subject) and :aud =
 #                  sts.amazonaws.com, and no other condition (IAM cannot test a branch and
 #                  an event together; the environment holds the branch rule, §5.6).
 #   SES SMTP user  ses:SendRawEmail on identity/* and the configuration set's ARN, with
@@ -389,9 +390,9 @@ run "github_oidc_role_trusts_only_the_platform_images_environment" {
   assert {
     condition = alltrue([
       for s in jsondecode(aws_iam_role.github_images.assume_role_policy).Statement :
-      toset(flatten([try(s.Condition.StringEquals["token.actions.githubusercontent.com:sub"], [])])) == toset(["repo:arulster17/loom:environment:platform-images"])
+      toset(flatten([try(s.Condition.StringEquals["token.actions.githubusercontent.com:sub"], [])])) == toset(["repo:arulster17@43119840/loom@1405157455:environment:platform-images"])
     ])
-    error_message = "Every trust statement has Condition StringEquals token.actions.githubusercontent.com:sub = repo:arulster17/loom:environment:platform-images and no other subject; got ${aws_iam_role.github_images.assume_role_policy}."
+    error_message = "Every trust statement has Condition StringEquals token.actions.githubusercontent.com:sub = repo:arulster17@43119840/loom@1405157455:environment:platform-images and no other subject; got ${aws_iam_role.github_images.assume_role_policy}."
   }
 
   # Nothing else is tested: StringEquals on aud and sub are the only conditions. A
