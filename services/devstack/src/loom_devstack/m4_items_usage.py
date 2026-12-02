@@ -199,18 +199,27 @@ def lease_record(pod_id: str) -> None:
         print(json.dumps({"bucket": False, "exists": None, "lease_until": None}))
         return
     import boto3
-    from botocore.exceptions import ClientError
 
+    # Whether the record exists comes from a list of its exact key: the writer's
+    # ListBucket is granted on the lease prefix only, so a get of a missing key may answer
+    # 403 rather than 404. A failure reports its code or type only, never the message
+    # (it names the bucket and the caller's ARN, both with the account id).
+    key = "serving/leases/" + pod_id
+    gone = {"bucket": True, "exists": False, "lease_until": None}
     try:
-        obj = boto3.client("s3").get_object(
-            Bucket=s.poolmgr_lease_bucket, Key="serving/leases/" + pod_id
-        )
-    except ClientError as e:
-        code = str(e.response.get("Error", {}).get("Code"))
-        if code in ("NoSuchKey", "404"):
-            print(json.dumps({"bucket": True, "exists": False, "lease_until": None}))
+        client = boto3.client("s3")
+        page = client.list_objects_v2(Bucket=s.poolmgr_lease_bucket, Prefix=key)
+        if not any(o.get("Key") == key for o in page.get("Contents") or []):
+            print(json.dumps(gone))
             return
-        raise SystemExit(f"lease record of {pod_id}: {code}") from None
+        obj = client.get_object(Bucket=s.poolmgr_lease_bucket, Key=key)
+    except Exception as e:
+        resp = getattr(e, "response", None)
+        code = (resp.get("Error") or {}).get("Code") if isinstance(resp, dict) else None
+        if code in ("NoSuchKey", "404"):  # deleted between the list and the get
+            print(json.dumps(gone))
+            return
+        raise SystemExit(f"lease record of {pod_id}: {code or type(e).__name__}") from None
     doc = json.loads(obj["Body"].read())
     print(json.dumps({"bucket": True, "exists": True, "lease_until": doc.get("lease_until")}))
 

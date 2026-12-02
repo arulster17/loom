@@ -100,6 +100,7 @@ from loom_devstack.m4_session import (
     billed_micros,
     m4_to_date_micros,
     open_cap_micros,
+    redact,
     usd,
     usd_micros,
 )
@@ -954,6 +955,8 @@ def run_item(
         res.status = "FAIL"
         res.notes.append(f"{type(e).__name__}: {e}"[:1000])
     finally:
+        # Never the AWS account id (a failed S3 or STS call names it), in the log or report.
+        res.notes = [redact(n) for n in res.notes]
         res.seconds = round(ctx.clock.monotonic() - t0, 1)
         ctx.windows[key] = (start, ctx.clock.now())
         ctx.results[key] = res
@@ -1127,18 +1130,19 @@ def run_session(
         reason = e.reason
         ctx.report.stop = {
             "reason": e.reason,
-            "detail": e.detail,
+            "detail": redact(e.detail),
             "at": ctx.clock.now().isoformat(),
         }
-        say(f"\n== STOP ({e.reason}): {e.detail}")
+        say(f"\n== STOP ({e.reason}): {redact(e.detail)}")
     except Exception as e:  # a driver error: still stop the model
         reason = "error"
+        detail = redact(f"{type(e).__name__}: {e}")
         ctx.report.stop = {
             "reason": "error",
-            "detail": f"{type(e).__name__}: {e}"[:1000],
+            "detail": detail[:1000],
             "at": ctx.clock.now().isoformat(),
         }
-        say(f"\n== STOP (driver error): {type(e).__name__}: {e}")
+        say(f"\n== STOP (driver error): {detail}")
     finally:
         ctx.stopping = True
         if ctx.woke:
@@ -1168,7 +1172,7 @@ def run_session(
         try:
             finish(ctx)
         except Exception as e:
-            ctx.report.session["finish_error"] = f"{type(e).__name__}: {e}"[:300]
+            ctx.report.session["finish_error"] = redact(f"{type(e).__name__}: {e}")[:300]
         if ctx.rehearsal:
             ctx.report.session["memory"] = memory_numbers()
         save(ctx)

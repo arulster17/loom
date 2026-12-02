@@ -110,25 +110,53 @@ def test_the_pod_ops_refuse_without_the_key(
 # ---------------------------------------------------------------------------- lease-check
 
 
+ACCOUNT = "123456789012"
+# What botocore's messages hold: the caller's ARN and the bucket, both with the account id.
+DENIED = (
+    f"An error occurred (AccessDenied) when calling the PutObject operation: User:"
+    f" arn:aws:iam::{ACCOUNT}:user/loom-poolmgr-lease-writer is not authorized to perform:"
+    f" s3:PutObject on resource: arn:aws:s3:::loom-platform-leases-{ACCOUNT}/x"
+)
+
+
 class ClientError(Exception):
     def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.response = {"Error": {"Code": code}}
+        super().__init__(DENIED.replace("AccessDenied", code))
+        self.response = {"Error": {"Code": code, "Message": DENIED}}
 
 
 class BotoCoreError(Exception):
     pass
 
 
+class EndpointConnectionError(BotoCoreError):
+    def __init__(self) -> None:
+        super().__init__(
+            f'Could not connect to the endpoint URL: "https://loom-platform-leases-{ACCOUNT}'
+            '.s3.amazonaws.com/serving/leases/m4-check"'
+        )
+
+
 class FakeS3:
-    def __init__(self, *, outside: str = "AccessDenied", fail: dict[str, str] | None = None):
+    def __init__(
+        self,
+        *,
+        outside: str = "AccessDenied",
+        fail: dict[str, str] | None = None,
+        raise_: dict[str, Exception] | None = None,
+    ):
         self.objects: dict[str, bytes] = {}
         self.calls: list[tuple[str, str]] = []
         self.outside = outside
         self.fail = fail or {}
+        self.raise_ = raise_ or {}
 
     def _maybe_fail(self, op: str, key: str) -> None:
         self.calls.append((op, key))
+        if (op, key) in self.raise_:
+            raise self.raise_[(op, key)]  # type: ignore[index]
+        if op in self.raise_:
+            raise self.raise_[op]
         if op in self.fail:
             raise ClientError(self.fail[op])
         if not key.startswith("serving/leases/") and op == "put" and self.outside != "ok":
@@ -149,6 +177,10 @@ class FakeS3:
         self._maybe_fail("delete", Key)
         self.objects.pop(Key, None)
         return {}
+
+    def list_objects_v2(self, Bucket: str, Prefix: str) -> dict[str, Any]:
+        self._maybe_fail("list", Prefix)
+        return {"Contents": [{"Key": k} for k in sorted(self.objects) if k.startswith(Prefix)]}
 
 
 def fake_boto3(monkeypatch: pytest.MonkeyPatch, s3: FakeS3, arn: str = WRITER) -> None:
@@ -191,6 +223,7 @@ def test_lease_check_passes_as_the_writer(
     assert "123456789012" not in json.dumps(doc) and "arn:" not in json.dumps(doc)
     assert doc["steps"] == {
         "put": "ok",
+        "list": "ok",
         "get": "ok",
         "delete": "ok",
         "delete_again": "ok",
@@ -198,6 +231,7 @@ def test_lease_check_passes_as_the_writer(
     }
     assert s3.calls == [
         ("put", "serving/leases/m4-check"),
+        ("list", "serving/leases/m4-check"),
         ("get", "serving/leases/m4-check"),
         ("delete", "serving/leases/m4-check"),
         ("delete", "serving/leases/m4-check"),
@@ -236,3 +270,60 @@ def test_lease_check_reports_each_problem(
     assert "123456789012" not in out and "::1:" not in out
     if setup.get("outside") == "ok":
         assert "m4-check-outside" not in s3.objects  # deleted again
+
+
+@pytest.mark.parametrize(
+    ("raise_", "step", "said"),
+    [
+        (
+            {"put": ClientError("AccessDenied")},
+            "put",
+            "put of serving/leases/m4-check: AccessDenied",
+        ),
+        (
+            {"list": ClientError("AccessDenied")},
+            "list",
+            "list of serving/leases/m4-check: AccessDenied",
+        ),
+        (
+            {"get": EndpointConnectionError()},
+            "get",
+            "get of serving/leases/m4-check: EndpointConnectionError",
+        ),
+        (
+            {("put", "m4-check-outside"): EndpointConnectionError()},
+            "put_outside",
+            "answered EndpointConnectionError, not AccessDenied",
+        ),
+    ],
+)
+def test_lease_check_never_prints_the_account_id_of_a_failed_call(
+    lease_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raise_: dict[Any, Exception],
+    step: str,
+    said: str,
+) -> None:
+    """A botocore message names the writer's ARN or the bucket
+    (`loom-platform-leases-<account id>`): the check prints the error code or the
+    exception's type, and a BotoCoreError (no response) is caught like a ClientError."""
+    s3 = FakeS3(raise_=raise_)
+    fake_boto3(monkeypatch, s3)
+    out = run_ops(monkeypatch, capsys, ["lease-check"])
+    doc = json.loads(out)
+    assert any(said in p for p in doc["problems"]), doc
+    assert doc["steps"][step] != "ok"
+    assert ACCOUNT not in out and "arn:" not in out and "leases-" not in out
+
+
+def test_lease_check_refuses_a_list_that_does_not_show_the_key(
+    lease_env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """lease-record and C18 list under the prefix (the writer's ListBucket has an
+    `s3:prefix` condition): a list that does not show the key just put fails the check."""
+    s3 = FakeS3()
+    s3.list_objects_v2 = lambda Bucket, Prefix: {}  # type: ignore[method-assign]
+    fake_boto3(monkeypatch, s3)
+    doc = json.loads(run_ops(monkeypatch, capsys, ["lease-check"]))
+    assert doc["problems"] == ["list of serving/leases/m4-check: LookupError"]

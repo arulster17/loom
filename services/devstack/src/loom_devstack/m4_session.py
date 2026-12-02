@@ -31,6 +31,7 @@ import contextlib
 import datetime as dt
 import json
 import math
+import re
 import secrets
 import subprocess
 import threading
@@ -427,6 +428,22 @@ def with_data(source: str, data: Any) -> str:
     return "".join([*lines[:at], line, *lines[at:]])
 
 
+# An AWS ARN's partition, service, region and account id (`arn:aws:iam::<12 digits>:`),
+# then any 12-digit run left (the lease bucket is `loom-platform-leases-<account id>`,
+# infra/aws/platform/s3.tf): `redact` keeps the rest.
+_ARN = re.compile(r"arn:aws[\w-]*:[^:\s]*:[^:\s]*:\d{12}:(\S+)")
+_ACCOUNT_ID = re.compile(r"(?<!\d)\d{12}(?!\d)")
+
+
+def redact(text: str) -> str:
+    """`text` without the AWS account id (§4 C0, §7 "Secrets"): an ARN becomes its
+    resource part (`user/loom-poolmgr-lease-writer`) and any other 12-digit run
+    `<account>`. A failed S3 or STS call's message names the caller's ARN and the lease
+    bucket; `PoolmgrExec` passes every failed script's stderr through this, and the
+    driver every item note and stop detail it prints or records."""
+    return _ACCOUNT_ID.sub("<account>", _ARN.sub(lambda m: m.group(1), text))
+
+
 def run_process(argv: Sequence[str], stdin: str | None, timeout: float) -> tuple[int, str, str]:
     r = subprocess.run(list(argv), input=stdin, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout, r.stderr
@@ -469,7 +486,8 @@ class PoolmgrExec:
                 raise AcceptanceError(f"refused: a secret in the argv of docker {argv[0]}")
         code, out, err = self.runner(["docker", *argv], stdin, timeout)
         if code != 0:
-            raise AcceptanceError(f"docker {' '.join(argv[:3])}: exit {code}: {err[-500:]}")
+            # A script's traceback can name the bucket or an ARN: never the account id.
+            raise AcceptanceError(f"docker {' '.join(argv[:3])}: exit {code}: {redact(err[-500:])}")
         return out
 
     def container(self) -> str:

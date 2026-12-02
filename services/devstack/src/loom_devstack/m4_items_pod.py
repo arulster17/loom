@@ -857,6 +857,7 @@ def lease_snapshot(ctx: SessionCtx, row: PodRow) -> dict[str, Any]:
         "row_lease_until": epoch_of(current.lease_until),
         "record_available": bool(rec.get("available")),
         "record_exists": rec.get("exists"),
+        "record_error": rec.get("error"),  # a failed S3 call's code (m4_pod_checks)
         "record_lease_until": epoch_of(parse_time(rec.get("lease_until"))),
         "record_age_s": None if written is None else round((now - written).total_seconds(), 1),
         "record_last_modified": rec.get("last_modified"),
@@ -946,6 +947,8 @@ def c14_renewal(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         )
     if not snap["record_available"]:
         problems.append("the lease record cannot be read from the poolmgr container")
+    elif snap["record_error"]:
+        problems.append(f"reading serving/leases/{row.pod_id} failed: {snap['record_error']}")
     elif not snap["record_exists"]:
         problems.append(f"no record serving/leases/{row.pod_id}")
     else:
@@ -1189,6 +1192,9 @@ def c18(ctx: SessionCtx, res: ItemResult) -> None:
             res.numbers["lease_settled_after_s"] = waited
             if not rec.get("available"):
                 problems.append("the lease prefix cannot be listed from the poolmgr container")
+            elif rec.get("error") or not isinstance(rec.get("keys"), list):
+                res.numbers["lease_keys"] = None
+                problems.append(f"listing the lease prefix failed: {rec.get('error')}")
             elif rec.get("keys"):
                 problems.append(f"lease records left: {rec['keys']}")
         else:

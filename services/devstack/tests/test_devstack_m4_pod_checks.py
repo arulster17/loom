@@ -12,8 +12,10 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -214,3 +216,92 @@ def test_the_piped_program_prints_one_json_line(tmp_path: Path) -> None:
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip().splitlines() == ['{"available": false}']
+
+
+# ---------------------------------------------------------------------------- lease records
+
+ACCOUNT = "123456789012"
+DENIED = (
+    "An error occurred (AccessDenied) when calling the ListObjectsV2 operation: User:"
+    f" arn:aws:iam::{ACCOUNT}:user/loom-poolmgr-lease-writer is not authorized to perform:"
+    f" s3:ListBucket on resource: arn:aws:s3:::loom-platform-leases-{ACCOUNT}"
+)
+
+
+class Denied(Exception):
+    """botocore's ClientError as far as the script reads it: `response` and a message
+    naming the writer's ARN and the bucket."""
+
+    def __init__(self, code: str = "AccessDenied") -> None:
+        super().__init__(DENIED)
+        self.response = {"Error": {"Code": code, "Message": DENIED}}
+
+
+class LeaseS3:
+    """An S3 client whose GetObject of a missing key answers 403 (the writer's
+    ListBucket is conditional on `s3:prefix`, so S3 may not say 404)."""
+
+    def __init__(self, objects: dict[str, bytes], fail: dict[str, Exception] | None = None):
+        self.objects = objects
+        self.fail = fail or {}
+        self.calls: list[tuple[str, str]] = []
+
+    def list_objects_v2(self, Bucket: str, Prefix: str, **kw: Any) -> dict[str, Any]:
+        self.calls.append(("list", Prefix))
+        if "list" in self.fail:
+            raise self.fail["list"]
+        keys = sorted(k for k in self.objects if k.startswith(Prefix))
+        return {"Contents": [{"Key": k} for k in keys], "IsTruncated": False}
+
+    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        self.calls.append(("get", Key))
+        if "get" in self.fail:
+            raise self.fail["get"]
+        if Key not in self.objects:
+            raise Denied()
+        body = self.objects[Key]
+        return {"Body": io.BytesIO(body), "LastModified": None}
+
+
+@pytest.fixture
+def lease_s3(monkeypatch: pytest.MonkeyPatch) -> Callable[..., LeaseS3]:
+    monkeypatch.setenv("LOOM_POOLMGR_LEASE_BUCKET", f"loom-platform-leases-{ACCOUNT}")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/run/loom/secrets/poolmgr/aws-credentials")
+
+    def make(objects: dict[str, bytes], fail: dict[str, Exception] | None = None) -> LeaseS3:
+        client = LeaseS3(objects, fail)
+        boto3 = SimpleNamespace(client=lambda name: client)
+        monkeypatch.setattr(pc.importlib, "import_module", lambda name: boto3)
+        return client
+
+    return make
+
+
+def test_lease_record_tells_missing_from_refused(lease_s3: Callable[..., LeaseS3]) -> None:
+    """Existence comes from a list of the exact key, so a missing record is `exists:
+    false` even where a GetObject of it would answer 403."""
+    rec = json.dumps({"lease_until": "2026-12-07T12:20:00+00:00", "written_at": "x"}).encode()
+    s3 = lease_s3({"serving/leases/pod1": rec})
+    got = pc.lease_record({"pod_id": "pod1"})
+    assert got["exists"] is True and got["lease_until"] == "2026-12-07T12:20:00+00:00"
+    assert pc.lease_record({"pod_id": "pod2"}) == {"available": True, "exists": False}
+    assert ("get", "serving/leases/pod2") not in s3.calls  # never a get of a missing key
+
+
+@pytest.mark.parametrize("cmd", ["lease-record", "lease-prefix"])
+def test_a_failed_lease_call_prints_its_code_never_the_account_id(
+    lease_s3: Callable[..., LeaseS3], monkeypatch: pytest.MonkeyPatch, cmd: str
+) -> None:
+    lease_s3({}, fail={"list": Denied()})
+    monkeypatch.setattr(pc, "M4_DATA", {"pod_id": "pod1"}, raising=False)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        pc.main([cmd])
+    out = buf.getvalue()
+    assert json.loads(out) == {"available": True, "error": "AccessDenied"}
+    assert ACCOUNT not in out
+    lease_s3({}, fail={"list": OSError(f"connect to loom-platform-leases-{ACCOUNT}.s3")})
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        pc.main([cmd])
+    assert json.loads(buf.getvalue()) == {"available": True, "error": "OSError"}

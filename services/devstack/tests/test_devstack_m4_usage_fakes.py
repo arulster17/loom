@@ -455,11 +455,15 @@ def test_lease_record_script(
     }
 
     class S3:
+        def list_objects_v2(self, Bucket: str, Prefix: str) -> dict[str, Any]:
+            assert Bucket == "leases-bucket"
+            return {"Contents": [{"Key": k} for k in stored if k.startswith(Prefix)]}
+
         def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
             assert Bucket == "leases-bucket"
             keys.append(Key)
-            if Key not in stored:
-                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            if Key not in stored:  # the writer's conditional ListBucket: 403, not 404
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
             body = stored[Key]
             return {"Body": types.SimpleNamespace(read=lambda: body)}
 
@@ -473,6 +477,22 @@ def test_lease_record_script(
     }
     out = _run_script(monkeypatch, capsys, settings, ["lease-record", "pod2"], None)
     assert json.loads(out) == {"bucket": True, "exists": False, "lease_until": None}
-    assert keys == ["serving/leases/pod1", "serving/leases/pod2"]
+    assert keys == ["serving/leases/pod1"]  # a missing record is listed, never got
     with pytest.raises(SystemExit, match="bad pod id"):
         _run_script(monkeypatch, capsys, settings, ["lease-record", "a/b"], None)
+
+    # A refused call: its code only, never botocore's message (the ARN, the bucket).
+    account = "123456789012"
+    message = (
+        f"User: arn:aws:iam::{account}:user/loom-poolmgr-lease-writer is not authorized"
+        f" on resource: arn:aws:s3:::loom-platform-leases-{account}"
+    )
+
+    class Refused:
+        def list_objects_v2(self, Bucket: str, Prefix: str) -> dict[str, Any]:
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": message}}, "List")
+
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda n: Refused()))
+    with pytest.raises(SystemExit) as e:
+        _run_script(monkeypatch, capsys, settings, ["lease-record", "pod1"], None)
+    assert str(e.value) == "lease record of pod1: AccessDenied"

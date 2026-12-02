@@ -17,10 +17,11 @@ travels in argv. Standard library only, except `loom_bench`'s `RunpodApi`, `pyda
 manager's own environment (the writer's credentials file, no instance metadata, no key
 variables), STS `GetCallerIdentity` must name the IAM user `loom-poolmgr-lease-writer`
 (the instance role keeps M3's lease rights, so only the caller proves whose key it is), a
-put, get, delete and second delete of `serving/leases/m4-check` succeed, and a put outside
-the prefix is refused. It prints the caller (the ARN's resource part,
-`user/loom-poolmgr-lease-writer`: never the ARN, which holds the account id), the steps
-and the problems; never a key.
+put, a list of the prefix that shows it, a get, a delete and a second delete of
+`serving/leases/m4-check` succeed, and a put outside the prefix is refused. It prints the
+caller (the ARN's resource part, `user/loom-poolmgr-lease-writer`: never the ARN, which
+holds the account id), the steps (`ok` or an error code) and the problems; never a key,
+and never a botocore message (it names the ARN or the bucket, both with the account id).
 """
 
 from __future__ import annotations
@@ -88,6 +89,17 @@ def arn_resource(arn: str) -> str:
     return parts[5] if len(parts) == 6 else "<not an ARN>"
 
 
+def aws_error(e: BaseException) -> str:
+    """A failed AWS call as its error code (`AccessDenied`), else the exception's type;
+    never its message, which can name the caller's ARN or the bucket (the account id)."""
+    resp = getattr(e, "response", None)
+    if isinstance(resp, dict):
+        code = (resp.get("Error") or {}).get("Code")
+        if code:
+            return str(code)
+    return type(e).__name__
+
+
 def lease_check() -> dict[str, Any]:
     problems: list[str] = []
     out: dict[str, Any] = {"caller": None, "steps": {}, "problems": problems}
@@ -105,29 +117,41 @@ def lease_check() -> dict[str, Any]:
         return out
     try:
         import boto3  # type: ignore[import-untyped]
-        from botocore.exceptions import (  # type: ignore[import-untyped]
-            BotoCoreError,
-            ClientError,
-        )
     except ImportError as e:
-        problems.append(f"boto3: {e}")
+        problems.append(f"boto3: {type(e).__name__}")
         return out
-    session = boto3.session.Session()
-    creds = session.get_credentials()
-    out["credentials_method"] = None if creds is None else creds.method
+    # Every AWS call below reports only its error code or the exception's type
+    # (`aws_error`): a botocore message names the caller's ARN or the bucket, and both
+    # hold the account id.
     try:
+        session = boto3.session.Session()
+        creds = session.get_credentials()
+        out["credentials_method"] = None if creds is None else creds.method
         arn = str(session.client("sts").get_caller_identity()["Arn"])
-    except (BotoCoreError, ClientError) as e:
-        problems.append(f"sts get-caller-identity: {type(e).__name__}")
+    except Exception as e:
+        problems.append(f"sts get-caller-identity: {aws_error(e)}")
         return out
     caller = arn_resource(arn)
     out["caller"] = caller
     if caller != LEASE_WRITER or not arn.startswith("arn:") or ":iam::" not in arn:
         problems.append(f"the caller is {caller}, not the IAM user loom-poolmgr-lease-writer")
         return out
-    s3 = session.client("s3")
+    try:
+        s3 = session.client("s3")
+    except Exception as e:
+        problems.append(f"s3 client: {aws_error(e)}")
+        return out
+
+    def listed() -> None:
+        # lease-record and C18 list under the prefix (the writer's ListBucket is granted
+        # on serving/leases/* only): the key just put must be listed.
+        page = s3.list_objects_v2(Bucket=bucket, Prefix=LEASE_CHECK_KEY)
+        if not any(o.get("Key") == LEASE_CHECK_KEY for o in page.get("Contents") or []):
+            raise LookupError("not listed")
+
     steps = (
         ("put", lambda: s3.put_object(Bucket=bucket, Key=LEASE_CHECK_KEY, Body=b"")),
+        ("list", listed),
         ("get", lambda: s3.get_object(Bucket=bucket, Key=LEASE_CHECK_KEY)["Body"].read()),
         ("delete", lambda: s3.delete_object(Bucket=bucket, Key=LEASE_CHECK_KEY)),
         ("delete_again", lambda: s3.delete_object(Bucket=bucket, Key=LEASE_CHECK_KEY)),
@@ -136,15 +160,14 @@ def lease_check() -> dict[str, Any]:
         try:
             call()
             out["steps"][name] = "ok"
-        except (BotoCoreError, ClientError) as e:
-            code = e.response["Error"].get("Code") if isinstance(e, ClientError) else None
-            out["steps"][name] = code or type(e).__name__
+        except Exception as e:
+            out["steps"][name] = aws_error(e)
             problems.append(f"{name} of {LEASE_CHECK_KEY}: {out['steps'][name]}")
             return out
     try:
         s3.put_object(Bucket=bucket, Key=LEASE_CHECK_OUTSIDE, Body=b"")
-    except ClientError as e:
-        code = e.response["Error"].get("Code")
+    except Exception as e:
+        code = aws_error(e)
         out["steps"]["put_outside"] = code
         if code != "AccessDenied":
             problems.append(f"a put outside serving/leases/ answered {code}, not AccessDenied")
@@ -153,7 +176,7 @@ def lease_check() -> dict[str, Any]:
         problems.append("the lease writer can put outside serving/leases/")
         try:
             s3.delete_object(Bucket=bucket, Key=LEASE_CHECK_OUTSIDE)
-        except ClientError:
+        except Exception:
             problems.append(f"delete {LEASE_CHECK_OUTSIDE} by hand")
     return out
 

@@ -809,3 +809,26 @@ def test_the_pod_items_run_in_the_drivers_session(tmp_path: Path) -> None:
     assert not bad, bad
     assert ctx.report.stop is None and ctx.report.passed
     assert got["c18"].numbers["session_spend_usd"] != "0.0000"
+
+
+def test_c14_renewal_fails_on_a_refused_lease_read(tmp_path: Path) -> None:
+    """lease-record gives a failed S3 call's code only (never its message, which holds
+    the account id); C14 reports the code, not a missing record."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k, lease_until=at(900))
+    renewal_box(k, box, renew_at=100)
+    box.record = lambda pod_id: {"available": True, "error": "AccessDenied"}
+    with pytest.raises(AcceptanceError, match="reading serving/leases/pod1 failed: AccessDenied"):
+        pod.c14_renewal(ctx, ItemResult("c14-renewal", "t"), Lead("c10"))
+
+
+def test_c18_fails_when_the_lease_prefix_cannot_be_listed(tmp_path: Path) -> None:
+    """A refused list is a failure, not an empty prefix."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k, created_at=at(-10))
+    stopped(ctx, k)
+    box.prefix = lambda: {"available": True, "error": "AccessDenied"}
+    res = ItemResult("c18", "t")
+    with pytest.raises(AcceptanceError, match="listing the lease prefix failed: AccessDenied"):
+        pod.c18(ctx, res)
+    assert res.numbers["lease_keys"] is None

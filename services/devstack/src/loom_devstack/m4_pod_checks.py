@@ -14,6 +14,8 @@ one JSON object of what is not secret: counts, ids, times, sizes, booleans, metr
     python - poolmgr-metrics  # M4_DATA [names]: the manager's own samples of those names
     python - lease-record     # M4_DATA {pod_id}: serving/leases/<pod id> (lease_until, ...)
     python - lease-prefix     # the keys under serving/leases/
+                              # (both: an S3 failure is {"error": <its code>}, never its
+                              # message, which names the bucket and the account id)
     python - gpu-runtime      # M4_DATA {pod_id}: RunPod GraphQL runtime.gpus (C9)
 
 The pod scripts the driver sends print only what the items record (counts, sizes,
@@ -313,16 +315,39 @@ def _s3() -> tuple[Any, str] | None:
     return boto3.client("s3"), bucket
 
 
+def s3_error(e: BaseException) -> str:
+    """What a failed S3 call reports: the ClientError's code (`AccessDenied`), else the
+    exception's type. Never its message: that names the bucket
+    (`loom-platform-leases-<account id>`) and the caller's ARN with the account id."""
+    resp = getattr(e, "response", None)
+    if isinstance(resp, dict):
+        code = (resp.get("Error") or {}).get("Code")
+        if code:
+            return str(code)
+    return type(e).__name__
+
+
 def lease_record(data: dict[str, Any]) -> dict[str, Any]:
+    """serving/leases/<pod id>. Whether it exists comes from a list of that exact key:
+    the writer's ListBucket is granted on the lease prefix only (`s3:prefix`,
+    infra/aws/platform/iam.tf), so a get of a missing key may answer 403 AccessDenied
+    rather than 404, and "missing" and "refused" must not look alike (C15's "record gone").
+    A failed call gives {"available": true, "error": <code>}."""
     pod_id = check_pod_id(data.get("pod_id"))
     s3 = _s3()
     if s3 is None:
         return {"available": False}
     client, bucket = s3
+    key = LEASE_PREFIX + pod_id
     try:
-        out = client.get_object(Bucket=bucket, Key=LEASE_PREFIX + pod_id)
-    except client.exceptions.NoSuchKey:
-        return {"available": True, "exists": False}
+        page = client.list_objects_v2(Bucket=bucket, Prefix=key)
+        if not any(o.get("Key") == key for o in page.get("Contents") or []):
+            return {"available": True, "exists": False}
+        out = client.get_object(Bucket=bucket, Key=key)
+    except Exception as e:
+        if s3_error(e) == "NoSuchKey":  # deleted between the list and the get
+            return {"available": True, "exists": False}
+        return {"available": True, "error": s3_error(e)}
     doc = json.loads(out["Body"].read())
     modified = out.get("LastModified")
     return {
@@ -345,7 +370,10 @@ def lease_prefix() -> dict[str, Any]:
         kw: dict[str, Any] = {"Bucket": bucket, "Prefix": LEASE_PREFIX}
         if token:
             kw["ContinuationToken"] = token
-        page = client.list_objects_v2(**kw)
+        try:
+            page = client.list_objects_v2(**kw)
+        except Exception as e:  # its code only (see `s3_error`)
+            return {"available": True, "error": s3_error(e)}
         keys += [str(o["Key"]) for o in page.get("Contents") or []]
         token = page.get("NextContinuationToken")
         if not page.get("IsTruncated") or not token:
