@@ -21,7 +21,7 @@ RunPod only).
 
 - **Control plane on AWS** (`us-east-1`): one small EC2 instance runs the gateway,
   billing worker, web app, Redis, Prometheus and Grafana under Docker Compose, behind
-  Caddy for TLS; Postgres is a small RDS instance. About $63 a month (M3 spec §14; this plan's first estimate was $50).
+  Caddy for TLS; Postgres is a small RDS instance. About $69 a month (M3 spec §14, recounted 2026-12-02; this plan's first estimate was $50).
 - **GPU replicas on RunPod Secure Cloud on-demand pods**, one pod per replica, created
   and replaced by a **pool manager** that runs next to the gateway and reuses the bench
   RunPod provider (API client, pod creation, SSH bootstrap, engine start, watchdog,
@@ -91,7 +91,7 @@ RDS PostgreSQL (db.t4g.micro)               v
 | Logs, alarms, DNS zone, S3 (leases, backups) | CloudWatch, Route 53, S3 | ~$3 |
 | **Total** | | **about $50** |
 
-M3 spec §14 re-costs this with all its secrets, alarms and the health check: about $63 a month.
+M3 spec §14 re-costs this with all its secrets, alarms, custom metrics and the health check: about $69 a month (recounted 2026-12-02; first about $63).
 
 Choices and their trade-offs:
 
@@ -355,7 +355,7 @@ real runs (1x L40S in 7a8237d0, 80 GB disk; 2x H100 SXM in 9f0853d7, 260 GB disk
 | Qwen3-8B, 1x L40S | $1.10 | $26.42 | $803.70 |
 | Llama 3.3 70B FP8, 2x H100 SXM | $8.02 | $192.37 | $5,851.40 |
 | **Both models** | **$9.12** | **$218.80** | **$6,655.10** |
-| Control plane on AWS | ~$0.087 | ~$2.09 | ~$63 (M3 spec §14) |
+| Control plane on AWS | ~$0.094 | ~$2.25 | ~$69 (M3 spec §14) |
 
 The 70B pod only needs about 120 GB of disk for the FP8 checkpoint (to $5,837 a month):
 the disk is not where the money is.
@@ -397,7 +397,7 @@ its GPU to someone else in the meantime.
 |---|---|---|
 | M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 | $35 (was $20; the user raised it on 2026-12-01, $5 of it for the CA rollover check C19 on both models and the rest retry headroom; worst case $23.22 with the FP8 smoke; [phase1-m4-spec.md](phase1-m4-spec.md) §6) |
 | M5 acceptance window: both models up ~3 h | $27.35 | $35 |
-| After M5 | the chosen mode, plus ~$63 a month for AWS (M3 spec §14) | the serving cap in `config/serving.yaml` |
+| After M5 | the chosen mode, plus ~$69 a month for AWS (M3 spec §14) | the serving cap in `config/serving.yaml` |
 
 ## 12. Reused from the bench RunPod provider
 
@@ -437,7 +437,7 @@ M4 → M5, with M4 run on the AWS box; the home variant is not built.
 |---|---|---|---|
 | M1 | Platform locally on the mock: gateway, billing worker, web app, Postgres, Redis, mock backend behind a local mTLS pod proxy, all in `docker compose up` | No | Sign up, free $5, create key, chat in the playground, call with the OpenAI Python SDK, see usage and balance drop [deliverable 1]; mock backend [deliverable 2]; unit tests for pricing, ledger, rate limiter, key hashing, reserve/settle; integration test request to usage to ledger including an aborted stream; cross-tenant tests; load test reporting TTFT and tokens/s [deliverable 4]; SDK unchanged, revoked key fails within 5 s, documented worst-case overshoot under concurrent load, gateway p50 overhead < 10 ms [acceptance] |
 | M2 | Pool manager offline: lifecycle, health checks, lease watchdog, reaper serving rule, spend guard, routing, retry and 503 rules | No | Against `FakeRunpod` and `FakePodExec`: create, bootstrap, ready, drain, replace; lease expiry terminates; reaper ignores bench pods and the other project's; pod killed mid-stream bills exactly the streamed tokens; retry happens only before the first byte; no replica gives 503 with `Retry-After` |
-| M3 | AWS control plane: Terraform (`infra/aws/platform`: VPC, EC2, RDS, Secrets Manager, IAM, alarms), Compose deploy, domain and TLS, Stripe test webhooks; backend still the mock | ~$63/month from apply (spec §14) | M1's flow on the public URL; Stripe test checkout posts a ledger credit idempotently; revoked key within 5 s and p50 overhead < 10 ms re-measured on the deployed box [acceptance] |
+| M3 | AWS control plane: Terraform (`infra/aws/platform`: VPC, EC2, RDS, Secrets Manager, IAM, alarms), Compose deploy, domain and TLS, Stripe test webhooks; backend still the mock | ~$69/month from apply (spec §14) | M1's flow on the public URL; Stripe test checkout posts a ledger credit idempotently; revoked key within 5 s and p50 overhead < 10 ms re-measured on the deployed box [acceptance] |
 | M4 | Serving smoke on RunPod: one 8B pod, then one 70B FP8 pod, through the real gateway | Cap $35 (2026-12-01: $20 + $5 for C19 + retry headroom; plan about $25) | mTLS path works and refuses a request without our client certificate and from another IP; usage equals the engine's tokens exactly, including a client abort and a pod terminated mid-stream [acceptance]; cold start, gateway-to-pod RTT and GPU metrics recorded; load test through the gateway at the Lab's goodput reports TTFT and tokens/s within the Lab's intervals plus the RTT [deliverable 4]; engine log holds no prompt text; teardown verified |
 | M5 | Go-live in the chosen mode (invite-only preview unless decided otherwise) | Cap $35 for the window, then the mode's cost | Both models live, Stripe test mode [deliverable 3]; dashboards show cost per 1M served next to the Lab prediction; the M4 checks pass again on both models; a written acceptance note like `phase0-acceptance.md` |
 
@@ -482,8 +482,8 @@ client-certificate rotation, `rekey`, `new-ca`). It is tested offline: Terraform
 The final verification at the branch head passed (2a2c23e) and Stage A was merged into
 `main` on 2026-11-20 (PR #15, merge commit eabdc7e, every CI job passing). Stage B (`terraform apply`, DNS, deploy, the live acceptance
 B1-B26, teardown) needs the user's separate yes with its cap ($25 over a 14-day window; a
-$75 a month AWS budget). The spec's estimate of the running cost is about $63 a month (its
-§14). Results so far are in [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
+$75 a month AWS budget). The spec's estimate of the running cost is about $69 a month (its
+§14, recounted on 2026-12-02 after the CloudWatch metrics trim; first about $63). Results so far are in [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
 P1-P4 below are done in M3 (spec §5.3, §6.6, §7): P1 by the alarms
 `loom-platform-p1a-serving-reaper-errors` and `loom-platform-p1b-serving-reaper-not-running`
 and the reaper role's `s3:ListBucket` on the lease bucket (with `s3:GetObject` on `serving/leases/*` only); P2 by the alarms

@@ -487,8 +487,12 @@ gateway needs no change: it reaches the local pods' proxies over mTLS as in comp
   by code, overhead p50/p99, settle spool, Stripe outcomes, pool states), admin password
   from a secret, bound to `127.0.0.1:3001`, reached by SSM port forwarding.
 - The CloudWatch agent (`deploy/cloudwatch-agent.json`) scrapes the same three endpoints
-  and sends only the series §5.3 names (an allowlist of metric names and label values,
-  so custom-metric cost stays ~15 metrics), plus disk and memory.
+  and sends only the series §5.3 names (an allowlist of metric names and jobs), each with
+  only the dimension sets an alarm reads (P2a `{result}`, P2b `{reason}`, S2a and S2b
+  `{result}`, H1 `{job}`, the others none; user, 2026-12-02). Each set is a custom metric
+  per label value, and the services create their series at 0 at start, so each bills all
+  month: 25 metrics, plus disk and memory (5). The per-model, per-type, per-status and
+  per-path breakdowns stay in Prometheus and Grafana.
 
 ### 6.10 Backups and teardown
 
@@ -1795,20 +1799,30 @@ Endpoint health check
 
 ## 14. Costs and the Stage B cap
 
-Monthly at us-east-1 list prices (check at apply): EC2 t4g.medium $24.53, 30 + 20 GB gp3
-$4.00, public IPv4 $3.65, RDS db.t4g.micro $11.68 + 20 GB $2.30, Secrets Manager 13
-secrets $5.20 (12 and $4.80 before M4-1's `pod-ca-next`), CloudWatch ~15 custom metrics
-$4.50 + ~20 alarms $2.00 + logs ~$1, Route 53 zone $0.50 + the `hooks.` health check with
-HTTPS and string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53 bills it as a
-non-AWS endpoint) + its alarm H3 $0.10, ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0.
-**About $63 a month**, ~$0.087 an hour. The domain registration is the user's (~$10-15 a
-year).
+Monthly at us-east-1 list prices (check at apply), recounted on 2026-12-02 from the A28
+plan (`docs/phase1-m3-acceptance.md`, "A28"), M4's secrets included: EC2 t4g.medium
+$24.53, 30 + 20 GB gp3 $4.00, public IPv4 $3.65, RDS db.t4g.micro $11.68 + 20 GB $2.30,
+Secrets Manager 15 secrets $6.00 (the 14 `loom/platform/*` containers, M3's 11 with
+`pod-ca-next` and M4's 3, plus the master secret RDS manages), CloudWatch 30 custom
+metrics $9.00 (§6.9: 25 service series and 5 disk and memory series) + 25 alarms $2.50
+(24 in `alarms.tf` and H3; S5's metric math reads one metric) + logs ~$1, the `hooks.`
+health check with HTTPS and string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53
+bills it as a non-AWS endpoint), no Route 53 zone (`route53_zone_id` unset, DNS at
+Porkbun; a zone adds $0.50), ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0. **About $69
+a month** ($68.56), ~$0.094 an hour, ~$2.25 a day. CloudWatch's always-free 10 metrics
+and 10 alarms, if nothing else in the account uses them, take about $4 off. The domain
+registration is the user's (~$10-15 a year).
+
+The first count, which the user approved (D16, 2026-11-18), was about $63 (~15 metrics,
+~20 alarms, 13 secrets, a zone). The A28 review found that the agent's dimension sets
+would publish 61 metrics at start (about $78 a month in all, over the budget); on
+2026-12-02 the user chose to send only the sets an alarm reads (§6.9).
 
 The plan (§15): a **$75 a month** AWS budget (D12) and a Stage B cap of **$25** for a
 14-day window (apply, acceptance, fixes, teardown or the keep decision), about $15
 expected. **Stage B still needs the user's separate yes** with that cap before anything is
-applied. Keeping the stack running after the window is the D8 decision (~$63 a month until
-M4).
+applied. Keeping the stack running after the window is the D8 decision (about $69 a month,
+the count above).
 
 ## 15. Decisions (decided by the user, 2026-11-18)
 

@@ -39,13 +39,13 @@
             {
               "source_labels": ["job"],
               "label_matcher": "^poolmgr$",
-              "dimensions": [["result"], ["model", "result"]],
+              "dimensions": [["result"]],
               "metric_selectors": ["^loom_poolmgr_creates_total$"]
             },
             {
               "source_labels": ["job"],
               "label_matcher": "^poolmgr$",
-              "dimensions": [["reason"], ["model", "reason"]],
+              "dimensions": [["reason"]],
               "metric_selectors": ["^loom_poolmgr_pool_reason$"]
             },
             {
@@ -67,7 +67,7 @@
             {
               "source_labels": ["job"],
               "label_matcher": "^billing$",
-              "dimensions": [["type"], []],
+              "dimensions": [[]],
               "metric_selectors": ["^loom_billing_stripe_unapplied_stale_total$"]
             },
             {
@@ -88,13 +88,13 @@
             {
               "source_labels": ["job"],
               "label_matcher": "^billing$",
-              "dimensions": [["status"], []],
+              "dimensions": [[]],
               "metric_selectors": ["^loom_billing_stripe_webhook_errors_total$"]
             },
             {
               "source_labels": ["job"],
               "label_matcher": "^billing$",
-              "dimensions": [["path"], []],
+              "dimensions": [[]],
               "metric_selectors": ["^loom_billing_stripe_handler_failures_total$"]
             }
           ]

@@ -131,12 +131,14 @@ What the plan cannot show, and what Stage B checks instead:
 
 Cost (not an A28 criterion, found by the same review): M4's three secrets and the lease
 writer are in this plan, so Stage B's apply starts them (+$1.20 a month, about $64.20 in
-all by spec §14's count; the user agreed to that on 2026-12-01). Spec §14's "~15 custom
-metrics $4.50" is low: `deploy/cloudwatch-agent.json` publishes about 61 metrics at start
-(the `[model,*]` sets of the pool manager's counters and billing's per-type, per-status
-and per-path sets, all created at 0), about $18 a month, which puts the stack near $74-78
-against the $75 account budget. Settle that (trim the dimension sets no alarm reads, or
-restate the figure) before Stage B's yes.
+all by spec §14's count then; the user agreed to that on 2026-12-01). Spec §14's "~15
+custom metrics $4.50" was low: `deploy/cloudwatch-agent.json` published about 61 metrics
+at start (the `[model,*]` sets of the pool manager's counters and billing's per-type,
+per-status and per-path sets, all created at 0), about $18 a month, which put the stack
+near $74-78 against the $75 account budget. **Settled on 2026-12-02: the user chose the
+trim.** The agent now sends each series only with the dimension sets an alarm reads (spec
+§6.9; `test_devstack_m3_metrics.py` pins it): 30 metrics, $9.00 a month. Spec §14's
+recount, M4's secrets included, is about $69 a month ($68.56).
 
 ## Known gaps accepted for M3
 
