@@ -24,6 +24,7 @@
   "logs": {
     "metrics_collected": {
       "prometheus": {
+        "cluster_name": "loom-platform",
         "prometheus_config_path": "/opt/aws/amazon-cloudwatch-agent/etc/loom-prometheus.yml",
         "log_group_name": "/loom/platform/prometheus",
         "emf_processor": {

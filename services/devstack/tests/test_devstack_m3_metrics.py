@@ -381,6 +381,15 @@ def test_the_allowlist_is_narrow() -> None:
             assert not re.match(s, probe), f"selector {s!r} also sends {probe}"
 
 
+def test_the_prometheus_section_names_its_cluster() -> None:
+    """Without `cluster_name` the agent's config translator looks up an EKS cluster name
+    from the instance's tags (ec2:DescribeTags), which the instance role does not allow
+    (§5.2 iam), so `fetch-config` fails validation and the agent never starts (Stage B,
+    2026-12-02). Naming it skips the lookup."""
+    prom = json.loads(AGENT.read_text())["logs"]["metrics_collected"]["prometheus"]
+    assert isinstance(prom.get("cluster_name"), str) and prom["cluster_name"], prom
+
+
 # The scrape jobs of `deploy/cloudwatch-prometheus.yml`, named after SERIES' owners; `up`
 # comes from every job.
 JOBS = ("gateway", "billing", "poolmgr")
