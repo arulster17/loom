@@ -22,8 +22,11 @@ resource "aws_sesv2_email_identity" "domain" {
   email_identity         = var.domain
   configuration_set_name = aws_sesv2_configuration_set.platform.configuration_set_name
 
-  # An empty block selects Easy DKIM (SES generates the three tokens).
-  dkim_signing_attributes {}
+  # Easy DKIM (SES generates the three tokens). SES refuses an empty block ("Invalid
+  # identity configuration", Stage B, 2026-12-02): Easy DKIM must name its key length.
+  dkim_signing_attributes {
+    next_signing_key_length = "RSA_2048_BIT"
+  }
 }
 
 resource "aws_sesv2_email_identity_mail_from_attributes" "domain" {
