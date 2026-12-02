@@ -244,6 +244,8 @@ def test_lease_check_passes_as_the_writer(
     ("setup", "why"),
     [
         ({"arn": "arn:aws:sts::1:assumed-role/loom-platform/i-0abc"}, "not the IAM user"),
+        # The writer's name as the resource part of an STS ARN is not the IAM user.
+        ({"arn": "arn:aws:sts::1:user/loom-poolmgr-lease-writer"}, "not the IAM user"),
         ({"fail": {"get": "AccessDenied"}}, "get of serving/leases/m4-check: AccessDenied"),
         ({"outside": "ok"}, "can put outside serving/leases/"),
         ({"env": ("AWS_EC2_METADATA_DISABLED", "false")}, "AWS_EC2_METADATA_DISABLED"),
