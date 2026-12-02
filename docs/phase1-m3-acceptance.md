@@ -143,6 +143,16 @@ month) for each of the 12 further results billing can emit, so at most 42 metric
 Spec §14's recount, M4's secrets included, is about $69 a month ($68.56), at most about
 $72; Stage B checks it (the cost row below).
 
+**H1 and `up` (2026-12-02, Stage B).** Three of those 30 metrics, `up{job}` for alarm H1,
+never arrive: the CloudWatch agent drops Prometheus' internal series that have no
+metadata type, `up` among them, so `list-metrics` in `Loom/Platform` showed 27 (every
+trimmed series but `up`) and all three H1 alarms stayed in ALARM with the services
+healthy. H1 now counts the datapoints (SampleCount) of one gauge per service that is
+sampled from the moment its metrics endpoint answers (spec §5.3, §6.13), and the agent
+config no longer declares `up`: 27 metrics at start ($8.10), at most 39 ($11.70); spec
+§14 is about $68 a month ($67.66), at most about $71. Applying it needs a `terraform
+apply` of the three H1 alarms and the new agent config on the box.
+
 ## Known gaps accepted for M3
 
 - **The pod CA rollover is not zero downtime** (spec §7; user, 2026-11-19). From the deploy

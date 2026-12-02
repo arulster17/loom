@@ -4,8 +4,11 @@
 #   Maximum: an alarm on a value above a threshold ("> X for N min", "= 1 for N minutes",
 #            "> X"): P2b, H2 (both), G1, S1b, D1 (both), R1 CPUUtilization; and S5's `m`
 #            inside its metric math.
-#   Minimum: a health alarm or one on a value below a threshold: P3, H1 (all three), G3,
+#   Minimum: a health alarm or one on a value below a threshold: P3, G3,
 #            R1 FreeStorageSpace.
+#   SampleCount: H1 (all three), which counts the datapoints of one always-sampled gauge
+#            per service: a period with none is a failed scrape (2026-12-02; the agent
+#            never sends `up`, which H1 read before).
 #
 # Pinned elsewhere and not repeated here: P1a/P1b Sum (platform_alarms), H3 Minimum
 # (platform_healthcheck), the counter alarms' Sum-or-RATE/DIFF rule (platform_strength).
@@ -91,21 +94,6 @@ run "a8_statistic_health_and_below_threshold_alarms_read_minimum" {
   }
 
   assert {
-    condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.h1_gateway.statistic], [for q in aws_cloudwatch_metric_alarm.h1_gateway.metric_query : try(q.metric[0].stat, "")]))) == toset(["Minimum"])
-    error_message = "H1 (up{job=\"gateway\"} < 1 for 5 min) reads Minimum (§5.3 Statistic: one failed scrape in a period counts); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.h1_gateway.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.h1_gateway.metric_query : try(q.metric[0].stat, null)])}."
-  }
-
-  assert {
-    condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.h1_billing.statistic], [for q in aws_cloudwatch_metric_alarm.h1_billing.metric_query : try(q.metric[0].stat, "")]))) == toset(["Minimum"])
-    error_message = "H1 (up{job=\"billing\"} < 1 for 5 min) reads Minimum (§5.3 Statistic: one failed scrape in a period counts); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.h1_billing.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.h1_billing.metric_query : try(q.metric[0].stat, null)])}."
-  }
-
-  assert {
-    condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.h1_poolmgr.statistic], [for q in aws_cloudwatch_metric_alarm.h1_poolmgr.metric_query : try(q.metric[0].stat, "")]))) == toset(["Minimum"])
-    error_message = "H1 (up{job=\"poolmgr\"} < 1 for 5 min) reads Minimum (§5.3 Statistic: one failed scrape in a period counts); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.h1_poolmgr.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.h1_poolmgr.metric_query : try(q.metric[0].stat, null)])}."
-  }
-
-  assert {
     condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.g3.statistic], [for q in aws_cloudwatch_metric_alarm.g3.metric_query : try(q.metric[0].stat, "")]))) == toset(["Minimum"])
     error_message = "G3 (gateway client certificate expiry < 172,800 s) reads the gauge's Minimum (§5.3 Statistic); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.g3.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.g3.metric_query : try(q.metric[0].stat, null)])}."
   }
@@ -132,5 +120,26 @@ run "a8_statistic_s5_reads_maximum_of_m" {
       ]) == toset(["Maximum"])
     )
     error_message = "S5 (EPOCH(m) - m > 300) reads m, loom_billing_stripe_retry_last_success_seconds, as its Maximum inside the metric math, and has no top-level statistic (§5.3 Statistic: Maximum of m); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.s5.statistic)}, metric_query ${jsonencode(aws_cloudwatch_metric_alarm.s5.metric_query)}."
+  }
+}
+
+# ---- SampleCount: H1, a heartbeat that counts scrapes --------------------------------
+
+run "a8_statistic_h1_heartbeats_read_sample_count" {
+  command = plan
+
+  assert {
+    condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.h1_gateway.statistic], [for q in aws_cloudwatch_metric_alarm.h1_gateway.metric_query : try(q.metric[0].stat, "")]))) == toset(["SampleCount"])
+    error_message = "H1 (gateway: loom_gateway_settle_spool_depth datapoints < 1 for 5 min) reads SampleCount (§5.3 Statistic: a period with no datapoint is a failed scrape); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.h1_gateway.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.h1_gateway.metric_query : try(q.metric[0].stat, null)])}."
+  }
+
+  assert {
+    condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.h1_billing.statistic], [for q in aws_cloudwatch_metric_alarm.h1_billing.metric_query : try(q.metric[0].stat, "")]))) == toset(["SampleCount"])
+    error_message = "H1 (billing: loom_billing_stripe_unapplied_stale_events datapoints < 1 for 5 min) reads SampleCount (§5.3 Statistic: a period with no datapoint is a failed scrape); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.h1_billing.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.h1_billing.metric_query : try(q.metric[0].stat, null)])}."
+  }
+
+  assert {
+    condition     = toset(compact(concat([aws_cloudwatch_metric_alarm.h1_poolmgr.statistic], [for q in aws_cloudwatch_metric_alarm.h1_poolmgr.metric_query : try(q.metric[0].stat, "")]))) == toset(["SampleCount"])
+    error_message = "H1 (pool manager: loom_poolmgr_ca_expiry_seconds datapoints < 1 for 5 min) reads SampleCount (§5.3 Statistic: a period with no datapoint is a failed scrape); got statistic ${jsonencode(aws_cloudwatch_metric_alarm.h1_poolmgr.statistic)}, metric_query stats ${jsonencode([for q in aws_cloudwatch_metric_alarm.h1_poolmgr.metric_query : try(q.metric[0].stat, null)])}."
   }
 }

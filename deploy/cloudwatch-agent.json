@@ -33,12 +33,6 @@
           "metric_declaration": [
             {
               "source_labels": ["job"],
-              "label_matcher": "^(gateway|billing|poolmgr)$",
-              "dimensions": [["job"]],
-              "metric_selectors": ["^up$"]
-            },
-            {
-              "source_labels": ["job"],
               "label_matcher": "^poolmgr$",
               "dimensions": [["result"]],
               "metric_selectors": ["^loom_poolmgr_creates_total$"]

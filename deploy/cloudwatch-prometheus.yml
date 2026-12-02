@@ -1,7 +1,8 @@
 # The CloudWatch agent's Prometheus scrape configuration (docs/phase1-m3-spec.md §6.9):
 # the host scrapes the metrics ports the compose file binds to 127.0.0.1. The agent's
-# config (cloudwatch-agent.json) names this file and the series it sends. The job names
-# are the ones alarm H1 reads (`up{job=...}`).
+# config (cloudwatch-agent.json) names this file and the series it sends, matched on these
+# job names. Alarm H1 counts each job's datapoints of one always-sampled gauge; it cannot
+# read Prometheus' `up`, which the agent never sends (spec §5.3, 2026-12-02).
 global:
   scrape_interval: 60s
   scrape_timeout: 10s

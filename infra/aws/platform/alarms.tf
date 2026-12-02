@@ -109,13 +109,19 @@ resource "aws_cloudwatch_metric_alarm" "p3" {
 
 # ---- H1, H2: heartbeat and instance health ---------------------------------------------
 
+# H1 counts the datapoints of one gauge per service that is sampled from the moment its
+# metrics endpoint answers (gateway: the spool depth; billing: the stale-events gauge;
+# pool manager: the CA expiry, set before its endpoint starts). Every scrape the agent
+# makes sends one, so a period without one means the scrape failed (service down) or
+# nothing scraped (box or agent down). Not `up`: the agent drops Prometheus' untyped
+# internal series and never sends it (spec §5.3, 2026-12-02).
+
 resource "aws_cloudwatch_metric_alarm" "h1_gateway" {
   alarm_name          = "loom-platform-h1-gateway-down"
-  alarm_description   = "H1: the agent's scrape of the gateway failed for 5 minutes (box or agent down)"
+  alarm_description   = "H1: no scrape of the gateway reached CloudWatch for 5 minutes (service, box or agent down)"
   namespace           = "Loom/Platform"
-  metric_name         = "up"
-  dimensions          = { job = "gateway" }
-  statistic           = "Minimum"
+  metric_name         = "loom_gateway_settle_spool_depth"
+  statistic           = "SampleCount"
   comparison_operator = "LessThanThreshold"
   threshold           = 1
   period              = 60
@@ -128,11 +134,10 @@ resource "aws_cloudwatch_metric_alarm" "h1_gateway" {
 
 resource "aws_cloudwatch_metric_alarm" "h1_billing" {
   alarm_name          = "loom-platform-h1-billing-down"
-  alarm_description   = "H1: the agent's scrape of billing failed for 5 minutes (box or agent down)"
+  alarm_description   = "H1: no scrape of billing reached CloudWatch for 5 minutes (service, box or agent down)"
   namespace           = "Loom/Platform"
-  metric_name         = "up"
-  dimensions          = { job = "billing" }
-  statistic           = "Minimum"
+  metric_name         = "loom_billing_stripe_unapplied_stale_events"
+  statistic           = "SampleCount"
   comparison_operator = "LessThanThreshold"
   threshold           = 1
   period              = 60
@@ -145,11 +150,10 @@ resource "aws_cloudwatch_metric_alarm" "h1_billing" {
 
 resource "aws_cloudwatch_metric_alarm" "h1_poolmgr" {
   alarm_name          = "loom-platform-h1-poolmgr-down"
-  alarm_description   = "H1: the agent's scrape of the pool manager failed for 5 minutes (box or agent down)"
+  alarm_description   = "H1: no scrape of the pool manager reached CloudWatch for 5 minutes (service, box or agent down)"
   namespace           = "Loom/Platform"
-  metric_name         = "up"
-  dimensions          = { job = "poolmgr" }
-  statistic           = "Minimum"
+  metric_name         = "loom_poolmgr_ca_expiry_seconds"
+  statistic           = "SampleCount"
   comparison_operator = "LessThanThreshold"
   threshold           = 1
   period              = 60
