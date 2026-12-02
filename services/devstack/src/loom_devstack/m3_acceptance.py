@@ -31,8 +31,9 @@ m3-0  M1's flow through https://api.<domain>/v1: sign up -> pending -> approve -
 m3-b  a revoked key (and a suspended org) refused within 5 s, through the public URL
 m3-d  gateway p50 added overhead < 10 ms (M1 item d's probe from the poolmgr container);
       the Caddy + TLS hop against the public URL is measured and reported, not gated
-m3-g  Stripe test mode: a checkout as a test user, **the operator pays** (4242...); one
-      purchase keyed stripe:<event id>, the Redis credit, the dashboard balance; a re-post
+m3-g  Stripe test mode: a test user's key and one API request (so the org is in Redis),
+      a checkout, **the operator pays** (4242...); one purchase keyed stripe:<event id>,
+      the Redis credit equal to Postgres's, the dashboard balance; a re-post
       with a fresh signature -> 200 duplicate; an old `t` -> 400; **the operator resends**
       -> duplicate; **the operator refunds** part, then the rest -> two refunds summing to
       the purchase
@@ -336,8 +337,25 @@ class M3Acceptance(m1.Acceptance):
             timeout=30,
         )
 
+    def use_the_api(self, b: Browser, org: str) -> None:
+        """Load the org into Redis the way real use does: a key from the web app and one
+        cheap request through the public URL (the gateway loads the balance at reserve,
+        contracts §8 step 3). Billing refreshes the Redis credit only for an org already
+        loaded there (`Limiter.set_credit`), so m3-g's Redis check needs this first."""
+        model = m1.MODELS[0]
+        m1.ensure_ready(self.stack, self.redis, model)
+        key = m1.create_key(b, "m3-g")
+        self.report.canaries.add(key)
+        client = m1.openai_client(self.stack, key)
+        m1.sdk_chat(client, model, self.prompt(), stream=False, max_tokens=1)
+        check(
+            self.redis.get(m1.org_key(org, "credit")) is not None,
+            "the org's credit is not in Redis after an API request",
+        )
+
     def item_m3_g(self, res: ItemResult) -> None:
         b, org = self.signup_and_approve("payer")
+        self.use_the_api(b, org)
         credit0, _, _ = self.db.balance(org)
         url = self.checkout(b, "10")
         say(f"   OPERATOR: pay $10 with 4242 4242 4242 4242 at\n   {url}")
@@ -619,6 +637,8 @@ def run(acc: M3Acceptance, items: list[str], report: Report) -> None:
             res.seconds = round(time.monotonic() - t0, 1)
             report.items.append(res)
             say(f"   {res.status} ({res.seconds} s) {json.dumps(res.numbers, default=str)}")
+            for n in res.notes:
+                say(f"   note: {n}")
             if item == "m3-0" and res.status == "FAIL" and len(order) > 1:
                 raise AcceptanceError("the flow failed; the other items need its tenants")
     finally:
