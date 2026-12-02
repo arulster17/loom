@@ -8,9 +8,9 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
 - **Stage A** is free and offline: code, tests, runbooks and Terraform checked without
   AWS credentials. It is built and recorded below.
 - **Stage B** spends money: `terraform apply`, DNS, the deploy and the live acceptance
-  (B1-B26), then teardown or keep. It needs the user's separate yes with its cap (spec §14:
-  $25 over a 14-day window, inside a $75 a month AWS budget). It has **not run**. Its table
-  at the end is empty.
+  (B1-B26), then teardown or keep. The user gave its yes on 2026-12-02 with its cap (spec §14:
+  $25 over a 14-day window, inside a $75 a month AWS budget). It is in progress; its table
+  at the end fills as it runs.
 
 This note records the Stage A results and holds the places for Stage B. After this note,
 the final verification at the branch head (2a2c23e) passed and every CI job on PR #15

@@ -1835,8 +1835,7 @@ would publish 61 metrics at start (about $78 a month in all, over the budget); o
 
 The plan (§15): a **$75 a month** AWS budget (D12) and a Stage B cap of **$25** for a
 14-day window (apply, acceptance, fixes, teardown or the keep decision), about $15
-expected. **Stage B still needs the user's separate yes** with that cap before anything is
-applied. Keeping the stack running after the window is the D8 decision (about $69 a month,
+expected. The user gave Stage B that yes, with that cap, on 2026-12-02. Keeping the stack running after the window is the D8 decision (about $69 a month,
 the count above).
 
 ## 15. Decisions (decided by the user, 2026-11-18)

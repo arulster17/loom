@@ -481,8 +481,8 @@ client-certificate rotation, `rekey`, `new-ca`). It is tested offline: Terraform
 2026-12-01 ([phase1-m3-acceptance.md](phase1-m3-acceptance.md)).
 The final verification at the branch head passed (2a2c23e) and Stage A was merged into
 `main` on 2026-11-20 (PR #15, merge commit eabdc7e, every CI job passing). Stage B
-(`terraform apply`, DNS, deploy, the live acceptance B1-B26, teardown) needs the user's
-separate yes with its cap ($25 over a 14-day window; a $75 a month AWS budget). The spec's
+(`terraform apply`, DNS, deploy, the live acceptance B1-B26, teardown) has the user's yes
+(2026-12-02) with its cap ($25 over a 14-day window; a $75 a month AWS budget). The spec's
 estimate of the running cost is about $69 a month (its §14, recounted on 2026-12-02 after
 the CloudWatch metrics trim; first about $63). Results so far are in
 [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
@@ -616,8 +616,8 @@ Each needs an account, money or a hard-to-reverse choice.
    an outage. **Recommendation:** prepaid with at least two months of the chosen mode's
    cost, auto-pay on with a monthly limit at the serving cap, and a low-balance alarm at
    two weeks of runway.
-4. **AWS control plane** (money, infra). About $63 a month (M3 spec §14): `t4g.medium`, RDS
-   `db.t4g.micro`, in `us-east-1`, in the existing AWS account under its own VPC, tags
+4. **AWS control plane** (money, infra). About $63 a month (M3 spec §14's first count;
+   about $69 since 2026-12-02): `t4g.medium`, RDS `db.t4g.micro`, in `us-east-1`, in the existing AWS account under its own VPC, tags
    and Terraform state. **Recommendation: approve as described** at M3 Stage B, with the Stage B yes (M3 spec §15 D16).
 5. **Domain** (account, money). Needed for TLS, OAuth redirects and Stripe. The product
    name and the domain are not decided; each is one setting (M3 spec §6.11, §15 D16).
