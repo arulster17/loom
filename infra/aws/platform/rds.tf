@@ -15,9 +15,13 @@ resource "aws_db_parameter_group" "platform" {
   name   = "loom-platform-postgres16"
   family = "postgres16"
 
+  # 1 is PostgreSQL 16's own default, which RDS stores with apply_method pending-reboot;
+  # the provider's default ("immediate") would show a change on every plan (Stage B,
+  # 2026-12-02).
   parameter {
-    name  = "rds.force_ssl"
-    value = "1"
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
 
   parameter {
