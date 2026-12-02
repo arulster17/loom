@@ -531,7 +531,18 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   `run` refuses `--manual-timeout-s` over 300 (the steps' planned lengths assume it).
 - One driver at a time: `run` and `teardown` take an exclusive, non-blocking `flock` on
   `/var/lib/loom/acceptance/m4.lock`. A second `run` after a dropped SSM session would
-  otherwise stop the first session's model and terminate its pod.
+  otherwise stop the first session's model and terminate its pod. `loom-deploy
+  acceptance --driver m4` refuses the dev stack's options after `--` (`--local`,
+  `--acceptance-dir`, `--gateway-url`: they move the lock and `m4-start.json`, or skip
+  the public URL), and `rehearse --local` stops leftover pods before C0 only when the
+  poolmgr runs mock pods and the serving file is not RunPod's.
+- The AWS account id is never printed or recorded: every failed script's stderr, item
+  note and stop detail passes through `m4_session.redact` (an ARN becomes its resource
+  part, any other 12-digit run `<account>`), and the scripts that call S3 or STS report
+  an error code or exception type, never botocore's message (it names the caller's ARN
+  and the bucket `loom-platform-leases-<account id>`). The lease record's existence comes
+  from a list of its exact key: the writer's `ListBucket` is conditional on `s3:prefix`,
+  so a get of a missing key may answer 403 rather than 404.
 - The exit path stops models only once the session has begun its steps (`ctx.woke`): a
   refused C0 stops nothing (a live row it found is someone else's; `teardown` handles
   it). It saves the report right after the stop.
