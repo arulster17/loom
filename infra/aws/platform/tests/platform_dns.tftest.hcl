@@ -16,9 +16,10 @@
 # 203.0.113.10, DKIM tokens mocktokena/b/c, region us-east-1.
 #
 # Notes for the implementer:
-# - Easy DKIM: write an (empty) `dkim_signing_attributes {}` block on the identity. The
-#   mock fills `dkim_signing_attributes.tokens` only when the block is in the
-#   configuration; without it the CNAME assertions fail.
+# - Easy DKIM: write a `dkim_signing_attributes` block on the identity, with
+#   `next_signing_key_length` (SES refuses an empty one). The mock fills
+#   `dkim_signing_attributes.tokens` only when the block is in the configuration;
+#   without it the CNAME assertions fail.
 # - Use static `for_each` keys for the records (e.g. "apex-a", "dkim-0", ...), never keys
 #   built from the Elastic IP or the DKIM tokens: those values are known at plan time only
 #   under the mocks, and a real `terraform plan` refuses unknown for_each keys.
