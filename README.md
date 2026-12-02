@@ -190,7 +190,7 @@ flowchart LR
     DB --> RE["reports, compare, reproduce, roofline"]
     PF --> RE
   end
-  subgraph Platform["Platform (Phase 1 M1-M3 Stage A, offline, mock backend)"]
+  subgraph Platform["Platform (Phase 1 M1-M3; on AWS since 2026-12-02, mock backend)"]
     CL["OpenAI SDK client"] --> GW["gateway: keys, rate limits, balance reserve"]
     GW -->|mTLS| PP["pod proxy"]
     PP --> PD["engine pod"]
@@ -199,14 +199,14 @@ flowchart LR
     GW --> BL["billing: usage stream, double-entry ledger, Stripe Checkout in test mode (local stub in dev and tests)"]
     BL --> PG[("Postgres")]
     WB["web app: signup, keys, usage"] --> PG
-    TF["Terraform + deploy tooling for AWS (built, not applied)"]
+    TF["Terraform + deploy tooling for AWS (applied, serving jacamar.dev since 2026-12-02)"]
   end
   RE -.->|prices from measured cost at SLO| GW
 ```
 
 The platform code is in `services/` (gateway, billing, pod proxy, pool manager) and
 `apps/web/`; `infra/aws/` and `deploy/` hold the production stack's Terraform and deploy
-tooling (built, not applied). Its M1 acceptance runs on the local compose stack with mock pods
+tooling (applied with M3 Stage B on 2026-12-02; the backend is still the mock). Its M1 acceptance runs on the local compose stack with mock pods
 ([docs/phase1-m1-acceptance.md](docs/phase1-m1-acceptance.md)): gateway p50 added overhead 4.9 ms,
 0 micro-dollars of balance overshoot under 64 concurrent requests, a revoked key refused
 3 ms after the revoke commits, and usage in the ledger equal to the engine's token counts,

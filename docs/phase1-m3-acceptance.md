@@ -150,10 +150,11 @@ trimmed series but `up`) and all three H1 alarms stayed in ALARM with the servic
 healthy. H1 now counts the datapoints (SampleCount) of one gauge per service that is
 sampled from the moment its metrics endpoint answers (spec §5.3, §6.13), and the agent
 config no longer declares `up`: 27 metrics at start ($8.10), at most 39 ($11.70); spec
-§14 is about $68 a month ($67.66), at most about $71. The fix goes live with a `terraform
-apply` of the three H1 alarms alone: the live agent config already sends the three gauges
-with no dimensions (they are among the 27). Dropping the dead `up` declaration from the
-agent config changes nothing that is sent, so it can ride along with the next release.
+§14 is about $68 a month ($67.66), at most about $71. The fix went live with a `terraform
+apply` of the three H1 alarms alone (2026-12-02, B2 at 7704ad1; H1 OK since, B6): the live
+agent config already sent the three gauges with no dimensions (they are among the 27).
+Dropping the dead `up` declaration from the agent config changes nothing that is sent, so
+it rides along with the next release.
 
 ## Known gaps accepted for M3
 
@@ -190,16 +191,18 @@ Fixes Stage B needed, each a PR merged with every CI check green:
   its Prometheus section), which the instance role does not allow; the agent never started.
 - #48: H1 read `up{job}`, which the agent drops (an untyped internal metric); H1 now counts
   the datapoints of a gauge each service exports from start.
-- #43 (decided before the apply): the agent sends only the dimension sets the alarms read.
+
+Also merged before the deploy: #43, the CloudWatch trim the user chose after A28 (the agent
+sends only the dimension sets the alarms read).
 
 | Item | What (spec §13, §10) | Result | Numbers | Release sha | Automated or manual, and who |
 |---|---|---|---|---|---|
-| B1 | `infra/aws/state` applied, `backend.hcl` written | pass (2026-12-02) | 5 resources (bucket `jacamar-tfstate-<account id>`, versioning, encryption, public-access block, policy); its local state kept by the user | main at the time (a6e4f25) | automated: Claude, user's yes |
-| B2 | `terraform apply` of `infra/aws/platform`; budget and SNS subscription confirmed | pass (2026-12-02) | Plan identical to A28's (126 to add); first apply 124 of 126, the SES identity refused (fixed by #42, then 2 added); every later plan clean. Budget $75 created; SNS subscription confirmed by the user | a6e4f25, then 7fda969 (#42), a112961 (#44), 7704ad1 (#48: 3 alarms changed) | automated: Claude; SNS confirmation manual: user |
+| B1 | `infra/aws/state` applied, `backend.hcl` written | pass (2026-12-02) | 5 resources (bucket `jacamar-tfstate-<account id>`, versioning, encryption, public-access block, policy); its local state kept by the user. The platform stack's `init` on the new backend was fresh (nothing to migrate) | main at the time (a6e4f25) | automated: Claude, user's yes |
+| B2 | `terraform apply` of `infra/aws/platform`; budget and SNS subscription confirmed | pass (2026-12-02) | Plan identical to A28's (126 to add); first apply 124 of 126, the SES identity refused (fixed by #42, then 2 added); every later plan clean. Budget $75 created; SNS subscription confirmed by the user. Outputs read with `terraform output` (not copied here: they name the account) | a6e4f25, then 7fda969 (#42), a112961 (#44), 7704ad1 (#48: 3 alarms changed) | automated: Claude; SNS confirmation manual: user |
 | B3 | DNS records resolve; SES identity verified | DNS pass; SES DKIM pending | 10 records added at Porkbun (A apex/`api`/`hooks` to the Elastic IP, CAA, MAIL FROM MX and SPF, DMARC, 3 DKIM CNAMEs), all resolve over public DNS. MAIL FROM verified; DKIM still `PENDING` at the time of writing; production access to be requested once verified | n/a | manual: user (records, request); checks: Claude |
-| B4 | `loom-deploy secrets init`; every secret has a value | pass (2026-12-02) | `secrets init` generated 8 (internal-token, app-db-password, auth, redis, pod-ca, poolmgr-client, grafana, poolmgr-ssh). Stripe put by the user at hidden prompts (a boto3 helper: no `jq` on the Windows laptop). SES SMTP: `create-access-key` piped into the release's own derivation and put with boto3 (the module's `file:///dev/stdin` does not work with the Windows AWS CLI). Every M3 secret has a value; empty by design: `pod-ca-next`, M4's `poolmgr-runpod-key`, `poolmgr-lease-writer`, `serving-runpod-key` | a79c1ba | automated: Claude; Stripe manual: user |
-| B5 | Images built by the workflow, pushed by digest | pass (2026-12-02) | Run 46895626148 after two failed runs (OIDC subject, #44; bundle check, #46): six images by digest, release files and manifest in the releases bucket | a79c1ba | automated: workflow dispatched by Claude with the user's yes |
-| B6 | First deploy, every service healthy in production mode | pass (2026-12-02) | Staging certificates first (Let's Encrypt staging on all three names), then production (Let's Encrypt YE1/YE2). 12 migrations, `loom_app` created, 8 services healthy in order; `LOOM_ENV` absent; `https://jacamar.dev/signin` title "Sign in · Jacamar", trusted certificate. CloudWatch agent running (config of #47); 27 `Loom/Platform` metrics, every series §6.9 names. P3, G3, S5 and H1 (after #48) OK; P1b in ALARM with actions off, as in M3 (the reaper is disabled) | a79c1ba | automated: Claude (Run Command) |
+| B4 | `loom-deploy secrets init`; every secret has a value | pass (2026-12-02) | `secrets init` generated 8 (internal-token, app-db-password, auth, redis, pod-ca, poolmgr-client, grafana, poolmgr-ssh). Stripe put by the user at hidden prompts; SES SMTP put from a new `loom-ses-smtp` key piped into the release's derivation (never printed). Every secret has a value except, by design, `pod-ca-next` and `serving-runpod-key` (M3) and `poolmgr-runpod-key`, `poolmgr-lease-writer` (M4). Google not put (optional, skipped for now; needed before B24). Not checked here: that the user's principal cannot read them | a79c1ba | automated: Claude; Stripe manual: user |
+| B5 | Images built by the workflow, pushed by digest | pass (2026-12-02) | Run 46895626148 after two failed runs (OIDC subject, #44; bundle check, #46): six images by digest, release files and manifest in the releases bucket (the second failed run had pushed six images tagged a112961 that no release uses) | a79c1ba | automated: workflow dispatched by Claude with the user's yes |
+| B6 | First deploy, every service healthy in production mode | pass (2026-12-02) | Staging certificates first (Let's Encrypt staging on all three names), then production (Let's Encrypt YE1/YE2). `loom_app` created, 8 services healthy in order; `LOOM_ENV` absent; `https://jacamar.dev/signin` title "Sign in · Jacamar", trusted certificate. 12 migrations as `loom_owner` (the deploy's migrate step). CloudWatch agent running with the release's config plus #47's `cluster_name`, installed on the box outside a79c1ba (redeploying a79c1ba's agent config would undo it; the next release ships it); 27 `Loom/Platform` metrics, every series §6.9 names. P3, G3, S5 and H1 (after #48) OK; P1b in ALARM with actions off, as in M3 (the reaper is disabled) | a79c1ba | automated: Claude (Run Command) |
 | B7 | Stripe sandbox: restricted key, `expires_at`, retry schedule recorded | partly | Sandbox "Jacamar": restricted key with Checkout Sessions write only; webhook `https://hooks.jacamar.dev/stripe/webhook`, snapshot payloads, API version 2026-11-18.endive, the five §8.2 events. Live checks (session `expires_at`, retry schedule, resend limit) still to do | n/a | manual: user |
 | B10-B19: m3-0 | M1's flow through the public URLs | not run | not run | not run | not run |
 | B10-B19: m3-b | Revoked key refused within 5 s | not run | not run | not run | not run |
