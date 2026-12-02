@@ -98,7 +98,7 @@ needs neither: its defaults (dry run on, disabled) keep the M3 behaviour.
 - **P9: the IAM user `loom-poolmgr-lease-writer`** (Q2 (b)): `s3:PutObject`,
   `s3:GetObject` and `s3:DeleteObject` on `<lease bucket>/serving/leases/*`, and
   `s3:ListBucket` on the lease bucket with `s3:prefix` like `serving/leases/*`; nothing
-  else (`iam.tf:287-333`). As for `loom-ses-smtp`, Terraform makes no access key.
+  else (`iam.tf:279-325`). As for `loom-ses-smtp`, Terraform makes no access key.
 - **P10: site keys** `elastic_ip` (the EIP's address, as output `elastic_ip`) and
   `lease_bucket` (the lease bucket's name) in `/loom/platform/site`. `loom-deploy` reads
   them only in the m4 serving modes (the EIP into the serving file's
@@ -161,19 +161,20 @@ a delete of a missing key with 204 whether or not the caller has `s3:ListBucket`
 conditional `s3:ListBucket` is there because spec §9 Q2 (b) lists it; it would matter only
 to a future caller of `get` (a get of a missing key answers 404 `NoSuchKey` to a caller
 with `s3:ListBucket`, else 403 `AccessDenied`). The serving reaper, the one reader that
-needs the 404, has unconditional `s3:ListBucket` on the bucket (`iam.tf:240-245`).
+needs the 404, has unconditional `s3:ListBucket` on the bucket (`iam.tf:232-237`).
 
-The instance role holds the same `s3:PutObject`, `GetObject` and `DeleteObject` on
-`serving/leases/*` (`iam.tf:97-107`): M3 granted them when the manager was to write as the
-role (`docs/phase1-m3-spec.md` §5.2's iam row, §5.6's `s3:DeleteObject` row, which A6's
-test pins exactly). Q2 (b) made them unused: the poolmgr container cannot reach the role
-(IMDS hop limit 1, `ec2.tf:22`, and `AWS_EC2_METADATA_DISABLED=true` in its m4
-environment, `services/devstack/src/loom_devstack/deploy.py:1119-1129`), and nothing on
-the host reads or writes a lease (`loom-deploy` never touches the bucket). They stay
-until a change drops them from `iam.tf`, its test and M3 §5.2/§5.6 together. Until then
-a lease check run on the box host proves nothing about the lease writer: the host's
-`aws` reaches the role through IMDS and passes with the role's rights, whatever the
-writer's key is.
+The instance role has no right on the lease bucket (user, 2026-12-01; `iam.tf:97-99`).
+M3 gave it `s3:PutObject`, `GetObject` and `DeleteObject` on `serving/leases/*` when the
+manager was to write as the role; Q2 (b) made them unused, so they were removed from
+`iam.tf`, `docs/phase1-m3-spec.md` §5.2's iam row and §5.6's `s3:DeleteObject` row
+together, and A6's test (`tests/platform_iam.tftest.hcl`) now fails if the role gets any
+right on the lease bucket again. Nothing used them: the poolmgr container cannot reach
+the role (IMDS hop limit 1, `ec2.tf:22`, and `AWS_EC2_METADATA_DISABLED=true` in its m4
+environment, `services/devstack/src/loom_devstack/deploy.py:1123-1136`), nothing on the
+host reads or writes a lease (`loom-deploy` never touches the bucket), and the serving
+reaper reads them with its own role. A lease check run on the box host, where `aws`
+reaches the role through IMDS, now fails with `AccessDenied`; the check below runs in the
+poolmgr container.
 
 Live check (free; spec C0 runs it again before each session): in an m4 serving mode, so
 after `loom_deploy apply --release $SHA --serving m4-8b` and before the 8B session's first

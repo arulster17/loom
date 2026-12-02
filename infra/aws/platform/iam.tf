@@ -94,17 +94,9 @@ locals {
         ]
         Resource = [local.ecr_repository_arn]
       },
-      {
-        # The lease records (M4); the delete is the pool manager releasing a lease.
-        Sid    = "LeaseRecords"
-        Effect = "Allow"
-        Action = [
-          "s3:DeleteObject",
-          "s3:GetObject",
-          "s3:PutObject",
-        ]
-        Resource = ["${aws_s3_bucket.leases.arn}/serving/leases/*"]
-      },
+      # No lease rights: the pool manager writes its lease records as the IAM user
+      # loom-poolmgr-lease-writer (below; M3's put, get and delete on serving/leases/*
+      # were removed from this role, user 2026-12-01).
       {
         Sid      = "FetchReleases"
         Effect   = "Allow"

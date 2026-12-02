@@ -1,7 +1,8 @@
 # A6 (docs/phase1-m3-spec.md §13, §5.1, §5.2 iam, §5.6, reaper_serving): the instance
 # role's grants and their scoping (CloudWatch namespace condition, logs, secrets, ECR
-# pull, the lease prefix, the releases prefix, the site parameter), as an exact allowlist
-# of actions per resource, plus the required explicit Deny on serving-runpod-key; the
+# pull, the releases prefix, the site parameter), as an exact allowlist of actions per
+# resource, plus the required explicit Deny on serving-runpod-key, and no right on the
+# lease bucket (user, 2026-12-01: the lease writer holds them, platform_m4_prereqs); the
 # GitHub OIDC role trusts only this repository's GitHub environment `platform-images`
 # and may only push to ECR and upload to the releases bucket's releases/* (an allowlist
 # too); the serving reaper's role has s3:ListBucket on the bucket and s3:GetObject on
@@ -13,9 +14,10 @@
 #   instance role  required (§5.6): secretsmanager:PutSecretValue and DescribeSecret on
 #                  loom/platform/*; a Deny of secretsmanager:* (or of a list of actions
 #                  that includes GetSecretValue) on the serving-runpod-key secret's ARN,
-#                  with no condition; s3:GetObject on the releases bucket's releases/*;
-#                  s3:DeleteObject on the lease bucket's serving/leases/*, the only Delete
-#                  action allowed, and only there.
+#                  with no condition; s3:GetObject on the releases bucket's releases/*.
+#                  No Delete action and nothing on the lease bucket: §5.2's S3 read/write
+#                  on serving/leases/* and §5.6's s3:DeleteObject there moved to the IAM
+#                  user loom-poolmgr-lease-writer (user, 2026-12-01; M4 spec P9).
 #                  optional: secretsmanager:ListSecretVersionIds on loom/platform/*;
 #                  logs:CreateLogGroup and logs:DescribeLogStreams on /loom/platform*;
 #                  ecr:BatchCheckLayerAvailability; ssm:GetParameters on the site parameter.
@@ -174,23 +176,21 @@ run "instance_role_grants_of_5_2" {
     error_message = "ECR pull on the Loom repositories: ecr:GetAuthorizationToken, and ecr:BatchGetImage and ecr:GetDownloadUrlForLayer on repository/loom/*."
   }
 
-  # The lease prefix may be written from the bucket's arn or from its name.
+  # No right on the lease bucket, its objects or the lease prefix (user, 2026-12-01): the
+  # pool manager writes its records as loom-poolmgr-lease-writer (platform_m4_prereqs).
+  # The bucket may be written from its arn or from its name.
   assert {
-    condition = alltrue([
-      for want in ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"] :
-      anytrue(flatten([
-        for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
-          for a in flatten([s.Action]) : [
-            for r in flatten([s.Resource]) :
-            s.Effect == "Allow" && a == want && contains([
-              "${aws_s3_bucket.leases.arn}/serving/leases/*",
-              "arn:aws:s3:::${aws_s3_bucket.leases.bucket}/serving/leases/*",
-            ], r)
-          ]
-        ]
-      ]))
-    ])
-    error_message = "S3 read/write on the lease bucket's serving/leases/*: s3:GetObject, s3:PutObject and (§5.6, required) s3:DeleteObject; got ${aws_iam_role_policy.instance.policy}."
+    condition = !anytrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
+        for r in flatten([s.Resource]) :
+        s.Effect == "Allow" && (
+          startswith(r, aws_s3_bucket.leases.arn)
+          || startswith(r, "arn:aws:s3:::${aws_s3_bucket.leases.bucket}")
+          || strcontains(r, "serving/leases")
+        )
+      ]
+    ]))
+    error_message = "The instance role has no right on the lease bucket or serving/leases/* (the lease writer's, user 2026-12-01); got ${aws_iam_role_policy.instance.policy}."
   }
 
   # §5.6: `apply` and the runbook fetch the release manifest and the files beside it.
@@ -305,8 +305,8 @@ run "instance_role_grants_are_scoped" {
   }
 
   # Exact allowlist: every (action, resource) pair the policy allows is one of these
-  # (§5.2 plus §5.6). The lease and releases prefixes may be written from the bucket's arn
-  # or from its name.
+  # (§5.2 plus §5.6, less the lease rights removed 2026-12-01). The releases prefix may be
+  # written from the bucket's arn or from its name.
   assert {
     condition = alltrue(flatten([
       for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
@@ -327,13 +327,7 @@ run "instance_role_grants_are_scoped" {
           contains(["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"], a) ? (
             startswith(r, "arn:aws:ecr:us-east-1:123456789012:repository/loom/")
           ) :
-          contains(["s3:PutObject", "s3:DeleteObject"], a) ? contains([
-            "${aws_s3_bucket.leases.arn}/serving/leases/*",
-            "arn:aws:s3:::${aws_s3_bucket.leases.bucket}/serving/leases/*",
-          ], r) :
           a == "s3:GetObject" ? contains([
-            "${aws_s3_bucket.leases.arn}/serving/leases/*",
-            "arn:aws:s3:::${aws_s3_bucket.leases.bucket}/serving/leases/*",
             "${aws_s3_bucket.releases.arn}/releases/*",
             "arn:aws:s3:::${aws_s3_bucket.releases.bucket}/releases/*",
           ], r) :
@@ -343,27 +337,22 @@ run "instance_role_grants_are_scoped" {
         ]
       ]
     ]))
-    error_message = "Instance policy allowlist: secretsmanager:GetSecretValue on loom/platform/* and the RDS master secret (PutSecretValue/DescribeSecret/ListSecretVersionIds on loom/platform/* only); logs:CreateLogStream/PutLogEvents (CreateLogGroup/DescribeLogStreams) on /loom/platform* only; ECR pull only (GetAuthorizationToken on *; BatchGetImage, GetDownloadUrlForLayer, BatchCheckLayerAvailability on repository/loom/*); s3:GetObject/PutObject/DeleteObject on the lease bucket's serving/leases/* and s3:GetObject on the releases bucket's releases/* (no other bucket or prefix); cloudwatch:PutMetricData; ssm:GetParameter(s) on /loom/platform/site; nothing else. Got ${aws_iam_role_policy.instance.policy}."
+    error_message = "Instance policy allowlist: secretsmanager:GetSecretValue on loom/platform/* and the RDS master secret (PutSecretValue/DescribeSecret/ListSecretVersionIds on loom/platform/* only); logs:CreateLogStream/PutLogEvents (CreateLogGroup/DescribeLogStreams) on /loom/platform* only; ECR pull only (GetAuthorizationToken on *; BatchGetImage, GetDownloadUrlForLayer, BatchCheckLayerAvailability on repository/loom/*); s3:GetObject on the releases bucket's releases/* only (no other S3 action, bucket or prefix); cloudwatch:PutMetricData; ssm:GetParameter(s) on /loom/platform/site; nothing else. Got ${aws_iam_role_policy.instance.policy}."
   }
 
-  # No destructive or administrative action, per (action, resource) pair. The one
-  # exemption is s3:DeleteObject on the lease prefix (the forms the allowlist accepts).
+  # No destructive or administrative action, per (action, resource) pair, and no
+  # exemption: the lease prefix's s3:DeleteObject went with the lease rights (2026-12-01).
   assert {
     condition = alltrue(flatten([
       for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
         for a in flatten([s.Action]) : [
           for r in flatten([s.Resource]) :
-          s.Effect != "Allow" || (
-            a == "s3:DeleteObject" && contains([
-              "${aws_s3_bucket.leases.arn}/serving/leases/*",
-              "arn:aws:s3:::${aws_s3_bucket.leases.bucket}/serving/leases/*",
-            ], r)
-          )
+          s.Effect != "Allow"
           || !can(regex("(?i):(Delete|Put[A-Za-z]*Policy|Attach|Detach|PassRole|Create(Role|User|Policy|AccessKey|Secret)|Update|Restore|Tag|Untag|Rotate|Cancel)", a))
         ]
       ]
     ]))
-    error_message = "No Delete*, Put*Policy, IAM, tagging or other administrative action in the instance policy (s3:DeleteObject only on the lease bucket's serving/leases/*); got ${aws_iam_role_policy.instance.policy}."
+    error_message = "No Delete*, Put*Policy, IAM, tagging or other administrative action in the instance policy (no exemption); got ${aws_iam_role_policy.instance.policy}."
   }
 }
 
