@@ -290,7 +290,7 @@ run "h1_h2_heartbeat_and_instance" {
       && coalesce(a.datapoints_to_alarm, a.evaluation_periods) == a.evaluation_periods
       && a.treat_missing_data == "breaching"
     ])
-    error_message = "H1: for 5 min (every datapoint), missing data breaching (box or agent down)."
+    error_message = "H1: for 5 min (every datapoint), missing data breaching (service, box or agent down)."
   }
 
   # H2: AWS/EC2 StatusCheckFailed_System -> recover (platform_instance), _Instance -> notify; breaching.

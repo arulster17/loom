@@ -406,10 +406,6 @@ def test_the_prometheus_section_names_its_cluster() -> None:
 JOBS = ("gateway", "billing", "poolmgr")
 
 
-def owning_jobs(metric: str) -> tuple[str, ...]:
-    return (SERIES[metric][0],)
-
-
 def declaration_applies(decl: dict[str, Any], job: str) -> bool:
     """Whether an agent `metric_declaration` applies to a series of scrape job `job`: no
     `label_matcher` means every series; otherwise its `source_labels` (only `job` is
@@ -460,12 +456,12 @@ def test_the_agent_sends_exactly_the_dimension_sets_the_alarms_read(metric: str)
     not aggregate across dimensions, so the `[]` rollup must be sent to be read."""
     wanted = alarm_dimension_sets(metric)
     assert wanted, f"no alarm in alarms.tf reads {metric}"
-    for job in owning_jobs(metric):
-        sent = agent_dimension_sets(metric, job)
-        assert sent == wanted, (
-            f"{metric} (job {job}): the agent sends dimension sets "
-            f"{sorted(map(sorted, sent))}, the alarms read {sorted(map(sorted, wanted))}"
-        )
+    job = SERIES[metric][0]
+    sent = agent_dimension_sets(metric, job)
+    assert sent == wanted, (
+        f"{metric} (job {job}): the agent sends dimension sets "
+        f"{sorted(map(sorted, sent))}, the alarms read {sorted(map(sorted, wanted))}"
+    )
 
 
 # ---------------------------------------------------------------- the services export it
@@ -542,7 +538,10 @@ def test_the_owning_service_exports_it_with_its_labels(metric: str) -> None:
 # sampled from the moment its metrics endpoint answers. The gateway and billing create
 # theirs (a plain `Gauge`, 0 until set) before their endpoint starts; the pool manager
 # serves its endpoint only after `start()` has set the CA expiry. Not the client
-# certificate's expiry (SAMPLED_ONCE_LOADED): no sample before a certificate loads.
+# certificate's expiry (SAMPLED_ONCE_LOADED): no sample before a certificate loads. A
+# plain unlabelled `Gauge` always has a sample (0 until set), and
+# test_the_owning_service_exports_it_with_its_labels already scrapes each one, so the
+# guard here is the (owner, kind, labels) check plus the SAMPLED_ONCE_LOADED exclusion.
 HEARTBEATS = {
     "gateway": "loom_gateway_settle_spool_depth",
     "billing": "loom_billing_stripe_unapplied_stale_events",
@@ -558,7 +557,7 @@ def test_every_scrape_job_has_a_heartbeat() -> None:
 def test_h1_counts_the_datapoints_of_a_gauge_its_job_samples_from_start(job: str) -> None:
     """`h1_<job>` reads the SampleCount of the job's heartbeat gauge with no dimensions
     (the set the agent sends it with): one datapoint per scrape, none when the scrape
-    fails or nothing scrapes. The gauge has a sample on a bare scrape of the service."""
+    fails or nothing scrapes."""
     metric = HEARTBEATS[job]
     owner, kind, labels, _ = SERIES[metric]
     assert (owner, kind, labels) == (job, "gauge", set()), (
@@ -577,7 +576,3 @@ def test_h1_counts_the_datapoints_of_a_gauge_its_job_samples_from_start(job: str
         f"h1_{job} does not count datapoints (SampleCount)"
     )
     assert not reads("up").search(body), f"h1_{job} reads up, which the agent never sends"
-    text, _ = scrape(owner)
-    assert re.search(rf"^{re.escape(metric)} ", text, re.M), (
-        f"{metric} has no sample at process start"
-    )

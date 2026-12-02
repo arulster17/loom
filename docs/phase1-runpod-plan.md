@@ -355,7 +355,7 @@ real runs (1x L40S in 7a8237d0, 80 GB disk; 2x H100 SXM in 9f0853d7, 260 GB disk
 | Qwen3-8B, 1x L40S | $1.10 | $26.42 | $803.70 |
 | Llama 3.3 70B FP8, 2x H100 SXM | $8.02 | $192.37 | $5,851.40 |
 | **Both models** | **$9.12** | **$218.80** | **$6,655.10** |
-| Control plane on AWS | ~$0.094 | ~$2.25 | ~$69 (M3 spec §14) |
+| Control plane on AWS | ~$0.094 | ~$2.25 | ~$69 (M3 spec §14; ~$68 since 2026-12-02, H1 without `up`) |
 
 The 70B pod only needs about 120 GB of disk for the FP8 checkpoint (to $5,837 a month):
 the disk is not where the money is.

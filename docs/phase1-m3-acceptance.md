@@ -150,8 +150,10 @@ trimmed series but `up`) and all three H1 alarms stayed in ALARM with the servic
 healthy. H1 now counts the datapoints (SampleCount) of one gauge per service that is
 sampled from the moment its metrics endpoint answers (spec §5.3, §6.13), and the agent
 config no longer declares `up`: 27 metrics at start ($8.10), at most 39 ($11.70); spec
-§14 is about $68 a month ($67.66), at most about $71. Applying it needs a `terraform
-apply` of the three H1 alarms and the new agent config on the box.
+§14 is about $68 a month ($67.66), at most about $71. The fix goes live with a `terraform
+apply` of the three H1 alarms alone: the live agent config already sends the three gauges
+with no dimensions (they are among the 27). Dropping the dead `up` declaration from the
+agent config changes nothing that is sent, so it can ride along with the next release.
 
 ## Known gaps accepted for M3
 
