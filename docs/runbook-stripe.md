@@ -4,13 +4,31 @@ Operating the Stripe webhook (`POST https://hooks.<domain>/stripe/webhook`, spec
 `docs/phase1-m3-spec.md` §8) on the deployed box. Stripe stays in **test mode** through
 Phase 1; live mode needs the prerequisites of spec §8.13 first (notably an Events-API sync,
 LM1). Alarms named below are in spec §5.3; the commands run on the box inside the billing
-container (`docker compose -p <project> exec billing loom-billing ...`).
+container. The CLI there is `/app/.venv/bin/loom-billing` (the image's entrypoint,
+`services/billing/Dockerfile:43`), not on `PATH` for `docker exec`, so
+`docker compose exec billing loom-billing ...` fails. Call it by its path:
+
+```sh
+B=$(sudo docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" -f label=com.docker.compose.service=billing)
+sudo docker exec "$B" /app/.venv/bin/loom-billing stripe-event list --unapplied
+```
+
+`loom-billing ...` below means that command.
 
 Facts the steps rely on:
 
 - Stripe retries a delivery that does not get a 2xx: in live mode for up to three days, **in
-  test mode only a few times over a few hours** (B7 records the exact limit; write it here
-  when checked: _not yet checked_). Each retry and each resend is signed afresh.
+  test mode only a few times over a few hours**. Seen twice in B7 (2026-12-02, test mode):
+  the first attempt got 502, Stripe retried on its own 14-16 s later (21:05:06 → 21:05:20
+  and 22:42:57 → 22:43:13 UTC), and the dashboard then showed the next retry in 50 and 51
+  minutes. How many retries follow was not observed. How long Stripe still lets an event be
+  resent (dashboard or `stripe events resend`) was not measured either. Each retry and each
+  resend is signed afresh.
+- A Checkout Session expires 1 hour after it is created: billing sends `expires_at` = now +
+  3600 s and `adaptive_pricing.enabled` = false
+  (`services/billing/src/loom_billing/stripe_api.py:32`, `:124-126`). B7 checked both in
+  Workbench, Logs, `POST /v1/checkout/sessions` (2026-12-02, m3-s's $5 checkout): `created`
+  22:40:14 UTC, `expires_at` 23:40:14 UTC (+3600 s), adaptive pricing `"false"`.
 - billing answers 200 only after COMMIT. 500 means "stored unapplied with `last_error`",
   503 means "nothing stored". Both make Stripe retry.
 - Resending more than needed is harmless: the event id is applied at most once (`duplicate`).

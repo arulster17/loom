@@ -9,8 +9,14 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
   AWS credentials. It is built and recorded below.
 - **Stage B** spends money: `terraform apply`, DNS, the deploy and the live acceptance
   (B1-B26), then teardown or keep. The user gave its yes on 2026-12-02 with its cap (spec §14:
-  $25 over a 14-day window, inside a $75 a month AWS budget). It is in progress; its table
-  at the end fills as it runs.
+  $25 over a 14-day window, inside a $75 a month AWS budget). On 2026-12-02 the live
+  acceptance passed: B10-B19 (one full box run at release 7b07406, plus m3-h from the laptop
+  at 2b2c7fd and again at 7b07406) and B20 at 7b07406; m3-a, B25 and B26 earlier the same
+  day at 2b2c7fd; B23 across both (roll and apply at 2b2c7fd, last resend at 7b07406). B1,
+  B2 and B4-B7 passed. Still open: B3's SES verification and production access,
+  and with it B24's magic link (B24's Google half passed); the cost check, due after
+  2026-12-03 13:00 UTC; B21 (optional). B22 is keep: the site stays up. The table at the
+  end has each result.
 
 This note records the Stage A results and holds the places for Stage B. After this note,
 the final verification at the branch head (2a2c23e) passed and every CI job on PR #15
@@ -178,7 +184,11 @@ in when the item runs: the result, the numbers, the release sha, and whether it 
 automated or manual and who did it. "Claude" is the Claude Code session that drove the
 apply and the deploy with the user's operator profile; commands on the box went through
 SSM Run Command (no secret value on a command line or in output); the Google put (B4) ran
-in an interactive SSM session, values typed at hidden prompts.
+in an interactive SSM session, values typed at hidden prompts. From the acceptance on,
+"user" means the operator's steps (browser, Stripe dashboard, their own SSM session) and
+"Claude" means Run Command and secret puts with the `loom-admin` profile, and the alarm,
+mail and log checks. Evidence files (reports, gate output, load results) are kept outside
+the repository.
 
 Fixes Stage B needed, each a PR merged with every CI check green:
 
@@ -193,34 +203,191 @@ Fixes Stage B needed, each a PR merged with every CI check green:
   its Prometheus section), which the instance role does not allow; the agent never started.
 - #48: H1 read `up{job}`, which the agent drops (an untyped internal metric); H1 now counts
   the datapoints of a gauge each service exports from start.
+- #50 (merged 22:11:13Z, release 3 = 7b07406): the two bugs the first full acceptance run
+  found (below). The gateway now reads and drops the rest of the body before an early
+  refusal (401/403, a 503 from the key lookup, routing's 404/405), at most
+  `LOOM_MAX_BODY_BYTES` and 2 s (`DISCARD_BODY_S`), then refuses at once as before;
+  contracts §8 says so. m3-g makes one API request for its payer org before the checkout,
+  and the M3 runner prints each item's notes.
 
 Also merged before the deploy: #43, the CloudWatch trim the user chose after A28 (the agent
 sends only the dimension sets the alarms read).
+
+**The first full acceptance run** (release 2b2c7fd, about 20:58-21:16Z, `loom-deploy
+acceptance` exit 1): 6 of its 8 box items passed; m3-b and m3-g failed (m3-h, which runs
+only from outside, had passed from the laptop at 20:36:57Z). It found two bugs:
+
+- m3-b, a platform bug: the gateway refused (401/403, a 503 from the key lookup, and
+  routing's 404/405) before it read the request body. Behind Caddy, such a refusal could
+  reach the client cut off while Caddy was still forwarding the body ("aborting with
+  incomplete response"; reproduced afterwards from outside in 2 of 120 invalid-key POSTs).
+- m3-g, a test bug: billing refreshes the Redis credit only for an org already loaded there,
+  and m3-g's fresh payer org had never used the API, so its "Redis credit equals Postgres"
+  check read no key.
+
+Release 3 (7b07406, #50) was built and deployed (B5, B6), and the full run repeated. All
+eight box items passed (the B10-B19 rows) in one full `loom-deploy acceptance --p4-release
+2b2c7fd9770c05e25e0880ce2711c0bc00d645d7` (no `--only`) at 7b07406, started 22:34:03Z,
+about 19 minutes of item time, `loom-deploy` exit 0, with the user present for the
+operator steps. Its `report.json` has every box item
+PASS and its `host.json` has m3-p `ok: true` ("refused, naming the gateway; poolmgr not
+recreated"). Box mode runs every item but m3-h, which runs only with `--external`
+(`services/devstack/src/loom_devstack/m3_acceptance.py:22,93-94`): m3-h passed separately
+from the laptop, at 2b2c7fd (20:36:57Z) and again at 7b07406 (23:32:50Z). Afterwards
+`/app/.venv/bin/loom-billing stripe-event list --unapplied` in the billing container showed no unapplied event (the
+first try, `loom-billing` without the path, failed: it is not on the container's `PATH`).
+Every acceptance result below after release 3's apply (22:27:49Z) is at 7b07406; the
+acceptance items run before it (the first full run, m3-h's first run, m3-a, B23's roll,
+B25, B26) are at 2b2c7fd. Each row names its release.
 
 | Item | What (spec §13, §10) | Result | Numbers | Release sha | Automated or manual, and who |
 |---|---|---|---|---|---|
 | B1 | `infra/aws/state` applied, `backend.hcl` written | pass (2026-12-02) | 5 resources (bucket `jacamar-tfstate-<account id>`, versioning, encryption, public-access block, policy); its local state kept by the user. The platform stack's `init` on the new backend was fresh (nothing to migrate) | main at the time (a6e4f25) | automated: Claude, user's yes |
 | B2 | `terraform apply` of `infra/aws/platform`; budget and SNS subscription confirmed | pass (2026-12-02) | Plan identical to A28's (126 to add); first apply 124 of 126, the SES identity refused (fixed by #42, then 2 added); every later plan clean. Budget $75 created; SNS subscription confirmed by the user. Outputs read with `terraform output` (not copied here: they name the account) | a6e4f25, then 7fda969 (#42), a112961 (#44), 7704ad1 (#48: 3 alarms changed) | automated: Claude; SNS confirmation manual: user |
-| B3 | DNS records resolve; SES identity verified | DNS pass; SES DKIM pending | 10 records added at Porkbun (A apex/`api`/`hooks` to the Elastic IP, CAA, MAIL FROM MX and SPF, DMARC, 3 DKIM CNAMEs), all resolve over public DNS. MAIL FROM verified; DKIM still `PENDING` at 19:10Z (the three CNAMEs resolve correctly over public DNS); account still in the SES sandbox, production access to be requested once verified | n/a | manual: user (records, request); checks: Claude |
-| B4 | `loom-deploy secrets init`; every secret has a value | pass (2026-12-02) | `secrets init` generated 8 (internal-token, app-db-password, auth, redis, pod-ca, poolmgr-client, grafana, poolmgr-ssh). Stripe put by the user at hidden prompts; SES SMTP put from a new `loom-ses-smtp` key piped into the release's derivation (never printed). Every secret has a value except, by design, `pod-ca-next` and `serving-runpod-key` (M3) and `poolmgr-runpod-key`, `poolmgr-lease-writer` (M4). Google put later the same day: the user made a Google Cloud project (External consent screen in Testing, a Web client with redirect URI `https://jacamar.dev/api/auth/callback/google`), and `google_id` and `google_secret` were merged into `loom/platform/auth` on the box in an interactive SSM session (runbook-platform.md §4 step 2); its keys are now `auth_secret`, `google_id`, `google_secret`. A full apply of 2b2c7fd at 20:35:07-20:35:33Z recreated only `web`; `/signin` shows "Continue with Google" and `/api/auth/providers` lists `nodemailer` and `google`. B24's hand check still to do. Not checked here: that the user's principal cannot read them | a79c1ba; Google: 2b2c7fd | automated: Claude; Stripe and Google manual: user |
-| B5 | Images built by the workflow, pushed by digest | pass (2026-12-02) | Run 46895626148 after two failed runs (OIDC subject, #44; bundle check, #46): six images by digest, release files and manifest in the releases bucket (the second failed run had pushed six images tagged a112961 that no release uses). Release 2: run 46948038730 at 2b2c7fd (main, CI green), success in 5m23s; its manifest (`releases/<sha>.json`) uploaded 19:14:30Z. Against a79c1ba: billing, caddy, gateway, migrate, poolmgr and web new; redis, prometheus and grafana unchanged; 12 migrations in both; `compose.prod.yml` identical (sha256) | a79c1ba; 2b2c7fd | automated: workflow dispatched by Claude with the user's yes (a79c1ba), by the user (2b2c7fd) |
-| B6 | First deploy, every service healthy in production mode | pass (2026-12-02) | Staging certificates first (Let's Encrypt staging on all three names), then production (Let's Encrypt YE1/YE2). `loom_app` created, 8 services healthy in order; `LOOM_ENV` absent; `https://jacamar.dev/signin` title "Sign in · Jacamar", trusted certificate. 12 migrations as `loom_owner` (the deploy's migrate step). CloudWatch agent running with the release's config plus #47's `cluster_name`, installed on the box outside a79c1ba (redeploying a79c1ba's agent config would undo it; the next release ships it); 27 `Loom/Platform` metrics, every series §6.9 names. P3, G3, S5 and H1 (after #48) OK; P1b in ALARM with actions off, as in M3 (the reaper is disabled). Release 2 (2b2c7fd): full apply 19:31:49-19:34:05Z, exit 0, services updated in order billing, gateway, poolmgr, web, caddy, prometheus, grafana; 0 new migrations; redis left running from a79c1ba (its `redis.conf` is bind-mounted from `releases/a79c1ba`, so that directory stays); `LOOM_ENV` absent; metrics ports 9100-9102 answer 200. Agent config then reinstalled from `releases/2b2c7fd` (`cloudwatch-agent.json`, `cloudwatch-prometheus.yml`) at 19:34:47Z: running and configured, `cluster_name` present, the only change from the hand config the dropped `up` declaration, so the agent config now comes from the release. Ten minutes on: only P1b in ALARM, no alarm state change since the deploy, 27 metrics, every dimension set receiving about one datapoint a minute | a79c1ba; 2b2c7fd | automated: Claude (Run Command) |
-| B7 | Stripe sandbox: restricted key, `expires_at`, retry schedule recorded | partly | Sandbox "Jacamar": restricted key with Checkout Sessions write only; webhook `https://hooks.jacamar.dev/stripe/webhook`, snapshot payloads, API version 2026-11-18.endive, the five §8.2 events. Live checks (session `expires_at`, retry schedule, resend limit) still to do | n/a | manual: user |
-| B10-B19: m3-0 | M1's flow through the public URLs | not run | not run | not run | not run |
-| B10-B19: m3-b | Revoked key refused within 5 s | not run | not run | not run | not run |
-| B10-B19: m3-d | Gateway added overhead p50 under 10 ms; Caddy + TLS hop reported | not run | not run | not run | not run |
-| B10-B19: m3-g | Stripe checkout, duplicate, old `t`, resend, refunds | not run | not run | not run | not run |
-| B10-B19: m3-s | Missed delivery and resend | not run | not run | not run | not run |
-| B10-B19: m3-h | Exposure (`--external`) | pass (2026-12-02) | Run from the operator's Windows laptop at 20:36:57Z: PASS in 102.7 s, 15 routes checked, TLSv1.3 on `jacamar.dev`, `api.jacamar.dev` and `hooks.jacamar.dev`. Evidence file kept outside the repo | 2b2c7fd | automated: Claude |
-| B10-B19: m3-i | No prompt, completion or key in container logs | not run | not run | not run | not run |
-| B10-B19: m3-p | P4: gateway healthy before poolmgr; older gateway refused | not run | not run | not run | not run |
-| B10-B19: m3-x | Containers cannot reach the instance metadata service | not run | not run | not run | not run |
-| m3-a | Alarm routes: `set-alarm-state` on each alarm; each metric present | not run | not run | not run | not run |
-| B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | not run | not run | not run | not run |
-| Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | not run | not run | not run | not run |
-| B21 | (optional) RDS point-in-time restore | not run | not run | not run | not run |
-| B22 | Teardown or keep (D8) | not run | not run | not run | not run |
-| B23 | Webhook secret roll (T15) | not run | not run | not run | not run |
-| B24 | Magic-link and Google sign-in by hand | not run | not run | not run | not run |
-| B25 | H3 end to end: stop Caddy, ALARM and OK emails | not run | not run | not run | not run |
-| B26 | m3-i's CloudWatch half and m3-p's refusal re-run with plain `aws` | not run | not run | not run | not run |
+| B3 | DNS records resolve; SES identity verified | DNS pass; SES DKIM pending | 10 records added at Porkbun (A apex/`api`/`hooks` to the Elastic IP, CAA, MAIL FROM MX and SPF, DMARC, 3 DKIM CNAMEs), all resolve over public DNS. MAIL FROM verified; DKIM still `PENDING` at 19:10Z and at about 21:20Z (the three CNAMEs resolve correctly over public DNS); account still in the SES sandbox, production access to be requested once verified. **Open** (blocks B24's magic link) | n/a | manual: user (records, request); checks: Claude |
+| B4 | `loom-deploy secrets init`; every secret has a value | pass (2026-12-02) | `secrets init` generated 8 (internal-token, app-db-password, auth, redis, pod-ca, poolmgr-client, grafana, poolmgr-ssh). Stripe put by the user at hidden prompts; SES SMTP put from a new `loom-ses-smtp` key piped into the release's derivation (never printed). Every secret has a value except, by design, `pod-ca-next` and `serving-runpod-key` (M3) and `poolmgr-runpod-key`, `poolmgr-lease-writer` (M4). Google put later the same day: the user made a Google Cloud project (External consent screen in Testing, a Web client with redirect URI `https://jacamar.dev/api/auth/callback/google`), and `google_id` and `google_secret` were merged into `loom/platform/auth` on the box in an interactive SSM session (runbook-platform.md §4 step 2); its keys are now `auth_secret`, `google_id`, `google_secret`. A full apply of 2b2c7fd at 20:35:07-20:35:33Z recreated only `web`; `/signin` shows "Continue with Google" and `/api/auth/providers` lists `nodemailer` and `google`. B24's Google half passed (B24 row); its magic link waits on SES. Not checked here: that the user's principal cannot read them | a79c1ba; Google: 2b2c7fd | automated: Claude; Stripe and Google manual: user |
+| B5 | Images built by the workflow, pushed by digest | pass (2026-12-02) | Run 46895626148 after two failed runs (OIDC subject, #44; bundle check, #46): six images by digest, release files and manifest in the releases bucket (the second failed run had pushed six images tagged a112961 that no release uses). Release 2: run 46948038730 at 2b2c7fd (main, CI green), success in 5m23s; its manifest (`releases/<sha>.json`) uploaded 19:14:30Z. Against a79c1ba: billing, caddy, gateway, migrate, poolmgr and web new; redis, prometheus and grafana unchanged; 12 migrations in both; `compose.prod.yml` identical (sha256). Release 3: run 46982678434 at 7b07406 (main after #50, every CI check green), 22:13:11-22:18:17Z, success | a79c1ba; 2b2c7fd; 7b07406 | automated: workflow dispatched by Claude with the user's yes (a79c1ba), by the user (2b2c7fd, 7b07406) |
+| B6 | First deploy, every service healthy in production mode | pass (2026-12-02) | Staging certificates first (Let's Encrypt staging on all three names), then production (Let's Encrypt YE1/YE2). `loom_app` created, 8 services healthy in order; `LOOM_ENV` absent; `https://jacamar.dev/signin` title "Sign in · Jacamar", trusted certificate. 12 migrations as `loom_owner` (the deploy's migrate step). CloudWatch agent running with the release's config plus #47's `cluster_name`, installed on the box outside a79c1ba (redeploying a79c1ba's agent config would undo it; the next release ships it); 27 `Loom/Platform` metrics, every series §6.9 names. P3, G3, S5 and H1 (after #48) OK; P1b in ALARM with actions off, as in M3 (the reaper is disabled). Release 2 (2b2c7fd): full apply 19:31:49-19:34:05Z, exit 0, services updated in order billing, gateway, poolmgr, web, caddy, prometheus, grafana; 0 new migrations; redis left running from a79c1ba (its `redis.conf` is bind-mounted from `releases/a79c1ba`, so that directory stays); `LOOM_ENV` absent; metrics ports 9100-9102 answer 200. Agent config then reinstalled from `releases/2b2c7fd` (`cloudwatch-agent.json`, `cloudwatch-prometheus.yml`) at 19:34:47Z: running and configured, `cluster_name` present, the only change from the hand config the dropped `up` declaration, so the agent config now comes from the release. Ten minutes on: only P1b in ALARM, no alarm state change since the deploy, 27 metrics, every dimension set receiving about one datapoint a minute. Release 3 (7b07406): full apply about 22:25-22:27:49Z, exit 0 (the gateway container started 22:26:44Z and ran unchanged through B20); `loom-deploy status`: release 7b07406, previous 2b2c7fd | a79c1ba; 2b2c7fd; 7b07406 | automated: Claude (Run Command); 7b07406's apply: the user (SSM session) |
+| B7 | Stripe sandbox: restricted key, `expires_at`, retry schedule recorded | pass (2026-12-02) | Sandbox "Jacamar": restricted key with Checkout Sessions write only; webhook `https://hooks.jacamar.dev/stripe/webhook`, snapshot payloads, API version 2026-11-18.endive, the five §8.2 events. Session: Workbench > Logs, `POST /v1/checkout/sessions` of m3-s's $5 checkout (made by billing with the restricted key; credited by `evt_1UiMEmREZMRHwbNMokXQzEUz` at 22:52:55Z): request `expires_at` 1796254814 (23:40:14Z), response `created` 1796251214 (22:40:14Z), exactly +3600 s; request `adaptive_pricing.enabled` = `false` (as the code sets them, `services/billing/src/loom_billing/stripe_api.py:124,126`, `SESSION_TTL_S = 3600` at `:32`). Retry schedule, seen in both m3-s runs: the first delivery got 502 (billing stopped), Stripe retried by itself about 14-16 s later, then the next retry was about 50 minutes later (21:05:06/21:05:20Z "next retry in 50 minutes"; 22:42:57/22:43:13Z "51 minutes"). Not measured: how long Stripe still lets an event be resent | 2b2c7fd (first m3-s); 7b07406 (session, second m3-s) | manual: user (sandbox, Workbench logs) |
+| B10-B19: m3-0 | M1's flow through the public URLs | pass (2026-12-02) | Warm-up 29.2 s (qwen3-8b), 28.8 s (llama-3.3-70b-instruct-fp8); signup credit $5; 6 requests; engine and database tokens equal (8B prompt 84, completion 63; 70B prompt 62, completion 48); cost 117 micro-dollars, balance after 4,999,883; ledger posted after 60.1 s; the web app shows "$0.000117 used, balance $5.00". 122.8 s. Also passed in the first run (2b2c7fd) | 7b07406 | automated |
+| B10-B19: m3-b | Revoked key refused within 5 s | pass (2026-12-02) | Revoked key refused 0.149 s after the revoke click (0.01 s after the revoke response; the revoke request took 0.139 s); 76 polls, all 401; suspended org refused after 0.102 s. Failed in the first run (2b2c7fd): a refusal cut off behind Caddy, the gateway bug fixed in #50 | 7b07406 | automated |
+| B10-B19: m3-d | Gateway added overhead p50 under 10 ms; Caddy + TLS hop reported | pass (2026-12-02) | 400 pairs: direct p50 11.696 ms, through the gateway 17.99 ms, overhead p50 6.294 ms (p90 7.981 ms; paired difference p50 6.228 ms); in the gateway, pre-dispatch mean 1.531 ms and settle mean 1.327 ms; Caddy + TLS hop p50 0.983 ms (reported, not gated); public `/v1/models` p50 1.818 ms | 7b07406 | automated |
+| B10-B19: m3-g | Stripe checkout, duplicate, old `t`, resend, refunds | pass (2026-12-02) | $10 paid with the test card, credited after 63.1 s by `evt_1UiM9SREZMRHwbNMUuzXPVAk` (one purchase of 10,000,000 micro-dollars); duplicate, old-`t` post and resend as specified; refunds of $4 and $6, two `charge.refunded` deliveries answered 200 (22:39:56Z, 22:40:08Z). The old-`t` post set S2b to ALARM at 22:38:31Z (test-caused; mail sent). Failed in the first run (2b2c7fd): the test read the payer's Redis credit before the org was loaded there, fixed in #50 | 7b07406 | automated; operator steps (pay, resend, two refunds): user |
+| B10-B19: m3-s | Missed delivery and resend | pass (2026-12-02) | Billing stopped, the $5 checkout paid, delivery missed; billing healthy again after 10.3 s; credited once by the operator's resend of `evt_1UiMEmREZMRHwbNMokXQzEUz` (not by Stripe's retry; credited 22:52:55Z). Alarm mails during the run: S5 22:41:55Z, H3 22:47:39Z, H1 (billing) 22:50:07Z, each sent by SNS. Stripe's retry times: B7 | 7b07406 | automated; operator steps (pay, resends): user; alarm history and mails: Claude |
+| B10-B19: m3-h | Exposure (`--external`) | pass (2026-12-02), twice | Run from the operator's Windows laptop at 20:36:57Z: PASS in 102.7 s, 15 routes checked, TLSv1.3 on `jacamar.dev`, `api.jacamar.dev` and `hooks.jacamar.dev`. Re-run at release 3 (the gateway's 404/405 handling changed in #50), started 23:32:50Z: PASS in 102.5 s, 15 routes, TLSv1.3 on all three names. Evidence files kept outside the repo | 2b2c7fd; 7b07406 | automated: Claude |
+| B10-B19: m3-i | No prompt, completion or key in container logs | pass (2026-12-02) | 9 containers, 3,434 log lines, 21 strings searched, 0 hits. The CloudWatch half is B26 | 7b07406 | automated |
+| B10-B19: m3-p | P4: gateway healthy before poolmgr; older gateway refused | pass (2026-12-02) | Deploy log: apply start at line 135, gateway ok at 147, poolmgr start at 148; `host.json` m3-p `ok: true`, the refusal of `apply --only poolmgr` (older gateway, `--p4-release 2b2c7fd`) naming the gateway, poolmgr not recreated. The plain-`aws` re-run is B26 | 7b07406 | automated |
+| B10-B19: m3-x | Containers cannot reach the instance metadata service | pass (2026-12-02) | IMDS blocked (`TimeoutError`) from the acceptance, gateway, billing and poolmgr containers; 13.0 s | 7b07406 | automated |
+| m3-a | Alarm routes: `set-alarm-state` on each alarm; each metric present | pass (2026-12-02) | 29 metrics in `Loom/Platform` at 21:23Z (the 27 at start plus 2 Stripe `result` series); the agent's log streams under `/loom/platform/prometheus` live. All 25 alarms set to ALARM 21:23-21:27Z: the 22 others with actions each sent an ALARM mail (each found in Gmail); H2 system, fired last, below; P1a and P1b sent none (actions off in M3). OK mails arrived for most; not every OK mail was checked one by one. H2 (system status check) fired last, at 21:27:18Z: SNS sent, and the recover action reported "completed successfully", but no recovery happened (same LaunchTime 2026-12-02T11:28:54Z, status checks ok, SSM online, the site answering 200). P3 last changed state at 21:24:24Z (this test) and S2a was OK from 21:28:05Z | 2b2c7fd | manual: Claude (`set-alarm-state` with `loom-admin`, metric and log checks, Gmail) |
+| B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | pass (2026-12-02) | See "B20 in detail" below the table. 0 trust-reason lines on both halves (gateway, CloudWatch: 0; proxies, `proxy.log`: 0 handshake failures at every gate and at the end). Three full applies, exit 0 each; the bundle went 1 CA (old) → 2 (old signs) → 2 (new signs) → 1 (new). Load: 32 batches, 3,200 requests: 1,540 × 200, 1,144 × 429, 264 × 503, 252 × 502; 3 of the 200s (one 70B stream per recreate) were cut mid-stream, so 1,537 completed; every failure falls in one of the three manager-recreate windows (pods die with the manager, then cold start), none for a trust reason. The new CA's key deleted from the laptop at 23:20:59Z | 7b07406 | manual, by the runbook: Claude (every secret put with `loom-admin`, step 2(a), the three applies and every gate by Run Command, the load from the laptop, CloudWatch checks), with the user's yes |
+| Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | open | Due a day after the apply: after 2026-12-03 13:00 UTC | n/a | not run |
+| B21 | (optional) RDS point-in-time restore | open (optional) | Not run; the user decides whether to run it | n/a | not run |
+| B22 | Teardown or keep (D8) | keep | The site stays up after Stage B, no teardown (user, 2026-11-30); M4 runs on this box | 7b07406 (live) | decision: user |
+| B23 | Webhook secret roll (T15) | pass (2026-12-02) | Secret rolled in the Stripe dashboard at about 21:55Z with a 1-hour overlap; the new `whsec_` put into `loom/platform/stripe` on the box at a hidden prompt (keys `secret_key`, `webhook_secret`); full apply of 2b2c7fd 21:57:03-21:57:39Z, exit 0, only billing recreated. Resend of `evt_1UiKf3REZMRHwbNM5UW2x4fC` inside the overlap (21:59:54Z): `duplicate`. After the old secret expired (about 22:56Z): a resend asked for at about 23:00Z never reached billing (nothing in billing's log 22:56-23:10Z); resent again, billing logged it at 23:10:49.653Z, `duplicate` (verified with the new secret alone). `loom_billing_stripe_webhooks_total{result=signature_mismatch}` (`Loom/Platform`): Maximum 0 and Sum 0 in every 15-minute period 21:55-23:15Z; S2a OK since 21:28:05Z, never left OK. No delivery failed its signature check | 2b2c7fd (roll, apply); 7b07406 (last resend) | manual: user (roll, put, apply, resends); checks: Claude (billing log, CloudWatch, S2a) |
+| B24 | Magic-link and Google sign-in by hand | Google: pass (2026-12-02); magic link: open | Google: a second Google account signed in with Google on https://jacamar.dev and got the pending page; the admin signed in with Google (linked to the existing admin user) and approved it in `/admin`. Magic link: waits on SES (B3: DKIM verification, then production access or a verified recipient) | after 2b2c7fd's Google apply (20:35Z) | manual: user (both accounts) |
+| B25 | H3 end to end: stop Caddy, ALARM and OK emails | pass (2026-12-02) | Caddy stopped 21:30:35Z; H3 ALARM 21:37:39Z (7 min 4 s); Caddy started 21:39:13Z; H3 OK 21:43:39Z (4 min 26 s); both mails arrived (Gmail) | 2b2c7fd | manual: user (stop and start Caddy on the box); checks: Claude (H3 state, Gmail) |
+| B26 | m3-i's CloudWatch half and m3-p's refusal re-run with plain `aws` | pass (2026-12-02) | Run after the first full run, before release 3. m3-i: one request through `https://api.jacamar.dev/v1` at 21:52:46Z with key `b20-1` (the second account's org) and a fresh canary (two earlier tries with other canaries got 503 while the model started). About 5 minutes later, `filter-log-events` on `/loom/platform`: 0 events for each of the 3 canaries, the canary prefix, a fragment of the completion, the key and its secret half; 69 events with no filter; positive control: the request's id is found (metadata only). m3-p: Run Command 22cfe92c-398c-4262-acf0-9bca36d76c94 at 21:53:34Z (`loom-deploy.py apply --only poolmgr --release <an older release>`): exit 2, the refusal naming the gateway, the poolmgr container id (1df43227b7d1...) the same before and after. Release 3's full run repeated m3-p's refusal through `loom-deploy acceptance` (m3-p row) | 2b2c7fd | manual: Claude (the request from the laptop, the CloudWatch search with the read-only profile, the Run Command with `loom-admin`); key made by the user |
+
+### B20 in detail (2026-12-02, release 7b07406)
+
+The procedure was `docs/runbook-pod-ca.md`, with its "With the mock backend" section.
+Claude ran it end to end with the user's yes: every secret put from the laptop with
+`loom-admin`, step 2(a) by Run Command on the box as root, the three full applies
+(`loom-deploy.py apply --release 7b07406...`, fetched from the releases bucket) and every
+gate by Run Command, one at a time. Release 7b07406 throughout. Numbers come from the
+evidence files (apply and gate output, load JSON, the CloudWatch export); the baseline
+gate's output file came back empty, so its numbers, like the Run Command ids and the put
+times, are from the session notes.
+
+**Before.** `pod-ca` 798dcc84-f4ab-4543-8f42-71ea3bb5ca9c and `poolmgr-client`
+ea80fd3d-002a-4f76-b4eb-77f65133c3bc (both `AWSCURRENT` since 13:55Z); `pod-ca-next` had
+no version. Old CA: `O=Loom, CN=Loom pod CA`, sha256 4542f9330be3e91b..., expires
+2028-12-01 13:55:01Z. New CA, made on the laptop with `uv run loom-poolmgr new-ca` at about
+22:55Z: `CN=Loom pod CA 2026-12-02`, sha256 419f71484fe168a5..., expires 2028-12-01
+22:55:10Z.
+
+**Load.** From the laptop through `https://api.jacamar.dev/v1`, two keys of the second
+Google account's org: `b20-1` for qwen3-8b and `b20-2` for llama-3.3-70b-instruct-fp8, one
+loop per model of `loom-loadtest --concurrency 1 --requests 100 --warmup 0 --max-tokens 300
+--timeout-s 120` (a batch of 100 took about 2 min 20 s, about 40 requests a minute per
+key). Calibration: concurrency 2 without `--max-tokens` was about 110 requests a minute,
+over the key's 60. A first baseline run (22:56:55-23:03:59Z, 6 batches, all 200) was
+stopped for a session handoff and is not counted. The counted run: load start 23:12:32Z,
+stop file 23:30:15Z, last batches ended 23:32:24Z.
+
+**Baseline gate** (23:14:22Z): 1 CA (4542f933, signer); both pods ready, issued 22:34Z,
+chaining to the manager's CA; no manager failures; gateway client certificate expiry
+571,327 s; `loom_poolmgr_ca_expiry_seconds` 6.304e7; 0 gateway upstream failures; 0 proxy
+handshake failures. Baseline batches (23:12:33-23:17:14Z): 4, 400 of 400 HTTP 200.
+
+| Step | Secret put (VersionId) | Apply (exit; Run Command) | Bundle printed | poolmgr started; gateway reload | Gate |
+|---|---|---|---|---|---|
+| 1, add | 23:17:21Z `pod-ca-next` = new CA certificate → 6262c343-02af-4909-a652-bd16e915ae6c | 23:17:32-23:17:56Z, exit 0; 324d3b3d-09c7-42e3-a0b9-369eb00374c7 | 2 CAs: `Loom pod CA 2026-12-02` 419f71484fe168a5, `Loom pod CA` 4542f9330be3e91b signer; `warning: CA rollover in progress` | 23:17:49.636Z; 23:17:50.311Z | 23:18:11Z and 23:18:39Z: `trust bundle: 2 CAs, rollover in progress`; new pods issued 23:18:13Z by the old CA (the signer), chaining to the manager's CA; no manager failures; client certificate expiry 571,098 s; 0 trust-reason lines; 2 pod directories, 0 proxy handshake failures. The mock pods were ready about 24 s after the manager started (`status`'s "retry after 225/435 s" are the real-GPU estimates) |
+| 2, switch | (a) 23:20:41Z, Run Command 3566eaa2-1eda-46d1-ba15-e16d9630f941: printed `subject=O=Loom, CN=Loom pod CA` (the old CA, fingerprint 45:42:F9:33...), `pod-ca-next` = old certificate, no key → 676ab349-1cf2-4d88-bb28-5043c4f03358. (b) 23:20:55Z `pod-ca` → f62a6244-f89b-4077-b8c8-075177916c22. (c) 23:20:57Z `poolmgr-client` → a77d0990-1295-4ee8-82ad-e558be37df91. The new CA's key folder deleted from the laptop 23:20:59Z | 23:21:09-23:21:33Z (deploy log from 23:21:10Z), exit 0; aaf3c9d6-1709-4e48-8d9e-a076ab57f7bd | 2 CAs: 419f71484fe168a5 now signer, 4542f9330be3e91b; rollover warning | 23:21:25.893Z; new `loom-gateway.pem` 23:21:28Z, reload 23:21:52.859Z | 23:22:20Z: pods issued 23:21:49Z by `Loom pod CA 2026-12-02`, chaining; client certificate expiry 604,745 s (about 7 days); 0 trust-reason lines; 2 pod directories, 0 proxy handshake failures |
+| 3, drop | 23:24:06Z `pod-ca-next` = `{}` → a9b5f36c-b711-4212-829a-a1076d6a5833 | 23:24:16-23:24:40Z (deploy log from 23:24:17Z), exit 0; b7be5ba7-94e9-4b80-85ae-79550c60dc35 | 1 CA: `Loom pod CA 2026-12-02` 419f71484fe168a5 signer; no rollover warning | 23:24:33.324Z; 23:25:02.269Z | 23:25:23Z: `trust bundle: 1 CA: Loom pod CA 2026-12-02 (419f7148, signer, expires 2028-12-01Z)`; pods issued 23:24:56Z, chaining; `loom_poolmgr_ca_expiry_seconds` 6.307e7 (about 730 days); `loom-deploy status`: `pod CA (the poolmgr's last apply): signer 419f71484fe168a5, bundle 419f71484fe168a5, client be4cbafd71446e6c`, no marker; 2 pod directories, 0 proxy handshake failures |
+
+In each apply the deploy log shows the gateway updated (the container was not recreated:
+it ran from 22:26:44Z throughout) and then the poolmgr updated in 7-8 s, all records `ok`.
+P3 (`loom-platform-p3-pod-ca-near-expiry`) stayed OK throughout (last change 21:24:24Z,
+from m3-a). No alarm fired during B20; P1b (serving reaper not running) has been in ALARM
+since 11:29Z with its actions off, as expected in M3.
+
+**Load results** (32 batches, 3,200 requests): 1,540 × 200, 1,144 × 429 (`key_rpm`), 264 ×
+503 (`model_unavailable`, "starting up"), 252 × 502. Three of the 200s were cut mid-stream,
+one 70B stream per recreate, in the batches starting 23:17:14, 23:20:43 and 23:24:17Z: in
+each of those batches the load JSON has one more HTTP 200 than `ok`. The client records the
+status from the response header and then marks the request an error when an error chunk
+arrives after it (`bench/src/loom_bench/client/openai_stream.py:94-96,143-147`). The only
+distinct errors those batches list (`services/devstack/src/loom_devstack/loadtest.py:159`)
+are the 429's, the 503's and "The model server stopped responding.", the gateway's
+`upstream_lost` text (`services/platform_common/src/loom_platform/errors.py:123-124`), which
+it also sends as the last chunk of a stream whose upstream ended
+(`services/gateway/src/loom_gateway/proxy.py:753-754,825-827`). So 1,537 requests
+completed.
+
+The 14 batches outside the three recreate windows were all 200: the 4 baseline batches,
+23:18:20/21-23:20:43Z, 23:21:54/55-23:24:17/18Z and the 6 after step 3
+(23:25:23-23:32:24Z). Each window below is the batch the recreate fell in (the poolmgr
+updates ran 23:17:47-23:17:55Z, 23:21:24-23:21:31Z and 23:24:31-23:24:39Z) plus the batches
+that followed until the new pods were ready and the key's minute had passed. Every failure
+falls in those windows:
+
+| Recreate | Batches (start-end) | HTTP | Gateway `upstream attempt failed` (CloudWatch) |
+|---|---|---|---|
+| Step 1 | 6, 23:17:14-23:18:21Z | 41 × 200 (1 cut mid-stream), 377 × 429, 92 × 502, 90 × 503 | 92, 23:17:47.795-23:17:53.538Z: 91 `ConnectError`, 1 `ReadError` (qwen3-8b) |
+| Step 2 | 6, 23:20:43-23:21:55Z | 52 × 200 (1 cut mid-stream), 372 × 429, 76 × 502, 100 × 503 | 76, 23:21:24.569-23:21:29.772Z: all `ConnectError` |
+| Step 3 | 6, 23:24:17-23:25:23Z | 47 × 200 (1 cut mid-stream), 395 × 429, 84 × 502, 74 × 503 | 84, 23:24:31.920-23:24:37.029Z: all `ConnectError` |
+
+Per batch, in the windows (times from the loop's `batches.log`, 8B/70B where they differ;
+each batch is 100 requests, and each of the other 14 batches was 100 × 200):
+
+| Recreate | Batch (start-end) | qwen3-8b (`b20-1`) | llama-3.3-70b-instruct-fp8 (`b20-2`) |
+|---|---|---|---|
+| Step 1 | 23:17:14-23:17:56/57Z (the recreate's) | 19 × 200, 13 × 429, 50 × 502, 18 × 503 | 20 × 200 (1 cut mid-stream), 13 × 429, 42 × 502, 25 × 503 |
+| Step 1 | 23:17:57/58-23:18:09Z | 87 × 429, 13 × 503 | 87 × 429, 13 × 503 |
+| Step 1 | 23:18:09-23:18:21/20Z | 2 × 200, 88 × 429, 10 × 503 | 89 × 429, 11 × 503 |
+| Step 2 | 23:20:43-23:21:32Z (the recreate's) | 26 × 200, 9 × 429, 42 × 502, 23 × 503 | 26 × 200 (1 cut mid-stream), 8 × 429, 34 × 502, 32 × 503 |
+| Step 2 | 23:21:32-23:21:43Z | 89 × 429, 11 × 503 | 89 × 429, 11 × 503 |
+| Step 2 | 23:21:43-23:21:55/54Z | 88 × 429, 12 × 503 | 89 × 429, 11 × 503 |
+| Step 3 | 23:24:18/17-23:24:41Z (the recreate's) | 8 × 200, 34 × 429, 44 × 502, 14 × 503 | 9 × 200 (1 cut mid-stream), 33 × 429, 40 × 502, 18 × 503 |
+| Step 3 | 23:24:41-23:24:53Z | 88 × 429, 12 × 503 | 88 × 429, 12 × 503 |
+| Step 3 | 23:24:53-23:25:23Z | 15 × 200, 76 × 429, 9 × 503 | 15 × 200, 76 × 429, 9 × 503 |
+
+The first failed request of each window is the gateway's first `upstream attempt failed`
+line above. The load tool keeps per-batch counts and distinct errors, not per-request times
+(`services/devstack/src/loom_devstack/loadtest.py:146-160`), so the last 429 and 503 of each
+window are known only to the batch: they came before the end of its last failing batch,
+23:18:20/21Z, 23:21:54/55Z and 23:25:23Z.
+
+The cause is the same in each window. The poolmgr update stops the `loom-poolmgr run`
+process; on its way out, after `manager.stop()`, it closes the mock backend, and
+`LocalServing.aclose()` terminates every local pod
+(`services/poolmgr/src/loom_poolmgr/cli.py:273-276`,
+`services/poolmgr/src/loom_poolmgr/local.py:180-184`). Requests in flight either fail
+before the header (the one `ReadError`, a 502) or have their stream cut after a 200 (the
+three above), and the next ones cannot connect (`ConnectError`): 502. The 252 gateway lines
+equal the 252 client 502s, per model too (136 qwen3-8b, 116 70B). Then the model answers 503
+`model_unavailable` until the new manager's pods are ready (about 24 s). The gateway
+reserves the rate-limit tokens before the pool check
+(`services/gateway/src/loom_gateway/app.py:431-433`), and releasing a reservation that was
+never dispatched keeps its rpm token spent
+(`services/platform_common/src/loom_platform/limiter.py:197-198`). So the fast 503s use up
+the key's 60 requests a minute and 429s follow, also after the pods are ready, until the
+minute passes.
+
+**Trust failures: 0.** CloudWatch `/loom/platform` since 23:12:32Z with the trust-reason
+filter (`CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`,
+`PEER_DID_NOT_RETURN_A_CERTIFICATE`, `certificate required`): 0 lines in `loom-gateway`
+and 0 in `loom-poolmgr`; the gateway's `docker logs` also 0. Proxies: the `TLS handshake
+with ... failed` lines in `/var/lib/loom/poolmgr/pods/*/proxy.log` since 23:12:32Z were 0
+at every gate and at the end (23:30:32Z, Run Command
+ce7e9ea0-5a2c-4e47-8059-732c2bfc7811), trust-reason lines 0, 2 pod directories each time.
+
+**Caveat on the proxy half.** The session's B20 sheet (not in the repository) assumed that
+pods dying with a recreated manager keep their directories. They do not: on the `loom-poolmgr run` process's way out, after
+`manager.stop()`, `LocalServing.aclose()` terminates every local pod (`cli.py:273-276`,
+`local.py:180-184`), and terminating a pod removes its directory,
+`proxy.log` included (`local.py:171`). The box agreed: only 2 pod directories at every
+check. So the proxy-side check saw each set of pods from its start up to the gate that
+read it; lines a set wrote between that gate and the next recreate went with its
+directory. The gateway side (CloudWatch) covers the whole window.

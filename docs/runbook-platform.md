@@ -207,7 +207,8 @@ and the rate-limit module).
 **Run loom-deploy: in an interactive session.** `apply`, `rollback` and `acceptance` take
 minutes, and `acceptance` stops for operator input (m3-g, m3-s). Run Command shows no
 output until the command ends, and `aws ssm wait command-executed` gives up after about
-100 seconds, so none of the three can be driven that way. Open a session and define a
+100 seconds, so none of the three can be driven that way (an `apply` polled with
+`get-command-invocation` can: "SSM sessions in practice" below). Open a session and define a
 helper (the commands below that say `loom_deploy` mean this one, in the session):
 
 ```sh
@@ -247,6 +248,22 @@ loom_deploy_remote() {  # usage: loom_deploy_remote <loom-deploy arguments...>, 
   [ "$st" = Success ]  # the helper's exit status is the remote command's outcome
 }
 ```
+
+**SSM sessions in practice** (Stage B, 2026-12-02):
+
+- Paste one line at a time: a multi-line paste into the session gets mangled (the lines
+  run together). Type the helper above as single lines (`loom_deploy() { ...; }` on one
+  line, without the `\`).
+- A session closes after 20 minutes idle. Reconnect with `aws ssm start-session --region
+  $AWS_REGION --target $INSTANCE`, run `bash`, then the `export` line and the
+  `loom_deploy` definition again.
+- Steps that need no operator input can run as Run Command (`AWS-RunShellScript`, as
+  root) instead: B20's step 2(a), its three full `apply`s and every gate ran so, polled
+  with `get-command-invocation` (not `aws ssm wait`). Send one at a time, and first check
+  that none is in progress: `aws ssm list-commands --region $AWS_REGION --filters
+  key=Status,value=InProgress --no-paginate --query 'length(Commands)' --output text`
+  prints `0` (without `--no-paginate` it prints one count per page). `acceptance` still
+  needs a session (m3-g and m3-s wait for the operator).
 
 **First issuance (staging certificates).** Let's Encrypt's production CA rate-limits
 failures, so the first deploy gets staging certificates, then production. In the session:
