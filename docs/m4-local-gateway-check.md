@@ -146,7 +146,7 @@ both models"):
 
 - the Elastic IP as the pods' allowlisted source, with the laptop as the other IP;
 - RTT, TTFT and the load test from us-east-1 against the Lab plus that RTT;
-- lease records written to real S3 under the instance role, and the serving reaper
+- lease records written to real S3 with the lease writer's key, and the serving reaper
   Lambda live with alarm P1 (its only backstop for a pod stuck before its container
   starts);
 - the RunPod key, pod CA and SSH key from Secrets Manager; M4-1's `pod-ca-next` rendering;
