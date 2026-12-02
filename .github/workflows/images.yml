@@ -165,9 +165,12 @@ jobs:
           # The bundle: the deploy/ directory's files at the archive's root.
           (cd deploy && find . -type f -printf '%P\n' | sort \
             | tar --no-recursion --mtime=@0 --owner=0 --group=0 --numeric-owner -czf ../out/deploy.tar.gz -T -)
-          tar -tzf out/deploy.tar.gz | grep -qx compose.prod.yml
-          tar -tzf out/deploy.tar.gz | grep -qx "$PODPROXY_PATH"
-          tar -tzf out/deploy.tar.gz | grep -qx acceptance-requests/manifest.json
+          # List once, then grep the list: `tar -tzf | grep -q` fails under pipefail when grep
+          # exits at its match and tar hits a closed pipe ("tar: stdout: write error").
+          listing=$(tar -tzf out/deploy.tar.gz)
+          for f in compose.prod.yml "$PODPROXY_PATH" acceptance-requests/manifest.json; do
+            grep -qxF -- "$f" <<<"$listing" || { echo "deploy.tar.gz lacks $f"; exit 1; }
+          done
           migrations=$(find services/platform_common/src/loom_platform/migrations -name '*.sql' | wc -l)
           jq -n \
             --arg sha "$sha" \
