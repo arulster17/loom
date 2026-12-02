@@ -688,6 +688,14 @@ def memory_numbers() -> dict[str, Any]:
     return out
 
 
+def c5b_measured_off(c5b: dict[str, Any]) -> bool:
+    """The rehearsal's C5b measured its outcome (`measured`) and the cut did not fire or
+    came at 6 MB or more: the gate is off for the paid sessions (§3 step 1)."""
+    if not c5b.get("measured"):
+        return False
+    return not (c5b.get("cut_fired") and int(c5b.get("bytes_at_cut") or 0) < GATE_BYTES)
+
+
 def public_gateway(domain: str | None) -> str:
     """The gateway's public URL, the path the paid runs use (§3 step 1, §4 C5)."""
     return f"https://api.{domain}/v1"
@@ -697,9 +705,12 @@ def check_rehearsal(
     rehearsal: dict[str, Any] | None, release: str | None, domain: str | None
 ) -> list[str]:
     """§4 C0, §3 step 1: a paid session needs the free rehearsal's report for this
-    release, passed and not stopped (it covers the driver and the control-plane paths on
-    the same commit), run on the box (not `--local`) through the public URL (its C5a and
-    C5b measure Caddy, Docker's NAT and both TCP legs: the C5b gate rests on it)."""
+    release, run on the box (not `--local`) through the public URL (its C5a and C5b
+    measure Caddy, Docker's NAT and both TCP legs: the C5b gate rests on it), not stopped,
+    and every item PASS (it covers the driver and the control-plane paths on the same
+    commit). One exception (§3 step 1): a C5b that FAILed because its measured cut did not
+    come under 6 MB (`c5b_measured_off`) does not block the paid sessions; `c5b_gate` then
+    switches their C5b off (recorded NOT RUN; C5a still runs) until a re-plan."""
     if rehearsal is None:
         return ["no rehearsal report (m4-rehearse.json): run `loom-m4-acceptance rehearse`"]
     got = str(rehearsal.get("release") or "")
@@ -714,8 +725,16 @@ def check_rehearsal(
             f"the rehearsal went through {session.get('gateway_url')}, not the public URL"
             f" {public_gateway(domain)} (§3 step 1)"
         )
-    if rehearsal.get("passed") is not True:
-        out.append("the rehearsal of this release did not pass")
+    excused = c5b_measured_off(session.get("c5b") or {})
+    items = rehearsal.get("items") or []
+    failed = [
+        f"{i.get('item')} {i.get('status')}"
+        for i in items
+        if i.get("status") != "PASS"
+        and not (i.get("item") == "c5b" and i.get("status") == "FAIL" and excused)
+    ]
+    if not items or failed:
+        out.append(f"the rehearsal of this release did not pass: {failed or 'no items'}")
     if rehearsal.get("stop"):
         out.append(f"the rehearsal stopped ({(rehearsal.get('stop') or {}).get('reason')})")
     return out
@@ -725,7 +744,10 @@ def check_before_70b(
     eight_b: dict[str, Any] | None, release: str | None, start: M4Start
 ) -> list[str]:
     """§3 step 4: the 70B only after every 8B gate passed, on the same release; and
-    M4's start recorded, or the 8B's spend would drop out of M4-to-date."""
+    M4's start recorded, or the 8B's spend would drop out of M4-to-date. `passed`
+    counts NOT RUN as passing, so the 8B's items are read too: an item recorded NOT RUN
+    (a MANUAL step that timed out, C19 left mid-rollover, C3) refuses the 70B; only C5b
+    switched off by its gate (§3 step 1) is an intended NOT RUN."""
     out = []
     if eight_b is None:
         out.append("no 8B report (m4-8b.json): the 70B runs only after the 8B passed")
@@ -737,6 +759,17 @@ def check_before_70b(
             )
         if eight_b.get("passed") is not True:
             out.append("the 8B session did not pass")
+        gate_off = ((eight_b.get("session") or {}).get("c5b_gate") or {}).get("enabled") is False
+        not_run = [
+            str(i.get("item"))
+            for i in eight_b.get("items") or []
+            if i.get("status") == "NOT RUN" and not (i.get("item") == "c5b" and gate_off)
+        ]
+        if not_run:
+            out.append(
+                f"the 8B session did not run {', '.join(not_run)}: the 70B needs every 8B"
+                " gate passed (§3 step 4): rerun the 8B session"
+            )
     if start.started_at is None:
         out.append(f"{START_FILE} has no started_at: M4-to-date would leave out the 8B's spend")
     return out

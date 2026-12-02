@@ -773,8 +773,11 @@ def slow_reader_client(ctx: SessionCtx) -> httpx.Client:
 def c5b(ctx: SessionCtx, res: ItemResult) -> None:
     """C5b: slow reader (SO_RCVBUF 4096): read 10 content chunks, then stop reading and
     stay connected until the gateway cuts the stream (`client_too_slow`). Sets
-    `ctx.shared["c5b"] = {"cut_fired", "bytes_at_cut", ...}` whatever the outcome: the
-    driver copies it into the report's `session.c5b`, the next session's gate."""
+    `ctx.shared["c5b"] = {"cut_fired", "bytes_at_cut", "measured", ...}` whatever the
+    outcome: the driver copies it into the report's `session.c5b`, the next session's
+    gate. `measured` is true once the outcome is known (no row while the driver stayed
+    connected: not cut; else the cut's counters and bytes), so a C5b that failed before
+    that never reads as "not cut" (`m4_acceptance.check_rehearsal`)."""
     _org(ctx)
     rep = replica_id(ctx)
     gate: dict[str, Any] = {"cut_fired": False, "bytes_at_cut": 0, "bytes_source": None}
@@ -821,6 +824,8 @@ def c5b(ctx: SessionCtx, res: ItemResult) -> None:
             row = wait_usage(ctx, [rid], wait_s).get(rid)
             cut_after = ctx.clock.monotonic() - t_stop
             res.numbers.update(request_id=rid, cut_wait_s=round(wait_s, 1))
+            if row is None:  # measured: the gateway did not cut within the wait
+                gate.update(measured=True, request_id=rid)
             check(
                 row is not None,
                 f"C5b: no usage row within {wait_s:.0f} s while the driver stayed connected"
@@ -847,6 +852,7 @@ def c5b(ctx: SessionCtx, res: ItemResult) -> None:
         res.notes.append(f"the gateway's log could not be read: {e}")
     received = int(cut_line["received_bytes"]) if cut_line else None
     gate.update(
+        measured=True,
         cut_fired=bool(cuts >= 1 and row["status"] == "aborted"),
         bytes_at_cut=received if received is not None else estimate,
         bytes_source="gateway_log" if received is not None else "estimate",

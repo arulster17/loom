@@ -40,6 +40,15 @@ RELEASE = "a" * 40
 PUBLIC = "https://api.example.test/v1"  # box_args' domain
 
 
+def items_of(phase: str, **status: str) -> list[dict[str, Any]]:
+    """A report's `items` as `M4Report.to_json` writes them: every item of the phase PASS
+    unless `status` says otherwise."""
+    return [
+        {"item": i, "title": i, "status": status.get(i, "PASS"), "numbers": {}, "notes": []}
+        for i in m4.run_order(phase)
+    ]
+
+
 def serving(phase: str, **spend: Any) -> ServingConfig:
     text = (DEPLOY / f"serving.m4-{phase}.yaml").read_text().replace("__LOOM_ELASTIC_IP__", EIP)
     doc = yaml.safe_load(text)
@@ -336,12 +345,20 @@ def box_ready(
                 "release": RELEASE,
                 "passed": True,
                 "stop": None,
-                "session": {"c5b": gate, "gateway_url": PUBLIC},
+                "items": items_of("rehearse"),
+                "session": {"c5b": {**gate, "measured": True}, "gateway_url": PUBLIC},
             }
         )
     )
     (acc / "m4-8b.json").write_text(
-        json.dumps({"release": RELEASE, "passed": True, "session": {"c5b": gate}})
+        json.dumps(
+            {
+                "release": RELEASE,
+                "passed": True,
+                "items": items_of("8b"),
+                "session": {"c5b": gate, "c5b_gate": {"enabled": True}},
+            }
+        )
     )
     for rel in m4_lab.LAB_FILES:
         f = Path(ctx.args.lab_root) / rel
@@ -472,7 +489,8 @@ def mutate_old_rehearsal(ctx: SessionCtx, k: Kit) -> None:
 
 def mutate_failed_rehearsal(ctx: SessionCtx, k: Kit) -> None:
     path = ctx.acceptance_dir / "m4-rehearse.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), "passed": False}))
+    doc = json.loads(path.read_text())
+    path.write_text(json.dumps({**doc, "passed": False, "items": items_of("rehearse", c10="FAIL")}))
 
 
 def mutate_lab_rate(ctx: SessionCtx, k: Kit) -> None:
@@ -678,7 +696,13 @@ def test_a_local_rehearsal_c0_needs_no_release_json_and_notes_other_orgs(
 
 def test_a_paid_c0_refuses_a_local_rehearsal_report() -> None:
     session = {"local": True, "gateway_url": PUBLIC}
-    local = {"release": RELEASE, "passed": True, "stop": None, "session": session}
+    local = {
+        "release": RELEASE,
+        "passed": True,
+        "stop": None,
+        "items": items_of("rehearse"),
+        "session": session,
+    }
     got = m4.check_rehearsal(local, RELEASE, "example.test")
     assert got == ["the rehearsal report is a local one (--local, the dev stack), not the box's"]
     box = {**local, "session": {"gateway_url": PUBLIC}}
@@ -692,7 +716,13 @@ def test_a_paid_c0_refuses_a_rehearsal_that_skipped_the_public_url(gateway: str 
     """§3 step 1: the rehearsal's C5a and C5b go through Caddy, Docker's NAT and the
     public URL, the path the paid runs use; a report that went elsewhere (or does not say)
     cannot gate the paid C5b."""
-    doc = {"release": RELEASE, "passed": True, "stop": None, "session": {"gateway_url": gateway}}
+    doc = {
+        "release": RELEASE,
+        "passed": True,
+        "stop": None,
+        "items": items_of("rehearse"),
+        "session": {"gateway_url": gateway},
+    }
     got = m4.check_rehearsal(doc, RELEASE, "example.test")
     assert got == [f"the rehearsal went through {gateway}, not the public URL {PUBLIC} (§3 step 1)"]
 
@@ -851,3 +881,147 @@ def test_the_local_load_goes_to_the_published_port(tmp_path: Path) -> None:
     assert load.load_url(ctx) == "http://gateway:8080/v1"
     ctx.args.local = True
     assert load.load_url(ctx) == "http://localhost:18080/v1"
+
+
+# -- the rehearsal's C5b and the 8B's NOT RUN items (§3 steps 1 and 4)
+
+
+def rehearsal_doc(record: dict[str, Any], **status: str) -> dict[str, Any]:
+    return {
+        "release": RELEASE,
+        "passed": all(v == "PASS" for v in status.values()),
+        "stop": None,
+        "items": items_of("rehearse", **status),
+        "session": {"c5b": record, "gateway_url": PUBLIC},
+    }
+
+
+NOT_CUT = {"measured": True, "cut_fired": False, "bytes_at_cut": 0}
+LATE_CUT = {"measured": True, "cut_fired": True, "bytes_at_cut": 7_000_000}
+EARLY_CUT = {"measured": True, "cut_fired": True, "bytes_at_cut": 2_000_000}
+
+
+@pytest.mark.parametrize(
+    ("c5b", "status", "ok", "gate"),
+    [
+        # §3 step 1: the cut did not fire, or not under 6 MB: the paid sessions run with
+        # C5b off (C5a still runs) rather than not at all.
+        (NOT_CUT, {"c5b": "FAIL"}, True, "was not cut"),
+        (LATE_CUT, {"c5b": "FAIL"}, True, "not under 6 MB"),
+        (EARLY_CUT, {}, True, "rehearsal cut at 2000000"),
+        # The cut fired under 6 MB but C5b failed (its billing): that is a real failure.
+        (EARLY_CUT, {"c5b": "FAIL"}, False, None),
+        # C5b failed before it knew whether the cut fired: not an excuse.
+        ({"cut_fired": False, "bytes_at_cut": 0}, {"c5b": "FAIL"}, False, None),
+        # Another item failed, or did not run: the rehearsal did not pass.
+        (NOT_CUT, {"c5b": "FAIL", "c5a": "FAIL"}, False, None),
+        (EARLY_CUT, {"c10": "NOT RUN"}, False, None),
+    ],
+)
+def test_a_rehearsal_whose_cut_did_not_fire_switches_c5b_off_and_lets_the_sessions_run(
+    c5b: dict[str, Any], status: dict[str, str], ok: bool, gate: str | None
+) -> None:
+    doc = rehearsal_doc(c5b, **status)
+    got = m4.check_rehearsal(doc, RELEASE, "example.test")
+    if not ok:
+        assert len(got) == 1 and "did not pass" in got[0], got
+        return
+    assert got == []
+    enabled, why = m4.c5b_gate("8b", RELEASE, doc, None)
+    assert enabled is (c5b is EARLY_CUT) and gate in why
+
+
+def test_the_8b_runs_with_c5b_off_after_a_rehearsal_that_did_not_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    (ctx.acceptance_dir / "m4-rehearse.json").write_text(
+        json.dumps(rehearsal_doc(NOT_CUT, c5b="FAIL"))
+    )
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert ctx.c5b_enabled is False and "was not cut" in ctx.c5b_gate["why"]
+
+
+def eight_b_with(path: Path, *, gate: bool = True, **status: str) -> None:
+    doc = json.loads(path.read_text())
+    doc["items"] = items_of("8b", **status)
+    doc["session"]["c5b_gate"] = {"enabled": gate}
+    path.write_text(json.dumps(doc))  # `passed` stays true: NOT RUN counts as passing
+
+
+@pytest.mark.parametrize(
+    ("status", "gate", "refused"),
+    [
+        ({"c19": "NOT RUN"}, True, "did not run c19"),  # mid-rollover after step 1's timeout
+        ({"c3": "NOT RUN"}, True, "did not run c3"),
+        ({"c5b": "NOT RUN"}, True, "did not run c5b"),  # the gate was on: not intended
+        ({"c5b": "NOT RUN"}, False, None),  # switched off by its gate: intended
+        ({"c5b": "NOT RUN", "c18": "NOT RUN"}, False, "did not run c18"),
+    ],
+)
+def test_the_70b_c0_refuses_an_8b_item_that_did_not_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: dict[str, str],
+    gate: bool,
+    refused: str | None,
+) -> None:
+    """§3 step 4: the 70B only after every 8B gate passed, and the 8B is the real-pod
+    smoke for the CA rollover (step 2): an 8B MANUAL step that timed out (recorded NOT
+    RUN, which `passed` counts as passing) refuses the 70B. Only C5b switched off by
+    its gate is an intended NOT RUN."""
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    eight_b_with(ctx.acceptance_dir / "m4-8b.json", gate=gate, **status)
+    answer_manual(ctx, k.clock, "c0", CONFIRM_70B, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    if refused is None:
+        assert res.status == "PASS", res.notes
+    else:
+        assert res.status == "FAIL" and any(refused in n for n in res.notes), res.notes
+        assert not ctx.report.manual
+
+
+# -- C0's 70B MANUAL gates (§4 C0, §6: P11 live, the FP8 smoke passed)
+
+CONFIRM_70B = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        ({k: v for k, v in CONFIRM_70B.items() if k != "p11_reaper_live"}, "lacks"),
+        ({k: v for k, v in CONFIRM_70B.items() if k != "fp8_smoke_passed"}, "lacks"),
+        ({**CONFIRM_70B, "p11_reaper_live": False}, "not confirmed: ['p11_reaper_live']"),
+        ({**CONFIRM_70B, "fp8_smoke_passed": False}, "not confirmed: ['fp8_smoke_passed']"),
+        ({**CONFIRM_70B, "fp8_smoke_passed": "yes"}, "not confirmed: ['fp8_smoke_passed']"),
+    ],
+)
+def test_the_70b_c0_needs_p11_live_and_the_smoke_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], why: str
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    answer_manual(ctx, k.clock, "c0", answer, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any(why in n for n in res.notes), res.notes
+    assert "p11_reaper_live" in ctx.report.manual[-1]["prompt"]
+    assert "fp8_smoke_passed" in ctx.report.manual[-1]["prompt"]
+    assert M4Start.load(ctx.acceptance_dir / START_FILE).fp8_smoke_runs == []  # not recorded
+
+
+def test_the_8b_c0_does_not_ask_for_the_70bs_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    prompt = ctx.report.manual[-1]["prompt"]
+    assert "p11_reaper_live" not in prompt and "fp8_smoke_passed" not in prompt

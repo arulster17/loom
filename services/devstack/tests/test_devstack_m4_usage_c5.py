@@ -211,7 +211,7 @@ def test_c5b_passes_and_records_the_gate_from_the_gateway_log(
     res = ItemResult("c5b", "C5b")
     usage.c5b(env.ctx, res)
     gate = env.ctx.shared["c5b"]
-    assert gate["cut_fired"] is True
+    assert gate["cut_fired"] is True and gate["measured"] is True
     assert gate["bytes_at_cut"] == 470_000 and gate["bytes_source"] == "gateway_log"
     assert gate["billed_completion_tokens"] == 300
     assert abs(gate["estimate_bytes"] - 300 * gate["mean_chunk_bytes"]) <= 300
@@ -256,7 +256,9 @@ def test_c5b_fails_and_says_so_in_the_gate_when_never_cut(
     res = ItemResult("c5b", "C5b")
     with pytest.raises(AcceptanceError, match="never cut"):
         usage.c5b(env.ctx, res)
+    # Measured: the rehearsal's gate is then off, not the rehearsal refused (§3 step 1).
     assert env.ctx.shared["c5b"]["cut_fired"] is False
+    assert env.ctx.shared["c5b"]["measured"] is True
     assert env.kit.clock.t >= usage.C5B_CUT_WAIT_MIN_S
 
 
@@ -280,3 +282,17 @@ def test_c5b_fails_when_the_stream_completed(
     with pytest.raises(AcceptanceError, match="completed while the driver read nothing"):
         usage.c5b(env.ctx, ItemResult("c5b", "C5b"))
     assert env.ctx.shared["c5b"]["cut_fired"] is False
+    assert env.ctx.shared["c5b"]["measured"] is True
+
+
+def test_c5b_that_fails_before_its_outcome_is_not_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stream shorter than 10 content chunks says nothing about the cut: the gate
+    record stays unmeasured, so the rehearsal does not pass (`check_rehearsal`)."""
+    env = usage_ctx(tmp_path, monkeypatch)
+    slow_setup(env, monkeypatch, logs="")
+    route_abort(env, chunks=5, billed=5, generated=5, status="ok", reason="none")
+    with pytest.raises(AcceptanceError, match="ended after"):
+        usage.c5b(env.ctx, ItemResult("c5b", "C5b"))
+    assert not env.ctx.shared["c5b"].get("measured")
