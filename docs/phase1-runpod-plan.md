@@ -476,8 +476,9 @@ plan`) was built in four areas and merged into `phase1-m3` on 2026-11-19: Terraf
 `deploy/compose.prod.yml`, Caddy, the acceptance driver `loom-m3-acceptance`); Stripe test
 mode (webhooks, `resolve`, migration 0012); and the pod PKI (CA expiry gauge, gateway
 client-certificate rotation, `rekey`, `new-ca`). It is tested offline: Terraform under
-`mock_provider`, the production stack run locally (A15), no AWS or Stripe calls. Still
-open: A28 (`terraform plan` with the user's read-only credentials, spec §5.5 and §13).
+`mock_provider`, the production stack run locally (A15), no AWS or Stripe calls. A28
+(`terraform plan` with the user's read-only credentials, spec §5.5 and §13) passed on
+2026-12-01 ([phase1-m3-acceptance.md](phase1-m3-acceptance.md)).
 The final verification at the branch head passed (2a2c23e) and Stage A was merged into
 `main` on 2026-11-20 (PR #15, merge commit eabdc7e, every CI job passing). Stage B (`terraform apply`, DNS, deploy, the live acceptance
 B1-B26, teardown) needs the user's separate yes with its cap ($25 over a 14-day window; a

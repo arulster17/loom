@@ -156,8 +156,8 @@ uv run bench site build                              # results site in site/_bui
   (#12-#14; [docs/phase1-runpod-plan.md](docs/phase1-runpod-plan.md#follow-ups-from-the-m1-pre-merge-review-2026-11-15)).
 - **M3 Stage A (free: code, tests, runbooks, Terraform up to `terraform plan`)** was
   merged into `main` on 2026-11-20 (PR #15). It is offline and mock: nothing is applied,
-  nothing serves traffic. Still open: A28 (`terraform plan` with the user's read-only
-  credentials). **Stage B** (`terraform apply`, DNS, deploy, the live acceptance,
+  nothing serves traffic. A28 (`terraform plan` with the user's read-only credentials)
+  passed on 2026-12-01. **Stage B** (`terraform apply`, DNS, deploy, the live acceptance,
   teardown) has not run: it spends money and needs a separate yes with its cap
   ([docs/phase1-m3-acceptance.md](docs/phase1-m3-acceptance.md)).
 - **Perf track (profiling and roofline, speculative decoding): runs done**

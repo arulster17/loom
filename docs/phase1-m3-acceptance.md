@@ -94,8 +94,49 @@ On the combined tree (stripe 4432a23, pki 757b111, deploy 52ea0cd, infra 2a52a13
 Flake recipe (10 sessions of `-n 4 --count 2` under CPU load) on the new and changed test
 files: 0 flaky.
 
-Not checked here: `terraform plan` against the real account (A28, needs read-only AWS
-credentials from the user), and the runbooks' commands on a real box (Stage B).
+Not checked here: the runbooks' commands on a real box (Stage B). A28 ran later, on
+2026-12-01 (below).
+
+## A28: `terraform plan` against the real account (2026-12-01)
+
+`terraform plan` of `infra/aws/platform` at `main` ba183ed, with the read-only profile
+(IAM user `loom-readonly`: `ReadOnlyAccess` plus an explicit deny of
+`secretsmanager:GetSecretValue`), region `us-east-1`, the local backend of
+`backend_override.tf` and the gitignored `terraform.tfvars` of Stage B (domain
+`jacamar.dev`, brand Jacamar, budget $75, releases bucket `jacamar-releases-<account id>`,
+`route53_zone_id` unset because DNS is at Porkbun, `create_github_oidc_provider` true
+because the account has no GitHub OIDC provider). Terraform 1.16.7 from the digest-pinned
+image CI uses; `init` kept the committed lock file. **Passed.**
+
+| A28 criterion | Result |
+|---|---|
+| No errors | `init` and `plan` exit 0; the only data sources read are the region, partition, caller identity, availability zones, the public AL2023 arm64 AMI parameter and the reaper's `archive_file` |
+| Resource count and names as `infra/aws/platform/README.md` lists | `Plan: 126 to add, 0 to change, 0 to destroy.` Every per-type count equals the README's (91 blocks, 126 instances: 25 alarms, 14 secrets and 14 secret policies, 6 ECR repositories and lifecycle policies, 0 Route 53 records, 4 roles, 2 IAM users, 2 buckets, ...). The names match the spec and the deploy code: secrets `loom/platform/*` (the 11 of M3 with `pod-ca-next`, and M4's `poolmgr-runpod-key`, `poolmgr-ssh`, `poolmgr-lease-writer`), ECR `loom/{gateway,billing,web,poolmgr,devstack,caddy}`, alarms `loom-platform-*` as spec §5.3, buckets `loom-platform-leases-<account id>` and `jacamar-releases-<account id>` |
+| No replacement of anything outside the stack | Creates only: no update, replace, destroy or import. The default security group managed is the new VPC's. Read-only AWS calls found none of the planned names already taken (IAM roles, users, instance profile, OIDC provider, ECR, log groups, secrets including those pending deletion, SNS, SSM, Lambda, EventBridge, SES, RDS, budgets, health checks, DLM); both bucket names answer 404. The existing bench bucket and IAM users appear nowhere in the plan, and the bench reapers act only on `loom:managed` resources, a tag the stack does not use |
+
+Also checked, with read-only calls: no Elastic IP is in use (quota 5); the AMI is
+arm64 and the instance type is offered in the planned zones; the RDS class is orderable.
+
+What the plan cannot show, and what Stage B checks instead:
+
+- The IAM, trust, bucket and secret policies are `(known after apply)`: they were read in
+  the source (`iam.tf`, `s3.tf`, `secrets.tf`) and the `terraform test` suite, not in the
+  plan. The secret policies deny `GetSecretValue` to every principal but the reader role,
+  so the operator's admin credentials cannot read the values back either (writes work).
+- The site parameter `/loom/platform/site` holds values known only after apply; check its
+  domain and brand with `aws ssm get-parameter` after B2.
+- SES is in the sandbox (no production access yet). The apply does not need it; request
+  production access right after B2 (runbook §3).
+- Lambda's account concurrency is 10; the plan reserves none, so no effect.
+
+Cost (not an A28 criterion, found by the same review): M4's three secrets and the lease
+writer are in this plan, so Stage B's apply starts them (+$1.20 a month, about $64.20 in
+all by spec §14's count; the user agreed to that on 2026-12-01). Spec §14's "~15 custom
+metrics $4.50" is low: `deploy/cloudwatch-agent.json` publishes about 61 metrics at start
+(the `[model,*]` sets of the pool manager's counters and billing's per-type, per-status
+and per-path sets, all created at 0), about $18 a month, which puts the stack near $74-78
+against the $75 account budget. Settle that (trim the dimension sets no alarm reads, or
+restate the figure) before Stage B's yes.
 
 ## Known gaps accepted for M3
 
