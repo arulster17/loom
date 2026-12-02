@@ -487,7 +487,8 @@ class PoolmgrExec:
         code, out, err = self.runner(["docker", *argv], stdin, timeout)
         if code != 0:
             # A script's traceback can name the bucket or an ARN: never the account id.
-            raise AcceptanceError(f"docker {' '.join(argv[:3])}: exit {code}: {redact(err[-500:])}")
+            # Redact before cutting: a cut inside the ARN leaves digits no pattern matches.
+            raise AcceptanceError(f"docker {' '.join(argv[:3])}: exit {code}: {redact(err)[-500:]}")
         return out
 
     def container(self) -> str:

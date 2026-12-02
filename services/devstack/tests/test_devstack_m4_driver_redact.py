@@ -71,6 +71,21 @@ def test_a_failed_scripts_stderr_reaches_no_error_note_or_report(tmp_path: Path)
     assert ACCOUNT not in json.dumps(ctx.report.to_json(), default=str)
 
 
+def test_a_long_stderr_cut_inside_the_account_id_leaks_no_digits() -> None:
+    """`PoolmgrExec` keeps only the end of a long stderr: it must redact before it cuts,
+    or a cut inside the ARN leaves account digits no pattern matches any more."""
+    arn = f"arn:aws:iam::{ACCOUNT}:user/loom-poolmgr-lease-writer"
+    tail = arn[arn.index(ACCOUNT) + 4 :] + " is not authorized\n"
+    err = "x" * 1000 + arn[: arn.index(ACCOUNT) + 4] + tail + "y" * (500 - len(tail))
+
+    def runner(argv: Sequence[str], stdin: str | None, timeout: float) -> tuple[int, str, str]:
+        return 1, "", err
+
+    with pytest.raises(AcceptanceError) as e:
+        PoolmgrExec("loom", runner=runner, container_id="c")._run(["exec", "c", "python"])
+    assert ACCOUNT[4:] not in str(e.value)
+
+
 @pytest.mark.parametrize("stop", [True, False])
 def test_a_stop_detail_never_holds_the_account_id(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], stop: bool
