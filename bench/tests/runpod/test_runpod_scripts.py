@@ -280,6 +280,9 @@ def test_in_pod_terminate_uses_the_pod_key_from_its_environment() -> None:
     m = re.search(r"^TERMINATE_PY='(.*?)'$", body, re.MULTILINE | re.DOTALL)
     assert m is not None
     code = m.group(1)
+    # A fresh list per run: `seen` is class state, shared by every run in this worker
+    # (pytest-repeat's copies included).
+    _GraphqlHandler.seen = []
     server = HTTPServer(("127.0.0.1", 0), _GraphqlHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

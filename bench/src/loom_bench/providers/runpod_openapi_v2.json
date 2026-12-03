@@ -21,14 +21,23 @@
   ],
   "closed": [
    "ConflictResponseClosed",
+   "CpuConfigClosed",
    "ErrorResponseClosed",
+   "GpuConfigClosed",
    "ListNetworkVolumesResponseClosed",
    "ListPodsResponseClosed",
    "ListQueuedPodsResponseClosed",
    "NetworkVolumeClosed",
    "PaginationClosed",
    "PodClosed",
-   "QueuedPodClosed"
+   "PodGlobalNetworkingClosed",
+   "PodGpuUtilizationClosed",
+   "PodRuntimeClosed",
+   "PodRuntimePortClosed",
+   "PodSshClosed",
+   "PodSshEndpointClosed",
+   "QueuedPodClosed",
+   "UtilizationClosed"
   ]
  },
  "components": {
@@ -1632,8 +1641,110 @@
      ]
     ]
    },
+   "PodRuntimePortClosed": {
+    "$ref": "#/components/schemas/PodRuntimePort",
+    "unevaluatedProperties": false
+   },
+   "PodGpuUtilizationClosed": {
+    "$ref": "#/components/schemas/PodGpuUtilization",
+    "unevaluatedProperties": false
+   },
+   "UtilizationClosed": {
+    "$ref": "#/components/schemas/Utilization",
+    "unevaluatedProperties": false
+   },
+   "PodRuntimeClosed": {
+    "$ref": "#/components/schemas/PodRuntime",
+    "properties": {
+     "ports": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodRuntimePortClosed"
+      }
+     },
+     "gpus": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodGpuUtilizationClosed"
+      }
+     },
+     "cpu": {
+      "$ref": "#/components/schemas/UtilizationClosed"
+     },
+     "memory": {
+      "$ref": "#/components/schemas/UtilizationClosed"
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "GpuConfigClosed": {
+    "$ref": "#/components/schemas/GpuConfig",
+    "unevaluatedProperties": false
+   },
+   "CpuConfigClosed": {
+    "$ref": "#/components/schemas/CpuConfig",
+    "unevaluatedProperties": false
+   },
+   "PodSshEndpointClosed": {
+    "$ref": "#/components/schemas/PodSshEndpoint",
+    "unevaluatedProperties": false
+   },
+   "PodSshClosed": {
+    "$ref": "#/components/schemas/PodSsh",
+    "properties": {
+     "proxy": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodSshEndpointClosed"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "direct": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodSshEndpointClosed"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "PodGlobalNetworkingClosed": {
+    "$ref": "#/components/schemas/PodGlobalNetworking",
+    "unevaluatedProperties": false
+   },
    "PodClosed": {
     "$ref": "#/components/schemas/Pod",
+    "properties": {
+     "runtime": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodRuntimeClosed"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "gpu": {
+      "$ref": "#/components/schemas/GpuConfigClosed"
+     },
+     "cpu": {
+      "$ref": "#/components/schemas/CpuConfigClosed"
+     },
+     "ssh": {
+      "$ref": "#/components/schemas/PodSshClosed"
+     },
+     "globalNetworking": {
+      "$ref": "#/components/schemas/PodGlobalNetworkingClosed"
+     }
+    },
     "unevaluatedProperties": false
    },
    "NetworkVolumeClosed": {

@@ -6,8 +6,10 @@ written by `scripts/vendor_runpod_openapi.py` (source, version and sha256 in its
 `Draft202012Validator` with the subset in a `referencing` registry resolves its
 `#/components/schemas/...` references. `format` is not enforced (as RunPod's own
 validator need not either); the closed copies (`PodClosed`, ...) refuse unknown keys at
-the top level of each response object, and `assert_no_v1_keys` refuses the v1 field
-names anywhere in a body.
+the top level of each response object and, for a pod, in its nested `runtime` (with its
+`ports[]`, `gpus[]`, `cpu`, `memory`), `gpu`, `cpu`, `ssh` (with its endpoints) and
+`globalNetworking`, so an older port shape (GraphQL's `privatePort`/`publicPort`) is
+refused too; `assert_no_v1_keys` refuses the v1 field names anywhere in a body.
 
 Used by the fake RunPod (every response it sends, and every create body it receives) and
 by the contract tests. Never used outside tests.

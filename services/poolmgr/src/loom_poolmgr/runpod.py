@@ -190,7 +190,8 @@ class RunpodServing:
         except RunpodApiError as e:
             if e.no_capacity:
                 raise NoCapacity(f"RunPod has no {body['gpu']['id']} free") from None
-            if e.status is None or e.status >= 500 or 200 <= e.status < 300:
+            unusable = e.status is not None and 200 <= e.status < 300
+            if e.status is None or e.status >= 500 or unusable:
                 cleaned: list[str] = []
                 try:
                     for pod in self.api.find_pods_by_name(str(body["name"])):
@@ -205,7 +206,10 @@ class RunpodServing:
                     )
                     cleaned = []
                 raise CreateFailed(
-                    f"create {body['name']}: {e}", ambiguous=True, cleaned=tuple(cleaned)
+                    f"create {body['name']}: {e}",
+                    ambiguous=True,
+                    cleaned=tuple(cleaned),
+                    unusable=unusable,
                 ) from None
             raise CreateFailed(f"create {body['name']}: {e}") from None
 

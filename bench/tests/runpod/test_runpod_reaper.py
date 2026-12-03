@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from loom_bench.providers.runpod_api import REST_URL, RunpodApiError
-from loom_bench.providers.runpod_reaper import created_at, is_managed, pod_ttl, reap
+from loom_bench.providers.runpod_reaper import ReapFailed, created_at, is_managed, pod_ttl, reap
 
 from .fakes import FakeRunpod, rest_path
 
@@ -145,12 +145,30 @@ def test_max_age_applies_without_ttl() -> None:
 
 
 def test_one_failure_does_not_stop_the_rest() -> None:
+    """Every pod is tried; a failed terminate is then raised, never passed over in
+    silence (the caller would take the still-running pod for gone)."""
     rp = FakeRunpod()
     first = rp.add_pod(name=name(PAST, "aaaaaa"), env=managed_env())
     second = rp.add_pod(name=name(PAST, "bbbbbb"), env=managed_env())
     rp.fail[("DELETE", rest_path(f"/pods/{first['id']}"))] = [(400, "injected")]
-    assert reap(rp.api(), NOW, prefix=PREFIX) == [second["id"]]
+    with pytest.raises(ReapFailed, match=first["id"]) as e:
+        reap(rp.api(), NOW, prefix=PREFIX)
+    assert e.value.reaped == [second["id"]]
+    assert e.value.failed == [first["id"]]
     assert first["id"] in rp.pods
+    assert second["id"] not in rp.pods
+
+
+def test_a_terminate_that_fails_after_retries_is_raised() -> None:
+    """A 5xx left after the client's retries ends like any other failure: raised once
+    all pods were tried."""
+    rp = FakeRunpod()
+    pod = rp.add_pod(name=name(PAST, "aaaaaa"), env=managed_env())
+    rp.fail[("DELETE", rest_path(f"/pods/{pod['id']}"))] = [(503, "unavailable")] * 10
+    with pytest.raises(ReapFailed) as e:
+        reap(rp.api(), NOW, prefix=PREFIX)
+    assert e.value.reaped == [] and e.value.failed == [pod["id"]]
+    assert pod["id"] in rp.pods
 
 
 def test_reap_refuses_unsafe_arguments() -> None:

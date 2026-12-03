@@ -139,14 +139,22 @@ class CreateFailed(ProviderError):
     `cleaned` lists the pods found by that name and terminated before this was raised. An
     ambiguous create with nothing cleaned may still surface a pod later: the caller keeps
     the name accounted for until a later listing shows no pod with it (spec §11 "Failure
-    and restart rules")."""
+    and restart rules"). `unusable`: the answer was a 2xx Loom cannot use (a 200, a 202, a
+    201 without an `id`); unlike a timeout or a 5xx it repeats on every attempt, so the
+    manager counts it toward `crash_loop` (docs/runpod-v2-migration-spec.md D10)."""
 
     def __init__(
-        self, message: str, *, ambiguous: bool = False, cleaned: tuple[str, ...] = ()
+        self,
+        message: str,
+        *,
+        ambiguous: bool = False,
+        cleaned: tuple[str, ...] = (),
+        unusable: bool = False,
     ) -> None:
         super().__init__(message)
         self.ambiguous = ambiguous
         self.cleaned = cleaned
+        self.unusable = unusable
 
 
 class ServingProvider(Protocol):

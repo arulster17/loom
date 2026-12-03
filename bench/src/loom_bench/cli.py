@@ -472,7 +472,8 @@ def reap_cmd(
 
     Covers every provider's DB-recorded resources; when AWS settings are configured
     ($LOOM_AWS_CONFIG or LOOM_AWS_*), every Loom-tagged EC2 instance; and with a RunPod
-    API key (RUNPOD_API_KEY or the Keychain), every Loom-managed RunPod pod.
+    API key (RUNPOD_API_KEY or the Keychain), every Loom-managed RunPod pod. Exits 1
+    when a pod's terminate failed (shown as `terminate failed`; run it again).
     """
     from loom_bench.store.db import upgrade
 
@@ -504,6 +505,10 @@ def reap_cmd(
             r.action,
         )
     console.print(table if reaped else "no expired resources")
+    failed = [r.resource_id for r in reaped if r.action == "terminate failed"]
+    if failed:
+        console.print(f"[red]terminating {', '.join(failed)} failed; they are still running")
+        raise typer.Exit(1)
 
 
 @db_app.command("upgrade")

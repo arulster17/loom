@@ -59,6 +59,10 @@ counts; then no price (`price_unknown`) holds the model `price_too_high`, and a 
 or datacenter mismatch fails the pod (counted toward `crash_loop`). A row's rate is
 `max(RunPod's cost, the listed price) + disk`, and a pod of 2 or more GPUs whose cost x GPUs
 is under 1.5 x the listed per-pod price is refused `price_too_high` (the cost reads per GPU).
+An ambiguous create (no answer, a 5xx, or a 2xx Loom cannot use) whose pod is found by name
+and terminated gets that pod's id and a cost floor (listed + disk) on the row; a 2xx Loom
+cannot use repeats on every attempt, so it fails as `create_unusable` (counted toward
+`crash_loop`), while a timeout or 5xx stays `create_failed` (backoff only).
 
 **No capacity.** A create refused for capacity (or failing without making a pod) is
 retried while demand lasts, `capacity.backoff_s[n]` after the n-th consecutive refusal
@@ -1294,9 +1298,25 @@ class PoolManager:
             self._capacity_failure(model, created, no_capacity=False)
             failure = f"create_failed: {e}"[:500]
             if isinstance(e, CreateFailed) and e.ambiguous:
+                if e.unusable:
+                    # A 2xx Loom cannot use repeats on every attempt: counted toward
+                    # `crash_loop` (not a NOT_REPLACEMENTS prefix), so a persistent one holds
+                    # the model rather than looping on the backoff (spec D10).
+                    failure = f"create_unusable: {e}"[:500]
                 if e.cleaned:
-                    # The pod the create made anyway was found by name and terminated.
+                    # The pod the create made anyway was found by name and terminated. It
+                    # was billed for its short life: record its id and a cost floor (listed
+                    # + disk; RunPod's own price never arrived), so its spend counts.
                     pod.known_id = e.cleaned[0]
+                    floor = (dep.listed_price_per_hr_micros or 0) + dep.disk_per_hr_micros
+                    await self._update(
+                        pod,
+                        pod_id=e.cleaned[0],
+                        cost_per_hr_micros=floor or None,
+                        gpu_type_id=dep.gpu_type_id,
+                        gpu_count=dep.gpu_count,
+                    )
+                    self._count_failure(pod, failure, self.clock())
                     await self._terminated(pod, by="manager", failure=failure)
                 else:
                     # A pod may still appear under this name: keep the row counted until

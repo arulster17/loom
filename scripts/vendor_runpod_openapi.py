@@ -13,8 +13,9 @@ pool manager and devstack tests can all load it through `importlib.resources`).
 object carrying v1 keys next to the v2 ones would still validate. The script therefore
 also writes closed copies (`PodClosed`, `ListPodsResponseClosed`, ...): the original
 behind a `$ref`, with `unevaluatedProperties: false` beside it and the list items closed
-the same way. `loom_bench.providers.runpod_contract` checks the fake's responses against
-those.
+the same way. `PodClosed` closes the pod's nested `runtime` (and its ports, GPU, CPU and
+memory entries), `gpu`, `cpu`, `ssh` (and its endpoints) and `globalNetworking` too.
+`loom_bench.providers.runpod_contract` checks the fake's responses against those.
 
 The output is deterministic: running the script again on the same document gives the same
 bytes.
@@ -91,14 +92,52 @@ def _closed(name: str, **properties: Any) -> dict[str, Any]:
 
 
 def closed_copies() -> dict[str, Any]:
-    """Closed versions of the response schemas (the originals are open)."""
+    """Closed versions of the response schemas (the originals are open).
+
+    `PodClosed` also closes the pod's nested objects that carry data Loom reads or that an
+    older shape could hide in (`runtime` with its `ports[]`, `gpus[]`, `cpu` and `memory`;
+    `gpu`, `cpu`, `ssh` with its endpoints, `globalNetworking`): `unevaluatedProperties`
+    on the pod does not reach into them, so e.g. GraphQL's `runtime.ports[].privatePort`
+    would otherwise pass."""
+
+    def ref(name: str) -> dict[str, Any]:
+        return {"$ref": PREFIX + name}
 
     def items(name: str) -> dict[str, Any]:
-        return {"type": "array", "items": {"$ref": PREFIX + name}}
+        return {"type": "array", "items": ref(name)}
 
-    pagination = {"$ref": PREFIX + "PaginationClosed"}
+    def nullable(name: str) -> dict[str, Any]:
+        return {"anyOf": [ref(name), {"type": "null"}]}
+
+    pagination = ref("PaginationClosed")
     return {
-        "PodClosed": _closed("Pod"),
+        "PodRuntimePortClosed": _closed("PodRuntimePort"),
+        "PodGpuUtilizationClosed": _closed("PodGpuUtilization"),
+        "UtilizationClosed": _closed("Utilization"),
+        "PodRuntimeClosed": _closed(
+            "PodRuntime",
+            ports=items("PodRuntimePortClosed"),
+            gpus=items("PodGpuUtilizationClosed"),
+            cpu=ref("UtilizationClosed"),
+            memory=ref("UtilizationClosed"),
+        ),
+        "GpuConfigClosed": _closed("GpuConfig"),
+        "CpuConfigClosed": _closed("CpuConfig"),
+        "PodSshEndpointClosed": _closed("PodSshEndpoint"),
+        "PodSshClosed": _closed(
+            "PodSsh",
+            proxy=nullable("PodSshEndpointClosed"),
+            direct=nullable("PodSshEndpointClosed"),
+        ),
+        "PodGlobalNetworkingClosed": _closed("PodGlobalNetworking"),
+        "PodClosed": _closed(
+            "Pod",
+            runtime=nullable("PodRuntimeClosed"),
+            gpu=ref("GpuConfigClosed"),
+            cpu=ref("CpuConfigClosed"),
+            ssh=ref("PodSshClosed"),
+            globalNetworking=ref("PodGlobalNetworkingClosed"),
+        ),
         "NetworkVolumeClosed": _closed("NetworkVolume"),
         "QueuedPodClosed": _closed("QueuedPod"),
         "PaginationClosed": _closed("Pagination"),

@@ -13,7 +13,11 @@ wins; where the spec and live disagree, live wins. Fact-checked the same day by 
 independent checks (against the spec and live data, against the code, and for safety and
 the user's requirements); the decisions that changed are listed in §10. Updated later on
 2026-12-03 with two inputs from the main session: the live queued-pod 404 text (D3, D8)
-and the user's choice to add a bench "reaper not running" alarm (D15).
+and the user's choice to add a bench "reaper not running" alarm (D15). Updated again after
+the review of the built branch: a 2xx create answer Loom cannot use is ambiguous everywhere
+and counted in poolmgr (D2, D10), `bench reap` reports a failed terminate (D8), the closed
+copies close the pod's nested objects (D14), and a third bench alarm mails on a Loom-named
+queued pod (D15 (c)); §10 item 33.
 
 ## 1. Problem and scope
 
@@ -164,7 +168,12 @@ not clear on the stock-wait time scale, and the manager's existing `create_faile
 already backs off; the `code` is in the message. **202** is a hard error: Loom never sends
 `queue`, so it means the API did something Loom did not ask for; `create_pod` cancels the
 queued pod (`DELETE /v2/queued-pods/{id}`, best effort) and raises; the reaper (D8) is the
-backstop for any queued pod that remains. Any other 2xx than 201 is also an error. Added
+backstop for any queued pod that remains. Any other 2xx than 201, and a 201 whose body is
+not JSON or has no pod `id`, is also an error. Every such 2xx Loom cannot use is
+"ambiguous" like a 5xx: a pod may exist (a 202's entry may already have become one), so
+both the bench `_create` (`runpod.py`) and poolmgr's `_create` (`poolmgr/runpod.py`) find
+the pod by name and terminate it before raising. Unlike a timeout or a 5xx it repeats on
+every attempt, so poolmgr counts it toward `crash_loop` as `create_unusable` (D10). Added
 here: a 429 on a create **is** retried (D11), because rate limiting happens before any
 deployment processing (the spec's 413 text: "after authentication and rate limiting, before
 deployment processing"), so a 429 create made nothing; RunPod's own create sample retries a
@@ -301,10 +310,14 @@ silently be dropped.
 - `GET /v2/queued-pods` is listed too. An entry with status `QUEUED` whose name matches the
   bench TTL name or the serving name is a target of kind `queued` and is cancelled
   (`DELETE /v2/queued-pods/{id}`); a dry run only logs it. Because Loom never queues, the
-  run then raises after acting (dry or live). On a live reaper the errors alarm fires once per
-  occurrence (a cancelled entry is `CANCELLED` next run and no longer matches); in dry run
-  (the serving reaper's default, or any `{"dry_run": true}` invoke) nothing is cancelled, so
-  every run raises until the entry is cancelled by hand. A cancel answering 404 `queued pod
+  run then raises after acting (dry or live). On a live reaper that is one failed run (a
+  cancelled entry is `CANCELLED` next run and no longer matches), which the bench errors
+  alarm's 2 of 3 would not mail, so the bench stack has a third alarm that fires once per
+  occurrence: the queued-pod alarm, D15 (c), on a log metric filter for the phrase `Loom
+  never queues` (in the per-entry warning and in the error the run raises). The serving
+  reaper's P1a already fires on one error. In dry run (the serving reaper's default, or any
+  `{"dry_run": true}` invoke) nothing is cancelled, so every run raises until the entry is
+  cancelled by hand. A cancel answering 404 `queued pod
   not found` is already gone (D3: counted as done, not `failed`; the run still raises for
   the find); any other 404, and any status but 204, is `failed`. Other statuses are ignored: a `DEPLOYED` entry's pod is in the pod listing under the
   same name.
@@ -337,7 +350,12 @@ silently be dropped.
   the breaker (`max_per_run` counts pods, volumes and queued cancels together), then
   actions. Nothing is deleted or cancelled before all of that has passed.
 - `bench reap` (`runpod_reaper.py`) is not given queued-pod or volume handling; it inherits
-  the paginated, fail-closed `RunpodApi.list_pods`.
+  the paginated, fail-closed `RunpodApi.list_pods`. Added after review: a terminate that
+  fails (after `RunpodApi`'s retries) is never read as "gone". `runpod_reaper.reap` still
+  tries every pod, then raises `ReapFailed(reaped, failed)`; `runner.reap` reports each
+  failed pod as `terminate failed` (recorded in the results DB or not) and leaves its row
+  live, marking rows only for `terminated` or `gone`, so the next run retries it; `bench
+  reap` prints the failed ids and exits 1.
 
 **D9. Data center.** Read top-level `dataCenterId`. The `machine.location` fallback
 (`runpod.py:236-243`, `:485-489`, `:768-776`) is removed with its tests
@@ -391,6 +409,16 @@ silently be off.
   failure nor records a cost, so a persistent cause would create and terminate a 2× H100
   pod every few minutes outside the spend guard. The manager keeps handling `None` cost
   without a refusal (local and fake providers).
+- poolmgr, ambiguous creates (added after review): a create with no answer, a 5xx or a 2xx
+  Loom cannot use (D2) raises `CreateFailed(ambiguous=True, cleaned=..., unusable=...)`
+  after the name lookup. When the lookup found and terminated a pod, the manager records
+  that pod's id, GPU type and count and a cost floor of listed + disk on the row (RunPod's
+  own price never arrived), so its short life counts toward the month's spend. A 2xx Loom
+  cannot use (`unusable`) fails as `create_unusable: ...`, which is not a
+  `NOT_REPLACEMENTS` prefix, so it counts toward `crash_loop` live and in `_load_holds`
+  whether or not a pod was cleaned up; otherwise every few minutes would make and end a
+  pod outside the hold. A timeout or 5xx stays `create_failed` (backoff only, not counted):
+  it is transient. Still uncosted: a pod that only a later `_settle_by_name` finds.
 
 Scale. "Same scale as v1 `costPerHr`" (per pod, all GPUs) is unverified: the paid smoke's
 1× L40S cannot tell per pod from per GPU, so it stays X for multi-GPU pods until M4's first
@@ -426,9 +454,10 @@ key first and, on a settings `ValidationError`, silently uses the field defaults
 (`cli.py:441-456`), which with the v2 default URL is safe but hides the stale setting;
 `_runpod_reaper` gains a WARNING naming the error (the fallback itself stays). Paths are joined as
 `rest_url + "/pods"` and never end in `/`. `RunpodApiError.path` stays relative (`/pods`),
-so `no_capacity`'s path test and the documented error texts (`RunPod POST /pods failed
-(...)`, `GET /pods failed (401)`) stay true; query strings and cursors never appear in
-error messages (a page number does).
+so `no_capacity`'s path test and the bench client's error texts (`RunPod POST /pods
+failed (...)`, `RunPod GET /pods failed (401)`) stay true; query strings and cursors never
+appear in error messages. The reaper Lambda labels each list call with its page, so its
+error text is `GET /pods page 1 failed (401)` (`page N` on a later page).
 
 **D13. GraphQL stays.** `gpu_stock` (`runpod_api.py:246-275`) and `GPU_RUNTIME_QUERY`
 (`m4_pod_checks.py:384-387`) stay on GraphQL: both work live, the GraphQL datacenter list is
@@ -445,7 +474,12 @@ the fake also enforces `CreatePodRequest` on every create (422 like v2), so ever
 poolmgr test that creates a pod checks the body Loom really sends (`FakeServingRunpod` keeps
 that enforcement). `Pod` and the list and error schemas are open, so the vendor script also
 emits closed copies (`unevaluatedProperties: false` beside a `$ref`) that the fakes'
-responses are checked against, and a v1-key check refuses any of `desiredStatus, costPerHr,
+responses are checked against. `unevaluatedProperties` on the pod does not reach into its
+nested objects, so `PodClosed` also closes the pod's `runtime` (with its `ports[]`,
+`gpus[]`, `cpu` and `memory`), `gpu`, `cpu`, `ssh` (with its `proxy`/`direct` endpoints)
+and `globalNetworking` (the nullable ones as `anyOf [closed, null]`): an older port shape
+such as GraphQL's `privatePort`/`publicPort`, or any other unknown nested key, is refused.
+A v1-key check refuses any of `desiredStatus, costPerHr,
 adjustedCostPerHr, machine, machineId, publicIp, portMappings, gpuTypeIds, gpuCount,
 imageName, lastStatusChange, networkVolumeId, networkVolume` anywhere in a fake response or
 a "good" test fixture. Every response the three fakes emit is checked (a hook in the
@@ -454,7 +488,7 @@ fakes), not a sample. Tests stop spelling
 
 **D15. Alarms.** Bench: new `infra/aws/bench/alarms.tf` with an SNS topic
 `${var.name_prefix}-alerts`, an email subscription to a new **required** `ops_email`
-variable (no default; same validation as `infra/aws/platform/variables.tf:37-45`), and two
+variable (no default; same validation as `infra/aws/platform/variables.tf:37-45`), and three
 alarms on that topic. (a) `${var.name_prefix}-runpod-reaper-errors`: `AWS/Lambda` `Errors`, dimension `FunctionName =
 aws_lambda_function.runpod_reaper.function_name`, `Sum >= 1`, `period = 900`,
 `evaluation_periods = 3`, `datapoints_to_alarm = 2`, `treat_missing_data = "notBreaching"`,
@@ -482,7 +516,24 @@ fails", (b) catches "does not run" (the schedule disabled by hand, the rule's ta
 invoke permission removed, the function deleted or throttled). The bench schedule has no
 Terraform switch (`runpod_reaper.tf:105-109`, always enabled), so (b) mails whenever
 someone disables the schedule in the console, until it is re-enabled: intended, since the
-reaper is a backstop for paid pods. Its own topic keeps the bench stack standalone (one
+reaper is a backstop for paid pods.
+(c) `${var.name_prefix}-runpod-reaper-queued-pod` (added after review): a Loom-named queued
+pod makes a live reaper raise once (D8), and the next run, seeing the entry `CANCELLED`,
+succeeds, so (a)'s 2 of 3 never mails it. A log metric filter
+`${var.name_prefix}-runpod-reaper-queued-pod` on the reaper's log group, pattern `"Loom
+never queues"`, publishes `Loom/Bench` metric `${var.name_prefix}-runpod-reaper-queued-pods`
+with value 1 and no default value. The phrase is in the Lambda's warning for each queued
+entry and in the error the run raises (the runtime logs it), never in the per-run summary
+line ("N Loom-named queued pods"), so a clean run publishes nothing. The alarm: that
+metric, no dimensions, `statistic = "Sum"`, `GreaterThanOrEqualToThreshold` 1, `period =
+900`, `evaluation_periods = 1`, `datapoints_to_alarm = 1`, `treat_missing_data =
+"notBreaching"`, `alarm_actions` and `ok_actions` = the topic. One occurrence mails, and
+the next quiet period mails OK. In dry run (`{"dry_run": true}` invokes) every run matches
+until the entry is cancelled by hand, so it stays in ALARM. A rename of the phrase in the
+Lambda would silently disable (c): the end-to-end Terraform test runs the real handler and
+checks the pattern against its logs and error. The three alarms do not overlap in cause
+((a) failing runs, (b) no runs, (c) a queued find), though a queued find in dry run, which
+raises every run, also trips (a). Its own topic keeps the bench stack standalone (one
 extra confirmation mail). Platform: P1a
 (`infra/aws/platform/alarms.tf:25-40`) already alarms on the serving reaper's `Errors`
 (`Sum >= 1` in an hour), with `actions_enabled = var.serving_reaper_enabled`, and P1b on
@@ -490,7 +541,8 @@ missing invocations; both mail from M4 on. **No platform alarm change.** The onl
 change at apply time is `ops_email = "ops@jacamar.dev"` in the gitignored `terraform.tfvars`
 (see §9 step 2: it is more than the alarm address). The bench stack has no Terraform CI job
 (`.github/workflows/ci.yml:334-335` covers only `platform` and `state`); its checks are the
-regex tests in `bench/tests/aws/test_terraform.py`, which gain both alarms. The bench
+regex tests in `bench/tests/aws/test_terraform.py`, which gain the three alarms and the
+filter. The bench
 state and `terraform.tfvars` are in neither checkout (Windows, WSL); they are probably on
 the user's MacBook (user, 2026-12-03), and the post-merge apply copies them from there or
 runs there (§9 step 1).
@@ -645,13 +697,21 @@ next run finishes.
 - `bench/src/loom_bench/providers/runpod.py`: module docstring (`:10`, `costPerHr`); the
   comment at `:124` ("dockerStartCmd" → `cmd`); `GONE_STATES` (`:100`); `RunpodSettings`
   validator (`:198-201`); `pod_loss` (`:219-233`); `_data_center` (`:236-243`) replaced by a
-  read of `dataCenterId`; `pod_body` (`:398-433`, §4.2); `_create` 202 path (`:435-444`);
+  read of `dataCenterId`; `pod_body` (`:398-433`, §4.2); `_create` (`:435-444`): the
+  name-lookup cleanup also on any 2xx Loom cannot use (202, a 201 without an `id`, another
+  2xx; D2), as poolmgr's `_create` does;
   `_provision` cost and the multi-GPU scale rule (D10, `:469-484`), the create answer's
   `gpu`/`cloud` check (D5), the `prices_yaml` branch removed (`:501-510`, `:531`, D10),
   datacenter and zone (`:485-489`, `:527-528`, D9), `gpu_type_id` (`:526`); `_wait_for_ssh_address` (`:648`, `status`, D9 check);
   `start_engine` (`:768-776`, no location); comment at `:421-423`.
 - `bench/src/loom_bench/providers/runpod_reaper.py`: `status`; `ERROR` and `EXITED` expire
-  early (`:78-80`); `TERMINATED` skipped (`:26`, `:107`); `created_at` docstring (`:64`).
+  early (`:78-80`); `TERMINATED` skipped (`:26`, `:107`); `created_at` docstring (`:64`);
+  `ReapFailed(reaped, failed)`, raised once every pod was tried when any terminate failed
+  (D8).
+- `bench/src/loom_bench/runner.py` (`reap`): catches `ReapFailed`; a failed pod's action is
+  `terminate failed` and its row is not marked (rows are marked only for `terminated` or
+  `gone`); `bench/src/loom_bench/cli.py` (`reap_cmd`) prints the failed ids and exits 1
+  (D8).
 - `bench/src/loom_bench/providers/runpod_reaper_lambda.py`: module docstring (`:1-35`, the
   new listings, queued pods, mounts, cluster rule, pagination); `REST_URL` (`:50`);
   `_ID_RE` (`:57`); `paginate`, `ListingError`, `check_rest_url` (D12, run in
@@ -679,16 +739,19 @@ next run finishes.
   settings error before falling back to the defaults (D12).
 - `services/poolmgr/src/loom_poolmgr/runpod.py`: docstring (`:1-13`); `pod_body`
   (`:48-77`); `pod_info` (`:89-109`, §4.3); `_create` docstring and message (`:132-138`:
-  a 5xx is never capacity, D2); `_create_sync` (`:177-188`): no terminate, sets
+  a 5xx is never capacity, D2; any 2xx Loom cannot use is ambiguous and sets
+  `CreateFailed.unusable`, D10); `_create_sync` (`:177-188`): no terminate, sets
   `PodInfo.refusal` for cost, `gpu`/`cloud` mismatch and datacenter (D5, D9, D10);
   `endpoints` datacenter check, null → None (`:222-229`, D9).
 - `services/poolmgr/src/loom_poolmgr/provider.py`: `GONE_STATUSES` (`:34`) and comments
   (`:33`, `:64`, `:69`, `:88`, `:97`); `PodInfo.refusal: str | None = None` (new; only
-  `RunpodServing` sets it).
+  `RunpodServing` sets it); `CreateFailed.unusable: bool = False` (new, D10).
 - `services/poolmgr/src/loom_poolmgr/manager.py`: `_adopt_all` reads each adopted pod by
   id before `_adopt` (`:1613-1667`, D4); after a create, the row's cost is
   `max(api_cost, listed) + disk` (`:1303-1307`), then `refusal` handling and the
-  multi-GPU scale rule next to the ratio guard (`:1316-1333`, D10); `PodLost` docstring
+  multi-GPU scale rule next to the ratio guard (`:1316-1333`, D10); an ambiguous create
+  that cleaned up a pod records its id and a listed + disk cost floor, and an unusable 2xx
+  fails as `create_unusable` (counted; D10); module docstring; `PodLost` docstring
   (`:186`).
 - `services/poolmgr/src/loom_poolmgr/bootstrap.py:249`,
   `services/poolmgr/src/loom_poolmgr/scripts/__init__.py:3`: `dockerStartCmd` → `cmd`.
@@ -710,8 +773,9 @@ next run finishes.
   `ConflictResponse`, `Pagination`, plus `x-loom-source`: URL, `info.version` 2.0.0, sha256
   (above), fetch date. It also writes closed copies of the response schemas (`PodClosed`,
   `ListPodsResponseClosed`, ... : `{"$ref": ..., "unevaluatedProperties": false}`, with
-  the nested `Pod`/`NetworkVolume`/`QueuedPod` items closed the same way), because the
-  originals are open (§2.3). Package data (next to the fake's pod fixture), so poolmgr and
+  the nested `Pod`/`NetworkVolume`/`QueuedPod` items closed the same way, and `PodClosed`
+  closing the pod's nested `runtime`, `gpu`, `cpu`, `ssh` and `globalNetworking` with
+  their own closed copies, D14), because the originals are open (§2.3). Package data (next to the fake's pod fixture), so poolmgr and
   devstack tests can load it through `importlib.resources`; `jsonschema` is already a
   `loom-bench` dependency (`bench/pyproject.toml:19`).
 - New `bench/src/loom_bench/providers/runpod_contract.py`: loads the subset and validates
@@ -802,19 +866,29 @@ next run finishes.
 
 ### 6.3 Infra
 
-- `infra/aws/bench/alarms.tf` (new): topic, subscription, and the two alarms of D15
-  (`-runpod-reaper-errors` on `Errors`, `-runpod-reaper-not-running` on `Invocations`).
+- `infra/aws/bench/alarms.tf` (new): topic, subscription, and the three alarms of D15
+  (`-runpod-reaper-errors` on `Errors`, `-runpod-reaper-not-running` on `Invocations`,
+  `-runpod-reaper-queued-pod` on the `Loom/Bench` metric `-runpod-reaper-queued-pods`),
+  plus the log metric filter `-runpod-reaper-queued-pod` (pattern `"Loom never queues"`)
+  that feeds (c).
 - `infra/aws/bench/variables.tf`: `ops_email` (required, validated).
 - `infra/aws/bench/outputs.tf`: `alerts_topic_arn`.
 - `infra/aws/bench/runpod_reaper.tf:1-2`: the header comment also names queued-pod cancels
   (comment only).
 - `bench/tests/aws/test_terraform.py`: `alarms.tf` in `test_terraform_files_present`
-  (`:20-23`); new tests pin, for each of the two alarms, its metric, dimension (the
-  reaper's `function_name`), statistic, comparison and threshold, period, evaluation
+  (`:20-23`); new tests pin, for each of the three alarms, its metric, dimension (the
+  reaper's `function_name`; none on the queued-pod alarm), statistic, comparison and threshold, period, evaluation
   periods and datapoints, missing-data treatment and both action lists (errors: `Errors`,
   `GreaterThanOrEqualToThreshold` 1, 900 s, 3 periods, 2 datapoints, `notBreaching`; not
   running: `Invocations`, `LessThanThreshold` 1, 900 s, 4 periods, 4 datapoints,
-  `breaching`), that both alarms notify the same topic, and the email subscription;
+  `breaching`; queued pod: the filter's metric, no dimensions, `Sum`,
+  `GreaterThanOrEqualToThreshold` 1, 900 s, 1 period, 1 datapoint, `notBreaching`), that
+  the stack has exactly these three alarms and they notify the same topic, and the email
+  subscription; the filter (the reaper's log group, metric name and namespace equal to the
+  alarm's, value `"1"`, no default); an end-to-end test that runs the real
+  `lambda_handler` with a fake transport (a live run cancels a QUEUED entry, raises, and
+  its logs and error match the pattern; the next run sees `CANCELLED`, does not raise, and
+  logs nothing that matches; the errors alarm's 2 datapoints exceed the 1 error);
   `ops_email` has no default and has a validation; still no 12-digit number (`:34-37`).
 - `infra/aws/platform/reaper_serving.tf:9` and
   `infra/aws/platform/tests/platform_m4_prereqs.tftest.hcl:370`: line citations into the
@@ -833,19 +907,23 @@ Living passages to change (line numbers as of f47b705):
   (no location fallback; null `dataCenterId`); `:156-158` (`startSsh`); `:203-206` (v2
   capacity is a 400 whose text is not yet known; what the code matches); `:280-283`
   (`ERROR` reaped like `EXITED`); `:298-306` (pagination, queued pods, cluster rule, mounts,
-  volume 409); `:307-324` (the two new alarms and what to do when each mails: errors =
+  volume 409); `:307-324` (the three new alarms and what to do when each mails: errors =
   the reaper runs and fails, the outage the errors alarm would have caught; not running =
-  the schedule stopped or was disabled); `:337` (no `mounts`); `:497-501` (smoke checklist: API `cost`, plus the v2
+  the schedule stopped or was disabled; queued pod = a Loom-named queued pod was found,
+  cancelled on a live reaper); `bench reap` exits 1 and shows `terminate failed` when a
+  terminate fails (D8); `:319` (a failed listing's traceback names
+  `ListingError` or `GET /pods page N failed (…)`, D12); `:337` (no `mounts`); `:497-501` (smoke checklist: API `cost`, plus the v2
   checks of §9 step 7); `:503-505` (record the post-migration smoke there).
 - `docs/aws-setup.md`: §4 "Apply the Terraform" `:98-100` (topic, subscription, the two
   alarms; confirm the mail); §8 "Turn on the RunPod reaper" `:202-203` (plan counts: a
-  stack that has the reaper sees 4 to add, 1 to change; what each alarm means and that
-  the not-running one mails while the schedule is disabled);
+  stack that has the reaper sees 6 to add, 1 to change; what each of the three alarms
+  means and that the not-running one mails while the schedule is disabled);
   `:213-215` (key scopes: `pods` and `volumes` read and write); `:236-240` (the log line
-  counts pages and queued pods; error text stays `GET /pods failed (401)`); `:241-256`
-  (`ops_email` in tfvars; check both alarms); "What it costs besides GPU time" `:445-450`
-  (the two alarms, about $0.10 a month each, $0.20 in all; the email subscription is
-  free at this volume).
+  counts pages and queued pods; error text becomes `GET /pods page 1 failed (401)`, D12); `:241-256`
+  (`ops_email` in tfvars; check the three alarms); "What it costs besides GPU time"
+  `:445-450` (the three alarms, about $0.10 a month each, $0.30 in all; the topic and the
+  email subscription are free at this volume; the log metric filter publishes only on a
+  match, so its custom metric costs nothing in a normal month).
 - `docs/security.md`, RunPod section: `:120` (exec exists in v2, not used); `:124-125`
   (`startSsh`); `:148-150` (watchdog unchanged; unverified until M4 C15); `:151-152`
   (`ERROR`); `:167-173` (paths, pagination, cluster and queued rules, the id regex).
@@ -859,8 +937,8 @@ Living passages to change (line numbers as of f47b705):
   the catalog's `cudaVersions`), `:161` (`cost`).
 - `docs/architecture.md:154`, `docs/cost-model.md:221`, `:252`,
   `docs/benchmark-lab.md:226-227`: `costPerHr` → `cost`.
-- `docs/PLAN.md`: `:222` (the reaper's silent failure from about 2026-11-15 and the two new
-  alarms); a dated decision row for this migration with the user's four answers and the
+- `docs/PLAN.md`: `:222` (the reaper's silent failure from about 2026-11-15 and the three
+  new alarms); a dated decision row for this migration with the user's four answers and the
   later choice to add the not-running alarm.
 - `services/poolmgr/README.md`: `:196` (the mapping comes from `runtime.ports` on a GET);
   add to "What M4 must check": the v2 body accepted for the serving pod and 8443 mapped.
@@ -910,7 +988,10 @@ Historical records, left alone: `docs/phase0-acceptance.md` (72, 118, 282, 420-4
    multi-GPU scale rule (a 2-GPU fake answering the per-GPU price is refused, the per-pod
    price accepted), the create answer's `gpu.id`/`gpu.count`/`cloud` check, datacenter
    rules (null at `RUNNING` waits, then times out), stock wait on v2 400 capacity, a 400 rule violation not waited out, 5xx ambiguous
-   cleanup through a paginated name lookup; `bench reap` with `ERROR`.
+   cleanup through a paginated name lookup, and the same cleanup on a 201 without an `id`
+   and on another 2xx; `bench reap` with `ERROR`; a terminate that fails after retries
+   raises `ReapFailed`, is reported `terminate failed` (never `gone`, row left live), and
+   `bench reap` exits 1.
 6. **Lambda**: rules on v2 shapes; never acting before every listing passes (a failing or
    malformed page 2 of pods, volumes or queued pods → zero DELETEs, with a positive control
    that the same fleet with a good page 2 deletes); cluster rule; queued cancel and the
@@ -928,14 +1009,18 @@ Historical records, left alone: `docs/phase0-acceptance.md` (72, 118, 282, 420-4
    → `_fail`; the row's rate is `max(api, listed) + disk`; the 2-GPU per-GPU price → hold;
    `ERROR` lost; adoption reads each pod by id (fails on today's code), and a failing GET
    at adoption fails `start()` without failing or terminating any pod; `endpoints` refuses a
-   non-US datacenter and returns None for a null one.
+   non-US datacenter and returns None for a null one; an ambiguous create (502, 503,
+   timeout) that cleaned up a pod leaves a `terminated` row with the pod id and a cost of at
+   least the listed price, failed `create_failed`; a 200 or a 202 create answer is
+   `unusable`, counted (`create_unusable`: `crash_loop` after two creates), each row billed.
 8. **Devstack**: `test_devstack_m4_pod_ops.py` (§6.2).
 9. **Terraform**: `bench/tests/aws/test_terraform.py` (§6.3): the errors alarm
    (`evaluation_periods = 3`, `datapoints_to_alarm = 2`, `notBreaching`) and the
    not-running alarm (`Invocations`, `LessThanThreshold` 1, `period = 900`,
    `evaluation_periods = 4`, `datapoints_to_alarm = 4`, `treat_missing_data =
-   "breaching"`), both on the same topic, written first and failing on `main` (no
-   `alarms.tf`).
+   "breaching"`), the queued-pod alarm and its log metric filter, and the end-to-end
+   handler run against the filter's pattern, all on the same topic, written first and
+   failing on `main` (no `alarms.tf`).
 10. **Docs** (§6.4), then the audit (§7.3).
 
 ### 7.2 Running
@@ -1030,6 +1115,7 @@ X = unverified.
 | `ERROR` handling | U only |
 | Bench errors alarm exists, mails ops | U (Terraform tests), post-apply `describe-alarms`, the user confirms the subscription and `list-subscriptions-by-topic` shows a real ARN; firing X unless the optional `set-alarm-state` test runs (§9 step 3) |
 | Bench not-running alarm exists, reads the live schedule | U (Terraform tests), post-apply `describe-alarms` shows it `OK` within about 20 minutes (the reaper has run every 15 minutes since 2026-10-30, failing runs included); firing X (it would fire if the schedule were disabled; not tested: disabling the live reaper's schedule is not worth the gap), delivery shared with the errors alarm's topic |
+| Bench queued-pod alarm (c): filter pattern matches the Lambda's queued warning and raised error, not the summary line | U (Terraform tests, including the end-to-end handler run), post-apply `describe-alarms` (`OK`) and `describe-metric-filters`; firing X (it needs a Loom-named queued pod; delivery shared with the errors alarm's topic) |
 | Platform P1a/P1b | existing tftests; actions on from M4 |
 | `gpu_stock`, `GPU_RUNTIME_QUERY` on GraphQL | L; GPU runtime data M (C9) |
 
@@ -1063,14 +1149,17 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    to its default `true` and need `-var owner=...`. Add `ops_email = "ops@jacamar.dev"`.
    Read the bench account (free: 0 pods, 0 volumes, 0 queued) right before, because the
    bench reaper is live (`runpod_reaper_dry_run = false`) and reaps on its next tick.
-   `terraform plan`, show the summary (expected: 4 to add: topic, subscription, the errors
-   alarm, the not-running alarm; 1 to change, the Lambda's code), **the user says yes**,
+   `terraform plan`, show the summary (expected: 6 to add: topic, subscription, the errors
+   alarm, the not-running alarm, the queued-pod log metric filter and the queued-pod alarm;
+   1 to change, the Lambda's code), **the user says yes**,
    apply. Expect the not-running alarm to settle in `OK` (the schedule has invoked the
    reaper every 15 minutes, failing runs count as invocations; it would fire only if the
    schedule stopped, e.g. disabled in the console). The errors alarm may start in `ALARM`,
    because the old code's failures are inside its 45-minute window, and go `OK` after two
    clean runs on the new code; while the subscription is unconfirmed (step 3) SNS delivers
-   neither mail. `describe-alarms` for both after about 45 minutes: both `OK`.
+   neither mail. The queued-pod alarm's metric has no datapoint until a queued find; with
+   missing data `notBreaching` it settles in `OK` (it may show `INSUFFICIENT_DATA` for the
+   first minutes). `describe-alarms` for all three after about 45 minutes: all `OK`.
 2. **Platform apply.** `ops_email = "ops@jacamar.dev"` in the gitignored
    `infra/aws/platform/terraform.tfvars`. Warn first: `ops_email` is also the site
    parameter's `ops_email` (`site.tf:14`), which `loom-deploy` uses as Caddy's TLS contact
@@ -1142,8 +1231,9 @@ live queued-pod 404 text and the user's alarm choice; each says what changed and
    now-unreachable `prices_yaml` basis branch is removed.
 6. **A Loom-named queued pod makes the reaper raise after cancelling** (D8), and a
    Loom-named cluster pod stops the whole run (nothing reaped). Both trade a possible
-   alarm for never acting on a surprise. In dry run the queued-pod alarm repeats every run
-   until the entry is cancelled by hand.
+   alarm for never acting on a surprise. On the bench stack the queued find mails through
+   its own alarm (D15 (c)), since one failed run does not trip the errors alarm. In dry
+   run the queued find repeats every run until the entry is cancelled by hand.
 7. **Poolmgr create-time refusals go through `_fail` and a hold, not `CreateFailed`** (D9,
    D10, changed). First draft: a missing `cost` or a non-US datacenter at create terminated
    the pod and raised `CreateFailed(ambiguous=True, cleaned=...)`. That path records no cost
@@ -1152,7 +1242,10 @@ live queued-pod 404 text and the user's alarm choice; each says what changed and
    guard. Now the provider returns `PodInfo.refusal`; the manager records the id and cost,
    then a missing cost holds the model as `price_too_high` (the existing hold, so no
    contract change) and a placement or GPU mismatch is a counted `_fail`. The datacenter
-   check still uses the configured prefixes, not the requested list.
+   check still uses the configured prefixes, not the requested list. Added after review:
+   an unusable 2xx create answer (D2) is ambiguous, its pod is cleaned up by name, and it
+   is counted as `create_unusable`; any cleaned-up pod's row records its id and a listed +
+   disk cost floor (D10). A timeout or 5xx still only backs off.
 8. **Volume 409 is "kept" only within 10 minutes of the TTL** (D8).
 9. **`includeClusterPods=true` on every pod listing**, not only the reaper's: M4's C0 and
    C18 ("the serving account holds only M4's pods") get stricter, which is the intent.
@@ -1220,6 +1313,21 @@ Open questions:
     already gone, any other is an error (D3, item 4).
 32. Residual, as in v1: a key for the wrong account reads a live pod as "pod not found"
     (v2's 404 also means "not accessible to the caller").
+
+Added after the review of the built branch (2026-12-03):
+
+33. Five fixes, each in the decision it changes. (a) A 2xx create answer Loom cannot use
+    is ambiguous in both clients (name-lookup cleanup) and counted in poolmgr as
+    `create_unusable`; a cleaned-up pod's row gets its id and a listed + disk cost floor
+    (D2, D10, item 7). Left: a pod that only a later `_settle_by_name` finds is not
+    costed. (b) `bench reap` no longer reads a failed terminate as "gone": `ReapFailed`,
+    `terminate failed`, exit 1, row left live (D8). Left: a recorded pod that is listed but
+    not acted on (unmanaged, or its own TTL not reached) is still reported `gone`. (c) The
+    closed copies close the pod's nested objects (D14); the v1 key list is unchanged
+    (`privatePort`, `publicPort`, `isIpPublic` are GraphQL names, now refused by the
+    nested closure). (d) A third bench alarm on a log metric filter mails one queued find
+    (D15 (c)), about $0.10 a month more. (e) The reaper Lambda's listing errors name the
+    page (`GET /pods page 1 failed (401)`, D12); the docs quote that text.
 
 ## 11. Non-goals
 

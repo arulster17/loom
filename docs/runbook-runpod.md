@@ -317,6 +317,9 @@ uv run bench reap                # terminate them
 ```
 
 Without an API key, `bench reap` prints `No RunPod API key: RunPod pods are not reaped`.
+When a terminate fails (after the client's retries), the pod shows `terminate failed`, its
+database row stays live, and `bench reap` exits 1 after trying the rest: the pod is still
+running, so run it again or terminate it in the console.
 
 **Scheduled RunPod reaper.** The Lambda `loom-bench-runpod-reaper` runs every 15 minutes
 from AWS with its own RunPod key from Secrets Manager (setup:
@@ -356,14 +359,15 @@ aws lambda invoke --region us-east-1 --function-name loom-bench-runpod-reaper \
   --cli-binary-format raw-in-base64-out --payload '{"dry_run": true}' /tmp/rp-reaper.json
 ```
 
-A run whose log ends in a traceback (`UnsafeToReap`, `GET /pods failed (…)`) deleted
-nothing; until the cause is fixed, rely on `bench reap` and the console. A traceback
+A run whose log ends in a traceback (`UnsafeToReap`, `ListingError`,
+`GET /pods page N failed (…)`) deleted nothing; until the cause is fixed, rely on
+`bench reap` and the console. A traceback
 ending `failed to reap N` means those deletes failed while the others went through; the
 next run retries them. `max_per_run` tripping means more than 10 Loom
 resources expired at once: check them with `bench reap --dry-run` before raising
 `runpod_reaper_max_per_run`.
 
-Two CloudWatch alarms watch it and mail `ops_email` through the topic `loom-bench-alerts`
+Three CloudWatch alarms watch it and mail `ops_email` through the topic `loom-bench-alerts`
 ([aws-setup.md](aws-setup.md#8-turn-on-the-runpod-reaper)). They exist because the reaper
 failed every run from about 2026-11-15, when `rest.runpod.io` went away, and nothing
 noticed:
@@ -382,6 +386,14 @@ noticed:
   function was removed, or Lambda throttled it. Check the rule (`aws events describe-rule
   --region us-east-1 --name loom-bench-runpod-reaper`) and re-apply the bench Terraform if
   anything is missing.
+- **`loom-bench-runpod-reaper-queued-pod`**: a run logged `Loom never queues`, so it found a
+  Loom-named queued pod (status `QUEUED` in RunPod's deploy queue). A live reaper cancelled
+  it and that one run failed (the errors alarm needs two, so this alarm exists). Find its
+  name in the log (`aws logs tail` above, `Loom-named queued pod <id> (<name>)`) and look
+  for what queued it: neither the runner nor the pool manager sends `queue`, so a RunPod
+  API change or a hand-made pod with a Loom name is likely. In dry run nothing is
+  cancelled: cancel the entry in the console, or every run keeps failing. It mails OK in
+  the next quiet 15-minute period.
 
 ## 5. Teardown verification
 

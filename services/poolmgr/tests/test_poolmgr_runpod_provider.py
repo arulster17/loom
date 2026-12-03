@@ -371,8 +371,25 @@ async def test_5xx_with_capacity_text_is_ambiguous_and_cleaned_up() -> None:
         await provider.create(dep, name, env_of(dep.model_id))
     assert not isinstance(caught.value, NoCapacity)
     assert caught.value.ambiguous and caught.value.cleaned == (made,)
+    assert not caught.value.unusable  # transient: not counted toward crash_loop
     assert made not in fake.pods
     assert len(fake.bodies("GET", rest_path("/pods"))) == 2  # two pages
+
+
+@pytest.mark.parametrize("status", [200, 204])
+async def test_unusable_2xx_create_answer_is_ambiguous_and_unusable(status: int) -> None:
+    """D2: any 2xx other than 201 is an error that may have made the pod: it is found by
+    name and terminated, and the failure is marked `unusable` (deterministic, so the
+    manager counts it)."""
+    fake, provider, dep, _ = make()
+    name = pod_name(dep.model_id, 1_790_000_000)
+    made = fake.add_pod(name=name, env=env_of(dep.model_id))["id"]
+    fake.fail[("POST", rest_path("/pods"))] = [(status, "an answer Loom cannot use")]
+    with pytest.raises(CreateFailed) as caught:
+        await provider.create(dep, name, env_of(dep.model_id))
+    assert caught.value.ambiguous and caught.value.unusable
+    assert caught.value.cleaned == (made,)
+    assert made not in fake.pods
 
 
 async def test_queued_create_is_ambiguous() -> None:
@@ -382,7 +399,7 @@ async def test_queued_create_is_ambiguous() -> None:
     fake.queue_creates = True
     with pytest.raises(CreateFailed) as caught:
         await create(provider, dep)
-    assert caught.value.ambiguous
+    assert caught.value.ambiguous and caught.value.unusable
     (entry,) = fake.queued.values()
     assert entry["status"] == "CANCELLED"
 

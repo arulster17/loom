@@ -1,7 +1,8 @@
-# Alarms on the scheduled RunPod reaper (docs/runpod-v2-migration-spec.md D15). Both notify
-# this stack's own topic on ALARM and OK, so the bench stack stays standalone (one more
-# confirmation mail to ops_email). Two alarms that do not overlap, since a failed run is
-# still an invocation: (a) the reaper runs and fails, (b) the reaper does not run.
+# Alarms on the scheduled RunPod reaper (docs/runpod-v2-migration-spec.md D8, D15). All
+# notify this stack's own topic on ALARM and OK, so the bench stack stays standalone (one
+# more confirmation mail to ops_email). (a) the reaper runs and fails, (b) the reaper does
+# not run (a failed run is still an invocation), (c) the reaper found a Loom-named queued
+# pod, which (a) alone would miss when it happens once.
 #
 # The topic is not encrypted, like loom-platform-alerts: the AWS-managed alias/aws/sns key
 # blocks CloudWatch alarm delivery, and a customer-managed key (about $1 a month) is not
@@ -61,4 +62,40 @@ resource "aws_cloudwatch_metric_alarm" "runpod_reaper_not_running" {
   treat_missing_data  = "breaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
+}
+
+# (c) A Loom-named queued pod, one occurrence (D8). Loom never queues, so the reaper
+# cancels such an entry and raises. On a live reaper that is one failed run: the next run
+# sees the entry CANCELLED and succeeds, so (a)'s 2 of 3 never fires. The filter counts the
+# reaper's log events holding "Loom never queues": its per-entry warning and the error the
+# run raises (the Lambda runtime logs it), never the per-run summary line, so a clean run
+# publishes nothing. No default value: periods without a match are missing, not breaching.
+resource "aws_cloudwatch_log_metric_filter" "runpod_reaper_queued_pod" {
+  name           = "${var.name_prefix}-runpod-reaper-queued-pod"
+  log_group_name = aws_cloudwatch_log_group.runpod_reaper.name
+  pattern        = "\"Loom never queues\""
+
+  metric_transformation {
+    namespace = "Loom/Bench"
+    name      = "${var.name_prefix}-runpod-reaper-queued-pods"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "runpod_reaper_queued_pod" {
+  alarm_name          = "${var.name_prefix}-runpod-reaper-queued-pod"
+  alarm_description   = "The RunPod reaper found a Loom-named queued pod (Loom never queues)"
+  namespace           = "Loom/Bench"
+  metric_name         = "${var.name_prefix}-runpod-reaper-queued-pods"
+  statistic           = "Sum"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 1
+  period              = 900
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+
+  depends_on = [aws_cloudwatch_log_metric_filter.runpod_reaper_queued_pod]
 }

@@ -153,11 +153,16 @@ def test_the_vendor_script_keeps_the_ref_closure_and_closes_the_responses() -> N
     for name, schema in script.closed_copies().items():
         assert name in held
         assert schema["unevaluatedProperties"] is False
-        refs = [schema["$ref"]] + [
-            v["items"]["$ref"] if "items" in v else v["$ref"]
-            for v in schema.get("properties", {}).values()
-        ]
+        refs = script._refs(schema)
+        assert schema["$ref"] in refs and len(refs) == 1 + sum(
+            len(script._refs(v)) for v in schema.get("properties", {}).values()
+        )
         assert {r.removeprefix("#/components/schemas/") for r in refs} <= held
+    # The pod's nested objects are closed too, not only its top level.
+    pod = script.closed_copies()["PodClosed"]["properties"]
+    assert set(pod) == {"runtime", "gpu", "cpu", "ssh", "globalNetworking"}
+    runtime = script.closed_copies()["PodRuntimeClosed"]["properties"]
+    assert runtime["ports"]["items"]["$ref"].endswith("/PodRuntimePortClosed")
 
 
 def test_the_subset_on_disk_is_what_the_script_writes_for_its_roots() -> None:
@@ -211,6 +216,126 @@ def test_a_fake_answer_carrying_a_v1_key_raises_and_is_recorded() -> None:
     with client(rp) as c, pytest.raises(ContractError, match="desiredStatus"):
         c.get("/pods")
     assert len(rp.contract_errors) == 1 and "desiredStatus" in rp.contract_errors[0]
+
+
+# Port data in an older shape (GraphQL's `runtime`: `uptimeInSeconds`, `ports[]` with
+# `privatePort`/`publicPort`/`isIpPublic`), next to v2's own names.
+OLD_RUNTIME = {
+    "uptimeInSeconds": 5,
+    "ports": [
+        {
+            "ip": "203.0.113.7",
+            "isIpPublic": True,
+            "privatePort": 22,
+            "publicPort": 2222,
+            "type": "tcp",
+        }
+    ],
+}
+SSH_PROXY = {
+    "host": "ssh.runpod.io",
+    "port": 22,
+    "username": "u-64411eb2",
+    "command": "ssh u-64411eb2@ssh.runpod.io",
+}
+NESTED_UNKNOWN_KEYS = [
+    pytest.param("runtime", OLD_RUNTIME, "uptimeInSeconds", id="runtime"),
+    pytest.param(
+        "runtime",
+        {"uptime": 5, "ports": [{"private": 22, "public": 2222, "type": "tcp", "privatePort": 22}]},
+        "privatePort",
+        id="runtime.ports[]",
+    ),
+    pytest.param(
+        "runtime",
+        {"uptime": 5, "ports": [], "gpus": [{"util": 1, "memoryUtilPercent": 2}]},
+        "memoryUtilPercent",
+        id="runtime.gpus[]",
+    ),
+    pytest.param(
+        "runtime",
+        {"uptime": 5, "ports": [], "cpu": {"util": 1, "percent": 1}},
+        "percent",
+        id="runtime.cpu",
+    ),
+    pytest.param(
+        "gpu",
+        {"id": "NVIDIA L40S", "count": 1, "vcpuCount": 16, "memory": 62, "gpuTypeId": "x"},
+        "gpuTypeId",
+        id="gpu",
+    ),
+    pytest.param(
+        "ssh",
+        {"proxy": {**SSH_PROXY, "sshCommand": "x"}, "direct": None},
+        "sshCommand",
+        id="ssh.proxy",
+    ),
+    pytest.param("ssh", {"proxy": None, "direct": None, "publicIp": "x"}, "publicIp", id="ssh"),
+    pytest.param(
+        "globalNetworking",
+        {"enabled": False, "isEnabled": False},
+        "isEnabled",
+        id="globalNetworking",
+    ),
+]
+
+
+@pytest.mark.parametrize(("field", "value", "key"), NESTED_UNKNOWN_KEYS)
+def test_unknown_keys_nested_in_a_pod_pass_the_open_schema_but_not_the_closed_one(
+    field: str, value: dict[str, Any], key: str
+) -> None:
+    pod = {**create_response_fixture(), "status": "RUNNING", field: value}
+    assert contract.is_valid(pod, "Pod")  # the gap: RunPod's nested schemas are open
+    errors = contract.errors(pod, "PodClosed")
+    assert any(key in e for e in errors), errors
+    listing = {"pods": [pod], "pagination": {"hasNextPage": False, "nextCursor": None}}
+    assert any(key in e for e in contract.errors(listing, "ListPodsResponseClosed"))
+
+
+def test_the_closed_nested_copies_still_take_every_v2_field() -> None:
+    pod = {
+        **create_response_fixture(),
+        "status": "RUNNING",
+        "runtime": {
+            "uptime": 5,
+            "gpus": [{"util": 94, "memoryUtil": 78}],
+            "cpu": {"util": 45},
+            "memory": {"util": 12},
+            "ports": [{"private": 22, "public": 2222, "type": "tcp", "ip": "203.0.113.7"}],
+        },
+        "ssh": {
+            "proxy": SSH_PROXY,
+            "direct": {"host": "203.0.113.7", "port": 2222, "username": "root", "command": "ssh"},
+        },
+        "globalNetworking": {
+            "enabled": True,
+            "ip": "10.65.1.42",
+            "internalDns": "podredacted01.runpod.internal",
+        },
+    }
+    assert contract.errors(pod, "PodClosed") == []
+    cpu_pod = {k: v for k, v in pod.items() if k != "gpu"}
+    cpu_pod["cpu"] = {"id": "cpu5c", "vcpuCount": 4, "memory": 16}
+    assert contract.errors(cpu_pod, "PodClosed") == []
+    cpu_pod["cpu"] = {**cpu_pod["cpu"], "flavor": "cpu5c"}
+    assert any("flavor" in e for e in contract.errors(cpu_pod, "PodClosed"))
+
+
+def test_a_fake_answer_with_an_old_shaped_runtime_raises_and_is_recorded() -> None:
+    rp = FakeRunpod()
+    pod = rp.add_pod(runtime=OLD_RUNTIME)
+    with client(rp) as c, pytest.raises(ContractError, match="privatePort"):
+        c.get(f"/pods/{pod['id']}")
+    assert len(rp.contract_errors) == 1 and "uptimeInSeconds" in rp.contract_errors[0]
+
+
+def test_a_fake_listing_with_extra_gpu_keys_raises() -> None:
+    rp = FakeRunpod()
+    gpu = {"id": "NVIDIA L40S", "count": 1, "vcpuCount": 16, "memory": 62, "displayName": "L40S"}
+    rp.add_pod(gpu=gpu)
+    with client(rp) as c, pytest.raises(ContractError, match="displayName"):
+        c.get("/pods")
+    assert len(rp.contract_errors) == 1
 
 
 def test_response_checks_can_be_switched_off_for_a_bad_record_on_purpose() -> None:

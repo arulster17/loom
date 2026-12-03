@@ -92,6 +92,16 @@ def is_expired(pod: Mapping[str, Any], now: datetime, max_age: timedelta) -> boo
     return created is None or created < now - max_age
 
 
+class ReapFailed(RuntimeError):
+    """Some terminates failed. Raised once every pod was tried; `reaped` holds the pods
+    that were terminated and `failed` those still running, which the next run retries."""
+
+    def __init__(self, reaped: list[str], failed: list[str]) -> None:
+        super().__init__(f"terminating RunPod pods {', '.join(failed)} failed; reaped {reaped}")
+        self.reaped = reaped
+        self.failed = failed
+
+
 def reap(
     api: PodApi,
     now: datetime,
@@ -102,14 +112,16 @@ def reap(
 ) -> list[str]:
     """Terminate expired managed pods; returns the ids acted on (or that would be).
 
-    One API call per pod, so a single failure cannot block the rest; failures are
-    logged and the next run retries them.
+    One API call per pod, so a single failure cannot block the rest; each failure is
+    logged and, once every pod was tried, `ReapFailed` is raised (a failed terminate must
+    never pass for a pod that is gone). The next run retries them.
     """
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     if not prefix:
         raise ValueError("an empty prefix would match every pod")
     reaped: list[str] = []
+    failed: list[str] = []
     for pod in api.list_pods():
         if pod.get("status") in GONE_STATES or not is_managed(pod, prefix):
             continue
@@ -123,7 +135,10 @@ def reap(
                 api.terminate_pod(pod_id)
             except Exception:
                 log.exception("terminate pod %s failed", pod_id)
+                failed.append(pod_id)
                 continue
         log.info("reaped pod %s (dry_run=%s)", pod_id, dry_run)
         reaped.append(pod_id)
+    if failed:
+        raise ReapFailed(reaped, failed)
     return reaped

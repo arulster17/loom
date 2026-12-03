@@ -344,7 +344,24 @@ def test_a_cursor_is_sent_verbatim_and_never_shown_in_errors() -> None:
     assert deletes(rp) == []
 
 
-# --- multi-page pod listings delete no volumes (D8) ---------------------------------------
+def test_a_wrong_key_fails_the_first_page_with_the_documented_text() -> None:
+    """D12: the reaper labels each list call with its page, and docs/aws-setup.md and
+    docs/runbook-runpod.md quote the text a wrong key gives."""
+    rp = FakeRunpod()
+    loom_pod(rp, PAST, "aaaaaa")
+
+    def override(request: httpx.Request) -> tuple[int, bytes] | None:
+        if request.url.path == rest_path("/pods"):
+            return 401, b'{"detail":"unauthorized"}'
+        return None
+
+    with pytest.raises(RunpodError) as e:
+        sweep(api_with(rp, override), NOW, prefix=PREFIX)
+    assert str(e.value).startswith("GET /pods page 1 failed (401)")
+    assert deletes(rp) == []
+
+
+# --- multi-page pod listings delete no volumes (D8)---------------------------------------
 
 
 def test_a_multi_page_pod_listing_deletes_no_volumes_but_reaps_pods(

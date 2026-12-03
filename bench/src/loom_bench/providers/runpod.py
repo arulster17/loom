@@ -485,13 +485,14 @@ class RunpodProvider:
     def _create(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """POST /pods; when the request fails without a clear refusal, terminate any pod
         it created anyway (found by its unique name, over every page) before re-raising:
-        no answer, a 5xx (never a capacity refusal in v2, D2), or a 202 (a queued create
-        Loom never asks for: `create_pod` cancelled the entry; this catches a pod it had
-        already become)."""
+        no answer, a 5xx (never a capacity refusal in v2, D2), or any 2xx Loom cannot use
+        (D2): a 202 (a queued create Loom never asks for: `create_pod` cancelled the
+        entry; this catches a pod it had already become), a 201 whose body is not JSON or
+        has no pod id, or another 2xx. The pool manager's `_create` does the same."""
         try:
             return self.api.create_pod(body)
         except RunpodApiError as e:
-            if e.status is None or e.status >= 500 or e.status == 202:
+            if e.status is None or e.status >= 500 or 200 <= e.status < 300:
                 for pod in self.api.find_pods_by_name(str(body["name"])):
                     self.api.terminate_pod(str(pod["id"]))
             raise

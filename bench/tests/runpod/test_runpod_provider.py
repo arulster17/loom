@@ -507,6 +507,37 @@ async def test_a_queued_create_is_cancelled_and_fails(fake, s3, tmp_path) -> Non
     assert fake.pods == {}
 
 
+async def test_a_created_pod_whose_answer_has_no_id_is_terminated(fake, s3, tmp_path) -> None:
+    """D2: RunPod accepted the create (201), so a pod exists, but the answer is not one
+    Loom can use: the error must not leave the pod running unaccounted."""
+    fake.check_responses = False  # the answer breaks the schema on purpose
+    edit_answer(fake, id=DROP)
+    with pytest.raises(RunpodApiError, match="no pod id"):
+        await provider(fake, s3, tmp_path).provision(request())
+    assert len(fake.bodies("GET", rest_path("/pods"))) == 1  # looked up by name
+    assert fake.pods == {}
+
+
+async def test_a_create_answered_with_another_2xx_is_terminated(fake, s3, tmp_path) -> None:
+    """D2: any 2xx but 201 is an error; the create went through, so the pod is found by
+    name and terminated before the error is raised."""
+    fake.check_responses = False
+    handle = fake.handle
+
+    def two_hundred(req: httpx.Request) -> httpx.Response:
+        resp = handle(req)
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            assert resp.status_code == 201
+            return httpx.Response(200, content=resp.content, headers=resp.headers)
+        return resp
+
+    fake.handle = two_hundred  # type: ignore[method-assign]
+    with pytest.raises(RunpodApiError, match="200"):
+        await provider(fake, s3, tmp_path).provision(request())
+    assert len(fake.bodies("GET", rest_path("/pods"))) == 1  # looked up by name
+    assert fake.pods == {}
+
+
 # v2 answers a capacity refusal with 400 and a human-readable detail (D2); the text is
 # v1's, which RunPod returned in quality run 53f38c7b when L40S stock ran out.
 NO_STOCK = (400, "create pod: There are no instances currently available")
