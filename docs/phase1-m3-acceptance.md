@@ -15,8 +15,9 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
   day at 2b2c7fd; B23 across both (roll and apply at 2b2c7fd, last resend at 7b07406). B1,
   B2 and B4-B7 passed. On 2026-12-03 B3 passed (SES DKIM verified), and B24 passed: its
   magic-link sign-in to a verified recipient, with the mail's sender and link checked (its
-  Google half passed on 2026-12-02). Still open: the cost check, due after 2026-12-03
-  13:00 UTC; B21 (optional). B22 is keep: the site stays up. Not a B item but still to do:
+  Google half passed on 2026-12-02), and so did the cost check (spec §14 corrected to the
+  measured log volume and metric count: about $68 a month, $68.04). Still open: B21
+  (optional). B22 is keep: the site stays up. Not a B item but still to do:
   SES production access (not requested yet; the user requests it in the SES console,
   runbook-platform §3); until it is granted only verified addresses get sign-in mail. The
   table at the end has each result.
@@ -166,6 +167,12 @@ Dropping the dead `up` declaration from the agent config changes nothing that is
 it rode along with the next release (2b2c7fd, agent config reinstalled from it on
 2026-12-02, B6).
 
+**The cost check (2026-12-03).** A day after the apply, the two log groups took in about
+1.47 GB a month ($0.73 ingestion, under $0.05 storage at 30-day retention) against §14's
+guessed ~$1, and `Loom/Platform` held 29 metrics (27 plus 2 webhook results). Spec §14 is
+now about $68 a month ($68.04), at most about $71 ($71.04); the cost row below has the
+numbers.
+
 ## Known gaps accepted for M3
 
 - **The pod CA rollover is not zero downtime** (spec §7; user, 2026-11-19). From the deploy
@@ -267,7 +274,7 @@ and CA folders were deleted; PR #51 (these results) was merged 2026-12-03 00:28:
 | B10-B19: m3-x | Containers cannot reach the instance metadata service | pass (2026-12-02) | IMDS blocked (`TimeoutError`) from the acceptance, gateway, billing and poolmgr containers; 13.0 s | 7b07406 | automated |
 | m3-a | Alarm routes: `set-alarm-state` on each alarm; each metric present | pass (2026-12-02) | 29 metrics in `Loom/Platform` at 21:23Z (the 27 at start plus 2 Stripe `result` series); the agent's log streams under `/loom/platform/prometheus` live. All 25 alarms set to ALARM 21:23-21:27Z: the 22 others with actions each sent an ALARM mail (each found in Gmail); H2 system, fired last, below; P1a and P1b sent none (actions off in M3). OK mails arrived for most; not every OK mail was checked one by one. H2 (system status check) fired last, at 21:27:18Z: SNS sent, and the recover action reported "completed successfully", but no recovery happened (same LaunchTime 2026-12-02T11:28:54Z, status checks ok, SSM online, the site answering 200). P3 last changed state at 21:24:24Z (this test) and S2a was OK from 21:28:05Z | 2b2c7fd | manual: Claude (`set-alarm-state` with `loom-admin`, metric and log checks, Gmail) |
 | B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | pass (2026-12-02) | See "B20 in detail" below the table. 0 trust-reason lines on both halves (gateway, CloudWatch: 0; proxies, `proxy.log`: 0 handshake failures at every gate and at the end). Three full applies, exit 0 each; the bundle went 1 CA (old) → 2 (old signs) → 2 (new signs) → 1 (new). Load: 32 batches, 3,200 requests: 1,540 × 200, 1,144 × 429, 264 × 503, 252 × 502; 3 of the 200s (one 70B stream per recreate) were cut mid-stream, so 1,537 completed; every failure falls in one of the three manager-recreate windows (pods die with the manager, then cold start), none for a trust reason. The new CA's key deleted from the laptop at 23:20:59Z | 7b07406 | manual, by the runbook: Claude (every secret put with `loom-admin`, step 2(a), the three applies and every gate by Run Command, the load from the laptop, CloudWatch checks), with the user's yes |
-| Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | open | Due a day after the apply: after 2026-12-03 13:00 UTC | n/a | not run |
+| Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | pass (2026-12-03) | Read at about 18:45Z, hourly sums from 2026-12-02 13:00Z: `/loom/platform` 7,335,354 bytes in 29 h (~253 KB/h, ~182 MB a month), `/loom/platform/prometheus` 49,990,186 bytes in 28 h (~1.79 MB/h, ~1.29 GB a month); ~1.47 GB a month, $0.73 ingestion + under $0.05 storage (30-day retention) against §14's guessed ~$1. 29 metrics in `Loom/Platform` (the 27 at start plus 2 Stripe `result` series; five results seen: bad_signature, credited, duplicate, signature_mismatch, stale_timestamp), the only custom namespace; 25 alarms. §14 now $68.04 a month (was $67.66), at most $71.04. Budget: actual $0.00 (billing lag or credits), forecast $1.99. Cost Explorer not called (it bills per request) | 7b07406 | manual: Claude (read-only AWS CLI) |
 | B21 | (optional) RDS point-in-time restore | open (optional) | Not run; the user decides whether to run it | n/a | not run |
 | B22 | Teardown or keep (D8) | keep | The site stays up after Stage B, no teardown (user, 2026-11-30); M4 runs on this box | 7b07406 (live) | decision: user |
 | B23 | Webhook secret roll (T15) | pass (2026-12-02) | Secret rolled in the Stripe dashboard at about 21:55Z with a 1-hour overlap; the new `whsec_` put into `loom/platform/stripe` on the box at a hidden prompt (keys `secret_key`, `webhook_secret`); full apply of 2b2c7fd 21:57:03-21:57:39Z, exit 0, only billing recreated. Resend of `evt_1UiKf3REZMRHwbNM5UW2x4fC` inside the overlap (21:59:54Z): `duplicate`. After the old secret expired (about 22:56Z): a resend asked for at about 23:00Z never reached billing (nothing in billing's log 22:56-23:10Z); resent again, billing logged it at 23:10:49.653Z, `duplicate` (verified with the new secret alone). `loom_billing_stripe_webhooks_total{result=signature_mismatch}` (`Loom/Platform`): Maximum 0 and Sum 0 in every 15-minute period 21:55-23:15Z; S2a OK since 21:28:05Z, never left OK. No delivery failed its signature check | 2b2c7fd (roll, apply); 7b07406 (last resend) | manual: user (roll, put, apply, resends); checks: Claude (billing log, CloudWatch, S2a) |
