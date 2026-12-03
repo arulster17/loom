@@ -542,7 +542,311 @@ under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default).
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS
-snapshots, 7 kept. **Teardown:** follow `infra/aws/platform/README.md`, "Teardown", steps
+snapshots, 7 kept.
+
+**Restore drill (B21, optional).** It restores `loom-platform` to a point in time into a
+new, temporary instance `loom-b21-restore-drill`, reads `loom_platform` on it from the box,
+and deletes it. The live instance is only read: `describe-db-instances`, and the restore
+reads its backups. Nothing in the drill modifies, reboots or deletes `loom-platform`. It is
+a paid run (cost below): run it only after the user's yes. Run it from Git Bash on the
+laptop, one command at a time; each command is one line, except the parameters file in
+step 7 (one command, a heredoc: a multi-line paste works in Git Bash on the laptop, not in
+an SSM session). `loom-admin` makes the three changes (the restore, the Run Command, the
+delete); every other command uses `loom-readonly`. If any step fails from step 4 on (step 4
+included), go to "If a step fails" below: the temporary instance is always deleted.
+
+What the temporary instance gets:
+
+| Setting | Value | Why |
+|---|---|---|
+| Class | `db.t4g.micro` | the live one's (`rds.tf`) |
+| Storage | 20 GB gp3, encrypted with the live instance's KMS key | inherited from the source: the restore has no KMS option, and `--storage-type` is left out (the CLI help asks for `--iops` with gp3; gp3 is its default) |
+| Subnet group | `loom-platform` (the two private subnets) | `rds.tf` |
+| Security group | the live instance's one, `loom-platform-rds` (5432 from the box's security group only) | `network.tf` |
+| Parameter group | `loom-platform-postgres16` (`rds.force_ssl` 1, the TCP keepalives) | `rds.tf` |
+| CA | the live instance's `CACertificateIdentifier` | so the RDS CA bundle the services mount (`global-bundle.pem` at `/etc/loom/rds-ca.pem`) verifies it as it does the live one |
+| Public access, Multi-AZ, deletion protection | off, off, off | |
+| Backup retention | 0 | no automated backups, nothing left after the delete |
+| IAM database authentication, minor version upgrades, tag copy to snapshots | off | the check signs in with a password; the instance lives under an hour |
+| Performance Insights, enhanced monitoring | off | the restore has no option for either, and the live instance has neither (`rds.tf`; README, AWS-0133) |
+| Tags | `loom:stack=platform`, `loom:drill=b21`, `Name=loom-b21-restore-drill` | the `loom:stack` listing and cost reports show it |
+
+**Which login.** The check signs in as `loom_app`, the runtime login, with the URL the pool
+manager already holds: `LOOM_DATABASE_URL` in `/run/loom/env/poolmgr.env`, which `apply`
+renders from `loom/platform/app-db-password`. A Python script in the poolmgr container
+swaps only the host for the temporary endpoint and keeps `sslmode=verify-full` and
+`sslrootcert=/etc/loom/rds-ca.pem`. The password stays in that container's environment:
+it is never in argv, the Run Command parameters, the output or a file. Roles and their
+passwords are part of the restored data, so the temporary instance has `loom_app`'s
+password as of the restore time. `secrets init` never changes `app-db-password` and every
+migrate sets that same value, so it matches. `loom_app` may `SELECT` every table the check
+reads (migration `0011_runtime_role.sql`). The master user `loom_owner` is not used. Its
+password is RDS-managed (`manage_master_user_password`, `rds.tf`), and a restored instance
+keeps the master password as of the restore time, with no managed secret of its own (the
+CLI help: `--manage-master-user-password` on this restore applies to RDS for Oracle only).
+RDS rotates the live instance's secret (every 7 days by default), so after a rotation later
+than the restore time that secret no longer opens the temporary instance; and the box's
+role may read only the live instance's secret (`iam.tf`, `ReadTheRdsMasterSecret`).
+
+0. Set up the shell (nothing here is a secret):
+
+   ```sh
+   export MSYS_NO_PATHCONV=1 AWS_PAGER=""
+   RO="--profile loom-readonly --region us-east-1"; RW="--profile loom-admin --region us-east-1"; SRC=loom-platform; TMP=loom-b21-restore-drill
+   W=$(cygpath -m "$HOME")/loom-b21; mkdir -p "$W"; echo "shell started $(date -u +%FT%TZ)" | tee -a "$W/start.txt"
+   ```
+
+   `$W` is a `C:/...` path, so `file://$W/...` below works with `aws.exe`. `start.txt` is
+   only appended to: running step 0 again keeps the times step 2 wrote.
+
+1. Read the live instance:
+
+   ```sh
+   aws rds describe-db-instances $RO --db-instance-identifier $SRC --query 'DBInstances[0].{status:DBInstanceStatus,class:DBInstanceClass,storage:AllocatedStorage,type:StorageType,encrypted:StorageEncrypted,kms:KmsKeyId,subnets:DBSubnetGroup.DBSubnetGroupName,sgs:VpcSecurityGroups[].VpcSecurityGroupId,params:DBParameterGroups[].DBParameterGroupName,ca:CACertificateIdentifier,multiaz:MultiAZ,public:PubliclyAccessible,pi:PerformanceInsightsEnabled,monitoring:MonitoringInterval,retention:BackupRetentionPeriod,deletion:DeletionProtection,host:Endpoint.Address}' --output json | tee "$W/live.json"
+   SG=$(aws rds describe-db-instances $RO --db-instance-identifier $SRC --query 'DBInstances[0].VpcSecurityGroups[0].VpcSecurityGroupId' --output text | tr -d '\r'); aws ec2 describe-security-groups $RO --group-ids $SG --query 'SecurityGroups[0].GroupName' --output text
+   CA=$(aws rds describe-db-instances $RO --db-instance-identifier $SRC --query 'DBInstances[0].CACertificateIdentifier' --output text | tr -d '\r'); echo "$CA"
+   ```
+
+   Expected: `available`, `db.t4g.micro`, 20, `gp3`, encrypted, subnet group
+   `loom-platform`, one security group, parameter group `loom-platform-postgres16`, Multi-AZ
+   and public `false`, Performance Insights `false`, monitoring 0, retention 7, deletion
+   protection `true`; the second command prints `loom-platform-rds`. Stop if anything
+   differs: the restore below assumes these.
+
+2. Choose the restore time. The window, and the latest restorable time (usually a few
+   minutes ago):
+
+   ```sh
+   aws rds describe-db-instance-automated-backups $RO --db-instance-identifier $SRC --query 'DBInstanceAutomatedBackups[0].RestoreWindow' --output json | tee "$W/window.json"
+   LRT=$(aws rds describe-db-instances $RO --db-instance-identifier $SRC --query 'DBInstances[0].LatestRestorableTime' --output text | tr -d '\r'); echo "latest restorable time $LRT" | tee -a "$W/start.txt"
+   RT=$(python -I -c "import sys, datetime as d; t = d.datetime.fromisoformat(sys.argv[1].replace('Z', '+00:00')); print((t - d.timedelta(minutes=10)).astimezone(d.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$LRT"); echo "restore time $RT" | tee -a "$W/start.txt"
+   ```
+
+   `RT` is ten minutes before the latest restorable time. Any other time inside the window
+   works too: set `RT` by hand, in UTC, as `YYYY-MM-DDTHH:MM:SSZ`.
+
+3. Check that no instance named like the temporary one exists (prints nothing):
+
+   ```sh
+   aws rds describe-db-instances $RO --query "DBInstances[?starts_with(DBInstanceIdentifier, 'loom-b21')].[DBInstanceIdentifier,DBInstanceStatus]" --output text
+   ```
+
+4. Restore (from here until step 8 the temporary instance costs money):
+
+   ```sh
+   aws rds restore-db-instance-to-point-in-time $RW --source-db-instance-identifier $SRC --target-db-instance-identifier $TMP --restore-time $RT --db-instance-class db.t4g.micro --db-subnet-group-name loom-platform --vpc-security-group-ids $SG --db-parameter-group-name loom-platform-postgres16 --ca-certificate-identifier $CA --no-publicly-accessible --no-multi-az --no-deletion-protection --backup-retention-period 0 --no-enable-iam-database-authentication --no-auto-minor-version-upgrade --no-copy-tags-to-snapshot --tags Key=loom:stack,Value=platform Key=loom:drill,Value=b21 Key=Name,Value=$TMP --query 'DBInstance.[DBInstanceIdentifier,DBInstanceStatus]' --output text; date -u +%FT%TZ | tee "$W/restore-requested.txt"
+   ```
+
+   It prints `loom-b21-restore-drill creating`. If RDS refuses `--backup-retention-period 0`
+   (and nothing was created: step 3's command still prints nothing), run it again without
+   that flag: the temporary instance then keeps automated backups until step 8, whose
+   `--delete-automated-backups` removes them.
+
+5. Wait until it is available (commonly 10 to 30 minutes):
+
+   ```sh
+   aws rds wait db-instance-available $RO --db-instance-identifier $TMP; echo "wait exit $?"; date -u +%FT%TZ | tee "$W/available.txt"
+   ```
+
+   Exit 0: available. Exit 255 after 60 checks 30 s apart (30 minutes): run it again. It
+   also ends with 255 when the restore fails (`failed`, `incompatible-restore`): go to "If
+   a step fails".
+
+6. Check the temporary instance and its tags, and take its endpoint:
+
+   ```sh
+   aws rds describe-db-instances $RO --db-instance-identifier $TMP --query 'DBInstances[0].{status:DBInstanceStatus,host:Endpoint.Address,class:DBInstanceClass,storage:AllocatedStorage,type:StorageType,encrypted:StorageEncrypted,kms:KmsKeyId,subnets:DBSubnetGroup.DBSubnetGroupName,sgs:VpcSecurityGroups[].VpcSecurityGroupId,params:DBParameterGroups[].[DBParameterGroupName,ParameterApplyStatus],ca:CACertificateIdentifier,multiaz:MultiAZ,public:PubliclyAccessible,deletion:DeletionProtection,retention:BackupRetentionPeriod,pi:PerformanceInsightsEnabled,monitoring:MonitoringInterval,secret:MasterUserSecret.SecretArn,created:InstanceCreateTime}' --output json | tee "$W/temp.json"
+   aws rds list-tags-for-resource $RO --resource-name $(aws rds describe-db-instances $RO --db-instance-identifier $TMP --query 'DBInstances[0].DBInstanceArn' --output text | tr -d '\r') --output text | tee "$W/temp-tags.txt"
+   HOST=$(aws rds describe-db-instances $RO --db-instance-identifier $TMP --query 'DBInstances[0].Endpoint.Address' --output text | tr -d '\r'); case $HOST in $TMP.*.rds.amazonaws.com) echo "check target: $HOST";; *) echo "STOP: $HOST is not the temporary instance";; esac
+   ```
+
+   Expected: the same as `live.json` (class, storage, type, encrypted, the same `kms`,
+   subnet group, security group, CA, Multi-AZ and public `false`, Performance Insights
+   `false`, monitoring 0), but its own host, retention 0, deletion protection `false`,
+   and `secret` `null`. The parameter group's status is `in-sync`; `pending-reboot` does
+   not matter for this check (`rds.force_ssl` 1 is PostgreSQL 16's default, `rds.tf`, and
+   the client requires `verify-full` anyway): never reboot anything for it. The tags are
+   the three of step 4. If Multi-AZ, public access, Performance Insights or monitoring is
+   on, skip to step 8 and delete it. The case line must print `check target:`.
+
+7. The data check, on the box by Run Command (as root). Find the box, and check that no
+   command is in progress (it must print `0`; wait and check again if not):
+
+   ```sh
+   INSTANCE=$(aws ec2 describe-instances $RO --filters Name=tag:Name,Values=loom-platform Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text | tr -d '\r'); echo "$INSTANCE"
+   aws ssm list-commands $RO --filters key=Status,value=InProgress --no-paginate --query 'length(Commands)' --output text | tr -d '\r'
+   ```
+
+   Write the parameters file (it holds the endpoint, the restore time and the script; no
+   secret). This is the drill's one command of many lines. Paste it from the rendered
+   page, or remove the list's 3-space indent from every line first: the closing `EOF`
+   must start its line, and Python fails on the indented `import`.
+
+   ```sh
+   python -I - "$W/b21-check.json" "$HOST" "$RT" <<'EOF'
+   import json, re, sys
+   out, host, rt = sys.argv[1:4]
+   if not re.fullmatch(r"loom-b21-restore-drill\.[a-z0-9]+\.us-east-1\.rds\.amazonaws\.com", host):
+       sys.exit(f"not the temporary instance's endpoint: {host}")
+   if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", rt):
+       sys.exit(f"not a UTC restore time: {rt}")
+   check = r'''
+   import datetime, os, sys, urllib.parse
+   import psycopg
+   host, rt_text = sys.argv[1], sys.argv[2]
+   rt = datetime.datetime.fromisoformat(rt_text.replace("Z", "+00:00"))
+   u = urllib.parse.urlsplit(os.environ["LOOM_DATABASE_URL"])
+   pw = urllib.parse.unquote(u.password or "")
+   if urllib.parse.parse_qs(u.query).get("sslmode") != ["verify-full"]:
+       sys.exit("LOOM_DATABASE_URL lacks sslmode=verify-full")
+   netloc = u.netloc.rsplit("@", 1)[0] + "@" + host + ":" + str(u.port or 5432)
+   url = urllib.parse.urlunsplit(("postgresql", netloc, u.path, u.query, ""))
+   tables = (
+       ("users", "created_at"), ("orgs", "created_at"), ("api_keys", "created_at"),
+       ("ledger_transactions", "created_at"), ("usage_events", "created_at"),
+       ("stripe_events", "received_at"), ("serving_pods", "created_at"),
+   )
+   ok = True
+   try:
+       with psycopg.connect(url, connect_timeout=10, application_name="loom-b21-drill",
+                            options="-c default_transaction_read_only=on") as c:
+           print("target:", host, "restore time:", rt_text)
+           print("session:", c.execute(
+               "SELECT current_database(), current_user, current_setting('server_version'),"
+               " current_setting('transaction_read_only')").fetchone())
+           print("tls:", c.execute(
+               "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()").fetchone())
+           for t, col in tables:
+               n, last = c.execute(f"SELECT count(*), max({col}) FROM {t}").fetchone()
+               fine = last is None or last <= rt
+               ok = ok and fine and not (t == "users" and n == 0)
+               shown = last.isoformat() if last else None
+               print(f"{t}: rows {n}, latest {col} {shown}, at or before the restore time: "
+                     + ("yes" if fine else "NO"))
+   except psycopg.Error as e:
+       msg = str(e)
+       for s in (pw, u.password or ""):
+           msg = msg.replace(s, "***") if s else msg
+       sys.exit("connect or query failed: " + msg)
+   print("B21 check:", "PASS" if ok else "FAIL")
+   sys.exit(0 if ok else 1)
+   '''
+   commands = [
+       "set -eu",
+       "c=$(docker ps -q -f label=com.docker.compose.project=loom -f label=com.docker.compose.service=poolmgr)",
+       '[ -n "$c" ] || { echo "no running poolmgr container" >&2; exit 1; }',
+       'docker exec -i "$c" python - ' + host + " " + rt + " <<'PY'",
+       *check.strip("\n").splitlines(),
+       "PY",
+   ]
+   with open(out, "w", encoding="utf-8") as f:
+       json.dump({"commands": commands, "executionTimeout": ["120"]}, f)
+   print("wrote", out)
+   EOF
+   ```
+
+   The script finds the poolmgr container by the compose project `loom`, the default. If
+   the box was deployed with another `LOOM_DEPLOY_PROJECT`, put that name in place of
+   `loom` in `com.docker.compose.project=loom` before writing the file.
+
+   Send it, poll it (at most about 4 minutes), and read the result:
+
+   ```sh
+   CID=$(aws ssm send-command $RW --instance-ids $INSTANCE --document-name AWS-RunShellScript --comment "B21 restore drill: read-only check of loom-b21-restore-drill" --timeout-seconds 60 --parameters file://$W/b21-check.json --query Command.CommandId --output text | tr -d '\r'); echo "$CID"
+   n=0; while [ $n -lt 48 ]; do st=$(aws ssm get-command-invocation $RO --command-id $CID --instance-id $INSTANCE --query Status --output text 2>/dev/null | tr -d '\r'); case $st in Pending|InProgress|Delayed|Cancelling|"") sleep 5;; *) break;; esac; n=$((n + 1)); done; echo "status ${st:-unknown}"
+   aws ssm get-command-invocation $RO --command-id $CID --instance-id $INSTANCE --query '[Status,ResponseCode,StandardOutputContent,StandardErrorContent]' --output text | tr -d '\r' | tee "$W/check.txt"
+   ```
+
+   Expected: `Success 0`; `session: ('loom_platform', 'loom_app', '16...', 'on')` (the
+   transaction is read-only); `tls: (True, 'TLSv1...')`; one line per table (`users`,
+   `orgs`, `api_keys`, `ledger_transactions`, `usage_events`, `stripe_events`,
+   `serving_pods`), each with its row count, its latest timestamp and `yes`; and `B21
+   check: PASS`. `password authentication failed for user "loom_app"` means
+   `app-db-password` changed after the restore time: delete (step 8) and run the drill
+   again with a later restore time. A connection timeout means the network: check step 6's
+   subnet group and security group, then delete.
+
+8. Delete the temporary instance, with no final snapshot, and wait until it is gone
+   (commonly 5 to 10 minutes; exit 255 after 30 minutes: run the wait again):
+
+   ```sh
+   [ "$TMP" = loom-b21-restore-drill ] && aws rds delete-db-instance $RW --db-instance-identifier $TMP --skip-final-snapshot --delete-automated-backups --query 'DBInstance.[DBInstanceIdentifier,DBInstanceStatus]' --output text; date -u +%FT%TZ | tee "$W/delete-requested.txt"
+   aws rds wait db-instance-deleted $RO --db-instance-identifier $TMP; echo "wait exit $?"; date -u +%FT%TZ | tee "$W/deleted.txt"
+   ```
+
+   The first prints `loom-b21-restore-drill deleting`. A delete never names `$SRC` or
+   `loom-platform` (the live instance also has deletion protection,
+   `db_deletion_protection`, default `true`).
+
+9. Confirm that nothing is left and the live instance is as it was:
+
+   ```sh
+   aws rds describe-db-instances $RO --query "DBInstances[?starts_with(DBInstanceIdentifier, 'loom-b21')].[DBInstanceIdentifier,DBInstanceStatus]" --output text
+   aws rds describe-db-instance-automated-backups $RO --filters Name=db-instance-id,Values=$TMP --query 'DBInstanceAutomatedBackups[].[DBInstanceIdentifier,Status]' --output text
+   aws resourcegroupstaggingapi get-resources $RO --tag-filters Key=loom:drill,Values=b21 --query 'ResourceTagMappingList[].ResourceARN' --output text
+   aws resourcegroupstaggingapi get-resources $RO --tag-filters Key=loom:stack,Values=platform --resource-type-filters rds:db --query 'ResourceTagMappingList[].ResourceARN' --output text
+   aws rds describe-db-instances $RO --db-instance-identifier $SRC --query 'DBInstances[0].[DBInstanceStatus,DeletionProtection,LatestRestorableTime]' --output text
+   aws rds describe-events $RO --source-type db-instance --source-identifier $TMP --duration 240 --query 'Events[].[Date,Message]' --output text | tr -d '\r' | tee "$W/events.txt"
+   ```
+
+   Expected: the first two print nothing; the third prints nothing and the fourth only the
+   ARN ending `:db:loom-platform` (both are tagging-API listings, which can still show a
+   deleted instance for some minutes: run them again later); the fifth
+   `available True <a recent time>`; the events show the restore, the instance available,
+   and its deletion, with their times. Remove `$W` when the row is written (it holds no
+   secret).
+
+**If a step fails.** Before step 4 nothing was created: stop. From step 4 on, whatever
+failed, delete the temporary instance:
+
+1. In a new shell (a session lost), run step 0 first. Then see what exists:
+   `aws rds describe-db-instances $RO --query "DBInstances[?starts_with(DBInstanceIdentifier, 'loom-b21')].[DBInstanceIdentifier,DBInstanceStatus]" --output text`.
+   To go on with the drill in the new shell instead (the instance exists and nothing
+   failed), never run step 2 again: it would choose a later time than the one restored.
+   Take the restore time from `start.txt`:
+   `RT=$(sed -n 's/^restore time //p' "$W/start.txt" | tail -1); echo "$RT"`. Then set
+   `SG` and `CA` with step 1's second and third commands, `HOST` with step 6's third,
+   and `INSTANCE` with step 7's first.
+2. If it lists `loom-b21-restore-drill`, run step 8. If the delete is refused because the
+   instance is still being created (`InvalidDBInstanceState`), wait (`aws rds wait
+   db-instance-available $RO --db-instance-identifier $TMP`, which also ends when the
+   restore fails) and run step 8 again. A `failed` or `incompatible-restore` instance can
+   be deleted only with `--skip-final-snapshot`, which step 8 has.
+3. Run step 9.
+
+A Run Command that does not finish is ended by its `executionTimeout` (120 s); the script
+only reads. Send no other command until step 7's `list-commands` check prints `0`. Never
+reboot, modify or delete `loom-platform`, and never run `modify-db-instance` on either
+instance in this drill (a new password on a command line would be kept in shell history and
+CloudTrail).
+
+**Cost.** From spec §14's rates (us-east-1): `db.t4g.micro` at $11.68 a month is $0.016 an
+hour; 20 GB gp3 at $2.30 a month is about $0.003 an hour; together about $0.019 an hour.
+The instance exists from step 4 until step 8's wait ends, commonly 15 to 40 minutes: about
+$0.01. Even 3 hours stays under $0.06. RDS bills by the second with a 10-minute minimum.
+There is no backup storage (retention 0) and no snapshot (no final snapshot; the restore
+reads the live instance's existing backups), the check moves a few kilobytes inside the
+VPC, and Run Command is free. Well under $1.
+
+**What to record** in `docs/phase1-m3-acceptance.md`, row B21 (result `pass (<date>)`, or
+`fail` with the step and the error):
+
+- the restore window and the latest restorable time from step 2, and the restore time
+  chosen;
+- the temporary instance from step 6: class, storage and type, encrypted with the live
+  instance's KMS key, subnet group, security group, parameter group and its status,
+  public access, Multi-AZ and deletion protection off, retention 0, Performance Insights
+  and monitoring off, the tags;
+- the Run Command id and the check's output (session, TLS, each table's rows and latest
+  timestamp, `PASS`);
+- the times (restore requested, available, delete requested, deleted; step 9's events)
+  and the minutes the instance existed;
+- the deletion confirmed: step 9's empty listings, the `loom:stack` listing with only
+  `loom-platform`, the live instance `available` with deletion protection on;
+- the cost: the minutes at $0.019 an hour;
+- the release the box runs (`release.json`), and who ran it, with the user's yes.
+
+**Teardown:** follow `infra/aws/platform/README.md`, "Teardown", steps
 0 to 8, in order; a plain `terraform destroy` fails on purpose (data volume, instance
 and database protections, non-empty ECR repositories and buckets). Step 0 is on the box,
 in a session: `sudo docker compose -p "${LOOM_DEPLOY_PROJECT:-loom}" down` and `sudo
