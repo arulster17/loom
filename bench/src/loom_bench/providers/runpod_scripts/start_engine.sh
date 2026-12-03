@@ -60,9 +60,14 @@ topo="$(nvidia-smi topo -m 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk -v n="$
   }
   END { print out }')"
 [ -z "$topo" ] || sysinfo gpu_topology "$topo"
-# RunPod injects the datacenter; the create response does not always carry machine.dataCenterId.
+# RunPod injects the datacenter; the API's dataCenterId may be null ("assigned by scheduler").
 dc="$(proc1_value RUNPOD_DC_ID)"
 [ -z "$dc" ] || sysinfo data_center "$dc"
+# Whether RunPod injected what the TTL watchdog needs (1/0 only, never the values).
+pod_id_set=0; [ -z "$(proc1_value RUNPOD_POD_ID)" ] || pod_id_set=1
+api_key_set=0; [ -z "$(proc1_value RUNPOD_API_KEY)" ] || api_key_set=1
+sysinfo runpod_pod_id_set "$pod_id_set"
+sysinfo runpod_api_key_set "$api_key_set"
 
 if [ "$WARM" = 0 ]; then
   grep -q '^sshd_ready ' "$STAGE_FILE" || fail "pod start did not finish: TTL watchdog state unknown"

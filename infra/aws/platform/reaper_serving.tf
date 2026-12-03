@@ -6,7 +6,7 @@
 # both (docs/phase1-m4-spec.md P11; values in README.md).
 # LOOM_RUNPOD_REAPER_PREFIX stays at the code's default: it names the bench pods' TTL rule
 # only, and the serving rule matches `loom-serve-` names whatever the prefix
-# (runpod_reaper_lambda.py:22-24, 64-65).
+# (runpod_reaper_lambda.py:18-25, 109-110).
 
 data "archive_file" "serving_reaper" {
   type        = "zip"

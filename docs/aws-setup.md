@@ -80,8 +80,12 @@ downloaded first, and the engine then starts with `HF_HUB_OFFLINE=1`.
 ```sh
 cd infra/aws/bench
 terraform init
-terraform apply -var owner=<your-name>      # optional: -var hf_token_secret_name=...
+terraform apply -var owner=<your-name> -var ops_email=<ops address>   # optional: -var hf_token_secret_name=...
 ```
+
+`ops_email` is required: the RunPod reaper's alarms mail it. Keep it, like other settings
+you want every apply to use, in `terraform.tfvars` (gitignored), e.g. `ops_email =
+"ops@example.com"`.
 
 This creates:
 
@@ -98,6 +102,11 @@ This creates:
 - the RunPod reaper Lambda, also every 15 minutes, its role, and the empty Secrets
   Manager secret `loom/runpod-reaper-api-key` it reads its RunPod key from. It starts in
   dry run and does nothing useful until step 8;
+- the SNS topic `loom-bench-alerts` with an email subscription to `ops_email`, and two
+  CloudWatch alarms on the RunPod reaper that mail it: `loom-bench-runpod-reaper-errors`
+  (it runs and fails) and `loom-bench-runpod-reaper-not-running` (it does not run; step
+  8). AWS sends a confirmation mail to `ops_email`: click its link, or no alarm mail is
+  delivered;
 - the managed policy `loom-bench-runner` for the identity that runs `bench`.
 
 The state is local (`terraform.tfstate`, gitignored). Keep it somewhere safe.
@@ -199,8 +208,11 @@ removed without your laptop. What it will and will not touch is in
 `loom-bench-<experiment>-<ttl epoch>-<nonce>` name format with `LOOM_MANAGED=true`, once
 that TTL has passed, and it deletes nothing when anything in RunPod's answer looks wrong.
 
-1. **Apply** (from `infra/aws/bench`, as in step 4). On a stack applied before the RunPod
-   reaper existed, the plan should read `10 to add, 0 to change, 0 to destroy`:
+1. **Apply** (from `infra/aws/bench`, as in step 4, with `ops_email` set). On a stack
+   applied before the RunPod reaper existed, the plan should read `14 to add, 0 to change,
+   0 to destroy`; on one that already has the reaper but not its alarms (applied before
+   the move to RunPod REST v2), `4 to add, 1 to change, 0 to destroy` (the topic, the
+   subscription, the two alarms, and the reaper's new code):
 
    ```sh
    terraform plan  -var owner=<your-name>
@@ -208,11 +220,26 @@ that TTL has passed, and it deletes nothing when anything in RunPod's answer loo
    ```
 
    Until step 2 the secret is empty, so each scheduled run fails with
-   `ResourceNotFoundException` and touches nothing.
+   `ResourceNotFoundException` and touches nothing, and the errors alarm mails.
+
+   The two alarms, both on the topic `loom-bench-alerts`, mail again when they clear:
+
+   - `loom-bench-runpod-reaper-errors`: Lambda `Errors` of at least 1 in 2 of 3 15-minute
+     periods, so two failed runs mail and a single one does not. A timeout counts.
+   - `loom-bench-runpod-reaper-not-running`: Lambda `Invocations` under 1 in 4 of 4
+     15-minute periods, missing data counted as breaching, so about an hour without a run
+     mails. A failed run is still a run, so the two never overlap. Disabling the
+     EventBridge rule by hand trips it, and it keeps mailing until the rule is enabled
+     again.
+
+   What to do when each mails is in
+   [runbook-runpod.md](runbook-runpod.md#orphaned-pods).
 
 2. **Put the RunPod key.** Create a key used only by the reaper (RunPod console →
-   Settings → API Keys, read/write, named e.g. `loom-reaper`), so you can revoke it on its
-   own. Store it as a plain string, without echoing it:
+   Settings → API Keys, named e.g. `loom-reaper`), so you can revoke it on its own. It
+   needs read and write on pods and on network volumes (`pods:read`, `pods:write`,
+   `volumes:read`, `volumes:write`): it lists pods, network volumes and queued pods, and
+   deletes or cancels them. Store it as a plain string, without echoing it:
 
    ```sh
    read -rs RUNPOD_REAPER_KEY   # paste the key, press Enter
@@ -234,10 +261,12 @@ that TTL has passed, and it deletes nothing when anything in RunPod's answer loo
    ```
 
    With no Loom pods running, expect `{"dry_run": true, "reaped": [], "failed": [],
-   "kept": 0}` and the log line `N pods and M volumes listed; 0 Loom-named resources
-   kept`, where N and M count the whole account, your other project included.
-   `"FunctionError"` in the invoke output means the run failed, and a dry run deletes
-   nothing either way; the log says why (a wrong key gives `GET /pods failed (401)`).
+   "kept": 0, "queued": [], "pages": {"pods": 1, "volumes": 1, "queued": 1}}` and the
+   summary log line `N pods (1 pages), N volumes (1 pages) and N queued pods (1 pages)
+   listed; 0 Loom-named queued pods; 0 Loom-named resources kept`; the counts cover the
+   whole account, your other project included. `"FunctionError"` in the invoke output means the
+   run failed, and a dry run deletes nothing either way; the log says why (a wrong key
+   gives `GET /pods failed (401)`).
 
 4. **Go live.** Keep the setting in `terraform.tfvars` (gitignored) so a later apply does
    not put the reaper back into dry run:
@@ -251,8 +280,22 @@ that TTL has passed, and it deletes nothing when anything in RunPod's answer loo
    ```
 
    A scheduled run logs `dry_run=False` next to anything it reaps. To pause it, set
-   `runpod_reaper_dry_run = true` again and apply, or disable the EventBridge rule
-   `loom-bench-runpod-reaper`.
+   `runpod_reaper_dry_run = true` again and apply. Disabling the EventBridge rule
+   `loom-bench-runpod-reaper` also pauses it, but the not-running alarm then mails until
+   the rule is enabled again.
+
+5. **Check the alarms.** Confirm the subscription from the mail AWS sent to `ops_email`,
+   then:
+
+   ```sh
+   aws sns list-subscriptions-by-topic --region us-east-1 \
+     --topic-arn "$(terraform output -raw alerts_topic_arn)"   # a real ARN, not PendingConfirmation
+   aws cloudwatch describe-alarms --region us-east-1 \
+     --alarm-names loom-bench-runpod-reaper-errors loom-bench-runpod-reaper-not-running \
+     --query 'MetricAlarms[].[AlarmName,StateValue]'
+   ```
+
+   Both should read `OK` within about 45 minutes of the first clean scheduled runs.
 
 ## How the four safety layers work
 
@@ -446,7 +489,9 @@ The S3 bucket and the two Lambdas cost cents; reaping three regions instead of o
 keeps the EC2 reaper inside the Lambda free tier. Security groups are free. A host
 outside the bucket's region pays inter-region transfer on its bucket traffic, under
 $0.04 a run ([above](#hosts-in-more-than-one-region)). Secrets Manager is $0.40 per secret per
-month (two secrets: the HF token and the RunPod reaper key). CloudWatch Logs for the
+month (two secrets: the HF token and the RunPod reaper key). The RunPod reaper's two
+CloudWatch alarms are about $0.10 a month each, $0.20 in all; their SNS topic and email
+subscription are free at this volume. CloudWatch Logs for the
 reapers are kept 30 days. The root gp3 volume
 (200 GB, about $0.022/h) is part of each host's accrued `hourly_micros` and of every
 reported cost ([cost-model.md](cost-model.md#4-the-hourly-price-h)).

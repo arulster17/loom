@@ -18,7 +18,16 @@ from loom_bench.providers.runpod_api import (
     usd_to_micros,
 )
 
-from .fakes import FAKE_KEY, FakeRunpod, create_response_fixture
+from .fakes import FAKE_KEY, REST, FakeRunpod, create_response_fixture, rest_path
+
+IMAGE = "vllm/vllm-openai@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90"
+BODY = {
+    "name": "loom-bench-x",
+    "image": IMAGE,
+    "cloud": "SECURE",
+    "gpu": {"id": "NVIDIA L40S", "count": 1, "minCudaVersion": "13.0"},
+    "env": {"LOOM_MANAGED": "true"},
+}
 
 # Captured before the suite-wide fixture swaps it out, to test it with subprocess faked.
 REAL_KEYCHAIN_LOOKUP = runpod_api._keychain_lookup
@@ -32,30 +41,37 @@ def test_suite_never_sees_a_real_key() -> None:
 def test_create_get_list_and_delete() -> None:
     rp = FakeRunpod()
     api = rp.api()
-    pod = api.create_pod({"name": "loom-bench-x", "gpuCount": 1, "env": {"LOOM_MANAGED": "true"}})
+    pod = api.create_pod(BODY)
     assert pod["id"].startswith("fakepod")
-    assert pod["costPerHr"] == 1.09
+    assert pod["cost"] == 1.09
+    assert pod["status"] == "PROVISIONING"
     request = rp.requests[0]
+    assert request.url.path == rest_path("/pods")
     assert request.headers["Authorization"] == f"Bearer {FAKE_KEY}"
     assert FAKE_KEY not in str(request.url)
-    assert rp.bodies("POST", "/v1/pods") == [
-        {"name": "loom-bench-x", "gpuCount": 1, "env": {"LOOM_MANAGED": "true"}}
-    ]
-    assert api.get_pod(pod["id"]) == pod
+    assert rp.bodies("POST", rest_path("/pods")) == [BODY]
+    got = api.get_pod(pod["id"])
+    assert got is not None and got["id"] == pod["id"] and got["status"] == "RUNNING"
     assert [p["id"] for p in api.list_pods()] == [pod["id"]]
-    assert api.find_pods_by_name("loom-bench-x") == [pod]
+    assert [p["id"] for p in api.find_pods_by_name("loom-bench-x")] == [pod["id"]]
     assert api.find_pods_by_name("other") == []
     api.delete_pod(pod["id"])
+    assert pod["id"] not in rp.pods
     assert api.get_pod(pod["id"]) is None
-    api.delete_pod(pod["id"])  # already gone is fine
+    api.delete_pod(pod["id"])  # already gone ("pod not found") is fine
+    deletes = [r for r in rp.requests if r.method == "DELETE"]
+    assert [r.url.path for r in deletes] == [rest_path(f"/pods/{pod['id']}")] * 2
 
 
 def test_fixture_pins_the_fields_the_provider_reads() -> None:
     pod = create_response_fixture()
-    assert {"id", "name", "costPerHr", "desiredStatus", "env", "createdAt", "machine"} <= set(pod)
-    assert pod["machine"]["dataCenterId"] == "EUR-IS-2"
-    assert pod["volumeInGb"] == 0
-    assert usd_to_micros(pod["costPerHr"]) == 1_090_000
+    assert {"id", "name", "cost", "status", "env", "createdAt", "dataCenterId", "gpu"} <= set(pod)
+    assert pod["dataCenterId"] == "EUR-IS-2"
+    assert pod["mounts"] == {}
+    assert pod["gpu"]["id"] == "NVIDIA L40S" and pod["gpu"]["count"] == 1
+    assert pod["cloud"] == "SECURE"
+    assert usd_to_micros(pod["cost"]) == 1_090_000
+    assert check_pod_id(pod["id"]) == pod["id"]
 
 
 def test_terminate_falls_back_to_graphql_when_rest_refuses_the_key() -> None:
@@ -86,18 +102,20 @@ def test_terminate_prefers_rest_and_reraises_other_errors() -> None:
 def test_idempotent_requests_retry_but_create_does_not() -> None:
     rp = FakeRunpod()
     pod = rp.add_pod()
-    rp.fail[("GET", f"/v1/pods/{pod['id']}")] = [503, 502]
-    assert rp.api().get_pod(pod["id"]) == pod
-    rp.fail[("POST", "/v1/pods")] = [503]
+    rp.fail[("GET", rest_path(f"/pods/{pod['id']}"))] = [503, 502]
+    got = rp.api().get_pod(pod["id"])
+    assert got is not None and got["id"] == pod["id"]
+    assert len(rp.requests) == 3
+    rp.fail[("POST", rest_path("/pods"))] = [503]
     with pytest.raises(RunpodApiError) as e:
-        rp.api().create_pod({"name": "x"})
+        rp.api().create_pod(BODY)
     assert e.value.status == 503
-    assert len(rp.bodies("POST", "/v1/pods")) == 1
+    assert len(rp.bodies("POST", rest_path("/pods"))) == 1
 
 
 def test_retries_give_up_after_three_attempts() -> None:
     rp = FakeRunpod()
-    rp.fail[("GET", "/v1/pods")] = [503, 503, 503, 503]
+    rp.fail[("GET", rest_path("/pods"))] = [503, 503, 503, 503]
     with pytest.raises(RunpodApiError, match="503"):
         rp.api().list_pods()
     assert len(rp.requests) == 3
@@ -107,7 +125,7 @@ def test_errors_and_reprs_never_contain_the_key() -> None:
     def echo_key(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, text=f"bad key {request.headers['Authorization']}")
 
-    api = RunpodApi(SecretStr(FAKE_KEY), transport=httpx.MockTransport(echo_key))
+    api = RunpodApi(SecretStr(FAKE_KEY), rest_url=REST, transport=httpx.MockTransport(echo_key))
     with pytest.raises(RunpodApiError) as e:
         api.list_pods()
     assert FAKE_KEY not in str(e.value)
@@ -129,17 +147,19 @@ def test_transport_errors_are_wrapped_and_redacted() -> None:
 
 def test_graphql_errors_raise() -> None:
     rp = FakeRunpod()
-    with pytest.raises(RunpodApiError, match="unsupported query"):
+    with pytest.raises(RunpodApiError, match="Cannot query field") as e:
         rp.api().graphql("query { myself { id } }")
+    assert e.value.status == 400  # GraphQL validation errors are HTTP 400 (live)
 
 
 def test_bad_pod_ids_are_refused_before_any_request() -> None:
     rp = FakeRunpod()
-    for bad in ["../pods", "abc/def", "", "UPPER123", "a" * 40]:
+    for bad in ["../pods", "abc/def", "", "UPPER123", "a" * 65, "x%2fabc"]:
         with pytest.raises(ValueError):
             rp.api().get_pod(bad)
     assert rp.requests == []
     assert check_pod_id("9dhapj2120z6su") == "9dhapj2120z6su"
+    assert check_pod_id("pod_abc123") == "pod_abc123"
 
 
 def test_empty_key_is_refused() -> None:
@@ -212,13 +232,16 @@ def test_usd_to_micros_rejects_negative() -> None:
 
 
 def test_public_ssh() -> None:
-    assert public_ssh({"publicIp": "203.0.113.7", "portMappings": {"22": 28813}}) == (
-        "203.0.113.7",
-        28813,
-    )
-    assert public_ssh({"publicIp": "", "portMappings": {"22": 1}}) is None
-    assert public_ssh({"publicIp": "203.0.113.7", "portMappings": {}}) is None
-    assert public_ssh({"publicIp": "203.0.113.7", "portMappings": None}) is None
+    def runtime(*ports: dict[str, Any]) -> dict[str, Any]:
+        return {"runtime": {"uptime": 1, "ports": list(ports)}}
+
+    ssh = {"private": 22, "public": 28813, "type": "tcp", "ip": "203.0.113.7"}
+    assert public_ssh(runtime(ssh)) == ("203.0.113.7", 28813)
+    assert public_ssh(runtime({**ssh, "ip": None})) is None
+    assert public_ssh(runtime({**ssh, "public": None})) is None
+    assert public_ssh(runtime()) is None
+    assert public_ssh({"runtime": None}) is None
+    assert public_ssh({"publicIp": "203.0.113.7", "portMappings": {"22": 28813}}) is None
     assert public_ssh(create_response_fixture()) is None
 
 
@@ -228,4 +251,5 @@ def test_graphql_body_shape() -> None:
     rp.api().graphql(runpod_api.TERMINATE_MUTATION, {"podId": pod["id"]})
     (body,) = rp.bodies("POST", "/graphql")
     assert json.dumps(body)  # serialisable
+    assert rp.requests[0].url.path == "/graphql"
     assert body["query"] == runpod_api.TERMINATE_MUTATION

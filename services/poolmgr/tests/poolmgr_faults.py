@@ -20,21 +20,21 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
-from loom_bench.providers.runpod_fake import REST
+from loom_bench.providers.runpod_fake import problem, rest_path
 from loom_bench.providers.runpod_ssh import ExecResult
 from loom_platform.pool import PoolState
 
-_REST_PATH = httpx.URL(REST).path
-_REST_HOST = httpx.URL(REST).host
+_PODS = rest_path("/pods")
 
 
 class RunpodFaults:
     """Listing faults on a `FakeServingRunpod`:
 
-    - `lag`: each pod created from now on is missing from its first `lag` listings
-      (GET /pods), as RunPod's listing can trail a create; GET /pods/{id} sees it;
-    - `hidden[pod_id]`: listings that still leave the pod out (negative: all of them);
-    - `listing_fails`: GET /pods answers 503 (RunpodApi retries, then raises);
+    - `lag`: each pod created from now on is missing from its first `lag` listing pages
+      (GET /v2/pods), as RunPod's listing can trail a create; GET /v2/pods/{id} sees it;
+    - `hidden[pod_id]`: listing pages that still leave the pod out (negative: all of them);
+    - `listing_fails`: GET /v2/pods answers 503 problem+json (RunpodApi retries, then
+      raises);
     - `raise_after_create`: that many creates make the pod, then raise a RuntimeError
       (not an HTTP error) out of the API call.
     """
@@ -50,23 +50,25 @@ class RunpodFaults:
         runpod._handle = self._handle  # type: ignore[method-assign]
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
-        on_rest = request.url.host == _REST_HOST
-        rest = request.url.path.removeprefix(_REST_PATH)
-        if on_rest and request.method == "GET" and rest == "/pods":
+        path = request.url.path  # without the query (limit, cursor, includeClusterPods)
+        if request.method == "GET" and path == _PODS:
             if self.listing_fails:
                 self.runpod.requests.append(request)
-                return httpx.Response(503, json={"error": "injected: listing unavailable"})
+                return problem(503, "injected: listing unavailable")
             response = self._orig(request)
+            if response.status_code != 200:
+                return response
+            page = response.json()  # {"pods": [...], "pagination": {...}}
             visible: list[Any] = []
-            for pod in response.json():
+            for pod in page["pods"]:
                 left = self.hidden.get(pod["id"], 0)
                 if left == 0:
                     visible.append(pod)
                 elif left > 0:
                     self.hidden[pod["id"]] = left - 1
             self.listings += 1
-            return httpx.Response(200, json=visible)
-        if on_rest and request.method == "POST" and rest == "/pods":
+            return httpx.Response(200, json={**page, "pods": visible})
+        if request.method == "POST" and path == _PODS:
             before = set(self.runpod.pods)
             try:
                 response = self._orig(request)

@@ -218,8 +218,8 @@ from:
 | `price_basis.source` | `hourly_micros` |
 |---|---|
 | `observed_spot` | the spot price of the host's AZ read at launch (`describe_spot_price_history`; `spot_price_usd`, `observed_at` and `availability_zone` are recorded) plus storage |
-| `observed_api` | a RunPod pod: the `costPerHr` its create (or first read) returned, plus container disk; `observed_at` and the datacenter (`availability_zone`) are recorded |
-| `prices_yaml` | an on-demand host: `on_demand_per_hour` plus storage, the same as its on-demand column (also a RunPod pod whose API returned no price) |
+| `observed_api` | a RunPod pod: the `cost` its create (or first read) returned, plus container disk; `observed_at` and the datacenter (`availability_zone`) are recorded |
+| `prices_yaml` | an on-demand host: `on_demand_per_hour` plus storage, the same as its on-demand column (never a RunPod pod: one whose API returns no price is refused) |
 | `experiment` | a mock or local host's declared price |
 | `unobserved` | none: a spot host in an AZ with no spot price to read; its as-run cost is unknown |
 
@@ -249,10 +249,13 @@ gives each host an accrual rate, `Host.hourly_micros`:
 - on-demand: `on_demand_per_hour`;
 - plus the root EBS volume: ⌈`per_gb_month` × volume GB / 730⌉.
 
-`providers/runpod.py` accrues a pod at the larger of its API `costPerHr` and
+`providers/runpod.py` accrues a pod at the larger of its API `cost` and
 `on_demand_per_hour`, plus the container disk the same way, and terminates a pod whose
 API price is above `on_demand_per_hour` × `RunpodSettings.max_price_ratio` (1.25) before
-any work. The raw values are in the host's `accrual_basis`.
+any work. It also terminates one whose create answer (and one follow-up read) has no
+positive `cost`, and one with 2 or more GPUs whose `cost` × GPU count is under 1.5 ×
+`on_demand_per_hour`: RunPod's v2 API defines `cost` as the pod's hourly rate, but no
+multi-GPU pod has confirmed it is per pod rather than per GPU. The raw values are in the host's `accrual_basis`.
 
 The multiplier keeps recorded spend above the real bill, since spot prices move during a
 run; it stays inside accrual and never reaches a reported cost. The planner estimates

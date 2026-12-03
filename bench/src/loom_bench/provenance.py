@@ -208,7 +208,8 @@ class PriceBasis(_Section):
     on-demand price in `bench/prices.yaml`; `experiment`, the price the experiment
     declares for a mock or local host; `unobserved`, a spot host whose AZ had no spot
     price to read, so the as-run price is unknown; `observed_api`, the hourly price the
-    provider's API reported for the host when it was created (RunPod `costPerHr`). Never
+    provider's API reported for the host when it was created (RunPod `cost`; `costPerHr`
+    in REST v1). Never
     includes the budget guard's spot safety multiplier.
     """
 

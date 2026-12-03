@@ -1,6 +1,6 @@
 """The methodology's "As run" text for each price basis a provider records.
 
-RunPod records `observed_api` (the pod's API `costPerHr` at launch); the text used to fall
+RunPod records `observed_api` (the pod's API `cost` at launch); the text used to fall
 through to the spot-only "no spot price was observed" sentence and read "As run: unknown".
 """
 

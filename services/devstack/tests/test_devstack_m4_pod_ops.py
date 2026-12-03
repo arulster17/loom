@@ -1,9 +1,10 @@
 """`m4_pod_ops`, the script `loom-m4-acceptance` pipes into the poolmgr container
 (docs/phase1-m4-spec.md §3's fallback, §4 C0, §7 "Secrets"), run here as the container
 runs it (`python -` with `M4_DATA` in the program text) against fakes: `list-pods` and
-`terminate` through the real `RunpodApi` served by `FakeRunpod` (bench's in-memory RunPod
-behind `httpx.MockTransport`), and `lease-check` against a fake boto3. No network, no
-RunPod, no AWS; the key never reaches stdout.
+`terminate` through the real `RunpodApi` served by `FakeRunpod` (bench's in-memory RunPod,
+REST v2, behind `httpx.MockTransport`; docs/runpod-v2-migration-spec.md D6, §6.2), and
+`lease-check` against a fake boto3. No network, no RunPod, no AWS; the key never reaches
+stdout.
 """
 
 from __future__ import annotations
@@ -18,7 +19,17 @@ import httpx
 import pytest
 
 from loom_bench.providers import runpod_api
-from loom_bench.providers.runpod_fake import FAKE_KEY, FakeRunpod
+from loom_bench.providers.runpod_fake import (
+    CLUSTER_CONFLICT,
+    FAKE_KEY,
+    GRAPHQL,
+    GRAPHQL_PATH,
+    REST,
+    ROUTE_MISS,
+    FakeRunpod,
+    problem,
+    rest_path,
+)
 from loom_devstack.m4_session import with_data
 
 SOURCE = (Path(__file__).parents[1] / "src/loom_devstack/m4_pod_ops.py").read_text(encoding="utf-8")
@@ -53,8 +64,8 @@ def runpod(monkeypatch: pytest.MonkeyPatch) -> FakeRunpod:
         seen["user_agent"] = kw.get("user_agent")
         return real(
             key,
-            rest_url="https://rest.runpod.test/v1",
-            graphql_url="https://api.runpod.test/graphql",
+            rest_url=REST,
+            graphql_url=GRAPHQL,
             transport=httpx.MockTransport(fake.handle),
             sleep=lambda s: None,
             **kw,
@@ -69,33 +80,126 @@ def runpod(monkeypatch: pytest.MonkeyPatch) -> FakeRunpod:
 def test_list_pods_prints_ids_names_and_status_only(
     runpod: FakeRunpod, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    a = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123", desiredStatus="RUNNING")
-    b = runpod.add_pod(name="loom-serve-qwen3-8b-1764590100-def456", desiredStatus="TERMINATED")
+    """v2 pods carry `status` (no `desiredStatus`): the script prints it under the key
+    `desiredStatus`, which the driver and the M4 reports keep (spec D6). v2 lists newest
+    first; nothing is filtered (TERMINATED, EXITED and ERROR pods included)."""
+    a = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123", status="RUNNING")
+    b = runpod.add_pod(name="loom-serve-qwen3-8b-1764590100-def456", status="TERMINATED")
+    c = runpod.add_pod(name="someone-else", status="EXITED")
+    d = runpod.add_pod(name="loom-serve-llama-70b-1764590200-0a1b2c", status="ERROR")
     out = run_ops(monkeypatch, capsys, ["list-pods"])
     assert json.loads(out) == [
-        {"id": a["id"], "name": a["name"], "desiredStatus": "RUNNING"},
+        {"id": d["id"], "name": d["name"], "desiredStatus": "ERROR"},
+        {"id": c["id"], "name": c["name"], "desiredStatus": "EXITED"},
         {"id": b["id"], "name": b["name"], "desiredStatus": "TERMINATED"},
+        {"id": a["id"], "name": a["name"], "desiredStatus": "RUNNING"},
     ]
     assert FAKE_KEY not in out
     assert runpod.seen == {"key": FAKE_KEY, "user_agent": "loom-m4-acceptance"}  # type: ignore[attr-defined]
     (req,) = runpod.requests
-    assert req.method == "GET" and req.url.path == "/v1/pods"
+    assert req.method == "GET" and req.url.path == rest_path("/pods")
+    assert dict(req.url.params) == {"includeClusterPods": "true", "limit": "1000"}
+    assert runpod.contract_errors == []
+
+
+def test_list_pods_follows_every_page(
+    runpod: FakeRunpod, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A listing over several pages prints every pod (C0, C15 and C18 read the whole
+    account): the client follows `nextCursor` until `hasNextPage` is false."""
+    runpod.page_size = 2
+    pods = [runpod.add_pod(name=f"loom-serve-qwen3-8b-17645900{n}0-abc12{n}") for n in range(5)]
+    out = run_ops(monkeypatch, capsys, ["list-pods"])
+    assert [p["id"] for p in json.loads(out)] == [p["id"] for p in reversed(pods)]
+    assert all(p["desiredStatus"] == "RUNNING" for p in json.loads(out))
+    assert [(r.method, r.url.path) for r in runpod.requests] == [("GET", rest_path("/pods"))] * 3
+    cursors = [r.url.params.get("cursor") for r in runpod.requests]
+    assert cursors[0] is None and all(cursors[1:])
+    assert all(r.url.params["includeClusterPods"] == "true" for r in runpod.requests)
+
+
+def test_list_pods_prints_nothing_when_a_page_fails(
+    runpod: FakeRunpod, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed later page fails the command (the driver records the error): never a
+    partial list, which C18 would read as "these are all the pods"."""
+    runpod.page_size = 1
+    runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123")
+    runpod.add_pod(name="loom-serve-qwen3-8b-1764590100-def456")
+    respond = runpod.respond
+
+    def stale_cursor(request: httpx.Request) -> httpx.Response:
+        if "cursor" in request.url.params:
+            runpod.requests.append(request)
+            return problem(422, "Invalid pagination cursor")
+        return respond(request)
+
+    runpod.respond = stale_cursor  # type: ignore[method-assign]
+    with pytest.raises(runpod_api.RunpodApiError, match="Invalid pagination cursor"):
+        run_ops(monkeypatch, capsys, ["list-pods"])
+    assert capsys.readouterr().out == ""
+    assert len(runpod.requests) == 2
 
 
 def test_terminate_deletes_the_pod_through_runpod_api(
     runpod: FakeRunpod, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    pod = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123", desiredStatus="RUNNING")
+    pod = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123", status="RUNNING")
     out = run_ops(monkeypatch, capsys, ["terminate", pod["id"]])
     assert json.loads(out) == {"terminated": pod["id"]}
     assert pod["id"] not in runpod.pods
     assert [(r.method, r.url.path) for r in runpod.requests] == [
-        ("DELETE", f"/v1/pods/{pod['id']}")
+        ("DELETE", rest_path(f"/pods/{pod['id']}"))
     ]
-    # Terminating a pod that is already gone is fine (the fallback may race the manager).
+    # Terminating a pod that is already gone is fine (the fallback may race the manager):
+    # v2 answers 404 `pod not found`.
     assert json.loads(run_ops(monkeypatch, capsys, ["terminate", pod["id"]])) == {
         "terminated": pod["id"]
     }
+    assert [(r.method, r.url.path) for r in runpod.requests] == [
+        ("DELETE", rest_path(f"/pods/{pod['id']}"))
+    ] * 2
+
+
+def test_terminate_falls_back_to_graphql_when_rest_refuses_the_key(
+    runpod: FakeRunpod, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pod = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123")
+    runpod.rest_delete_status = 403
+    out = run_ops(monkeypatch, capsys, ["terminate", pod["id"]])
+    assert json.loads(out) == {"terminated": pod["id"]}
+    assert pod["id"] not in runpod.pods
+    assert [(r.method, r.url.path) for r in runpod.requests] == [
+        ("DELETE", rest_path(f"/pods/{pod['id']}")),
+        ("POST", GRAPHQL_PATH),
+    ]
+    assert "podTerminate" in runpod.bodies("POST", GRAPHQL_PATH)[0]["query"]
+
+
+@pytest.mark.parametrize("why", ["route-miss", "cluster"])
+def test_terminate_fails_when_the_pod_is_not_gone(
+    runpod: FakeRunpod,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    why: str,
+) -> None:
+    """Only the pod endpoint's own 404 (`pod not found`) means "already gone": a route
+    miss (a wrong base URL) or a 409 (a cluster member) fails the command, so the driver
+    records it instead of reporting a terminate that did not happen."""
+    if why == "cluster":
+        pod = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123", cluster={"id": "c1"})
+        said = CLUSTER_CONFLICT
+    else:
+        pod = runpod.add_pod(name="loom-serve-qwen3-8b-1764590000-abc123")
+        runpod.fail[("DELETE", rest_path(f"/pods/{pod['id']}"))] = [(404, ROUTE_MISS)]
+        said = ROUTE_MISS
+    with pytest.raises(runpod_api.RunpodApiError, match=said):
+        run_ops(monkeypatch, capsys, ["terminate", pod["id"]])
+    assert capsys.readouterr().out == ""
+    assert pod["id"] in runpod.pods
+    assert [(r.method, r.url.path) for r in runpod.requests] == [
+        ("DELETE", rest_path(f"/pods/{pod['id']}"))
+    ]
 
 
 def test_the_pod_ops_refuse_without_the_key(

@@ -22,6 +22,7 @@ from poolmgr_fakes import (
     unique_model_id,
 )
 
+from loom_bench.providers.runpod_fake import rest_path
 from loom_platform.pool import wake_key
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr.manager import PoolManager
@@ -31,11 +32,12 @@ NO_CAPACITY = "There are no instances currently available"
 
 def no_capacity(env: FakeServing, how: str) -> None:
     """RunPod answers no capacity: no US datacenter lists stock, or the create is refused
-    with RunPod's no-capacity message (RunpodApiError.no_capacity)."""
+    with a v2 capacity 400 (`RunpodApiError.no_capacity`, docs/runpod-v2-migration-spec.md
+    D2)."""
     if how == "stock":
         env.runpod.stock = [["EUR-IS-2"]]
     else:
-        env.runpod.fail[("POST", "/v1/pods")] = [(500, NO_CAPACITY)] * 50
+        env.runpod.fail[("POST", rest_path("/pods"))] = [(400, NO_CAPACITY)] * 50
 
 
 async def attempts(env: FakeServing, model: str) -> list[float]:
@@ -183,3 +185,42 @@ async def test_ambiguous_create_finds_pod_by_name_and_terminates_it(
     for row in await env.rows(model):
         if row["pod_name"] == first["name"]:
             assert row["state"] in ("failed", "terminated"), row
+
+
+async def test_capacity_400_at_create_is_no_capacity(env: FakeServing) -> None:
+    """D2: a create refused with a v2 capacity 400 is `no_capacity` (the pool's reason,
+    the row's failure), with no pod; the next attempt waits for the backoff."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    no_capacity(env, "create")
+    t0 = env.clock()
+    await env.wake(model)
+    await tick(manager, env.clock)
+    assert len(env.runpod.creates()) == 1
+    (row,) = await env.rows(model)
+    assert row["failure"] == "no_capacity" and row["pod_id"] is None, row
+    assert (await env.pool(model)).reason == "no_capacity"
+    await run_ticks(env, manager, model, 12, wake=True)
+    offsets = [round(t - t0) for t in await attempts(env, model)]
+    assert offsets == [0, 10], offsets
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [(400, "request could not be processed"), (500, NO_CAPACITY), (422, NO_CAPACITY)],
+)
+async def test_create_refusal_without_capacity_text_at_400_is_create_failed(
+    env: FakeServing, refusal: tuple[int, str]
+) -> None:
+    """D2: only a 400 with a capacity phrase is capacity. A rule violation (400), a 5xx
+    (even naming capacity) or a 422 is `create_failed`."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    env.runpod.fail[("POST", rest_path("/pods"))] = [refusal]
+    await env.wake(model)
+    await tick(manager, env.clock)
+    (row,) = await env.rows(model)
+    assert row["failure"].startswith("create_failed"), row["failure"]
+    assert (await env.pool(model)).reason != "no_capacity"

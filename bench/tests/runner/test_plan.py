@@ -495,7 +495,7 @@ def test_runpod_hourly_price_is_the_price_book_plus_container_disk():
     storage = PRICES.region("runpod", "secure").storage
     disk = math.ceil(Fraction(storage.per_gb_month * 100, HOURS_PER_MONTH))
     assert host.hourly_micros == it.on_demand_per_hour + disk
-    assert any("costPerHr" in n for n in host.price_notes)
+    assert any("API cost," in n for n in host.price_notes)
 
 
 def test_runpod_llama_needs_a_container_disk_that_fits_the_weights():

@@ -127,8 +127,9 @@ def run_bash(
     )
 
 
-def proc1_file(path: Path, env: dict[str, str]) -> Path:
-    path.write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in env.items()))
+def proc1_file(path: Path, env: dict[str, str], *, drop: tuple[str, ...] = ()) -> Path:
+    items = [(k, v) for k, v in env.items() if k not in drop]
+    path.write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in items))
     return path
 
 
@@ -233,7 +234,7 @@ def test_pod_start_sshd_is_key_only_and_env_free() -> None:
 
 
 def test_pod_start_fits_a_start_command() -> None:
-    # The whole script is the pod's dockerStartCmd; keep it small.
+    # The whole script is the pod's start command (v2 `cmd`); keep it small.
     assert len(render("pod_start").encode()) < 8192
 
 
@@ -309,7 +310,9 @@ def test_in_pod_terminate_uses_the_pod_key_from_its_environment() -> None:
 # ---------------------------------------------------------------------------- start_engine
 
 
-def engine_env_world(tmp_path: Path, *, token: str = TOKEN) -> dict[str, Any]:
+def engine_env_world(
+    tmp_path: Path, *, token: str = TOKEN, drop: tuple[str, ...] = ()
+) -> dict[str, Any]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     logs = tmp_path / "logs"
@@ -335,6 +338,7 @@ def engine_env_world(tmp_path: Path, *, token: str = TOKEN) -> dict[str, Any]:
             "MY_SERVICE_PASSWORD": "hunter2hunter2",
             "WANDB_API_KEY": "wandbwandbwandb",
         },
+        drop=drop,
     )
     setpriv_stub(bin_dir, logs / "setpriv", proc1)
     stub(bin_dir, "setsid", 'exec "$@"\n')
@@ -423,6 +427,9 @@ def test_start_engine_keeps_secrets_from_the_engine_and_proves_isolation(tmp_pat
         "loom-sys driver_version 580.159.03",
         "loom-sys cuda_version 13.0",
         "loom-sys data_center EUR-IS-2",
+        # Whether RunPod (v2) still injects what the TTL watchdog needs: flags, never values.
+        "loom-sys runpod_pod_id_set 1",
+        "loom-sys runpod_api_key_set 1",
         "loom-sys gpu_topology GPU0:X",
     ]:
         assert line in proc.stdout.splitlines()
@@ -451,6 +458,23 @@ def test_start_engine_keeps_secrets_from_the_engine_and_proves_isolation(tmp_pat
     args = (w["logs"] / "engine_args").read_text()
     assert "--host 127.0.0.1 --port 8000" in args
     assert "0.0.0.0" not in args
+
+
+def test_start_engine_reports_missing_runpod_variables_as_flags(tmp_path: Path) -> None:
+    """Spec §6.1: `runpod_pod_id_set`/`runpod_api_key_set` are 0 when RunPod injected no
+    RUNPOD_POD_ID/RUNPOD_API_KEY (the watchdog could not terminate the pod)."""
+    w = engine_env_world(tmp_path, drop=("RUNPOD_POD_ID", "RUNPOD_API_KEY"))
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **w["values"]), env=w["env"]
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert "loom-sys runpod_pod_id_set 0" in lines
+    assert "loom-sys runpod_api_key_set 0" in lines
+    assert POD_KEY not in proc.stdout + proc.stderr
 
 
 def test_start_engine_records_the_gpu_topology_before_the_engine(tmp_path: Path) -> None:

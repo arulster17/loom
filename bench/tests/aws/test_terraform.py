@@ -21,6 +21,7 @@ def test_terraform_files_present() -> None:
     names = {p.name for p in TF_FILES}
     assert {"versions.tf", "variables.tf", "main.tf", "reaper.tf", "outputs.tf"} <= names
     assert "runpod_reaper.tf" in names
+    assert "alarms.tf" in names
 
 
 @pytest.mark.parametrize("path", TF_FILES, ids=lambda p: p.name)
@@ -149,3 +150,134 @@ def test_runpod_reaper_starts_in_dry_run() -> None:
     variables = (TF_DIR / "variables.tf").read_text()
     block = re.search(r'variable "runpod_reaper_dry_run" \{(.*?)\n\}', variables, re.DOTALL)
     assert block and "default     = true" in block.group(1)
+
+
+# ---- Alarms on the RunPod reaper (docs/runpod-v2-migration-spec.md D15, section 6.3) ----
+
+
+def tf_block(text: str, header: str) -> str:
+    """The body of one top-level block, e.g. tf_block(text, 'resource "aws_sns_topic" "alerts"')."""
+    m = re.search(rf"^{re.escape(header)} \{{\n(.*?)\n\}}", text, re.DOTALL | re.MULTILINE)
+    assert m, f"{header} not found"
+    return m.group(1)
+
+
+def tf_attrs(body: str) -> dict[str, str]:
+    """A block's own one-line attributes (two-space indent), values as raw HCL."""
+    return {k: v.strip() for k, v in re.findall(r"^  (\w+)\s*=\s*(.+)$", body, re.MULTILINE)}
+
+
+def alarm_block(name: str) -> str:
+    alarms = (TF_DIR / "alarms.tf").read_text()
+    return tf_block(alarms, f'resource "aws_cloudwatch_metric_alarm" "{name}"')
+
+
+TOPIC = "[aws_sns_topic.alerts.arn]"
+REAPER_DIMENSION = "{ FunctionName = aws_lambda_function.runpod_reaper.function_name }"
+
+ALARMS = {
+    # (a) the reaper runs and fails: 2 failed runs within 3 quarter-hours.
+    "runpod_reaper_errors": {
+        "alarm_name": '"${var.name_prefix}-runpod-reaper-errors"',
+        "namespace": '"AWS/Lambda"',
+        "metric_name": '"Errors"',
+        "dimensions": REAPER_DIMENSION,
+        "statistic": '"Sum"',
+        "comparison_operator": '"GreaterThanOrEqualToThreshold"',
+        "threshold": "1",
+        "period": "900",
+        "evaluation_periods": "3",
+        "datapoints_to_alarm": "2",
+        "treat_missing_data": '"notBreaching"',
+        "alarm_actions": TOPIC,
+        "ok_actions": TOPIC,
+    },
+    # (b) the reaper does not run: 4 empty quarter-hours in a row (no datapoint breaches).
+    "runpod_reaper_not_running": {
+        "alarm_name": '"${var.name_prefix}-runpod-reaper-not-running"',
+        "namespace": '"AWS/Lambda"',
+        "metric_name": '"Invocations"',
+        "dimensions": REAPER_DIMENSION,
+        "statistic": '"Sum"',
+        "comparison_operator": '"LessThanThreshold"',
+        "threshold": "1",
+        "period": "900",
+        "evaluation_periods": "4",
+        "datapoints_to_alarm": "4",
+        "treat_missing_data": '"breaching"',
+        "alarm_actions": TOPIC,
+        "ok_actions": TOPIC,
+    },
+}
+
+
+@pytest.mark.parametrize("name", sorted(ALARMS))
+def test_runpod_reaper_alarm_settings(name: str) -> None:
+    body = alarm_block(name)
+    attrs = tf_attrs(body)
+    for key, want in ALARMS[name].items():
+        assert attrs.get(key) == want, (name, key)
+    assert attrs.get("alarm_description", "").startswith('"'), name
+    # Never switched off, and no metric math in place of the plain metric pinned above.
+    assert "actions_enabled" not in attrs, name
+    assert "metric_query" not in body, name
+
+
+def test_bench_stack_has_exactly_the_two_reaper_alarms_on_one_topic() -> None:
+    text = tf_text()
+    alarms = re.findall(r'^resource "aws_cloudwatch_metric_alarm" "(\w+)"', text, re.MULTILINE)
+    assert sorted(alarms) == sorted(ALARMS)
+    topics = re.findall(r'^resource "aws_sns_topic" "(\w+)"', text, re.MULTILINE)
+    assert topics == ["alerts"]
+    # The two alarms watch different metrics of the same function: (a) runs and fails,
+    # (b) does not run (a failed run is still an invocation).
+    metrics = {ALARMS[n]["metric_name"] for n in ALARMS}
+    assert metrics == {'"Errors"', '"Invocations"'}
+
+
+def test_errors_alarm_counts_one_error_per_failed_run() -> None:
+    # D15: with no async retries a failed (or timed-out) scheduled run is exactly one
+    # Errors datapoint, and the quarter-hour periods match the schedule.
+    tf = (TF_DIR / "runpod_reaper.tf").read_text()
+    invoke = tf_attrs(
+        tf_block(tf, 'resource "aws_lambda_function_event_invoke_config" "runpod_reaper"')
+    )
+    assert invoke["maximum_retry_attempts"] == "0"
+    rule = tf_attrs(tf_block(tf, 'resource "aws_cloudwatch_event_rule" "runpod_reaper"'))
+    assert rule["schedule_expression"] == '"rate(15 minutes)"'
+    assert "is_enabled" not in rule and "state" not in rule
+    for name in ALARMS:
+        assert ALARMS[name]["period"] == str(15 * 60)
+
+
+def test_alerts_topic_mails_ops_email() -> None:
+    alarms = (TF_DIR / "alarms.tf").read_text()
+    topic = tf_attrs(tf_block(alarms, 'resource "aws_sns_topic" "alerts"'))
+    assert topic["name"] == '"${var.name_prefix}-alerts"'
+    subs = re.findall(r'^resource "aws_sns_topic_subscription" "(\w+)"', tf_text(), re.MULTILINE)
+    assert subs == ["ops_email"]
+    sub = tf_attrs(tf_block(alarms, 'resource "aws_sns_topic_subscription" "ops_email"'))
+    assert sub == {
+        "topic_arn": "aws_sns_topic.alerts.arn",
+        "protocol": '"email"',
+        "endpoint": "var.ops_email",
+    }
+    outputs = (TF_DIR / "outputs.tf").read_text()
+    assert (
+        tf_attrs(tf_block(outputs, 'output "alerts_topic_arn"'))["value"]
+        == "aws_sns_topic.alerts.arn"
+    )
+
+
+def test_ops_email_is_required_and_validated_like_the_platform() -> None:
+    body = tf_block((TF_DIR / "variables.tf").read_text(), 'variable "ops_email"')
+    attrs = tf_attrs(body)
+    assert "default" not in attrs
+    assert attrs["type"] == "string"
+    platform_vars = (TF_DIR.parent / "platform" / "variables.tf").read_text()
+    platform = tf_block(platform_vars, 'variable "ops_email"')
+    want = re.search(r"condition\s*=\s*(.+)", platform)
+    got = re.search(r"condition\s*=\s*(.+)", body)
+    assert want and got and got.group(1).strip() == want.group(1).strip()
+    # No address is committed anywhere in the stack (it lives in the gitignored tfvars).
+    assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", tf_text())

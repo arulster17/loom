@@ -1,7 +1,8 @@
 """The reaper Lambda's serving rule (docs/phase1-m2-spec.md §6, §13 item 19).
 
-Driven through `lambda_handler` against FakeRunpod (the Lambda's stdlib transport) and
-moto's S3 for the lease records. The handler reads the real clock, so pod ages and lease
+Driven through `lambda_handler` against FakeRunpod (the Lambda's stdlib transport; REST v2:
+wrapped, paginated listings, `status`, `mounts`, RFC 3339 `createdAt`) and moto's S3 for
+the lease records. The handler reads the real clock, so pod ages and lease
 timestamps here are relative to `datetime.now(UTC)`, with wide margins around 2 hours.
 
 Fixed by §5 and §6: lease record times are ISO 8601 with a UTC offset (as
@@ -37,8 +38,15 @@ from loom_bench.providers import runpod_reaper_lambda as rl
 from loom_bench.providers.runpod_reaper_lambda import RunpodError, UnsafeToReap, lambda_handler
 
 from .conftest import REGION
-from .fakes import FAKE_KEY, REST, FakeRunpod
-from .test_runpod_reaper_lambda import Override, deletes, raw_json, reaped_ids, transport
+from .fakes import FAKE_KEY, REST, FakeRunpod, rest_path
+from .test_runpod_reaper_lambda import (
+    Override,
+    deletes,
+    page,
+    raw_json,
+    reaped_ids,
+    transport,
+)
 
 LEASE_BUCKET = "loom-serving-leases-test"
 SERVING_NAME_RE = r"^loom-serve-[a-z0-9.-]+-\d{10}-[0-9a-f]{6}$"  # spec §6, verbatim
@@ -61,8 +69,8 @@ def now() -> datetime:
 
 
 def runpod_time(at: datetime) -> str:
-    """`createdAt` as RunPod writes it, e.g. `2026-10-06 07:03:35.426 +0000 UTC`."""
-    return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.000 +0000 UTC")
+    """`createdAt` as RunPod v2 writes it: RFC 3339, e.g. `2026-10-06T07:03:35.426Z`."""
+    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 def serve_name(age: timedelta, nonce: str = "a1b2c3", model: str = MODEL) -> str:
@@ -83,7 +91,7 @@ def serving_pod(
         "name": name if name is not None else serve_name(age, nonce, model),
         "env": dict(SERVING_ENV),
         "createdAt": runpod_time(now() - age),
-        "desiredStatus": "RUNNING",
+        "status": "RUNNING",
     }
     return rp.add_pod(**{**record, **fields})
 
@@ -180,19 +188,28 @@ def test_reaps_old_serving_pods_with_a_missing_or_stale_lease_record(s3: Any) ->
     missing = serving_pod(rp, OLD, "aaaaaa")
     stale = serving_pod(rp, OLD, "bbbbbb")
     put_lease(s3, stale, STALE)
-    exited = serving_pod(rp, OLD, "cccccc", desiredStatus="EXITED")
+    exited = serving_pod(rp, OLD, "cccccc", status="EXITED")
     other_record = serving_pod(rp, OLD, "dddddd")
     # A fresh record under another pod's id protects only that pod.
     put_lease(s3, {"id": "someotherpod1", "name": serve_name(OLD, "eeeeee")}, FRESH)
     dotted = serving_pod(rp, OLD, "ffffff", model="qwen3-8b.v2")
+    errored = serving_pod(rp, OLD, "999999", status="ERROR")  # v2: ERROR is not skipped
+    gone = serving_pod(rp, OLD, "888888", status="TERMINATED")
 
     result = run(rp)
 
-    reaped = {missing["id"], stale["id"], exited["id"], other_record["id"], dotted["id"]}
+    reaped = {
+        missing["id"],
+        stale["id"],
+        exited["id"],
+        other_record["id"],
+        dotted["id"],
+        errored["id"],
+    }
     assert reaped_ids(result) == reaped
     assert result["dry_run"] is False and result["failed"] == []
-    assert not reaped & set(rp.pods)
-    assert sorted(deletes(rp)) == sorted(f"/v1/pods/{i}" for i in reaped)
+    assert not reaped & set(rp.pods) and gone["id"] in rp.pods
+    assert sorted(deletes(rp)) == sorted(rest_path(f"/pods/{i}") for i in reaped)
 
 
 def test_keeps_a_fresh_lease_and_a_young_pod(s3: Any) -> None:
@@ -208,7 +225,7 @@ def test_keeps_a_fresh_lease_and_a_young_pod(s3: Any) -> None:
 
     assert reaped_ids(result) == {reapable["id"]}
     assert {fresh["id"], young_without_record["id"], young_stale["id"]} <= set(rp.pods)
-    assert deletes(rp) == [f"/v1/pods/{reapable['id']}"]
+    assert deletes(rp) == [rest_path(f"/pods/{reapable['id']}")]
 
 
 def test_staleness_is_judged_on_written_at_only(s3: Any) -> None:
@@ -521,32 +538,57 @@ def test_an_unreadable_lease_record_never_reaps_its_pod(s3: Any, body: bytes) ->
 
 
 def _bad_listings() -> dict[str, Callable[[list[dict[str, Any]]], tuple[int, bytes]]]:
+    """Pod listings that must reap nothing; the list-valued ones carry the real, reapable
+    pods too, so a check that skipped the bad element would still reap."""
     name = serve_name(OLD, "999999")
     created = runpod_time(now() - OLD)
+
+    def serving(**fields: Any) -> dict[str, Any]:
+        record = {
+            "id": "fakepod000099",
+            "name": name,
+            "status": "RUNNING",
+            "env": dict(SERVING_ENV),
+            "mounts": {},
+            "createdAt": created,
+        }
+        return {**record, **fields}
+
+    def listed(real: list[dict[str, Any]], *extra: Any) -> tuple[int, bytes]:
+        return raw_json(page("pods", [*real, *extra]))
+
     return {
-        "object instead of list": lambda real: raw_json({"pods": real}),
+        "v1 bare list": lambda real: raw_json(real),
+        "pods not a list": lambda real: raw_json(
+            {"pods": {p["id"]: p for p in real}, "pagination": page("pods", [])["pagination"]}
+        ),
+        "no pagination": lambda real: raw_json({"pods": real}),
+        "more pages without a cursor": lambda real: raw_json(page("pods", real, more=True)),
         "not json": lambda real: (200, b"<html>maintenance</html>"),
-        "server error": lambda real: (500, b'{"error":"down"}'),
-        "element without name": lambda real: raw_json([*real, {"id": "fakepod000099"}]),
-        "serving pod without env": lambda real: raw_json(
-            [*real, {"id": "fakepod000099", "name": name, "createdAt": created}]
+        "server error": lambda real: (
+            500,
+            b'{"title":"Internal Server Error","status":500,"detail":"down"}',
         ),
-        "serving pod with env list": lambda real: raw_json(
-            [
-                *real,
-                {
-                    "id": "fakepod000099",
-                    "name": name,
-                    "env": ["LOOM_MANAGED=true", "LOOM_ROLE=serving"],
-                    "createdAt": created,
-                },
-            ]
+        "redirect": lambda real: (301, b""),
+        "element without name": lambda real: listed(real, {"id": "fakepod000099", "mounts": {}}),
+        "duplicate id": lambda real: listed(real, real[0]),
+        "serving pod without env": lambda real: listed(real, serving(env=None)),
+        "serving pod with env list": lambda real: listed(
+            real, serving(env=["LOOM_MANAGED=true", "LOOM_ROLE=serving"])
         ),
-        "serving pod with odd id": lambda real: raw_json(
-            [
-                *real,
-                {"id": "../pods", "name": name, "env": dict(SERVING_ENV), "createdAt": created},
-            ]
+        "serving pod with odd id": lambda real: listed(real, serving(id="../pods")),
+        "serving pod without mounts": lambda real: listed(
+            real, {k: v for k, v in serving().items() if k != "mounts"}
+        ),
+        "serving pod with v1 volume field only": lambda real: listed(
+            real,
+            {
+                **{k: v for k, v in serving().items() if k != "mounts"},
+                "networkVolumeId": "fakevol000001",
+            },
+        ),
+        "serving pod in a cluster": lambda real: listed(
+            real, serving(cluster={"id": "cluster_abc123", "rank": 0})
         ),
     }
 
@@ -556,17 +598,32 @@ def test_a_bad_listing_reaps_nothing(s3: Any, case: str) -> None:
     rp = FakeRunpod()
     serving = serving_pod(rp, OLD, "aaaaaa")
     bench = bench_pod(rp, now() - timedelta(minutes=5), "bbbbbb")
-    real = list(rp.pods.values())
+    real = [dict(p, runtime=None) for p in rp.pods.values()]
     make = _bad_listings()[case]
 
     def override(method: str, path: str) -> tuple[int, bytes] | None:
-        return make(real) if (method, path) == ("GET", "/v1/pods") else None
+        return make(real) if (method, path) == ("GET", rest_path("/pods")) else None
 
     with pytest.raises((UnsafeToReap, RunpodError)):
         run(rp, override=override)
 
     assert deletes(rp) == []
     assert {serving["id"], bench["id"]} <= set(rp.pods)
+
+
+def test_the_bad_listing_fleet_is_reaped_from_a_good_listing(s3: Any) -> None:
+    """Control for the table above: the same pods in a good v2 page are both reaped."""
+    rp = FakeRunpod()
+    serving = serving_pod(rp, OLD, "aaaaaa")
+    bench = bench_pod(rp, now() - timedelta(minutes=5), "bbbbbb")
+    real = [dict(p, runtime=None) for p in rp.pods.values()]
+
+    def override(method: str, path: str) -> tuple[int, bytes] | None:
+        if (method, path) == ("GET", rest_path("/pods")):
+            return raw_json(page("pods", real))
+        return None
+
+    assert reaped_ids(run(rp, override=override)) == {serving["id"], bench["id"]}
 
 
 # --- max_per_run and dry run over both rules --------------------------------------------------
@@ -613,7 +670,7 @@ def test_serving_rule_obeys_dry_run(s3: Any, monkeypatch: pytest.MonkeyPatch) ->
 # --- boto3 only with the rule on --------------------------------------------------------------
 
 _PROBE = r"""
-import importlib.util, json, sys
+import importlib.util, json, sys, urllib.parse
 
 path, pods = sys.argv[1], sys.argv[2]
 spec = importlib.util.spec_from_file_location("runpod_reaper_lambda", path)
@@ -622,11 +679,18 @@ sys.modules[spec.name] = rl  # as Lambda's own import would (dataclasses look it
 spec.loader.exec_module(rl)
 loaded_on_import = "boto3" in sys.modules or "botocore" in sys.modules
 
+def envelope(key, items):
+    page = {key: items, "pagination": {"hasNextPage": False, "nextCursor": None}}
+    return 200, json.dumps(page).encode()
+
 def transport(method, url, headers, timeout_s):
-    if method == "GET" and url.endswith("/pods"):
-        return 200, pods.encode()
-    if method == "GET" and url.endswith("/networkvolumes"):
-        return 200, b"[]"
+    path = urllib.parse.urlsplit(url).path
+    if method == "GET" and path == "/v2/pods":
+        return envelope("pods", json.loads(pods))
+    if method == "GET" and path == "/v2/network-volumes":
+        return envelope("networkVolumes", [])
+    if method == "GET" and path == "/v2/queued-pods":
+        return envelope("queuedPods", [])
     return 500, b"unexpected"
 
 error = None
@@ -651,7 +715,8 @@ def _probe(env: dict[str, str]) -> dict[str, Any]:
         "name": serve_name(OLD),
         "env": dict(SERVING_ENV),
         "createdAt": runpod_time(now() - OLD),
-        "desiredStatus": "RUNNING",
+        "status": "RUNNING",
+        "mounts": {},
     }
     base = {k: v for k, v in os.environ.items() if not k.startswith(("LOOM_", "AWS_"))}
     with socket.socket() as s:

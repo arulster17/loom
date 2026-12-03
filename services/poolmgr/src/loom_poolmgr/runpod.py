@@ -1,13 +1,29 @@
-"""`ServingProvider` on RunPod (docs/phase1-m2-spec.md §5 "Create", §10).
+"""`ServingProvider` on RunPod (docs/phase1-m2-spec.md §5 "Create", §10), on RunPod's REST
+API v2 (docs/runpod-v2-migration-spec.md).
 
-`RunpodServing` wraps the bench's synchronous `RunpodApi` (built with
-`user_agent="loom-poolmgr"`, called through `asyncio.to_thread`). The create body is
-the bench's `pod_body` shape with `ports: ["22/tcp", "<proxy port>/tcp"]`, no HF secret
-(both checkpoints are ungated), `dataCenterIds` = the datacenters listing stock
-(`gpu_stock`) whose id starts with a configured prefix, and the env the manager passes.
-The ambiguous-create cleanup follows the bench's `RunpodProvider._create`: a create that
-fails without a clear answer (timeout, 5xx) lists pods by name and terminates any it
-finds. The price check (`max_price_ratio`) is the manager's, on `PodInfo`.
+`RunpodServing` wraps the bench's synchronous `RunpodApi` (`https://api.runpod.io/v2`,
+built with `user_agent="loom-poolmgr"`, called through `asyncio.to_thread`). The create
+body is v2's `CreatePodRequest` (§4.2 of the migration spec): one GPU type in `gpu.id`, the
+CUDA floor as `gpu.minCudaVersion`, the rendered serve_start script as `cmd` under
+`entrypoint: ["bash", "-c"]`, `ports: ["22/tcp", "<proxy port>/tcp"]`, no HF secret (both
+checkpoints are ungated), no `startSsh` (the pod runs Loom's own sshd), no `mounts`,
+`dataCenterIds` = the datacenters listing stock (`gpu_stock`, GraphQL) whose id starts with
+a configured prefix, and the env the manager passes.
+
+Create outcomes (D2): a 400 whose `detail` names capacity is `NoCapacity`; any other 4xx
+is a plain `CreateFailed`; a create that fails without a clear answer (no response, a 5xx,
+a 2xx Loom cannot use such as a 202 "queued") may still have made the pod, so the pods
+listed under its unique name are terminated (`CreateFailed(ambiguous=True)`), as the
+bench's `RunpodProvider._create` does. A pod that was made but must not be used comes back
+with `PodInfo.refusal` (D5, D9, D10): no positive `cost` even after one GET
+(`price_unknown`), a GPU type, GPU count or cloud other than asked (`mismatch: ...`), or a
+datacenter outside the prefixes (`placement: <id>`). The provider never terminates such a
+pod itself: the manager records its id and cost, then fails it. The price check
+(`max_price_ratio`) and the multi-GPU cost scale rule are the manager's, on `PodInfo`.
+
+Listings carry no ports (`runtime: null`): `endpoints()` needs a record read by id (`get`,
+or the create answer). It accepts a port only on an IP address (docs/phase1-contracts.md:
+on RunPod the replica host is an IP) and a pod only in a datacenter under the prefixes.
 
 In tests the API is `FakeRunpod().api(user_agent="loom-poolmgr")`.
 """
@@ -15,6 +31,7 @@ In tests the API is `FakeRunpod().api(user_agent="loom-poolmgr")`.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -24,12 +41,14 @@ from loom_bench.providers.runpod_api import (
     RunpodApi,
     RunpodApiError,
     check_pod_id,
+    cuda_floor,
     public_port,
     usd_to_micros,
 )
 from loom_platform.serving import Network, Placement
 from loom_poolmgr.provider import (
     POD_NAME_PREFIX,
+    PRICE_UNKNOWN,
     CreateFailed,
     Deployment,
     Endpoints,
@@ -55,30 +74,34 @@ def pod_body(
     network: Network,
     start_command: str,
 ) -> dict[str, Any]:
-    """The POST /pods body. `start_command` is the rendered serve_start script
-    (`dockerStartCmd` runs it with `bash -c`); `env` holds no secret."""
+    """The POST /v2/pods body (`CreatePodRequest`, which refuses any unknown property).
+    `start_command` is the rendered serve_start script (`cmd`, run by `bash -c`: `cmd`
+    keeps argv exact, where a bare `args` string would be shell-split); `env` holds no
+    secret. No `mounts`: no volume besides the container disk (D5)."""
     return {
         "name": name,
-        "imageName": model.spec.engine.image,
-        "cloudType": CLOUD_TYPE,
-        "computeType": "GPU",
-        "interruptible": False,
-        "gpuTypeIds": [model.gpu_type_id],
-        "gpuCount": model.gpu_count,
-        "allowedCudaVersions": list(placement.allowed_cuda_versions),
-        "containerDiskInGb": model.container_disk_gb,
-        # Explicit: the API's default is a 20 GB pod volume, billed while stopped too.
-        "volumeInGb": 0,
+        "image": model.spec.engine.image,
+        "cloud": CLOUD_TYPE,
+        "gpu": {
+            "id": model.gpu_type_id,
+            "count": model.gpu_count,
+            # A floor (D1): v2's `allowedCudaVersions` matches exactly, while Loom's list
+            # means "this version and newer drivers".
+            "minCudaVersion": cuda_floor(placement.allowed_cuda_versions),
+        },
+        "disk": model.container_disk_gb,
         "ports": [f"{SSH_PORT}/tcp", f"{network.proxy_port}/tcp"],
-        "dockerEntrypoint": ["bash", "-c"],
-        "dockerStartCmd": [start_command],
+        "entrypoint": ["bash", "-c"],
+        "cmd": [start_command],
         "dataCenterIds": list(data_center_ids),
         "env": dict(env),
     }
 
 
 def _micros(value: object) -> int | None:
-    if value in (None, 0, "") or not isinstance(value, int | float | str):
+    """RunPod's `cost` ($/h) in micros; None unless it is a positive number (a bool or a
+    string is not one, D10)."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not value > 0:
         return None
     try:
         return usd_to_micros(value)
@@ -86,27 +109,56 @@ def _micros(value: object) -> int | None:
         return None
 
 
-def pod_info(pod: Mapping[str, Any]) -> PodInfo:
-    """A RunPod pod JSON (REST) as `PodInfo` (`raw` keeps the JSON)."""
-    env = pod.get("env")
-    raw_machine = pod.get("machine")
-    machine: Mapping[str, Any] = raw_machine if isinstance(raw_machine, Mapping) else {}
-    gpu_ids = pod.get("gpuTypeIds")
-    gpu_type = machine.get("gpuTypeId") or (
-        gpu_ids[0] if isinstance(gpu_ids, list) and gpu_ids else None
+def _gpu(pod: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """(`gpu.id`, `gpu.count`) of a pod; a missing count is the schema default 1, one that
+    is not an integer reads None; no `gpu` object (not a GPU pod) reads (None, None)."""
+    gpu = pod.get("gpu")
+    if not isinstance(gpu, Mapping):
+        return None, None
+    gpu_id = gpu.get("id")
+    count = gpu.get("count", 1)
+    return (
+        gpu_id if isinstance(gpu_id, str) and gpu_id else None,
+        count if isinstance(count, int) and not isinstance(count, bool) else None,
     )
-    count = pod.get("gpuCount")
+
+
+def pod_info(pod: Mapping[str, Any]) -> PodInfo:
+    """A RunPod v2 pod JSON as `PodInfo` (`raw` keeps the JSON)."""
+    env = pod.get("env")
+    gpu_type, gpu_count = _gpu(pod)
+    data_center = pod.get("dataCenterId")
     return PodInfo(
         pod_id=str(pod.get("id") or ""),
         name=str(pod.get("name") or ""),
-        status=str(pod.get("desiredStatus") or ""),
+        status=str(pod.get("status") or ""),
         env={str(k): str(v) for k, v in env.items()} if isinstance(env, Mapping) else {},
-        cost_per_hr_micros=_micros(pod.get("costPerHr")),
-        gpu_type_id=str(gpu_type) if gpu_type else None,
-        gpu_count=int(count) if isinstance(count, int) else None,
-        data_center=str(machine.get("dataCenterId") or "").strip() or None,
+        cost_per_hr_micros=_micros(pod.get("cost")),
+        gpu_type_id=gpu_type,
+        gpu_count=gpu_count,
+        data_center=(data_center.strip() or None) if isinstance(data_center, str) else None,
         raw=dict(pod),
     )
+
+
+def _mismatch(body: Mapping[str, Any], answer: Mapping[str, Any]) -> str | None:
+    """How the create answer differs from the request in `gpu.id`, `gpu.count` or `cloud`
+    (D5), or None. `CreatePodRequest` would accept a body that lost `gpu.count` (RunPod
+    reads 1), so the answer is checked before the pod is used."""
+    want = body["gpu"]
+    gpu = answer.get("gpu")
+    if not isinstance(gpu, Mapping):
+        return f"mismatch: the answer has no gpu (asked {want['count']} x {want['id']})"
+    got_id = gpu.get("id")
+    if got_id != want["id"]:
+        return f"mismatch: gpu.id {got_id!r}, asked {want['id']!r}"
+    got_count = gpu.get("count", 1)
+    if isinstance(got_count, bool) or got_count != want["count"]:
+        return f"mismatch: gpu.count {got_count!r}, asked {want['count']}"
+    cloud = answer.get("cloud")
+    if cloud != body["cloud"]:
+        return f"mismatch: cloud {cloud!r}, asked {body['cloud']!r}"
+    return None
 
 
 class RunpodServing:
@@ -129,14 +181,16 @@ class RunpodServing:
         return any(data_center.startswith(p) for p in self.placement.data_center_prefixes)
 
     def _create(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """POST /pods; when it fails without a clear refusal (no response, a 5xx other
-        than no capacity), terminate any pod it made anyway (found by its unique name)."""
+        """POST /v2/pods. A capacity 400 is `NoCapacity` (D2); any other 4xx a plain
+        `CreateFailed`. A failure without a clear answer (no response, a 5xx, which in v2
+        is never capacity, or a 2xx Loom cannot use) may still have made the pod: terminate
+        any pod listed under its unique name."""
         try:
             return self.api.create_pod(body)
         except RunpodApiError as e:
             if e.no_capacity:
-                raise NoCapacity(f"RunPod has no {body['gpuTypeIds'][0]} free") from None
-            if e.status is None or e.status >= 500:
+                raise NoCapacity(f"RunPod has no {body['gpu']['id']} free") from None
+            if e.status is None or e.status >= 500 or 200 <= e.status < 300:
                 cleaned: list[str] = []
                 try:
                     for pod in self.api.find_pods_by_name(str(body["name"])):
@@ -154,6 +208,19 @@ class RunpodServing:
                     f"create {body['name']}: {e}", ambiguous=True, cleaned=tuple(cleaned)
                 ) from None
             raise CreateFailed(f"create {body['name']}: {e}") from None
+
+    def _read_cost(self, info: PodInfo) -> PodInfo:
+        """The create answer had no positive `cost`: read the pod once (D10). The record
+        read is used when it has one; a failed or empty read keeps `info`."""
+        try:
+            fetched = self.api.get_pod(info.pod_id)
+        except (RunpodApiError, ValueError) as e:
+            log.warning("GET of the new pod %s (for its cost) failed: %s", info.pod_id, e)
+            return info
+        if fetched is None:
+            return info
+        again = pod_info(fetched)
+        return again if again.pod_id == info.pod_id else info
 
     def _create_sync(self, model: Deployment, name: str, env: dict[str, str]) -> PodInfo:
         try:
@@ -178,19 +245,25 @@ class RunpodServing:
         info = pod_info(pod)
         if not info.pod_id:
             raise CreateFailed(f"create {name}: the answer has no pod id", ambiguous=True)
-        if info.cost_per_hr_micros is None:
-            try:
-                fetched = self.api.get_pod(info.pod_id)
-            except (RunpodApiError, ValueError):
-                fetched = None
-            if fetched is not None:
-                info = pod_info(fetched)
+        refusal = _mismatch(body, pod)
+        if refusal is None and info.cost_per_hr_micros is None:
+            info = self._read_cost(info)
+            if info.cost_per_hr_micros is None:
+                refusal = PRICE_UNKNOWN
+        if refusal is None and info.data_center is not None and not self._allowed(info.data_center):
+            refusal = f"placement: {info.data_center}"
+        if refusal is not None:
+            # Not terminated here: the manager records the pod (id, cost) first, then fails
+            # it, so the attempt counts and its spend is billed.
+            log.error("RunPod pod %s (%s) is refused: %s", info.pod_id, name, refusal)
+            info = dataclasses.replace(info, refusal=refusal)
         return info
 
     async def create(self, model: Deployment, name: str, env: dict[str, str]) -> PodInfo:
         return await asyncio.to_thread(self._create_sync, model, name, env)
 
     async def list(self) -> list[PodInfo]:
+        """The `loom-serve-*` pods of every listing page (no ports: `runtime` is null)."""
         try:
             pods = await asyncio.to_thread(self.api.list_pods)
         except RunpodApiError as e:
@@ -220,10 +293,21 @@ class RunpodServing:
             raise ProviderError(f"terminate {pod_id}: {e}") from None
 
     def endpoints(self, pod: PodInfo) -> Endpoints | None:
-        if pod.status != "RUNNING":
+        """22 and the proxy port from `runtime.ports` on one IP, once the pod is RUNNING
+        and placed (D4, D9). A null `dataCenterId` is "not yet" (None); a datacenter
+        outside the prefixes, or a port mapped on a hostname, raises `ProviderError`."""
+        if pod.status != "RUNNING" or pod.data_center is None:
             return None
-        ssh = public_port(pod.raw, SSH_PORT)
-        proxy = public_port(pod.raw, self.network.proxy_port)
+        if not self._allowed(pod.data_center):
+            raise ProviderError(
+                f"pod {pod.pod_id} runs in {pod.data_center}, outside "
+                f"{'/'.join(self.placement.data_center_prefixes)}"
+            )
+        try:
+            ssh = public_port(pod.raw, SSH_PORT)
+            proxy = public_port(pod.raw, self.network.proxy_port)
+        except RunpodApiError as e:
+            raise ProviderError(f"pod {pod.pod_id}: {e}") from None
         if ssh is None or proxy is None or ssh[0] != proxy[0]:
             return None
         return Endpoints(ip=ssh[0], proxy_port=proxy[1], ssh_port=ssh[1])

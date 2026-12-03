@@ -246,7 +246,7 @@ def lease_script(lease_epoch: int) -> str:
 
 
 def start_command(graphql_url: str = GRAPHQL_URL) -> str:
-    """The rendered serve_start (the pod's start command, `dockerStartCmd`)."""
+    """The rendered serve_start (the pod's start command, RunPod's `cmd`)."""
     return scripts.render(
         "serve_start",
         LEASE_FILE=LEASE_FILE,

@@ -38,6 +38,16 @@ variable "owner" {
   }
 }
 
+variable "ops_email" {
+  description = "Where the RunPod reaper's alarms send mail (alarms.tf). The SNS subscription must be confirmed from this mailbox."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^@[:space:]]+@[^@[:space:]]+$", var.ops_email))
+    error_message = "ops_email must be an email address."
+  }
+}
+
 variable "hf_token_secret_name" {
   description = "Name of the existing Secrets Manager secret holding the Hugging Face token (plain string)."
   type        = string

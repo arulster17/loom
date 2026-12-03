@@ -9,7 +9,7 @@
 #
 # RunPod has no regions to price: its "region" here is the cloud type (secure), and
 # instance names (l40s-x1, ...) are Loom's names for a GPU type x count. RunPod picks
-# the datacenter; the provider accrues at max(the pod's API costPerHr, this price).
+# the datacenter; the provider accrues at max(the pod's API `cost`, this price).
 
 last_checked: 2026-11-03
 

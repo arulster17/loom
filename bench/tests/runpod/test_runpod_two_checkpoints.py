@@ -34,6 +34,7 @@ from loom_bench.jobs import EvalJob, LoadJob
 from loom_bench.providers import runpod_api
 from loom_bench.providers.runpod import RunpodProvider, RunpodSettings
 from loom_bench.quality.suite import load_suite
+from loom_bench.records import Market
 from loom_bench.registry import load_registry
 from loom_bench.runner import RunnerContext, run_experiment
 from loom_bench.site.snapshot import export_snapshot, load_snapshot
@@ -172,7 +173,16 @@ def run_on_pod_sim(
         cells = expand(exp, ctx.registry)
         wheel = tmp / "loom_bench-0.1.0-py3-none-any.whl"
         wheel.write_bytes(b"wheel")
-        fake = FakeRunpod(gets_before_ssh=1)
+        # The pod's API cost is the listed per-pod price: a 2x H100 pod answering a
+        # per-GPU-looking cost is refused (D10).
+        listed = ctx.prices.instance_price(
+            "runpod",
+            "secure",
+            cells[0].hardware["instance_type"],
+            Market.ON_DEMAND,
+            allow_unverified=True,
+        ).per_hour
+        fake = FakeRunpod(gets_before_ssh=1, cost_per_hr=listed / 1e6)
         sim = pod_sim(s3) if pod_sim else RecordingPodSim(s3)
         ctx.provider = RunpodProvider(
             RunpodSettings(bucket=BUCKET, owner="arul", poll_interval_s=0.01),

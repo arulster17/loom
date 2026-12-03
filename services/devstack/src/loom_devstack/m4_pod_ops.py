@@ -4,10 +4,19 @@ manager's RunPod key (`RUNPOD_API_KEY`), SSH key and the pod CA; this script use
 there and prints only what is not secret: counts, pod ids and names, booleans.
 
     python - env-set                 # M4_DATA: variable names -> {"NAME": bool}
-    python - list-pods               # RunPod's pods: [{"id", "name", "desiredStatus"}]
+    python - list-pods               # [{"id", "name", "desiredStatus": v2 `status`}]
     python - terminate <pod id>      # RunpodApi.terminate_pod (§3's fallback, C6, C15)
     python - preflight               # C0: P3, P6-P10 as booleans; mock backend, LOOM_ENV=dev
     python - lease-check             # C0: the lease writer check (P9), as below
+
+`list-pods` prints every pod on the account, newest first, from every page of RunPod's
+REST v2 listing (`RunpodApi.list_pods`; a failed page fails the command, never a partial
+list). v2 names a pod's state `status` (`RUNNING`, `EXITED`, `TERMINATED`, `ERROR`, ...);
+the script prints it under the key `desiredStatus`, the v1 name that the driver
+(`m4_session`, `m4_items_usage`) and the M4 reports keep
+(docs/runpod-v2-migration-spec.md D6). `terminate` is `DELETE /v2/pods/{id}` through
+`RunpodApi.terminate_pod` (GraphQL `podTerminate` when REST refuses the key); a pod already
+gone (404 `pod not found`) is success, any other error fails the command.
 
 `M4_DATA` is defined by the driver at the top of the program text (stdin), so data never
 travels in argv. Standard library only, except `loom_bench`'s `RunpodApi`, `pydantic` and
@@ -195,7 +204,8 @@ def main(argv: list[str]) -> None:
                     {
                         "id": p.get("id"),
                         "name": p.get("name"),
-                        "desiredStatus": p.get("desiredStatus"),
+                        # v2 `status` under the v1 key the driver reads (spec D6)
+                        "desiredStatus": p.get("status"),
                     }
                     for p in pods
                 ]

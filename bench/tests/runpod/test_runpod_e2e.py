@@ -39,6 +39,7 @@ from .fakes import (
     FakeRunpod,
     engine_stdout,
     ok,
+    rest_path,
     script_array,
     script_pairs,
     script_var,
@@ -292,11 +293,13 @@ def runpod_run(tmp_path_factory):
 def test_two_engine_images_get_two_pods_each_cold_started_and_terminated(runpod_run):
     outcome, fake, _, ctx = runpod_run
     assert outcome.status.value == "completed", outcome.reason
-    bodies = fake.bodies("POST", "/v1/pods")
-    assert [b["imageName"] for b in bodies] == [VLLM, SGLANG]
-    assert all(b["volumeInGb"] == 0 and b["interruptible"] is False for b in bodies)
+    bodies = fake.bodies("POST", rest_path("/pods"))
+    assert [b["image"] for b in bodies] == [VLLM, SGLANG]
+    # v2 bodies: no persistent volume asked for, Secure cloud (on-demand: v2 has no spot).
+    assert all("mounts" not in b and b["cloud"] == "SECURE" for b in bodies)
     assert fake.pods == {}  # both terminated
-    assert not any("/stop" in r.url.path for r in fake.requests)
+    assert len([r for r in fake.requests if r.method == "DELETE"]) >= 2
+    assert not any("/stop" in r.url.path or "/action" in r.url.path for r in fake.requests)
     with session_scope(ctx.db_url) as s:
         starts = list(s.scalars(select(BenchColdStart)))
         resources = list(s.scalars(select(BenchResource)))

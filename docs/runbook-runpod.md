@@ -68,7 +68,7 @@ Run through all of it before every real run.
   | `s3_region` | `us-east-1` | |
   | `name_prefix` | `loom-bench` | pods are named `{prefix}-{experiment[:8]}-{ttl epoch}-{nonce}` |
   | `hf_secret_name` | `hf_token` | names starting with `aws` are rejected |
-  | `rest_url`, `graphql_url` | `https://rest.runpod.io/v1`, `https://api.runpod.io/graphql` | https only |
+  | `rest_url`, `graphql_url` | `https://api.runpod.io/v2`, `https://api.runpod.io/graphql` | https only; `rest_url`'s path must be `/v2` |
   | `max_ttl_s` | 28800 (8 h) | the planner refuses a longer host TTL |
   | `wheel_path` | built with `uv build` when unset | |
   | `client_python_url`, `client_python_sha256` | pinned python-build-standalone CPython 3.12 | `runpod_layout.CLIENT_PYTHON_*` |
@@ -82,6 +82,11 @@ Run through all of it before every real run.
   | `capacity_wait_s` | 1800 | how long to keep retrying a create refused for lack of stock (0: fail at once) |
   | `availability_poll_s` | 30 | during that wait, how often to read per-datacenter GPU availability; creates go out only when stock shows |
   | `engine_stall_s` | 600 | fail an engine start whose log has not grown for this long before it is healthy |
+
+  RunPod's REST API moved to `https://api.runpod.io/v2` (`rest.runpod.io` is gone). Remove
+  any old `LOOM_RUNPOD_REST_URL` or `rest_url:` in the config file: a `rest.runpod.io`
+  host or a path other than `/v2` is refused when the settings load, before any key is
+  read. `bench reap` instead logs a WARNING naming the bad setting and uses the defaults.
 
 - [ ] **OpenSSH** on the laptop (`ssh`, `ssh-keygen`): the runner drives pods over SSH.
 - [ ] **Results database** is up and migrated, the same one as every other real run. It
@@ -102,7 +107,7 @@ Run through all of it before every real run.
 
   Check "estimated spend" and "worst case (all hosts to TTL)" against "effective cap".
   The hourly rate per pod is prices.yaml's on-demand price plus container disk; at run
-  time the guard accrues the larger of that and the pod's API `costPerHr`. Expected
+  time the guard accrues the larger of that and the pod's API `cost`. Expected
   today: `runpod-smoke` $1.35 estimate, $2.20 worst case, $2.25 cap (two pods);
   `qwen3-8b-vllm-vs-sglang-runpod` $7.92, $13.21, $15 (two pods, one per engine);
   `llama-3.3-70b-tp4-runpod` $11.73, $17.58, $45;
@@ -120,9 +125,12 @@ caffeinate -i uv run bench run bench/experiments/qwen3-8b-vllm-vs-sglang-runpod.
 What happens, per engine image (each image gets its own pod):
 
 1. The runner generates an SSH key for this run and creates a Secure Cloud on-demand pod
-   (`interruptible: false`, `volumeInGb: 0`, CUDA 13.0 hosts, port 22/tcp) from the
-   engine image pinned by digest. A pod whose API price is above prices.yaml ×
-   `max_price_ratio` is terminated before any work.
+   (`cloud: SECURE`, no `mounts`, so no volume disk; hosts with CUDA 13.0 or newer, sent
+   as `gpu.minCudaVersion`; port 22/tcp; `startSsh: true` when `authorize_account_key`
+   is on) from the engine image pinned by digest. RunPod v2 has no spot pods, so every pod
+   is on-demand. A pod whose API price (`cost`) is missing, or above prices.yaml ×
+   `max_price_ratio`, or whose create answer does not echo the requested GPU type, GPU
+   count and cloud, is terminated before any work.
 2. The pod's start command arms the TTL watchdog, then installs and starts sshd and
    creates the job user (uid 10001).
 3. Over SSH, the engine start downloads weights at the pinned revision with the HF token,
@@ -148,14 +156,20 @@ Spend: the `bench_experiments` and `bench_spend` queries in
 `results/<experiment id>/events.jsonl` (`provisioned`, `engine_started` with its stages
 and `system` facts, quality, gates). The pod's API price and the prices.yaml rate it was
 compared with are in the host's `accrual_basis`; each run's provenance records the
-as-run price with basis `observed_api` and the datacenter. When RunPod names no
-datacenter (an empty `machine.dataCenterId` and no `RUNPOD_DC_ID` in the pod), the
-machine's location is recorded instead, as `data_center_location` and
-`availability_zone: location:<code>` (a country, not a datacenter).
+as-run price with basis `observed_api` and the datacenter: the pod's `dataCenterId`,
+else the pod's own `RUNPOD_DC_ID`. RunPod v2 has no machine location, so when neither
+names a datacenter none is recorded (the old `location:<code>` fallback is gone; stored
+runs keep theirs). When the experiment sets `provider.data_center_ids`, a pod placed outside
+them is terminated and the run fails, and a running pod with no `dataCenterId` yet keeps
+the wait going until `pod_ready_timeout_s`. A pod placed outside the datacenters a stock
+wait aimed at is only logged.
 
-Pod side, while it runs: with `authorize_account_key` on, the account's registered key
-can log in as root (`ssh root@<public ip> -p <mapped port>`; both are on the pod's
-Connect tab). Logs, all lost when the pod is terminated:
+Pod side, while it runs: with `authorize_account_key` on, the create sends `startSsh:
+true` and RunPod adds the account's registered SSH keys to the pod, so they can log in as
+root (`ssh root@<public ip> -p <mapped port>`; both are on the pod's Connect tab). This
+needs keys registered on the account (RunPod console, Settings, SSH public keys); with
+none, RunPod silently adds nothing. The runner's own per-run key does not depend on it.
+Logs, all lost when the pod is terminated:
 
 - `/var/lib/loom/`: `stages`, `apt.log`, `sshd.log`, `setup.log`, `terminate.log`
 - `/var/log/loom/`: `weights.log`, `engine.log`
@@ -198,14 +212,29 @@ passes only narrow it. Report it as a regression of that size, not as noise.
 `pod … costs … $/h, above prices.yaml … x 1.25: terminated`. RunPod's price moved. Check
 the console price, update `bench/prices.yaml` (and its `last_checked`), plan again.
 
+Two more refusals, both fail closed and terminate the pod before any work: a create answer
+with no positive `cost` (after one follow-up read of the pod), and a pod with 2 or more
+GPUs whose `cost` × GPU count is under 1.5 × the prices.yaml price. The second guards
+against RunPod quoting `cost` per GPU rather than per pod, which no run has shown yet
+(the smoke's 1-GPU pods cannot tell). A real price cut of more than 25% on a 2-GPU pod
+trips it too: update `bench/prices.yaml`.
+
 ### No capacity, or a pod that never comes up
 
-A failed create surfaces as `RunPod POST /pods failed (...)`. If the request failed
-without a clear answer from RunPod, the provider terminates any pod created under that
-name anyway. When RunPod refuses for lack of stock (`There are no instances currently
-available`), the provider keeps trying for up to `capacity_wait_s` (1800 s). Each attempt
-gets a fresh name and TTL, and nothing is billed while waiting. Other refusals are not
-retried.
+A failed create surfaces as `RunPod POST /pods failed (...)`, with RunPod's `detail`,
+`errors` and `code`. If the request failed without a clear answer from RunPod (a 5xx or
+no response), the provider terminates any pod created under that name anyway. A 429 is
+retried after its `Retry-After` (at most 30 s). RunPod v2 refuses for lack of stock with
+a 400 whose `detail` is plain text with no code, and the exact text is not known yet (the
+API spec gives no example). The provider reads a 400 as "no stock" only when its `detail`
+matches one of `no instances currently available`, `not enough free gpus`, `no longer any
+instances`, `could not be placed`, `no capacity`, `insufficient capacity` or `out of
+capacity` (`runpod_api._NO_CAPACITY`); then it keeps trying for up to `capacity_wait_s`
+(1800 s). Each attempt gets a fresh name and TTL, and nothing is billed while waiting.
+Other refusals are not retried: any other 400, 402 (balance), 403, 409 (an account limit
+such as `GPU_CONCURRENCY_EXCEEDED`), 413 and 422 fail the run at once. Every 400 on a
+create is logged at WARNING with its whole `detail` and `errors`. If a run fails on a 400
+that is really a stock refusal, add its text to the pattern.
 
 How it waits: it reads RunPod's per-datacenter GPU availability (GraphQL
 `dataCenters.gpuAvailability`) every `availability_poll_s` (30 s). It sends the next
@@ -279,7 +308,7 @@ records the GPU topology (`gpu_topology` in `engine_started.system`, or in
 
 `bench reap` terminates pods both named `loom-bench-…` and carrying env
 `LOOM_MANAGED=true`, once past their TTL (env `LOOM_TTL`, else the epoch in the name, else
-older than 24 h) or `EXITED`, plus expired pods recorded in the database. Other pods on
+older than 24 h) or `EXITED` or `ERROR`, plus expired pods recorded in the database. Other pods on
 the account are never touched.
 
 ```sh
@@ -298,12 +327,23 @@ the account is shared with another project:
 - a pod is terminated only when its name is exactly
   `loom-bench-<experiment[:8]>-<ttl epoch>-<6 hex>`, its env has `LOOM_MANAGED=true`, its
   env `LOOM_TTL` (when present) equals the name's epoch, and that TTL has passed. No age
-  rule and no `EXITED` rule: anything else is `bench reap`'s job;
+  rule and no `EXITED` or `ERROR` rule: anything else is `bench reap`'s job;
 - a network volume is deleted only when named exactly
-  `loom-bench-vol-<experiment[:8]>-<ttl epoch>-<6 hex>`, past that TTL and referenced by
-  no pod;
-- when a listing fails or looks wrong, or more than 10 resources are expired at once, it
-  deletes nothing and the run errors.
+  `loom-bench-vol-<experiment[:8]>-<ttl epoch>-<6 hex>`, past that TTL and mounted by no
+  pod (any pod's `mounts`: `network`, `global` or `external`). A delete refused with 409
+  (RunPod keeps volumes younger than 5 minutes) counts as kept for 10 minutes after the
+  TTL, then as failed. When the pod listing took more than one page, no volume is deleted
+  that run;
+- a queued pod (RunPod's deploy queue) with status `QUEUED` and a Loom pod name is
+  cancelled, and the run then errors: Loom never queues a pod, so one is a surprise to
+  look at. In dry run it is only logged, and every run errors until it is cancelled by
+  hand;
+- it reads every page of the pod (cluster members included), volume and queued-pod
+  listings before acting. When any page fails or looks wrong (a missing or malformed
+  `pagination`, a repeated cursor or id, more than 50 pages), a Loom-named pod belongs to a
+  cluster, any pod's `mounts` is malformed, a Loom-named resource has an id outside
+  `^[a-z0-9][a-z0-9_]{5,63}$`, or more than 10 resources are expired at once, it deletes
+  and cancels nothing and the run errors.
 
 What it did, or would do in dry run:
 
@@ -311,7 +351,7 @@ What it did, or would do in dry run:
 aws logs tail /aws/lambda/loom-bench-runpod-reaper --region us-east-1 --since 2h
 #   reaped pod <id> (loom-bench-…, ttl …) dry_run=False
 #   kept <id> (loom-bench-…): LOOM_TTL disagrees with the name     <- needs a look
-#   N pods and M volumes listed; K Loom-named resources kept
+#   N pods (P pages), N volumes (P pages) and N queued pods (P pages) listed; N Loom-named queued pods; N Loom-named resources kept
 aws lambda invoke --region us-east-1 --function-name loom-bench-runpod-reaper \
   --cli-binary-format raw-in-base64-out --payload '{"dry_run": true}' /tmp/rp-reaper.json
 ```
@@ -322,6 +362,26 @@ ending `failed to reap N` means those deletes failed while the others went throu
 next run retries them. `max_per_run` tripping means more than 10 Loom
 resources expired at once: check them with `bench reap --dry-run` before raising
 `runpod_reaper_max_per_run`.
+
+Two CloudWatch alarms watch it and mail `ops_email` through the topic `loom-bench-alerts`
+([aws-setup.md](aws-setup.md#8-turn-on-the-runpod-reaper)). They exist because the reaper
+failed every run from about 2026-11-15, when `rest.runpod.io` went away, and nothing
+noticed:
+
+- **`loom-bench-runpod-reaper-errors`**: two failed runs within three 15-minute periods.
+  The reaper runs but fails (a timeout counts). Read the log as above: a 401 or 403 means
+  the key in `loom/runpod-reaper-api-key` was revoked or lacks a scope; a 404 with "The
+  requested path was not found." or `{"message":"Not Found"}` means RunPod moved its API
+  again; `UnsafeToReap` or a pagination error means RunPod's answer looked wrong, so check
+  the account in the console. Until it is fixed, nothing is reaped: rely on `bench reap`
+  and the console. It mails OK after the next clean runs.
+- **`loom-bench-runpod-reaper-not-running`**: no run in four 15-minute periods in a row,
+  about an hour. The schedule stopped: the EventBridge rule `loom-bench-runpod-reaper` was
+  disabled (it keeps mailing until the rule is enabled again, so pause the reaper with
+  `runpod_reaper_dry_run = true` instead), or its target, the invoke permission or the
+  function was removed, or Lambda throttled it. Check the rule (`aws events describe-rule
+  --region us-east-1 --name loom-bench-runpod-reaper`) and re-apply the bench Terraform if
+  anything is missing.
 
 ## 5. Teardown verification
 
@@ -334,7 +394,8 @@ After every real run:
    (container disk and rounding). Spend made outside the results database lowers
    `overall_cap` by hand (`bench/budget.yaml`).
 
-No network volume is created today (`volumeInGb: 0`, weights on the container disk).
+No network volume is created today (the create body sends no `mounts`; weights are on
+the container disk).
 When a sweep needs one (about 250 GB, about $17 a month, billed even when idle), create it
 only when the sweep starts, in a datacenter with L40S stock, and delete it as soon as the
 sweep finishes. Name it with `runpod_reaper_lambda.volume_name` (with a TTL past the
@@ -497,9 +558,26 @@ Checklist:
   `s3://<bucket>/runs/<experiment id>/<run id>/`.
 - [ ] Provenance records `cloud: runpod`, `instance_type: l40s-x1`, basis `observed_api`,
   and CUDA and driver versions.
-- [ ] The recorded API `costPerHr` matches prices.yaml (within `max_price_ratio`).
+- [ ] The recorded API `cost` matches prices.yaml (within `max_price_ratio`).
+- [ ] RunPod v2 checks (the first smoke after the move to `/v2`; from the run's log and
+  the DB record): each create answer has an `id` the id check accepts,
+  `status` `PROVISIONING`, a positive `cost`, the requested `gpu.id` and `gpu.count`,
+  `cloud: SECURE`, a `dataCenterId`, and `mounts` with no `persistent` (a persistent volume
+  would bill apart from `cost`: stop and decide); the SSH address came from
+  `runtime.ports`; the terminate answered 204; the engine-start `system` facts include the
+  pod's `data_center` and `runpod_pod_id_set` and `runpod_api_key_set` equal to `1` (the
+  TTL watchdog needs both variables); any 400 refusal's `detail` is recorded (add it to the
+  capacity pattern if it is a stock refusal).
+- [ ] While the pods run, a dry-run invoke of the scheduled reaper (Section 4) succeeds and
+  its `kept` equals the number of live smoke pods.
+- [ ] After the run, its DB accrual matches RunPod's billing records for the two pods
+  (`GET https://api.runpod.io/v2/billing/pods`, a free read), as the balance drop did
+  before.
 - [ ] The pod shows as terminated (gone from the pod list), not exited.
 - [ ] Section 5 passes.
+
+Smoke test result after the move to RunPod REST v2 (`docs/runpod-v2-migration-spec.md`
+§9 step 7): pending; record it here.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug

@@ -481,7 +481,8 @@ def _storage(prices: PriceBook, region: str, cloud: Cloud = "aws") -> BlockStora
 
 def _runpod_price(cell: Cell, prices: PriceBook) -> tuple[Micros, str, list[str]]:
     """prices.yaml on-demand plus the container disk, rounded up. The provider accrues at
-    the larger of this and the pod's API costPerHr, so the plan is not optimistic."""
+    the larger of this and the pod's API `cost` (RunPod REST v2), so the plan is not
+    optimistic."""
     hw = cell.hardware
     notes: list[str] = []
     instance = _instance(prices, hw["region"], hw["instance_type"], "runpod")
@@ -491,7 +492,7 @@ def _runpod_price(cell: Cell, prices: PriceBook) -> tuple[Micros, str, list[str]
     if not storage.verified:
         notes.append(f"unverified storage price included: {storage.note}")
     disk = math.ceil(Fraction(storage.per_gb_month * hw["disk_gb"], HOURS_PER_MONTH))
-    notes.append("accrued at max(the pod's API costPerHr, this price)")
+    notes.append("accrued at max(the pod's API cost, this price)")
     return instance.on_demand_per_hour + disk, Market.ON_DEMAND.value, notes
 
 

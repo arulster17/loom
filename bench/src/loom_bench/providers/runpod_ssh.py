@@ -1,6 +1,7 @@
 """Running scripts in a RunPod pod over direct SSH.
 
-RunPod has no exec API, and its `ssh.runpod.io` proxy needs a PTY and reports no
+RunPod's REST v1 had no exec API (v2's `POST /pods/{id}/exec` is not used: argv only,
+25 s at most), and its `ssh.runpod.io` proxy needs a PTY and reports no
 exit status, so the provider uses OpenSSH to the pod's mapped TCP 22 (sshd is
 installed by the pod start command). The remote command is always `bash -s` with
 the script on stdin: presigned URLs never appear in argv on either side, in the

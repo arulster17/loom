@@ -1,4 +1,9 @@
-"""The scheduled RunPod reaper Lambda against FakeRunpod (through its stdlib transport)."""
+"""The scheduled RunPod reaper Lambda against FakeRunpod (through its stdlib transport).
+
+FakeRunpod speaks REST v2 (docs/runpod-v2-migration-spec.md): wrapped, paginated
+listings, `status`, `mounts`, problem+json errors. Paths are built with `rest_path`, never
+spelled with a version. The v2-only rules (pagination, queued pods, clusters, mounts, the
+per-endpoint 404 rule, volume 409) are in test_runpod_reaper_lambda_v2.py."""
 
 import ast
 import http.server
@@ -27,13 +32,13 @@ from loom_bench.providers.runpod_reaper_lambda import (
 )
 
 from .conftest import BUCKET, REGION
-from .fakes import FAKE_KEY, REST, FakeRunpod
+from .fakes import FAKE_KEY, REST, FakeRunpod, rest_path
 
 NOW = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
 PAST = int((NOW - timedelta(minutes=5)).timestamp())
 FUTURE = int((NOW + timedelta(hours=2)).timestamp())
 PREFIX = "loom-bench"
-ANCIENT = "2026-01-01 00:00:00.000 +0000 UTC"
+ANCIENT = "2026-01-01T00:00:00Z"
 
 Override = Callable[[str, str], tuple[int, bytes] | None]
 
@@ -80,6 +85,14 @@ def deletes(rp: FakeRunpod) -> list[str]:
     return [r.url.path for r in rp.requests if r.method == "DELETE"]
 
 
+def test_deletes_sees_a_live_delete() -> None:
+    """The positive sibling of every `deletes(rp) == []` below (spec §7.3)."""
+    rp = FakeRunpod()
+    pod = loom_pod(rp, PAST, "aaaaaa")
+    sweep(api(rp), NOW, prefix=PREFIX)
+    assert deletes(rp) == [rest_path(f"/pods/{pod['id']}")]
+
+
 def reaped_ids(result: dict[str, Any]) -> set[str]:
     return {r["id"] for r in result["reaped"]}
 
@@ -91,27 +104,31 @@ def test_expired_loom_pod_is_reaped_and_unexpired_kept() -> None:
     rp = FakeRunpod()
     expired = loom_pod(rp, PAST, "aaaaaa")
     no_env_ttl = loom_pod(rp, PAST, "bbbbbb", env=loom_env(None))  # TTL from the name
-    exited = loom_pod(rp, PAST, "cccccc", desiredStatus="EXITED")
+    exited = loom_pod(rp, PAST, "cccccc", status="EXITED")
+    errored = loom_pod(rp, PAST, "999999", status="ERROR")  # v2: ERROR is reapable
     live = loom_pod(rp, FUTURE, "dddddd")
-    live_exited = loom_pod(rp, FUTURE, "eeeeee", desiredStatus="EXITED")
-    gone = loom_pod(rp, PAST, "ffffff", desiredStatus="TERMINATED")
+    live_exited = loom_pod(rp, FUTURE, "eeeeee", status="EXITED")
+    live_errored = loom_pod(rp, FUTURE, "888888", status="ERROR")
+    gone = loom_pod(rp, PAST, "ffffff", status="TERMINATED")
 
     result = sweep(api(rp), NOW, prefix=PREFIX)
 
-    assert reaped_ids(result) == {expired["id"], no_env_ttl["id"], exited["id"]}
+    assert reaped_ids(result) == {expired["id"], no_env_ttl["id"], exited["id"], errored["id"]}
     assert result["failed"] == [] and result["dry_run"] is False
-    assert result["kept"] == 2
-    assert set(rp.pods) == {live["id"], live_exited["id"], gone["id"]}
+    assert result["kept"] == 3
+    assert set(rp.pods) == {live["id"], live_exited["id"], live_errored["id"], gone["id"]}
     assert {r["name"] for r in result["reaped"]} == {
         expired["name"],
         no_env_ttl["name"],
         exited["name"],
+        errored["name"],
     }
     assert {r["ttl"] for r in result["reaped"]} == {datetime.fromtimestamp(PAST, UTC).isoformat()}
 
 
 def test_pods_that_are_not_loom_managed_are_never_touched() -> None:
     rp = FakeRunpod()
+    rp.check_responses = False  # one env value below is not a string, on purpose
     reapable = loom_pod(rp, PAST, "aaaaaa")
     foreign = [
         # The user's other project, however old and whatever its env says.
@@ -138,7 +155,7 @@ def test_pods_that_are_not_loom_managed_are_never_touched() -> None:
     result = sweep(api(rp), NOW, prefix=PREFIX)
 
     assert reaped_ids(result) == {reapable["id"]}
-    assert deletes(rp) == [f"/v1/pods/{reapable['id']}"]
+    assert deletes(rp) == [rest_path(f"/pods/{reapable['id']}")]
     assert all(p["id"] in rp.pods for p in foreign)
 
 
@@ -173,10 +190,13 @@ async def test_pods_the_provider_creates_match_and_expire_at_their_ttl(tmp_path:
     (pod,) = rp.pods.values()
     assert pod_name_re(PREFIX).match(pod["name"])
 
+    # What the reaper reads is the v2 listing of that pod, not the stored record.
+    listed, pages = api(rp).list_pods()
+    assert pages == 1 and [p["id"] for p in listed] == [host.host_id]
     before = host.ttl_at - timedelta(seconds=1)
     after = host.ttl_at + timedelta(seconds=1)
-    assert select(list(rp.pods.values()), [], before, prefix=PREFIX) == ([], 1)
-    targets, _ = select(list(rp.pods.values()), [], after, prefix=PREFIX)
+    assert select(listed, [], before, prefix=PREFIX) == ([], 1)
+    targets, _ = select(listed, [], after, prefix=PREFIX)
     assert [t.id for t in targets] == [host.host_id]
 
 
@@ -192,8 +212,12 @@ def test_expired_loom_volumes_are_deleted_and_nothing_else() -> None:
     )
     attached = rp.add_volume(name=volume_name(PREFIX, "0123abcd", ttl_past, "cccccc"))
     nested = rp.add_volume(name=volume_name(PREFIX, "0123abcd", ttl_past, "dddddd"))
-    rp.add_pod(name="someone-else", env={}, networkVolumeId=attached["id"])
-    rp.add_pod(name="someone-else-2", env={}, networkVolume={"id": nested["id"]})
+    rp.add_pod(name="someone-else", env={}, mounts=network_mounts(attached["id"]))
+    rp.add_pod(
+        name="someone-else-2",
+        env={},
+        mounts={"global": [{"volumeId": "gsbother0001"}], **network_mounts(nested["id"])},
+    )
     foreign = [
         rp.add_volume(name="my-other-project-weights"),
         rp.add_volume(name=f"{PREFIX}-cache"),
@@ -211,7 +235,7 @@ def test_expired_loom_volumes_are_deleted_and_nothing_else() -> None:
             "ttl": ttl_past.isoformat(),
         }
     ]
-    assert deletes(rp) == [f"/v1/networkvolumes/{expired['id']}"]
+    assert deletes(rp) == [rest_path(f"/network-volumes/{expired['id']}")]
     assert set(rp.volumes) == {fresh["id"], attached["id"], nested["id"]} | {
         v["id"] for v in foreign
     }
@@ -235,50 +259,92 @@ def raw_json(value: Any) -> tuple[int, bytes]:
     return 200, json.dumps(value).encode()
 
 
-MALFORMED_PODS = {
-    "object instead of list": raw_json({"pods": []}),
+def page(key: str, items: list[Any], *, more: bool = False, cursor: str | None = None) -> Any:
+    """One v2 list page (`pods`, `networkVolumes` or `queuedPods`)."""
+    return {key: items, "pagination": {"hasNextPage": more, "nextCursor": cursor}}
+
+
+def network_mounts(*volume_ids: str) -> dict[str, Any]:
+    return {"network": [{"volumeId": v, "path": f"/mnt/{v}"} for v in volume_ids]}
+
+
+def bad_pod(**fields: Any) -> dict[str, Any]:
+    """A listed pod that is well formed unless `fields` say otherwise."""
+    return {
+        "id": "fakepod000099",
+        "name": name(PAST, "999999"),
+        "status": "RUNNING",
+        "env": loom_env(PAST),
+        "mounts": {},
+        **fields,
+    }
+
+
+# Pod listings that must reap nothing. Each list-valued case arrives in a v2 envelope next
+# to the real, reapable pod, so a check that skipped the bad element would still reap.
+MALFORMED_PODS: dict[str, tuple[int, bytes] | list[Any]] = {
+    "v1 bare list": (0, b"v1"),  # filled in below: the real pod, unwrapped as v1 sent it
     "null": raw_json(None),
     "empty body": (200, b""),
     "not json": (200, b"<html>maintenance</html>"),
-    "string element": raw_json(["fakepod000001"]),
-    "element without name": raw_json([{"id": "fakepod000009"}]),
-    "element with null name": raw_json([{"id": "fakepod000009", "name": None}]),
-    "element with numeric id": raw_json([{"id": 9, "name": "x"}]),
-    "loom pod without env": raw_json([{"id": "fakepod000009", "name": name(PAST, "999999")}]),
-    "loom pod with env list": raw_json(
-        [{"id": "fakepod000009", "name": name(PAST, "999999"), "env": ["LOOM_MANAGED=true"]}]
-    ),
-    "loom pod with odd id": raw_json(
-        [{"id": "../pods", "name": name(PAST, "999999"), "env": loom_env(PAST)}]
-    ),
+    "string element": ["fakepod000001"],
+    "element without name": [{"id": "fakepod000009", "mounts": {}}],
+    "element without id": [{"name": "x", "mounts": {}}],
+    "element with null name": [{"id": "fakepod000009", "name": None, "mounts": {}}],
+    "element with numeric id": [{"id": 9, "name": "x", "mounts": {}}],
+    "loom pod without env": [bad_pod(env=None)],
+    "loom pod with env list": [bad_pod(env=["LOOM_MANAGED=true"])],
+    "loom pod with odd id": [bad_pod(id="../pods")],
+    "loom pod with upper-case id": [bad_pod(id="FAKEPOD00009")],
+    "foreign pod without mounts": [{"id": "fakepod000009", "name": "other", "env": {}}],
+    "foreign pod with null mounts": [{"id": "fakepod000009", "name": "x", "mounts": None}],
+    "loom pod with a cluster block": [bad_pod(cluster={"id": "cluster_abc123", "rank": 0})],
 }
 
 
-@pytest.mark.parametrize("raw", MALFORMED_PODS.values(), ids=MALFORMED_PODS.keys())
-def test_a_malformed_pod_listing_reaps_nothing(raw: tuple[int, bytes]) -> None:
+@pytest.mark.parametrize("case", MALFORMED_PODS, ids=MALFORMED_PODS.keys())
+def test_a_malformed_pod_listing_reaps_nothing(case: str) -> None:
     rp = FakeRunpod()
     loom_pod(rp, PAST, "aaaaaa")
     rp.add_volume(name=volume_name(PREFIX, "0123abcd", datetime.fromtimestamp(PAST, UTC), "bbbbbb"))
-    real = list(rp.pods.values())
+    real = [dict(p, runtime=None) for p in rp.pods.values()]
+    bad = MALFORMED_PODS[case]
+    if case == "v1 bare list":
+        raw = raw_json(real)
+    elif isinstance(bad, list):
+        raw = raw_json(page("pods", [*real, *bad]))
+    else:
+        raw = bad
 
     def override(method: str, path: str) -> tuple[int, bytes] | None:
-        if (method, path) != ("GET", "/v1/pods"):
-            return None
-        if raw[1].startswith(b"[") and raw[0] == 200:
-            # The bad element arrives alongside the real, reapable pod.
-            return 200, json.dumps([*real, *json.loads(raw[1])]).encode()
-        return raw
+        return raw if (method, path) == ("GET", rest_path("/pods")) else None
 
     with pytest.raises((UnsafeToReap, RunpodError)):
         sweep(api(rp, override), NOW, prefix=PREFIX)
     assert deletes(rp) == []
 
 
-MALFORMED_VOLUMES = {
-    "object instead of list": raw_json({"volumes": []}),
-    "element without name": raw_json([{"id": "fakevol000009", "size": 10}]),
+def test_the_malformed_pod_cases_reap_when_well_formed() -> None:
+    """Control for the table above: the same fleet served as a good v2 page is reaped."""
+    rp = FakeRunpod()
+    pod = loom_pod(rp, PAST, "aaaaaa")
+    real = [dict(p, runtime=None) for p in rp.pods.values()]
+
+    def override(method: str, path: str) -> tuple[int, bytes] | None:
+        if (method, path) == ("GET", rest_path("/pods")):
+            return raw_json(page("pods", real))
+        return None
+
+    assert reaped_ids(sweep(api(rp, override), NOW, prefix=PREFIX)) == {pod["id"]}
+
+
+MALFORMED_VOLUMES: dict[str, tuple[int, bytes]] = {
+    "v1 bare list": raw_json([]),
+    "v1 key": raw_json({"volumes": [], "pagination": {"hasNextPage": False, "nextCursor": None}}),
+    "no pagination": raw_json({"networkVolumes": []}),
+    "element without name": raw_json(page("networkVolumes", [{"id": "fakevol000009"}])),
     "loom volume with odd id": raw_json(
-        [{"id": "x/y", "name": f"{PREFIX}-vol-0123abcd-{PAST}-999999"}]
+        page("networkVolumes", [{"id": "x/y", "name": f"{PREFIX}-vol-0123abcd-{PAST}-999999"}])
     ),
 }
 
@@ -289,7 +355,32 @@ def test_a_malformed_volume_listing_reaps_no_pods_either(raw: tuple[int, bytes])
     loom_pod(rp, PAST, "aaaaaa")
 
     def override(method: str, path: str) -> tuple[int, bytes] | None:
-        return raw if (method, path) == ("GET", "/v1/networkvolumes") else None
+        return raw if (method, path) == ("GET", rest_path("/network-volumes")) else None
+
+    with pytest.raises(UnsafeToReap):
+        sweep(api(rp, override), NOW, prefix=PREFIX)
+    assert deletes(rp) == []
+
+
+MALFORMED_QUEUED: dict[str, tuple[int, bytes]] = {
+    "v1-style bare list": raw_json([]),
+    "no pagination": raw_json({"queuedPods": []}),
+    "element without name": raw_json(
+        page("queuedPods", [{"id": "clzqueued0000009", "status": "QUEUED"}])
+    ),
+    "loom queued pod with odd id": raw_json(
+        page("queuedPods", [{"id": "q/1", "name": name(FUTURE, "999999"), "status": "QUEUED"}])
+    ),
+}
+
+
+@pytest.mark.parametrize("raw", MALFORMED_QUEUED.values(), ids=MALFORMED_QUEUED.keys())
+def test_a_malformed_queued_listing_reaps_no_pods_either(raw: tuple[int, bytes]) -> None:
+    rp = FakeRunpod()
+    loom_pod(rp, PAST, "aaaaaa")
+
+    def override(method: str, path: str) -> tuple[int, bytes] | None:
+        return raw if (method, path) == ("GET", rest_path("/queued-pods")) else None
 
     with pytest.raises(UnsafeToReap):
         sweep(api(rp, override), NOW, prefix=PREFIX)
@@ -320,23 +411,37 @@ def test_dry_run_lists_what_it_would_reap_and_deletes_nothing() -> None:
     vol = rp.add_volume(
         name=volume_name(PREFIX, "0123abcd", datetime.fromtimestamp(PAST, UTC), "bbbbbb")
     )
+    queued = rp.add_queued_pod(name=name(FUTURE, "cccccc"))
     result = sweep(api(rp), NOW, prefix=PREFIX, dry_run=True)
     assert result["dry_run"] is True
-    assert reaped_ids(result) == {pod["id"], vol["id"]}
+    assert reaped_ids(result) == {pod["id"], vol["id"], queued["id"]}
+    assert [q["id"] for q in result["queued"]] == [queued["id"]]
     assert {r.method for r in rp.requests} == {"GET"}
     assert pod["id"] in rp.pods and vol["id"] in rp.volumes
+    assert rp.queued[queued["id"]]["status"] == "QUEUED"
+    # The same fleet, live: every kind is acted on (the positive sibling).
+    live = sweep(api(rp), NOW, prefix=PREFIX)
+    assert reaped_ids(live) == {pod["id"], vol["id"], queued["id"]}
+    assert {r.method for r in rp.requests} == {"GET", "DELETE"}
 
 
 # --- API errors -------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "path, status", [("/v1/pods", 500), ("/v1/pods", 401), ("/v1/networkvolumes", 503)]
+    "route, status",
+    [
+        ("/pods", 500),
+        ("/pods", 401),
+        ("/pods", 413),  # response too large: never retried with a smaller limit
+        ("/network-volumes", 503),
+        ("/queued-pods", 403),
+    ],
 )
-def test_a_failed_listing_reaps_nothing(path: str, status: int) -> None:
+def test_a_failed_listing_reaps_nothing(route: str, status: int) -> None:
     rp = FakeRunpod()
     loom_pod(rp, PAST, "aaaaaa")
-    rp.fail[("GET", path)] = [status]
+    rp.fail[("GET", rest_path(route))] = [status]
     with pytest.raises(RunpodError, match=str(status)):
         sweep(api(rp), NOW, prefix=PREFIX)
     assert deletes(rp) == []
@@ -366,7 +471,7 @@ def test_one_failed_delete_does_not_stop_the_rest() -> None:
     rp = FakeRunpod()
     first = loom_pod(rp, PAST, "aaaaaa")
     second = loom_pod(rp, PAST, "bbbbbb")
-    rp.fail[("DELETE", f"/v1/pods/{first['id']}")] = [500]
+    rp.fail[("DELETE", rest_path(f"/pods/{first['id']}"))] = [500]
     result = sweep(api(rp), NOW, prefix=PREFIX)
     assert reaped_ids(result) == {second["id"]}
     assert [f["id"] for f in result["failed"]] == [first["id"]]
@@ -376,8 +481,9 @@ def test_one_failed_delete_does_not_stop_the_rest() -> None:
 def test_a_pod_already_gone_counts_as_reaped() -> None:
     rp = FakeRunpod()
     pod = loom_pod(rp, PAST, "aaaaaa")
-    rp.fail[("DELETE", f"/v1/pods/{pod['id']}")] = [404]
-    assert reaped_ids(sweep(api(rp), NOW, prefix=PREFIX)) == {pod["id"]}
+    rp.fail[("DELETE", rest_path(f"/pods/{pod['id']}"))] = [(404, "pod not found")]
+    result = sweep(api(rp), NOW, prefix=PREFIX)
+    assert reaped_ids(result) == {pod["id"]} and result["failed"] == []
 
 
 def test_redirects_are_not_followed() -> None:
@@ -398,14 +504,14 @@ def test_redirects_are_not_followed() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        url = f"http://127.0.0.1:{server.server_port}/v1"
+        url = f"http://127.0.0.1:{server.server_port}/v2"
         client = RunpodRest(FAKE_KEY, rest_url=url, transport=urllib_transport, timeout_s=5)
         with pytest.raises(RunpodError, match="302"):
             client.list_pods()
     finally:
         server.shutdown()
         server.server_close()
-    assert seen == [("/v1/pods", f"Bearer {FAKE_KEY}")]
+    assert seen == [("/v2/pods?includeClusterPods=true&limit=1000", f"Bearer {FAKE_KEY}")]
 
 
 # --- the Lambda handler --------------------------------------------------------------------
@@ -487,7 +593,7 @@ def test_handler_raises_when_a_delete_failed(
 ) -> None:
     rp = FakeRunpod()
     pod = loom_pod(rp, PAST, "aaaaaa")
-    rp.fail[("DELETE", f"/v1/pods/{pod['id']}")] = [500]
+    rp.fail[("DELETE", rest_path(f"/pods/{pod['id']}"))] = [500]
     monkeypatch.setenv("LOOM_RUNPOD_REAPER_DRY_RUN", "false")
     with pytest.raises(RuntimeError, match="failed to reap 1"):
         run_handler(rp, {})

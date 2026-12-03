@@ -117,12 +117,17 @@ so they are not reopened.
   unfiltered network egress: the container has no `iptables`, unlike the AWS
   load-generator rule. Model-written code from code evals still needs the sandbox caveats
   [below](#code-execution-sandbox).
-- **SSH.** RunPod has no exec API, so the pod start command installs `openssh-server`
-  and the runner connects to the pod's mapped TCP 22 (`providers/runpod_ssh.py`). Each
+- **SSH.** RunPod's v1 API had no exec call, so the pod start command installs
+  `openssh-server` and the runner connects to the pod's mapped TCP 22
+  (`providers/runpod_ssh.py`), read from the pod's `runtime.ports` (`GET /v2/pods/{id}`;
+  the address must be an IP). v2 has `POST /v2/pods/{id}/exec` (argv, at most 25 s); Loom
+  does not use it. Each
   provider instance (one `bench run`) generates its own ed25519 key in a 0700 temporary
   directory, removed at exit and never written to results; its public key reaches the
-  pod as env `LOOM_SSH_PUBKEY`. With `authorize_account_key` (default true) the account's
-  registered key (`PUBLIC_KEY`) is also authorized, for debugging. sshd is key-only,
+  pod as env `LOOM_SSH_PUBKEY`. With `authorize_account_key` (default true) the create
+  sends `startSsh: true`, so RunPod injects the account's registered keys as
+  `PUBLIC_KEY`, and those are also authorized, for debugging. With no key registered on
+  the account RunPod injects nothing, without an error. sshd is key-only,
   `AllowUsers root` (the job user cannot log in), no forwarding, and starts with an empty
   environment. Host keys are trusted on first use (`StrictHostKeyChecking=accept-new`)
   and pinned in a per-pod `known_hosts` file: a man-in-the-middle on the very first
@@ -147,9 +152,13 @@ so they are not reopened.
   a TTL watchdog before anything else, at an absolute epoch (a container restart cannot
   extend it); at the TTL it calls GraphQL `podTerminate` with the pod-scoped
   `RUNPOD_API_KEY` and `RUNPOD_POD_ID` RunPod injects, read from its own environment,
-  retrying every 30 s. A pod whose setup fails terminates itself the same way.
+  retrying every 30 s. A pod whose setup fails terminates itself the same way. The
+  watchdog is unchanged by the move to RunPod REST v2 (GraphQL still has `podTerminate`
+  with `input: PodTerminateInput!`, checked 2026-12-03), but that the pod-scoped key may
+  call it, and that v2 pods still get both variables, is unverified until M4's C15 (the
+  smoke checks the variables are set).
   `bench reap` terminates pods both named `{name_prefix}-…` and carrying
-  `LOOM_MANAGED=true` once past their TTL, or `EXITED`. The scheduled RunPod reaper
+  `LOOM_MANAGED=true` once past their TTL, or `EXITED` or `ERROR`. The scheduled RunPod reaper
   (below) covers a dead runner and a pod stuck before its container starts, which has no
   watchdog.
 - **Scheduled RunPod reaper.** The Lambda `loom-bench-runpod-reaper`
@@ -160,17 +169,32 @@ so they are not reopened.
   - it terminates a pod only when its name is exactly the runner's
     `{name_prefix}-{experiment[:8]}-{ttl_epoch}-{nonce}`, its env has
     `LOOM_MANAGED=true`, its env `LOOM_TTL` (when present) equals the name's epoch, and
-    that TTL has passed. Unlike `bench reap` there is no age or `EXITED` fallback;
+    that TTL has passed. Unlike `bench reap` there is no age, `EXITED` or `ERROR` fallback;
   - it deletes a network volume only when its name is exactly
     `{name_prefix}-vol-{experiment[:8]}-{ttl_epoch}-{nonce}` (`volume_name`), the TTL has
-    passed, and no listed pod references it. Loom creates no volumes today;
-  - it fails closed: a failed listing, a response of an unexpected shape, a Loom-named
-    resource without the fields the rules need, or more than `runpod_reaper_max_per_run`
-    (10) expired resources at once, and nothing is deleted and the run errors;
-  - it calls only `GET /pods`, `GET /networkvolumes` and `DELETE` on the ids it chose,
-    with ids checked against `^[a-z0-9]{6,32}$`, never follows a redirect (it would carry
-    the key elsewhere), redacts the key from errors, and logs only the ids and names of
-    Loom resources, never pod env values;
+    passed, and no listed pod mounts it (any pod's `mounts.network`, `global` or
+    `external`). A 409 (RunPod keeps volumes younger than 5 minutes) is "kept" only
+    within 10 minutes of the TTL, then a failure. After a pod listing of more than one
+    page it deletes no volume that run. Loom creates no volumes today;
+  - it cancels a queued pod (status `QUEUED`) with a Loom pod name, then errors: Loom
+    never queues a pod, so one is a surprise. A Loom-named pod that belongs to a cluster
+    (which the pod endpoints cannot delete) stops the whole run instead;
+  - it fails closed: a failed listing page, a response of an unexpected shape (a missing
+    or malformed `pagination`, a repeated cursor or id, more than 50 pages, a pod without
+    a well-formed `mounts`), a Loom-named resource without the fields the rules need or
+    with a bad id, or more than `runpod_reaper_max_per_run` (10) expired resources at
+    once, and nothing is deleted or cancelled and the run errors. It reads every page of
+    all three listings before acting;
+  - it calls only `GET /v2/pods` (with `includeClusterPods=true`), `GET
+    /v2/network-volumes`, `GET /v2/queued-pods` (each `limit=1000`, following
+    `nextCursor`) and `DELETE` on the ids it chose, with ids checked against
+    `^[a-z0-9][a-z0-9_]{5,63}$` (nothing that could change a URL path). A base URL on
+    the dead `rest.runpod.io` or with a path other than `/v2` is refused. A delete counts as done
+    only on 204, or on a 404 whose `detail` names that endpoint's own resource (`pod not
+    found`, `network volume not found`, `queued pod not found`); a route-miss 404 is a
+    failure, so a wrong base URL cannot read as "already gone". It never follows a
+    redirect (it would carry the key elsewhere), redacts the key from errors, and logs
+    only the ids and names of Loom resources, never pod env values;
   - it is deployed in dry run (`runpod_reaper_dry_run = true`), and an invoke can ask
     for a dry run but never force a live one.
 - **Where the reaper's RunPod key lives.** In Secrets Manager, secret

@@ -150,13 +150,23 @@ step (`provider.kind: runpod`, Secure Cloud on-demand only).
    cell whose GPU differs from the instance's or whose GPU count is not exactly the
    instance's `gpu_count`.
 4. **Host compatibility.** `provider.allowed_cuda_versions` (default `["13.0"]`, which the
-   pinned vLLM v0.30.0 image needs) restricts which hosts RunPod schedules. The container
-   disk (`provider.container_disk_gb`, default 80) must hold the weights plus 35 GB, or
+   pinned vLLM v0.30.0 image needs) is a floor: the create sends its lowest version as
+   `gpu.minCudaVersion`, so RunPod schedules hosts with that CUDA version or newer (RunPod's
+   v2 `allowedCudaVersions` matches exactly, which Loom never sends). Check that the GPU has
+   Secure hosts at or above the floor in the catalog's `cudaVersions`:
+
+   ```sh
+   curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" \
+     "https://api.runpod.io/v2/catalog/gpus/NVIDIA%20L40S?include=AVAILABILITY&product=POD&count=1"
+   ```
+
+   The container disk (`provider.container_disk_gb`, default 80) must hold the weights
+   plus 35 GB, or
    the planner refuses. The planner timings are `plan.RUNPOD_TIMING` for every RunPod
    instance. Stock varies by datacenter (`stockStatus` above); `provider.data_center_ids`
    pins one.
 5. **Prove it** as in section 6, with `instance_price('runpod', 'secure', '<name>')` and a
    `bench plan` of an experiment using it. The plan's host line shows the listed price
    plus container disk; at run time the provider accrues the larger of that and the pod's
-   API `costPerHr`, and terminates a pod priced above the listed price ×
+   API `cost`, and terminates a pod priced above the listed price ×
    `max_price_ratio` (1.25) before any work.

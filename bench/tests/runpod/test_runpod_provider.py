@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -29,13 +30,14 @@ from loom_bench.jobs import (
 from loom_bench.prices import load_prices
 from loom_bench.providers.base import EngineStartFailed, HostLost, HostRequest
 from loom_bench.providers.runpod import (
+    GONE_STATES,
     MAX_START_CMD_BYTES,
     RunpodProvider,
     RunpodSettings,
     check_url,
     load_runpod_settings,
 )
-from loom_bench.providers.runpod_api import RunpodApiError
+from loom_bench.providers.runpod_api import REST_URL, RunpodApiError
 from loom_bench.providers.runpod_ssh import RemoteCommandError, SshTarget
 from loom_bench.quality.sanity import SanityResult
 from loom_bench.quality.suite import Suite
@@ -46,13 +48,14 @@ from loom_bench.runner import _host_request
 from loom_bench.workloads import load_profile
 from loom_bench.workloads.profiles import ChatDatasetProfile
 
-from . import fakes as fakes_mod
 from .conftest import BUCKET, REGION
 from .fakes import (
     FakePodExec,
     FakeRunpod,
+    Problem,
     engine_stdout,
     ok,
+    rest_path,
     script_array,
     script_pairs,
     script_var,
@@ -144,15 +147,16 @@ async def test_the_shipped_70b_spec_renders_a_4x_l40s_tp4_pod(fake, s3, tmp_path
     (cell,) = expand(exp, load_registry())
     req = _host_request(exp, cell, uuid.UUID("0f1e2d3c-aaaa-bbbb-cccc-000000000001"))
     assert isinstance(exp.provider, RunpodProviderSpec)
+    fake.cost_per_hr = 4.36  # per pod (4x L40S), as prices.yaml lists it
     await provider(fake, s3, tmp_path, spec=exp.provider).provision(req)
 
-    (body,) = fake.bodies("POST", "/v1/pods")
-    assert body["gpuTypeIds"] == ["NVIDIA L40S"] and body["gpuCount"] == 4
-    assert body["containerDiskInGb"] == 250 and body["volumeInGb"] == 0
-    assert body["allowedCudaVersions"] == ["13.0"]
-    assert body["imageName"] == VLLM
+    (body,) = fake.bodies("POST", rest_path("/pods"))
+    # v2 (D1, D5): one GPU type, its count, and the CUDA floor; no mounts.
+    assert body["gpu"] == {"id": "NVIDIA L40S", "count": 4, "minCudaVersion": "13.0"}
+    assert body["disk"] == 250 and "mounts" not in body
+    assert body["image"] == VLLM
     weights_gb = load_registry().get("llama-3.3-70b-instruct").hf.size_bytes / 1e9
-    assert weights_gb + 35 <= body["containerDiskInGb"]  # the planner's headroom rule
+    assert weights_gb + 35 <= body["disk"]  # the planner's headroom rule
 
     argv = engine_process_argv(cell.launch, host="127.0.0.1")
     assert argv[argv.index("--tensor-parallel-size") + 1] == "4"
@@ -177,29 +181,48 @@ async def test_pod_body_is_secure_on_demand_with_safety_rails(fake, s3, tmp_path
     before = datetime.now(UTC)
     host = await provider(fake, s3, tmp_path).provision(request())
 
-    (body,) = fake.bodies("POST", "/v1/pods")
-    assert body["cloudType"] == "SECURE"
-    assert body["interruptible"] is False
-    assert body["computeType"] == "GPU"
-    assert body["gpuTypeIds"] == ["NVIDIA L40S"]
-    assert body["gpuCount"] == 1
-    assert body["containerDiskInGb"] == 80
-    assert body["volumeInGb"] == 0
-    assert body["allowedCudaVersions"] == ["13.0"]
+    (body,) = fake.bodies("POST", rest_path("/pods"))
+    # The v2 create body, field by field (spec §4.2): nothing else, so no v1 key
+    # (interruptible, computeType, volumeInGb, ...), no mounts, queue or template.
+    assert set(body) == {
+        "name",
+        "image",
+        "cloud",
+        "gpu",
+        "disk",
+        "ports",
+        "entrypoint",
+        "cmd",
+        "env",
+        "startSsh",
+    }
+    assert body["cloud"] == "SECURE"
+    assert body["gpu"] == {"id": "NVIDIA L40S", "count": 1, "minCudaVersion": "13.0"}
+    assert body["disk"] == 80
     assert body["ports"] == ["22/tcp"]
-    assert body["imageName"] == VLLM
-    assert body["dockerEntrypoint"] == ["bash", "-c"]
-    assert "dataCenterIds" not in body
+    assert body["image"] == VLLM
+    assert body["entrypoint"] == ["bash", "-c"]
+    assert body["startSsh"] is True  # authorize_account_key is on by default
 
     ttl = int(host.ttl_at.timestamp())
     assert host.ttl_at - host.launched_at == timedelta(seconds=2400)
     assert host.launched_at >= before
     assert re.fullmatch(rf"loom-bench-0f1e2d3c-{ttl}-[0-9a-f]{{6}}", body["name"])
-    (start,) = body["dockerStartCmd"]
+    (start,) = body["cmd"]
     assert f"TTL_EPOCH={ttl}" in start
     assert len(start.encode()) <= MAX_START_CMD_BYTES
     assert host.info["tags"]["loom:pod-name"] == body["name"]
     assert host.info["tags"]["team"] == "bench"
+    assert host.info["gpu_type_id"] == "NVIDIA L40S"
+
+
+async def test_start_ssh_is_sent_only_with_authorize_account_key(fake, s3, tmp_path) -> None:
+    # v2 injects the account's registered key (PUBLIC_KEY) only when asked (D5).
+    p = provider(fake, s3, tmp_path, settings=settings(authorize_account_key=False))
+    await p.provision(request())
+    (body,) = fake.bodies("POST", rest_path("/pods"))
+    assert "startSsh" not in body
+    assert script_var(body["cmd"][0], "AUTHORIZE_ACCOUNT_KEY") == "0"
 
 
 async def test_pod_env_holds_only_the_secret_reference_loom_values_and_a_public_key(
@@ -207,7 +230,7 @@ async def test_pod_env_holds_only_the_secret_reference_loom_values_and_a_public_
 ) -> None:
     p = provider(fake, s3, tmp_path)
     host = await p.provision(request())
-    (body,) = fake.bodies("POST", "/v1/pods")
+    (body,) = fake.bodies("POST", rest_path("/pods"))
     env = body["env"]
     assert env["HF_TOKEN"] == "{{ RUNPOD_SECRET_hf_token }}"
     assert env["LOOM_MANAGED"] == "true"
@@ -219,7 +242,7 @@ async def test_pod_env_holds_only_the_secret_reference_loom_values_and_a_public_
     assert "RUNPOD_SECRET_aws" not in json.dumps(body)
     for value in env.values():
         assert "http" not in value
-    start = body["dockerStartCmd"][0]
+    start = body["cmd"][0]
     assert "X-Amz" not in start and "RUNPOD_SECRET" not in start
 
 
@@ -259,11 +282,69 @@ async def test_accrual_uses_the_higher_of_api_and_prices_yaml(
     assert host.as_run_micros == round(as_run + DISK_80)
 
 
-async def test_missing_api_price_falls_back_to_prices_yaml(s3, tmp_path) -> None:
-    fake = FakeRunpod(cost_per_hr=0, gets_before_ssh=0)
+def edit_answer(fake: FakeRunpod, **fields: Any) -> None:
+    """Every create answer (the 201 body, not the stored pod) gets `fields`; a value of
+    `DROP` removes the key."""
+
+    def edit(answer: dict[str, Any]) -> dict[str, Any]:
+        for k, v in fields.items():
+            if v is DROP:
+                answer.pop(k, None)
+            else:
+                answer[k] = v
+        return answer
+
+    fake.edit_create_answer = edit
+
+
+DROP = object()
+
+
+@pytest.mark.parametrize("bad", [0, None, "1.09", True, -1.0, DROP])
+async def test_a_pod_without_a_positive_cost_is_refused(s3, tmp_path, bad) -> None:
+    """D10: `cost` is required by v2's schema, so a missing or unusable one means the
+    answer is not what Loom understands; with it the price guard would be off. The pod
+    is read once more, then refused and terminated (v1 fell back to prices.yaml)."""
+    fake = FakeRunpod(gets_before_ssh=0)
+    fake.check_responses = False  # the answers break the schema on purpose
+    edit_answer(fake, cost=bad)
+    original = fake._running
+
+    def running(pod: dict[str, Any], pod_id: str) -> None:
+        original(pod, pod_id)
+        if bad is DROP:
+            pod.pop("cost")
+        else:
+            pod["cost"] = bad
+
+    fake._running = running  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="cost"):
+        await provider(fake, s3, tmp_path).provision(request())
+    assert fake.pods == {}  # terminated
+    assert len(fake.bodies("DELETE", rest_path("/pods/fakepod000001"))) == 1
+    assert len(fake.bodies("GET", rest_path("/pods/fakepod000001"))) == 1  # read once more
+
+
+async def test_a_create_answer_without_cost_is_read_once_more(fake, s3, tmp_path) -> None:
+    fake.check_responses = False
+    edit_answer(fake, cost=DROP)  # the stored pod has its cost
     host = await provider(fake, s3, tmp_path).provision(request())
     assert host.hourly_micros == L40S_X1 + 10_959
-    assert host.price_basis is not None and host.price_basis.source == "prices_yaml"
+    assert host.price_basis is not None and host.price_basis.source == "observed_api"
+    assert len(fake.bodies("GET", rest_path(f"/pods/{host.host_id}"))) == 1
+    assert host.host_id in fake.pods
+
+
+async def test_a_failed_read_of_the_cost_refuses_the_pod(fake, s3, tmp_path) -> None:
+    def edit(answer: dict[str, Any]) -> dict[str, Any]:
+        answer["cost"] = 0
+        fake.fail[("GET", rest_path(f"/pods/{answer['id']}"))] = [500] * 3
+        return answer
+
+    fake.edit_create_answer = edit
+    with pytest.raises(RuntimeError, match="cost"):
+        await provider(fake, s3, tmp_path).provision(request())
+    assert fake.pods == {}
 
 
 async def test_price_far_above_prices_yaml_terminates_the_pod(s3, tmp_path) -> None:
@@ -273,12 +354,73 @@ async def test_price_far_above_prices_yaml_terminates_the_pod(s3, tmp_path) -> N
     assert fake.pods == {}
 
 
+L40S_X4 = 4_360_000
+
+
+@pytest.mark.parametrize(("cost", "refused"), [(1.09, True), (4.36, False), (4.5, False)])
+async def test_a_multi_gpu_pod_priced_per_gpu_is_refused(s3, tmp_path, cost, refused) -> None:
+    """D10: v2's `cost` is assumed per pod (all GPUs), unverified for multi-GPU pods. A
+    per-GPU reading would halve the spend count and blind the ratio guard, so a 4x pod
+    whose cost x 4 is under 1.5 x the listed per-pod price is refused."""
+    fake = FakeRunpod(cost_per_hr=cost, gets_before_ssh=0)
+    p = provider(fake, s3, tmp_path)
+    req = request(instance_type="l40s-x4", gpus=4)
+    if refused:
+        with pytest.raises(RuntimeError, match="per GPU"):
+            await p.provision(req)
+        assert fake.pods == {}
+    else:
+        host = await p.provision(req)
+        assert host.hourly_micros == max(round(cost * 1e6), L40S_X4) + 10_959
+        assert host.host_id in fake.pods
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        ({"gpu": {"id": "NVIDIA L40", "count": 1, "vcpuCount": 16, "memory": 62}}, "gpu"),
+        ({"gpu": {"id": "NVIDIA L40S", "count": 2, "vcpuCount": 32, "memory": 124}}, "gpu"),
+        ({"gpu": DROP}, "gpu"),
+        ({"cloud": "COMMUNITY"}, "cloud"),
+    ],
+)
+async def test_a_create_answer_unlike_the_request_is_refused(
+    fake, s3, tmp_path, fields, match
+) -> None:
+    """D5: the answer's gpu.id, gpu.count and cloud must equal what was sent."""
+    edit_answer(fake, **fields)
+    with pytest.raises(RuntimeError, match=match):
+        await provider(fake, s3, tmp_path).provision(request())
+    assert fake.pods == {}
+
+
+async def test_a_dropped_gpu_count_reads_as_one(fake, s3, tmp_path) -> None:
+    """`gpu.count` is optional with default 1 in v2: fine for a 1-GPU request, a
+    mismatch for a 4-GPU one (a body bug that dropped the count would buy one GPU)."""
+    edit_answer(fake, gpu={"id": "NVIDIA L40S", "vcpuCount": 16, "memory": 62})
+    host = await provider(fake, s3, tmp_path).provision(request())
+    assert host.host_id in fake.pods
+    fake2 = FakeRunpod(cost_per_hr=4.36, gets_before_ssh=0)
+    edit_answer(fake2, gpu={"id": "NVIDIA L40S", "vcpuCount": 64, "memory": 248})
+    with pytest.raises(RuntimeError, match="gpu"):
+        await provider(fake2, s3, tmp_path / "x4").provision(
+            request(instance_type="l40s-x4", gpus=4)
+        )
+    assert fake2.pods == {}
+
+
 async def test_a_pod_created_by_a_failed_request_is_terminated(fake, s3, tmp_path) -> None:
+    """The answer to a create that went through is lost: the pod is found by its unique
+    name through every page of the listing (others were created meanwhile, so it is not
+    on the first page) and terminated."""
+    fake.page_size = 2
     handle = fake.handle
 
     def drop_after_create(req: httpx.Request) -> httpx.Response:
         resp = handle(req)
-        if req.method == "POST" and req.url.path == "/v1/pods":
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            for _ in range(3):
+                fake.add_pod(name="someone-else")
             raise httpx.ReadTimeout("connection lost", request=req)
         return resp
 
@@ -286,19 +428,88 @@ async def test_a_pod_created_by_a_failed_request_is_terminated(fake, s3, tmp_pat
     p = provider(fake, s3, tmp_path)
     with pytest.raises(RunpodApiError):
         await p.provision(request())
-    assert fake.pods == {}
+    assert {p["name"] for p in fake.pods.values()} == {"someone-else"}
+    assert len(fake.pods) == 3
+    assert len(fake.bodies("GET", rest_path("/pods"))) == 2  # both pages
+
+
+async def test_a_server_error_on_create_is_cleaned_up_not_waited_out(fake, s3, tmp_path) -> None:
+    """D2: a 5xx is never capacity in v2 (and may hide a created pod): the run fails at
+    once after looking the pod up by name."""
+    made: list[str] = []
+
+    def create_then_fail(answer: dict[str, Any]) -> dict[str, Any]:
+        made.append(answer["id"])
+        return answer
+
+    fake.edit_create_answer = create_then_fail
+    handle = fake.handle
+
+    def five_hundred(req: httpx.Request) -> httpx.Response:
+        resp = handle(req)
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            detail = "There are no instances currently available"
+            return httpx.Response(
+                503, json={"title": "Service Unavailable", "status": 503, "detail": detail}
+            )
+        return resp
+
+    fake.handle = five_hundred  # type: ignore[method-assign]
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
+    with pytest.raises(RunpodApiError, match="503"):
+        await p.provision(request())
+    assert t.slept == []
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1
+    assert len(made) == 1 and fake.pods == {}  # the pod it made anyway is gone
 
 
 async def test_a_refused_create_is_not_retried(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [400]
+    # A rule violation is a 400 too, without a capacity text: never waited out (D2).
+    fake.fail[("POST", rest_path("/pods"))] = [(400, "request could not be processed")]
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
     with pytest.raises(RunpodApiError, match="400"):
+        await p.provision(request())
+    assert t.slept == []
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1
+    assert fake.bodies("GET", rest_path("/pods")) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        Problem(409, "GPU concurrency limit reached", code="GPU_CONCURRENCY_EXCEEDED"),
+        (402, "insufficient balance"),
+        (403, "no access to this pool"),
+        (422, "Request validation failed."),
+    ],
+)
+async def test_hard_create_errors_fail_at_once(fake, s3, tmp_path, entry) -> None:
+    fake.fail[("POST", rest_path("/pods"))] = [entry]
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
+    with pytest.raises(RunpodApiError):
+        await p.provision(request())
+    assert t.slept == [] and len(fake.bodies("POST", rest_path("/pods"))) == 1
+
+
+async def test_a_queued_create_is_cancelled_and_fails(fake, s3, tmp_path) -> None:
+    """D2: Loom never sends `queue`, so a 202 is an error: the queued pod is cancelled
+    and any pod already made under the name is terminated."""
+    fake.queue_creates = True
+    with pytest.raises(RunpodApiError, match="202"):
         await provider(fake, s3, tmp_path).provision(request())
-    assert len(fake.bodies("POST", "/v1/pods")) == 1
-    assert fake.bodies("GET", "/v1/pods") == []
+    (entry,) = fake.queued.values()
+    assert entry["status"] == "CANCELLED"
+    assert len(fake.bodies("DELETE", rest_path(f"/queued-pods/{entry['id']}"))) == 1
+    assert len(fake.bodies("GET", rest_path("/pods"))) == 1  # looked up by name
+    assert fake.pods == {}
 
 
-# The refusal RunPod returned in quality run 53f38c7b when L40S stock ran out.
-NO_STOCK = (500, "create pod: There are no instances currently available")
+# v2 answers a capacity refusal with 400 and a human-readable detail (D2); the text is
+# v1's, which RunPod returned in quality run 53f38c7b when L40S stock ran out.
+NO_STOCK = (400, "create pod: There are no instances currently available")
 
 
 class FakeTime:
@@ -319,12 +530,12 @@ class FakeTime:
 async def test_a_create_refused_for_lack_of_stock_is_retried_with_backoff(
     fake, s3, tmp_path
 ) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK, NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK, NO_STOCK]
     t = FakeTime()
     p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
     host = await p.provision(request())
 
-    bodies = fake.bodies("POST", "/v1/pods")
+    bodies = fake.bodies("POST", rest_path("/pods"))
     assert len(bodies) == 3
     assert t.slept == [30.0, 60.0]
     assert host.host_id in fake.pods
@@ -332,10 +543,12 @@ async def test_a_create_refused_for_lack_of_stock_is_retried_with_backoff(
     assert len({b["name"] for b in bodies}) == 3
     ttl = {b["env"]["LOOM_TTL"] for b in bodies}
     assert len(ttl) == 3
+    # A refusal made nothing, so nothing was looked up or terminated.
+    assert fake.bodies("GET", rest_path("/pods")) == []
 
 
 async def test_the_stock_wait_gives_up_after_capacity_wait_s(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK] * 20
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK] * 20
     t = FakeTime()
     p = provider(
         fake, s3, tmp_path, clock=t.clock, sleep=t.sleep, settings=settings(capacity_wait_s=100)
@@ -343,45 +556,36 @@ async def test_the_stock_wait_gives_up_after_capacity_wait_s(fake, s3, tmp_path)
     with pytest.raises(RunpodApiError, match="no instances currently available"):
         await p.provision(request())
     assert t.slept == [30.0, 60.0, 10.0]
-    assert len(fake.bodies("POST", "/v1/pods")) == 4
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 4
     assert fake.pods == {}
 
 
 async def test_no_stock_wait_when_capacity_wait_s_is_zero(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK]
     t = FakeTime()
     p = provider(
         fake, s3, tmp_path, clock=t.clock, sleep=t.sleep, settings=settings(capacity_wait_s=0)
     )
-    with pytest.raises(RunpodApiError, match="500"):
+    with pytest.raises(RunpodApiError, match="400"):
         await p.provision(request())
     assert t.slept == []
-
-
-async def test_other_server_errors_on_create_are_not_waited_out(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [500]
-    t = FakeTime()
-    p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
-    with pytest.raises(RunpodApiError, match="injected"):
-        await p.provision(request())
-    assert t.slept == []
-    assert len(fake.bodies("POST", "/v1/pods")) == 1
 
 
 @pytest.mark.parametrize(
     ("path", "status", "detail", "expected"),
     [
-        ("/pods", 500, '{"error":"create pod: There are no instances currently available"}', True),
-        ("/pods", 500, "Not enough free GPUs on the host machine", True),
-        ("/pods", 500, '{"error":"internal"}', False),
-        ("/pods", 400, "There are no instances currently available", False),
-        ("/pods/abc", 500, "There are no instances currently available", False),
+        ("/pods", 400, "create pod: There are no instances currently available", True),
+        ("/pods", 400, "Not enough free GPUs on the host machine", True),
+        ("/pods", 400, "request could not be processed", False),
+        ("/pods", 500, "There are no instances currently available", False),
+        ("/pods/abc123", 400, "There are no instances currently available", False),
     ],
 )
 def test_no_capacity_matches_only_stock_refusals_of_a_create(
     path: str, status: int, detail: str, expected: bool
 ) -> None:
-    assert RunpodApiError("POST", path, status, detail).no_capacity is expected
+    body = json.dumps({"title": "Bad Request", "status": status, "detail": detail})
+    assert RunpodApiError("POST", path, status, body).no_capacity is expected
 
 
 @pytest.mark.parametrize(
@@ -403,6 +607,7 @@ async def test_provision_rejects_bad_requests(fake, s3, tmp_path, kw, match) -> 
     with pytest.raises(ValueError, match=match):
         await provider(fake, s3, tmp_path).provision(request(**kw))
     assert fake.pods == {}
+    assert fake.bodies("POST", rest_path("/pods")) == []
 
 
 async def test_spec_fields_reach_the_pod_body(fake, s3, tmp_path) -> None:
@@ -413,27 +618,63 @@ async def test_spec_fields_reach_the_pod_body(fake, s3, tmp_path) -> None:
         data_center_ids=["EUR-IS-2"],
     )
     await provider(fake, s3, tmp_path, spec=spec).provision(request())
-    (body,) = fake.bodies("POST", "/v1/pods")
-    assert body["gpuTypeIds"] == ["NVIDIA L40"]
-    assert body["allowedCudaVersions"] == ["13.0", "12.8"]
+    (body,) = fake.bodies("POST", rest_path("/pods"))
+    # The lowest listed version is the floor; v2's exact-match list is never sent (D1).
+    assert body["gpu"] == {"id": "NVIDIA L40", "count": 1, "minCudaVersion": "12.8"}
     assert body["dataCenterIds"] == ["EUR-IS-2"]
 
 
 # --- host state and teardown -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", ["EXITED", "TERMINATED", None])
+@pytest.mark.parametrize("status", ["EXITED", "TERMINATED", "ERROR", None])
 async def test_check_host_raises_host_lost(fake, s3, tmp_path, status) -> None:
     p = provider(fake, s3, tmp_path)
     host = await p.provision(request())
     if status is None:
         fake.pods.clear()
     else:
-        fake.pods[host.host_id]["desiredStatus"] = status
+        fake.pods[host.host_id]["status"] = status
     with pytest.raises(HostLost) as e:
         await p.check_host(host)
     assert e.value.host_id == host.host_id
     assert e.value.state == (status or "not-found").lower()
+    assert e.value.reason_message is None  # v2 has no lastStatusChange
+
+
+@pytest.mark.parametrize("status", ["PROVISIONING", "STARTING", "RUNNING", "SOMETHING_NEW"])
+async def test_check_host_keeps_a_pod_that_is_not_gone(fake, s3, tmp_path, status) -> None:
+    # D6: only TERMINATED, EXITED and ERROR are lost; an unknown status waits it out.
+    assert status not in GONE_STATES
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["status"] = status
+    fake.check_responses = status != "SOMETHING_NEW"  # not in v2's enum
+    pod = await p.check_host(host)
+    assert pod["status"] == status
+
+
+def test_gone_states_are_v2s() -> None:
+    assert frozenset({"TERMINATED", "EXITED", "ERROR"}) == GONE_STATES
+
+
+async def test_the_engine_start_waits_for_running(fake, s3, tmp_path) -> None:
+    """A created pod is PROVISIONING, then STARTING: the start waits for RUNNING."""
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["status"] = "PROVISIONING"
+    polls: list[str] = []
+
+    async def advance(s: float) -> None:
+        polls.append(fake.pods[host.host_id]["status"])
+        nxt = {"PROVISIONING": "STARTING", "STARTING": "RUNNING"}
+        fake.pods[host.host_id]["status"] = nxt.get(polls[-1], "RUNNING")
+        await asyncio.sleep(0)
+
+    p.sleep = advance
+    ep = await p.start_engine(host, vllm_launch(), warm=False)
+    assert polls[:2] == ["PROVISIONING", "STARTING"]
+    assert ep.system["pod_id"] == host.host_id
 
 
 async def test_teardown_terminates_and_is_idempotent(fake, s3, tmp_path) -> None:
@@ -442,7 +683,10 @@ async def test_teardown_terminates_and_is_idempotent(fake, s3, tmp_path) -> None
     await p.teardown(host)
     await p.teardown(host)
     assert fake.pods == {}
-    assert not any("/stop" in r.url.path for r in fake.requests)
+    # Terminate is DELETE (the second answered 404 "pod not found": already gone); a pod
+    # is never stopped (the fake raises on /stop and /action too).
+    assert len(fake.bodies("DELETE", rest_path(f"/pods/{host.host_id}"))) == 2
+    assert not any("/stop" in r.url.path or "/action" in r.url.path for r in fake.requests)
 
 
 async def test_teardown_falls_back_to_graphql_when_rest_refuses(fake, s3, tmp_path) -> None:
@@ -466,63 +710,114 @@ async def test_reap_terminates_expired_managed_pods_only(fake, s3, tmp_path) -> 
 
 
 async def test_data_center_falls_back_to_the_pod_when_the_api_omits_it(fake, s3, tmp_path) -> None:
-    # The smoke test's create response had no machine.dataCenterId; the pod's injected
-    # RUNPOD_DC_ID (reported by start_engine) fills it in.
+    # v2's dataCenterId is "string or null": the pod's injected RUNPOD_DC_ID (reported by
+    # start_engine) fills a null one in.
     ssh = FakePodExec(
         {"start_engine": lambda t, s: ok(engine_stdout() + "loom-sys data_center EU-RO-1\n")}
     )
     p = provider(fake, s3, tmp_path, ssh=ssh)
     host = await p.provision(request())
-    fake.pods[host.host_id]["machine"].pop("dataCenterId")
+    fake.pods[host.host_id]["dataCenterId"] = None
     host.info["data_center"] = None
     ep = await p.start_engine(host, vllm_launch(), warm=False)
     assert ep.system["data_center"] == "EU-RO-1"
     assert "data_center_location" not in ep.system
 
 
-def _machine_without_dc(monkeypatch) -> None:
-    # The 8B sweep's pod (058128e9): dataCenterId "" and only location "SE".
-    original = fakes_mod.create_response_fixture
-
-    def fixture() -> dict:
-        data = original()
-        data["machine"] = {**data["machine"], "dataCenterId": "", "location": "SE"}
-        return data
-
-    monkeypatch.setattr(fakes_mod, "create_response_fixture", fixture)
-
-
-async def test_an_empty_data_center_falls_back_to_the_location_marked_as_one(
-    fake, s3, tmp_path, monkeypatch
-) -> None:
-    _machine_without_dc(monkeypatch)
-    p = provider(fake, s3, tmp_path)  # start_engine reports no RUNPOD_DC_ID either
-    host = await p.provision(request())
+async def test_a_null_data_center_at_create_is_recorded_as_none(fake, s3, tmp_path) -> None:
+    # D9: v2 has no machine.location to fall back on (v1's "location:SE" zone is gone).
+    edit_answer(fake, dataCenterId=None)
+    host = await provider(fake, s3, tmp_path).provision(request())
     assert host.info["data_center"] is None
-    assert host.info["data_center_location"] == "SE"
-    assert host.price_basis.availability_zone == "location:SE"
-    ep = await p.start_engine(host, vllm_launch(), warm=False)
-    assert ep.system["data_center"] is None
-    assert ep.system["data_center_location"] == "SE"
+    assert "data_center_location" not in host.info
+    assert host.price_basis is not None and host.price_basis.availability_zone is None
 
 
-async def test_the_pods_dc_id_beats_the_location(fake, s3, tmp_path, monkeypatch) -> None:
-    _machine_without_dc(monkeypatch)
+async def test_the_apis_data_center_beats_the_pods_dc_id(fake, s3, tmp_path) -> None:
     ssh = FakePodExec(
         {"start_engine": lambda t, s: ok(engine_stdout() + "loom-sys data_center EU-SE-1\n")}
     )
     p = provider(fake, s3, tmp_path, ssh=ssh)
     host = await p.provision(request())
     ep = await p.start_engine(host, vllm_launch(), warm=False)
-    assert ep.system["data_center"] == "EU-SE-1"
+    assert ep.system["data_center"] == "EUR-IS-2"
     assert "data_center_location" not in ep.system
 
 
 async def test_a_known_data_center_is_recorded_as_is(fake, s3, tmp_path) -> None:
     host = await provider(fake, s3, tmp_path).provision(request())
     assert host.info["data_center"] == "EUR-IS-2"
-    assert host.info["data_center_location"] == "IE"  # kept, but never used as the zone
+    assert "data_center_location" not in host.info
     assert host.price_basis.availability_zone == "EUR-IS-2"
+
+
+PINNED = RunpodProviderSpec(kind="runpod", data_center_ids=["EUR-IS-2", "EU-NL-1"])
+
+
+async def test_a_pod_placed_outside_the_specs_data_centers_is_refused(fake, s3, tmp_path) -> None:
+    """D9: v2's dataCenterIds may be only a preference; the spec's own list restricts."""
+    edit_answer(fake, dataCenterId="US-TX-3")
+    with pytest.raises(RuntimeError, match="US-TX-3"):
+        await provider(fake, s3, tmp_path, spec=PINNED).provision(request())
+    assert fake.pods == {}
+
+
+async def test_a_pod_inside_the_specs_data_centers_is_kept(fake, s3, tmp_path) -> None:
+    edit_answer(fake, dataCenterId="EU-NL-1")
+    host = await provider(fake, s3, tmp_path, spec=PINNED).provision(request())
+    assert host.info["data_center"] == "EU-NL-1" and host.host_id in fake.pods
+
+
+async def test_a_pod_running_outside_the_specs_data_centers_fails(fake, s3, tmp_path) -> None:
+    p = provider(fake, s3, tmp_path, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = "US-TX-3"
+    with pytest.raises(RuntimeError, match="US-TX-3"):
+        await p.start_engine(host, vllm_launch(), warm=False)
+
+
+async def test_a_null_data_center_at_running_waits_until_the_ready_timeout(
+    fake, s3, tmp_path
+) -> None:
+    async def nap(s: float) -> None:
+        await asyncio.sleep(0.05)
+
+    p = provider(
+        fake, s3, tmp_path, spec=PINNED, sleep=nap, settings=settings(pod_ready_timeout_s=1)
+    )
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    with pytest.raises(TimeoutError):
+        await p.start_engine(host, vllm_launch(), warm=False)
+
+
+async def test_a_null_data_center_at_running_waits_for_one(fake, s3, tmp_path) -> None:
+    p = provider(fake, s3, tmp_path, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    naps: list[float] = []
+
+    async def nap(s: float) -> None:
+        naps.append(s)
+        if len(naps) == 2:
+            fake.pods[host.host_id]["dataCenterId"] = "EUR-IS-2"
+        await asyncio.sleep(0)
+
+    p.sleep = nap
+    ep = await p.start_engine(host, vllm_launch(), warm=False)
+    assert len(naps) >= 2 and ep.system["data_center"] == "EUR-IS-2"
+
+
+async def test_a_stock_steered_pod_placed_elsewhere_is_only_logged(
+    fake, s3, tmp_path, caplog
+) -> None:
+    # Stock steering only aims (D9): outside the stocked list is a warning, not a refusal.
+    edit_answer(fake, dataCenterId="US-TX-4")
+    p = provider(fake, s3, tmp_path)
+    with caplog.at_level(logging.WARNING, logger="loom_bench.providers.runpod"):
+        host = await asyncio.to_thread(p._provision, request(), ["US-TX-3"])
+    assert host.host_id in fake.pods and host.info["data_center"] == "US-TX-4"
+    assert "US-TX-4" in caplog.text and "US-TX-3" in caplog.text
 
 
 async def test_cold_start_waits_for_ssh_and_reports_stages_and_system(fake, s3, tmp_path) -> None:
@@ -696,7 +991,7 @@ async def test_lost_pod_during_a_command_raises_host_lost(fake, s3, tmp_path) ->
 
     p = provider(fake, s3, tmp_path, ssh=FakePodExec({"stop_engine": vanish}))
     host = await p.provision(request())
-    fake.pods[host.host_id].update(publicIp="203.0.113.9", portMappings={"22": 2222})
+    fake.set_ports(host.host_id, "203.0.113.9", {22: 2222})
     with pytest.raises(HostLost):
         await p.stop_engine(host)
 
@@ -959,6 +1254,10 @@ def test_settings_from_yaml_then_env(tmp_path: Path) -> None:
         {"hf_secret_name": "AWS_SECRET"},
         {"hf_secret_name": "hf token"},
         {"graphql_url": "http://api.runpod.io/graphql"},
+        {"rest_url": "https://rest.runpod.io/v1"},
+        {"rest_url": "https://api.runpod.io/v1"},
+        {"rest_url": "https://api.runpod.io/v2/pods"},
+        {"rest_url": "http://api.runpod.io/v2"},
         {"name_prefix": "Loom Bench"},
         {"max_price_ratio": "0.9"},
     ],
@@ -966,6 +1265,33 @@ def test_settings_from_yaml_then_env(tmp_path: Path) -> None:
 def test_settings_reject_unsafe_values(kw: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         settings(**kw)
+
+
+@pytest.mark.parametrize("stale", ["https://rest.runpod.io/v1", "https://api.runpod.io/v1"])
+def test_a_stale_rest_url_fails_at_settings_load(stale: str) -> None:
+    """D12: rest.runpod.io died about 2026-11-15; a leftover LOOM_RUNPOD_REST_URL or
+    config `rest_url:` must fail at load, not on the first call."""
+    env = {"LOOM_RUNPOD_BUCKET": BUCKET, "LOOM_RUNPOD_OWNER": "arul"}
+    assert load_runpod_settings(env=env).rest_url == REST_URL == "https://api.runpod.io/v2"
+    with pytest.raises(ValidationError, match="rest_url"):
+        load_runpod_settings(env={**env, "LOOM_RUNPOD_REST_URL": stale})
+    trailing = load_runpod_settings(env={**env, "LOOM_RUNPOD_REST_URL": REST_URL + "/"})
+    assert trailing.rest_url == REST_URL  # paths are joined as rest_url + "/pods"
+
+
+def test_bench_run_refuses_a_stale_rest_url_before_reading_the_key(monkeypatch, tmp_path) -> None:
+    from loom_bench.providers import make_provider, runpod_api
+
+    def no_key(*a: Any, **kw: Any) -> None:
+        raise AssertionError("the key was read before the settings were checked")
+
+    monkeypatch.setattr(runpod_api, "load_runpod_api_key", no_key)
+    monkeypatch.delenv("LOOM_RUNPOD_CONFIG", raising=False)
+    monkeypatch.setenv("LOOM_RUNPOD_BUCKET", BUCKET)
+    monkeypatch.setenv("LOOM_RUNPOD_OWNER", "arul")
+    monkeypatch.setenv("LOOM_RUNPOD_REST_URL", "https://rest.runpod.io/v1")
+    with pytest.raises(ValidationError, match="rest_url"):
+        make_provider(RunpodProviderSpec(kind="runpod"), prices=load_prices(), work_dir=tmp_path)
 
 
 def test_start_command_is_rendered_from_settings(fake, s3, tmp_path) -> None:

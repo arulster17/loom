@@ -224,7 +224,7 @@ it there.
    plus the root EBS volume. On RunPod: boot 60 s, image pull (and sshd install) 240 s,
    30 s teardown, the rest as on AWS; a pod is priced at prices.yaml's on-demand rate plus
    its container disk, and the provider accrues the larger of that and the pod's API
-   `costPerHr`. Warm restarts reload weights from the host's cache and pull an
+   `cost`. Warm restarts reload weights from the host's cache and pull an
    image only when it changes. A warm restart onto a checkpoint no earlier start on the
    host downloaded (a variant's `model` or `hf` override, e.g. the FP8 row after BF16)
    downloads it first and is planned with that download; a RunPod pod's container disk

@@ -449,7 +449,14 @@ def _runpod_reaper() -> tuple[object, str] | None:
     try:
         settings = load_runpod_settings()
         prefix, rest, graphql = settings.name_prefix, settings.rest_url, settings.graphql_url
-    except (ValidationError, FileNotFoundError):
+    except (ValidationError, FileNotFoundError) as e:
+        # Safe (the defaults are RunPod REST v2), but say why: a stale rest_url or
+        # LOOM_RUNPOD_REST_URL must not go unnoticed (D12).
+        logging.getLogger(__name__).warning(
+            "RunPod settings did not load, so bench reap uses the defaults "
+            "(name prefix, RunPod REST v2 URL): %s",
+            e,
+        )
         fields = RunpodSettings.model_fields
         prefix = fields["name_prefix"].default
         rest, graphql = fields["rest_url"].default, fields["graphql_url"].default
