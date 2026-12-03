@@ -98,7 +98,9 @@ GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-lo
    and `loom/platform/pod-ca-next` (`aws secretsmanager list-secret-version-ids --region
    us-east-1 --secret-id <id>`: the one with stage `AWSCURRENT`; `pod-ca-next` may have
    none). They are the way back. Each value below is a JSON object built with `jq` and put
-   with the same `put-secret-value` pattern as `aws-setup.md` step 8.
+   with the same `put-secret-value` pattern as `aws-setup.md` step 8. On native Windows (no
+   `jq`; `aws.exe` cannot read `file:///dev/stdin`) run the laptop puts from WSL
+   (runbook-platform.md §4, "Operator on Windows").
 
 1. **Add: trust the new CA beside the old one.** Put `pod-ca-next` = the new CA's
    certificate (never its key), then deploy:
@@ -121,19 +123,31 @@ GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-lo
    the timing part itself: it refuses until the gateway's `pod-ca.crt` holds the new CA
    and is older than 2 x `LOOM_GATEWAY_CERT_CHECK_S` (120 s).
 
-2. **Switch: sign with the new CA.** Put three secrets, in this order:
+2. **Switch: sign with the new CA.** Put three secrets, in this order. (a) reads `pod-ca`,
+   which only the instance role may read (each secret's policy denies `GetSecretValue` to
+   every other principal), so it runs on the box as root: in an interactive session
+   (`aws ssm start-session --region us-east-1 --target <instance id>`, then `sudo -i`), or
+   as a Run Command (`AWS-RunShellScript` runs as root; B20 ran it so, 2026-12-02);
+   (b) and (c) are puts, from the machine that holds `pod-ca-new`:
 
    ```bash
-   # (a) pod-ca-next = the current (old) pod-ca's certificate, never its key
-   aws secretsmanager get-secret-value --region us-east-1 --secret-id loom/platform/pod-ca \
-       --query SecretString --output text | jq '{crt: .crt}' \
-     | aws secretsmanager put-secret-value --region us-east-1 \
-       --secret-id loom/platform/pod-ca-next --secret-string file:///dev/stdin
-   # (b) pod-ca = the new CA
+   # (a) on the box, as root: pod-ca-next = the current (old) pod-ca's certificate, never its key
+   python3.12 -S - <<'EOF'
+   import json, subprocess
+   def aws(*a, **k):
+       return subprocess.run(["aws", "secretsmanager", *a, "--region", "us-east-1"],
+                             check=True, text=True, **k)
+   cur = json.loads(aws("get-secret-value", "--secret-id", "loom/platform/pod-ca",
+                        "--query", "SecretString", "--output", "text",
+                        stdout=subprocess.PIPE).stdout)
+   aws("put-secret-value", "--secret-id", "loom/platform/pod-ca-next",
+       "--secret-string", "file:///dev/stdin", input=json.dumps({"crt": cur["crt"]}))
+   EOF
+   # (b) on your machine: pod-ca = the new CA
    jq -n --rawfile crt pod-ca-new/ca.crt --rawfile key pod-ca-new/ca.key '{crt: $crt, key: $key}' \
      | aws secretsmanager put-secret-value --region us-east-1 \
        --secret-id loom/platform/pod-ca --secret-string file:///dev/stdin
-   # (c) poolmgr-client = the client certificate new-ca issued from it
+   # (c) on your machine: poolmgr-client = the client certificate new-ca issued from it
    jq -n --rawfile crt pod-ca-new/loom-poolmgr.crt --rawfile key pod-ca-new/loom-poolmgr.key '{crt: $crt, key: $key}' \
      | aws secretsmanager put-secret-value --region us-east-1 \
        --secret-id loom/platform/poolmgr-client --secret-string file:///dev/stdin
@@ -252,8 +266,8 @@ same way (written as files instead of over SSH), `rekey` reaches them, and `stat
 their certificates over mTLS from inside the manager's container. Run it once with a
 load going (acceptance B20): no request may fail for a trust reason (none of
 `CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`, `PEER_DID_NOT_RETURN_A_CERTIFICATE`
-or `certificate required` in the gateway's `upstream attempt failed` lines or the manager
-container's proxy `TLS handshake with ... failed` lines). Record the failures in the
+or `certificate required` in the gateway's `upstream attempt failed` lines or the pods'
+proxy `TLS handshake with ... failed` lines). Record the failures in the
 windows after each of the three manager recreates with their step and cause.
 
 With the mock backend the manager's local pods die when the manager is recreated, so no
@@ -261,6 +275,31 @@ old pod is ever re-keyed there: each step's window comes from the manager recrea
 the pods' cold start (new pods get their certificates and the bundle when they are
 created), not from adoption. Adoption keeping trust is shown by the test
 `test_poolmgr_m4_1_rollover.py` and, with real pods, in M4.
+
+What a recreate looks like on the mock (B20, 2026-12-02, release 7b07406, about 40
+requests a minute per model):
+
+- The old pods go with the old manager: requests in flight and the next ones get 502
+  (the gateway's `upstream attempt failed` lines: 251 `ConnectError` and 1 `ReadError`,
+  one per client 502), for 5-6 s per apply (23:17:47-23:17:53, 23:21:24-23:21:29,
+  23:24:31-23:24:37 UTC).
+- Then 503 `model_unavailable` ("starting up") until the new pods are ready, about 24 s
+  on the mock (`status`'s `retry after 225 s` / `435 s` are the real-GPU estimates).
+- 429s can follow: the gateway reserves before the pool check
+  (`services/gateway/src/loom_gateway/app.py:431-443`) and a 503 keeps its rpm token
+  spent (`services/platform_common/src/loom_platform/limiter.py:194-199`), so the fast
+  503s use up the key's requests per minute. None of these is a trust failure.
+
+**Check `proxy.log` after every apply, before the next one.** The proxies' handshake
+lines are only in `/var/lib/loom/poolmgr/pods/<pod id>/proxy.log` on the box (the
+manager's state directory, `deploy/compose.prod.yml:193`; never in CloudWatch). The pod
+directories are mode 0700 (`local.py:152`), so read them as root. A recreate removes
+the old pods' directories with their `proxy.log`: on SIGTERM the manager stops
+(`cli.py:260-262`) and its shutdown calls `LocalServing.aclose()` (`cli.py:273-276`),
+which terminates every pod and deletes its directory (`local.py:164-184`). So the
+proxy-side check sees each set of pods only until the next apply; the gateway's
+`upstream attempt failed` lines (CloudWatch) cover the whole run. Each gate can run as
+a Run Command (B20 ran every gate so); no interactive session is needed.
 
 m3-d's overhead probe (`loom-m3-acceptance`) trusts `/certs/ca.crt`, the signer alone: do
 not run it mid-rollover.

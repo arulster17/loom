@@ -114,7 +114,8 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    (never a value) and never overwrites one. **Run it before you put Google values into
    `auth`**: a secret that already has a value is left whole, so an `auth` holding only the
    Google keys would lack `auth_secret` and `apply` would stop naming it.
-2. Put the Stripe values from **your laptop**, not Run Command and not the box (your
+2. Put the Stripe values from **your laptop** (or, on native Windows, the box as in the
+   note below), not Run Command (your
    principal may `PutSecretValue`; the secrets' policies deny only `GetSecretValue` to
    everyone but the reader role). Read both at the prompt (not echoed, not in shell
    history, not on a command line), build the JSON with `jq`, and pipe it on stdin. Anyone
@@ -142,7 +143,8 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    python3.12 -S - <<'EOF'
    import getpass, json, subprocess
    def aws(*a, **k):
-       return subprocess.run(["aws", "secretsmanager", *a], check=True, text=True, **k)
+       return subprocess.run(["aws", "secretsmanager", *a, "--region", "us-east-1"],
+                             check=True, text=True, **k)
    cur = json.loads(aws("get-secret-value", "--secret-id", "loom/platform/auth",
                         "--query", "SecretString", "--output", "text",
                         stdout=subprocess.PIPE).stdout)
@@ -152,6 +154,14 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
        "--secret-string", "file:///dev/stdin", input=json.dumps(cur))
    EOF
    ```
+
+   **Operator on Windows.** The laptop puts here (Stripe above, `ses-smtp-password` below,
+   which also puts with `file:///dev/stdin`) need a POSIX shell: Git Bash has no `jq`, and
+   the Windows `aws.exe` cannot read `--secret-string file:///dev/stdin`. Run them from
+   WSL, or do a put on the box in an interactive session as root with the Google block's
+   `getpass` pattern (for Stripe: `json.dumps` of the two keys read with `getpass`, no
+   `get-secret-value`). The `ses-smtp-password` pipe starts with `aws iam
+   create-access-key`, which the instance role cannot call, so it stays off the box: use WSL.
 3. **SES SMTP**: two steps, because only your own (operator) credentials may call IAM; the
    instance role has no `iam:` action.
    a. Get `loom-deploy.py` onto your laptop (any Python 3.9 or later; it uses only the
@@ -197,7 +207,8 @@ and the rate-limit module).
 **Run loom-deploy: in an interactive session.** `apply`, `rollback` and `acceptance` take
 minutes, and `acceptance` stops for operator input (m3-g, m3-s). Run Command shows no
 output until the command ends, and `aws ssm wait command-executed` gives up after about
-100 seconds, so none of the three can be driven that way. Open a session and define a
+100 seconds, so none of the three can be driven that way (an `apply` polled with
+`get-command-invocation` can: "SSM sessions in practice" below). Open a session and define a
 helper (the commands below that say `loom_deploy` mean this one, in the session):
 
 ```sh
@@ -237,6 +248,22 @@ loom_deploy_remote() {  # usage: loom_deploy_remote <loom-deploy arguments...>, 
   [ "$st" = Success ]  # the helper's exit status is the remote command's outcome
 }
 ```
+
+**SSM sessions in practice** (Stage B, 2026-12-02):
+
+- Paste one line at a time: a multi-line paste into the session gets mangled (the lines
+  run together). Type the helper above as single lines (`loom_deploy() { ...; }` on one
+  line, without the `\`).
+- A session closes after 20 minutes idle. Reconnect with `aws ssm start-session --region
+  $AWS_REGION --target $INSTANCE`, run `bash`, then the `export` line and the
+  `loom_deploy` definition again.
+- Steps that need no operator input can run as Run Command (`AWS-RunShellScript`, as
+  root) instead: B20's step 2(a), its three full `apply`s and every gate ran so, polled
+  with `get-command-invocation` (not `aws ssm wait`). Send one at a time, and first check
+  that none is in progress: `aws ssm list-commands --region $AWS_REGION --filters
+  key=Status,value=InProgress --no-paginate --query 'length(Commands)' --output text`
+  prints `0` (without `--no-paginate` it prints one count per page). `acceptance` still
+  needs a session (m3-g and m3-s wait for the operator).
 
 **First issuance (staging certificates).** Let's Encrypt's production CA rate-limits
 failures, so the first deploy gets staging certificates, then production. In the session:
@@ -374,7 +401,12 @@ clears its marker. M3 has no boot unit (LM10).
 ## 8. Alarm test (m3-a)
 
 The CloudWatch agent was installed in section 5. For each alarm: `aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM
---state-reason test` and check the mail; the alarm re-evaluates on its own. Every §5.3
+--state-reason test` and check the mail; the alarm re-evaluates on its own.
+`loom-platform-h2-system-status-check` is different: its ALARM action is EC2 `recover` as
+well as the mail, so setting it to ALARM may recover the instance (`/run/loom` emptied,
+section 7). Fire it last; then check the box (`loom_deploy status` in a session, the
+public URL) and, if the services came back without their secret files, run section 7's
+same-release apply. Every §5.3
 metric must be present in CloudWatch (`aws cloudwatch list-metrics --namespace
 Loom/Platform`: 22 service metrics plus 5 disk and memory at start, spec §6.9). There is
 no `up`: the agent never sends Prometheus' `up` (spec §6.13, 2026-12-02), so H1 counts
@@ -383,8 +415,12 @@ three alarms (`loom-platform-h1-*-down`) are OK.
 
 **H1 end to end.** m3-s (section 10) covers billing's H1: it stops `billing`, and its H1
 mail arrives with H3's. To check H1 on its own, use the pool manager, the least
-customer-facing service (the API stays up; no pod starts or stops while it is down). In a
-session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
+customer-facing service (the API's other routes stay up). In the serving mode m3 the mock
+pods are processes inside the poolmgr container, so stopping it stops them too: model
+calls fail until the manager is back and has started the model again (502
+`upstream_lost` for a model that was warm, whose pool still lists the stopped pods; 503
+`model_unavailable` for a cold one). In the m4 modes no pod starts or stops while it is
+down. In a session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
 ALARM mail arrives after about 5-7 minutes (5 of 5 one-minute periods, plus the scrape
 interval and CloudWatch's evaluation delay; record the minutes), and no other alarm
 fires. Then `sudo docker start <the poolmgr container>` and wait for its OK mail (a few
@@ -439,6 +475,21 @@ B26 runs it by hand. Manual items (m3-g, m3-s) wait for the operator (Stripe tes
 checkout of the release. Do not pass, after `--`, the options `loom-deploy acceptance` sets
 itself: `--domain`, `--release`, `--json`, `--deploy-log`, `--admin-email` and
 `--webhook-secret-file`.
+
+**If the session drops during m3-s.** m3-s stops `billing` (`docker stop`) for the alarm
+wait (`--alarm-wait-s`, 660 s) and starts it again in a `finally` when the wait ends. If
+the session drops and the run dies with it, billing stays stopped (`restart:
+unless-stopped` does not restart a stopped container), and H1 and H3 stay in ALARM. In a
+new session (section 5's helper defined again), start it and wait for `healthy`:
+
+```sh
+sudo docker start $(sudo docker ps -aq -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-loom}" \
+  -f label=com.docker.compose.service=billing)
+loom_deploy status
+```
+
+A payment made meanwhile arrives by Stripe's retry or a resend from the dashboard. Then
+run the acceptance again in full (a run cut short is not B10-B19 evidence).
 
 B26 runs m3-i's CloudWatch half (the only place it is checked) and repeats m3-p
 independently, by hand with your own credentials and plain `aws` commands, not through
