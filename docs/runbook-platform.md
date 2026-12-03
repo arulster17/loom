@@ -75,7 +75,10 @@ sends its OK mail after the first deploy. One still in ALARM then is a real faul
   Check: `dig +short <domain> api.<domain> hooks.<domain>` all give the Elastic IP.
 - **SES**: DKIM verifies in minutes to 72 h. Request production access in the SES console
   (use case: transactional sign-in mail). Until it is granted, only verified addresses
-  receive sign-in mail (B24 uses one).
+  receive sign-in mail (B24 uses one: an email identity made by hand with `loom-admin`, not
+  in Terraform). Once production access is granted, that recipient may be deleted with
+  `aws sesv2 delete-email-identity --email-identity <address>` (the address, never the
+  domain identity), or kept.
 - **Stripe**: a sandbox used only by this box. Create a **restricted** key `rk_test_...`
   with *Checkout Sessions: write* only, and the webhook endpoint
   `https://hooks.<domain>/stripe/webhook` with the five event types of spec §8.2 at the
