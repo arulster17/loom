@@ -1820,27 +1820,33 @@ Monthly at us-east-1 list prices (check at apply), recounted on 2026-12-02 from 
 plan (`docs/phase1-m3-acceptance.md`, "A28"), M4's secrets included: EC2 t4g.medium
 $24.53, 30 + 20 GB gp3 $4.00, public IPv4 $3.65, RDS db.t4g.micro $11.68 + 20 GB $2.30,
 Secrets Manager 15 secrets $6.00 (the 14 `loom/platform/*` containers, M3's 11 with
-`pod-ca-next` and M4's 3, plus the master secret RDS manages), CloudWatch 27 custom
-metrics at start $8.10 (§6.9: 22 service series and 5 disk and memory series, as Stage B
-found live on 2026-12-02; at most 39, $11.70, once billing has emitted every webhook
-result; the first recount had 30 and 42, with H1's three `up{job}` metrics, which the
-agent never sends, §6.13) + 25 alarms $2.50 (24 in
-`alarms.tf` and H3; S5's metric math reads one metric) + logs ~$1 (a guess: the agent
-also writes every series it scrapes from the three jobs to `/loom/platform/prometheus` as
-EMF log events, so the volume is unmeasured), the `hooks.` health check with HTTPS and
-string matching $2.50 (AWS-endpoint prices; $4.75 if Route 53 bills it as a non-AWS
-endpoint), no Route 53 zone (`route53_zone_id` unset, DNS at Porkbun; a zone adds $0.50),
-ECR ~4 GB $0.40, S3/DLM snapshots ~$1, SES ~$0. **About $68 a month** ($67.66; at most
-about $71 with all 39 metrics), ~$0.093 an hour, ~$2.22 a day (the "about $69", $68.56,
-quoted elsewhere counted the three `up` metrics). CloudWatch's always-free
+`pod-ca-next` and M4's 3, plus the master secret RDS manages), CloudWatch 29 custom
+metrics $8.70 (§6.9: 27 at start, 22 service series and 5 disk and memory series, as
+Stage B found live on 2026-12-02, plus the 2 webhook `result` series billing emitted
+during Stage B's acceptance (29 at m3-a on 2026-12-02 and at the cost check on
+2026-12-03); each further result adds one, at most 39, $11.70; the first recount had 30
+and 42, with H1's three `up{job}` metrics, which the agent never sends, §6.13) + 25
+alarms $2.50 (24 in `alarms.tf` and H3; S5's metric math reads one metric) + logs $0.78
+(measured by the cost check: `/loom/platform` takes in ~182 MB a month and
+`/loom/platform/prometheus`, where the agent writes every series it scrapes from the
+three jobs as EMF log events, ~1.29 GB; ~1.47 GB in all, $0.73 ingestion at $0.50/GB, and
+with both groups' 30-day retention at most ~1.47 GB stored, under $0.05 at
+$0.03/GB-month), the `hooks.` health check with HTTPS and string matching $2.50
+(AWS-endpoint prices; $4.75 if Route 53 bills it as a non-AWS endpoint), no Route 53
+zone (`route53_zone_id` unset, DNS at Porkbun; a zone adds $0.50), ECR ~4 GB $0.40,
+S3/DLM snapshots ~$1, SES ~$0. **About $68 a month** ($68.04 = 24.53 + 4.00 + 3.65 +
+11.68 + 2.30 + 6.00 + 8.70 + 2.50 + 0.78 + 2.50 + 0.40 + 1.00; at most about $71, $71.04,
+with all 39 metrics), ~$0.093 an hour, ~$2.24 a day. Before the cost check this count
+was $67.66, with 27 metrics ($8.10) and logs guessed at ~$1; the "about $69", $68.56,
+quoted elsewhere counted the three `up` metrics as well. CloudWatch's always-free
 10 metrics and 10 alarms, if nothing else in the account uses them, take about $4 off.
 The domain registration is the user's (~$10-15 a year).
 
 At about $68 the $75 budget's 50% and 80% actual-spend emails ($37.50, $60) are expected
-every month; the 100% ones (actual and forecast) are not. Stage B checks the count: after
-a day, read the `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` and
-the number of `Loom/Platform` metrics, and correct this section
-(`docs/phase1-m3-acceptance.md`, "Stage B", the cost check).
+every month; the 100% ones (actual and forecast) are not. Stage B checked the count on
+2026-12-03, a day after the apply: the `IncomingBytes` of `/loom/platform` and
+`/loom/platform/prometheus` and the number of `Loom/Platform` metrics, which this section
+now uses (`docs/phase1-m3-acceptance.md`, "Stage B", the cost row).
 
 The first count, which the user approved (D16, 2026-11-18), was about $63 (~15 metrics,
 ~20 alarms, 13 secrets, a zone). The A28 review found that the agent's dimension sets
@@ -1849,7 +1855,7 @@ would publish 61 metrics at start (about $78 a month in all, over the budget); o
 
 The plan (§15): a **$75 a month** AWS budget (D12) and a Stage B cap of **$25** for a
 14-day window (apply, acceptance, fixes, teardown or the keep decision), about $15
-expected. The user gave Stage B that yes, with that cap, on 2026-12-02. Keeping the stack running after the window is the D8 decision (about $69 a month,
+expected. The user gave Stage B that yes, with that cap, on 2026-12-02. Keeping the stack running after the window is the D8 decision (about $68 a month,
 the count above).
 
 ## 15. Decisions (decided by the user, 2026-11-18)
