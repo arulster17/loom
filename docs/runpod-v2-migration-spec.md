@@ -1187,10 +1187,22 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    cloudwatch set-alarm-state --state-value ALARM` on the bench errors alarm to prove
    delivery (the next evaluation sets it back; one mail each way). The not-running alarm
    shares the topic, so that proves its delivery too.
+   *(Platform half done 2026-12-03: `loom-platform-alerts` has a confirmed subscription
+   to ops@jacamar.dev. Delivery proved with the user's yes on the platform topic instead
+   of the bench one, which waits on step 1: `set-alarm-state --state-value ALARM` on
+   `loom-platform-h1-gateway-down` (actions on, 60 s period, ALARM and OK actions) at
+   20:28:22 UTC; the next evaluation set it back to `OK` at 20:30:00;
+   `describe-alarm-history` shows both transitions and a successful SNS action for each;
+   the user received both the ALARM and the OK mail at jacamar.ops@gmail.com. The bench
+   half (its subscription, and optionally its own delivery test) waits on step 1.)*
 4. **Dry-run invokes** of both reapers (`{"dry_run": true}`, free): expect success, 0 Loom
    resources, the new log line. The serving one proves `loom/platform/serving-runpod-key`.
 5. **Manager's key** (`loom/platform/poolmgr-runpod-key`): `GET /v2/pods?limit=1` from the
    box by Run Command, printing the status code only; or leave it to M4's C0.
+   *(Done 2026-12-03: HTTP 200. The Run Command read the secret with the instance role
+   into a 0700 `mktemp -d` directory, removed on exit, and passed the key to curl as a
+   header file (`-H @file`), so it was never in argv or the command output; only
+   `http_status=200` was printed.)*
 6. **WSL bench setup**: `RUNPOD_API_KEY` (set without echo) and the results DB.
 7. **Paid smoke `runpod-smoke`** (approved, once, ≤ $2.25, clean `main` at the merge commit,
    `bench plan` first; stop and report on any failure, no retry without asking). While its
@@ -1208,7 +1220,13 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    small follow-up PR. If `mounts.persistent` appears, stop and decide (D5).
 8. **Lease writer key** into `loom/platform/poolmgr-lease-writer`
    (`infra/aws/platform/README.md` "M4", operator step 2; a Windows-safe variant). Free,
-   any time.
+   any time. *(Done 2026-12-03. Before: no access key on `loom-poolmgr-lease-writer`, no
+   value in the secret. aws.exe on Windows does not take `file:///dev/stdin`, so
+   `create-access-key --query '{access_key_id: ..., secret_access_key: ...}' --output
+   json` wrote into a file in a new 0700 temp directory (never printed), a shape check,
+   `put-secret-value --secret-string file://<that file>`, the directory removed on exit
+   whatever happened, and the new key deleted if the put failed. After: one Active key,
+   the secret has one version (`AWSCURRENT`).)*
 9. **User**: fund the serving account (≤ $32.50, auto-pay and auto-reload off).
 10. **M4**: the M4 release becomes the migration's merge commit (update the M4 spec and
     handoff); the user runs the `images` dispatch; M4's apply with
