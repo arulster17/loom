@@ -193,7 +193,9 @@ serving:
    `loomengine` cannot read `/etc/loom/proxy/*` or `/proc/1/environ` passes (it prints
    `loom-sys engine_isolation ok`); the engine runs as `loomengine` bound to
    `127.0.0.1:8000` with `HF_HUB_OFFLINE=1` after the download.
-3. **Ports.** RunPod maps `8443/tcp` publicly (`public_port(pod, 8443)`) next to `22/tcp`;
+3. **Ports.** RunPod maps `8443/tcp` publicly (`public_port(pod, 8443)`, read from the
+   pod's `runtime.ports` on `GET /v2/pods/{id}`, since listings carry no ports) next to
+   `22/tcp`, on the same IP;
    the proxy's allowlist (`gateway_egress_cidrs`) sees the control plane's egress IP as
    the source address (no NAT in between); the gateway and the manager reach
    `https://<ip>:<mapped 8443>` with `server_name` = the pod id.
@@ -207,3 +209,8 @@ serving:
    (GPU name, driver, CUDA version) parse.
 6. **SIGHUP on the pod.** A certificate renewal over SSH reaches the running proxy
    (`loom-proxy reloaded <pid>`) while a stream stays open.
+7. **RunPod v2 create.** `POST /v2/pods` accepts the serving pod's body (201, not a 400 or
+   422: ports `22/tcp` and `8443/tcp`, `gpu.minCudaVersion`, `dataCenterIds`), and the
+   answer has a positive `cost`, the requested `gpu.id`, `gpu.count` and `cloud`, and a
+   US `dataCenterId`. On the first 2x H100 pod, whether `cost` is per pod or per GPU
+   ([runpod-v2-migration-spec.md](../../docs/runpod-v2-migration-spec.md), D10).

@@ -1,7 +1,8 @@
 # Scheduled RunPod reaper: terminates Loom's RunPod pods (and deletes Loom-named network
-# volumes) whose TTL has passed, independent of any laptop. Separate from the EC2 reaper
-# so neither role holds the other's power: only this role can read the RunPod key, and it
-# has no EC2 permissions. Code: bench/src/loom_bench/providers/runpod_reaper_lambda.py.
+# volumes) whose TTL has passed, and cancels Loom-named queued pods, independent of any
+# laptop. Separate from the EC2 reaper so neither role holds the other's power: only this
+# role can read the RunPod key, and it has no EC2 permissions.
+# Code: bench/src/loom_bench/providers/runpod_reaper_lambda.py.
 
 # The RunPod API key. Terraform creates the secret empty and never holds the value: put
 # it with `aws secretsmanager put-secret-value` (docs/aws-setup.md, step 8).

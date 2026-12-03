@@ -73,8 +73,9 @@ class Placement(_Strict):
     @field_validator("allowed_cuda_versions")
     @classmethod
     def _cuda_versions(cls, v: list[str]) -> list[str]:
-        # The values RunPod's REST API accepts (imported here: loom_bench.experiment is
-        # heavy and only this check needs it).
+        # The CUDA floors Loom accepts (the pod create sends the lowest as RunPod REST v2's
+        # `gpu.minCudaVersion`, docs/runpod-v2-migration-spec.md D1; imported here:
+        # loom_bench.experiment is heavy and only this check needs it).
         from loom_bench.experiment import RunpodCudaVersion
 
         known = get_args(RunpodCudaVersion)

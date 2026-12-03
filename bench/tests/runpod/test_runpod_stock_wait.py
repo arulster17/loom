@@ -17,7 +17,7 @@ import pytest
 from loom_bench.experiment import RunpodProviderSpec
 from loom_bench.providers.runpod_api import RunpodApiError
 
-from .fakes import FakeRunpod
+from .fakes import FakeRunpod, rest_path
 from .test_runpod_provider import BUCKET, NO_STOCK, REGION, FakeTime, provider, request, settings
 
 
@@ -34,11 +34,11 @@ def fake() -> FakeRunpod:
 
 
 def bodies(fake: FakeRunpod) -> list[dict]:
-    return fake.bodies("POST", "/v1/pods")
+    return fake.bodies("POST", rest_path("/pods"))
 
 
 async def test_a_create_goes_out_when_stock_appears(fake, s3, tmp_path, caplog) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK]  # the first, blind create
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK]  # the first, blind create
     fake.stock = [[], [], ["US-TX-3", "OC-AU-1"]]
     t = FakeTime()
     p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
@@ -57,7 +57,7 @@ async def test_a_create_goes_out_when_stock_appears(fake, s3, tmp_path, caplog) 
 
 
 async def test_stock_outside_the_specs_datacenters_is_ignored(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK]
     fake.stock = [["US-TX-3"], ["US-TX-3", "EUR-IS-2"]]
     t = FakeTime()
     spec = RunpodProviderSpec(kind="runpod", data_center_ids=["EUR-IS-2", "EU-NL-1"])
@@ -72,7 +72,7 @@ async def test_stock_outside_the_specs_datacenters_is_ignored(fake, s3, tmp_path
 async def test_a_refusal_despite_listed_stock_waits_the_backoff(fake, s3, tmp_path) -> None:
     # The listing can lag: a create aimed at a stocked datacenter may still be refused.
     # The same datacenters are not retried before the backoff; a new one is at once.
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK, NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK, NO_STOCK]
     fake.stock = [["US-TX-3"], ["US-TX-3"], ["US-TX-3", "US-TX-4"]]
     t = FakeTime()
     p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
@@ -88,7 +88,7 @@ async def test_a_refusal_despite_listed_stock_waits_the_backoff(fake, s3, tmp_pa
 async def test_listed_stock_that_keeps_refusing_is_retried_on_the_backoff(
     fake, s3, tmp_path
 ) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK, NO_STOCK, NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK, NO_STOCK, NO_STOCK]
     fake.stock = [["US-TX-3"]]  # listed throughout, refused twice
     t = FakeTime()
     p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
@@ -102,7 +102,7 @@ async def test_listed_stock_that_keeps_refusing_is_retried_on_the_backoff(
 async def test_a_failing_availability_query_falls_back_to_blind_creates(
     fake, s3, tmp_path, caplog
 ) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK, NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK, NO_STOCK]
     fake.stock = ["error"]
     t = FakeTime()
     p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
@@ -115,7 +115,7 @@ async def test_a_failing_availability_query_falls_back_to_blind_creates(
 
 
 async def test_the_deadline_still_ends_the_wait_with_nothing_created(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK] * 10
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK] * 10
     fake.stock = [[]]  # never any stock
     t = FakeTime()
     p = provider(
@@ -131,7 +131,7 @@ async def test_the_deadline_still_ends_the_wait_with_nothing_created(fake, s3, t
 
 
 async def test_the_poll_interval_is_a_setting(fake, s3, tmp_path) -> None:
-    fake.fail[("POST", "/v1/pods")] = [NO_STOCK]
+    fake.fail[("POST", rest_path("/pods"))] = [NO_STOCK]
     fake.stock = [[], ["US-TX-4"]]
     t = FakeTime()
     p = provider(

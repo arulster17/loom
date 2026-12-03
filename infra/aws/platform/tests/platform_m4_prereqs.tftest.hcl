@@ -367,7 +367,7 @@ run "m4_values_make_the_reaper_live" {
 
   assert {
     condition     = aws_lambda_function.serving_reaper.environment[0].variables["LOOM_RUNPOD_REAPER_DRY_RUN"] == "false"
-    error_message = "serving_reaper_dry_run = false sets LOOM_RUNPOD_REAPER_DRY_RUN=\"false\" (the only value the reaper reads as live, runpod_reaper_lambda.py:501)."
+    error_message = "serving_reaper_dry_run = false sets LOOM_RUNPOD_REAPER_DRY_RUN=\"false\" (the only value the reaper reads as live, runpod_reaper_lambda.py:863)."
   }
 
   assert {

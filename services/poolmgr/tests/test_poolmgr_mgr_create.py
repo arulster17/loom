@@ -33,6 +33,7 @@ from poolmgr_fakes import (
     unique_model_id,
 )
 
+from loom_bench.providers import runpod_contract as contract
 from loom_bench.providers.runpod_ssh import ssh_argv
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr.bootstrap import PAYLOAD_MARKER
@@ -76,13 +77,23 @@ async def test_cold_wake_creates_one_pod_warming_then_ready(env: FakeServing) ->
     assert "RUNPOD_SECRET" not in json.dumps(body)
     # US datacenters with stock only (FakeRunpod lists US-TX-3, US-TX-4 and EUR-IS-2).
     assert sorted(body["dataCenterIds"]) == ["US-TX-3", "US-TX-4"]
+    # RunPod REST v2 (docs/runpod-v2-migration-spec.md §4.2): one GPU type, a CUDA floor,
+    # the start script as `cmd` under `bash -c`, no volume, no `startSsh`.
     dep = deployment(config, model)
-    assert body["gpuTypeIds"] == [dep.gpu_type_id]
-    assert body["gpuCount"] == dep.gpu_count
-    assert body["containerDiskInGb"] == 80
-    assert body["allowedCudaVersions"] == ["13.0"]
-    assert body["interruptible"] is False
-    assert body["dockerStartCmd"] == [start_command()]
+    assert body["image"] == dep.spec.engine.image
+    assert body["cloud"] == "SECURE"
+    assert body["gpu"] == {
+        "id": dep.gpu_type_id,
+        "count": dep.gpu_count,
+        "minCudaVersion": "13.0",
+    }
+    assert body["disk"] == 80
+    assert body["entrypoint"] == ["bash", "-c"]
+    assert body["cmd"] == [start_command()]
+    for absent in ("mounts", "startSsh", "queue", "templateId", "args"):
+        assert absent not in body, absent
+    contract.check(body, "CreatePodRequest")
+    contract.assert_no_v1_keys(body)
 
     # Warming, with a decreasing Retry-After counted from the row's creation, down to the
     # 15 s floor.
@@ -127,7 +138,7 @@ async def test_cold_wake_creates_one_pod_warming_then_ready(env: FakeServing) ->
     assert row["proxy_port"] == pod.proxy_port and row["ssh_port"] == pod.ssh_port
     assert row["gpu_type_id"] == dep.gpu_type_id and row["gpu_count"] == dep.gpu_count
     assert row["data_center"] in ("US-TX-3", "US-TX-4")
-    assert row["cost_per_hr_micros"] >= 1_090_000  # costPerHr 1.09 (+ disk)
+    assert row["cost_per_hr_micros"] >= 1_090_000  # max(cost 1.09, listed 1.00) (+ disk)
     assert row["failure"] is None and row["terminated_at"] is None
     assert {"pod_created", *ENGINE_STAGES} <= set(row["stages"]), row["stages"]
 

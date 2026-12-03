@@ -19,15 +19,18 @@ Pieces
   starts `CLOCK_LAG_S` (an hour) behind real time, so a test may advance it by about an
   hour before a certificate issued at fake "now" is not valid yet in real time.
 
-- `FakeServingRunpod`: `FakeRunpod` (the bench's in-memory RunPod) whose created pods
-  are RUNNING with public IP 127.0.0.1 and the port mappings `22` -> a fake SSH port and
-  `<proxy_port>` -> a real loopback port reserved for the pod's proxy. It registers each
+- `FakeServingRunpod`: `FakeRunpod` (the bench's in-memory RunPod, REST v2) whose created
+  pods are RUNNING with `runtime.ports` on 127.0.0.1: `22` -> a fake SSH port and
+  `<proxy_port>` -> a real loopback port reserved for the pod's proxy. As in v2, only
+  `GET /v2/pods/{id}` carries them (listings have `runtime: null`). It registers each
   created pod with the `FakeServingExec`, and stops the pod's proxy and engine when the
   pod is terminated (REST DELETE or GraphQL podTerminate) or a test removes it. Knobs:
-  `mapping_delay` (listings/GETs before the mappings appear), `ambiguous` (creates that
-  make the pod but answer a 5xx or time out), `create_gate` (a POST /pods waits for this
+  `mapping_delay` (GETs by id before the ports appear), `ambiguous` (creates that make
+  the pod but answer a 5xx or time out), `create_gate` (a POST /v2/pods waits for this
   event: a create in flight), `terminate_fails` (REST DELETE and GraphQL podTerminate both
-  answer 500), plus FakeRunpod's own (`fail`, `stock`, `cost_per_hr`).
+  answer 500), plus FakeRunpod's own (`fail` keyed by `rest_path(...)`, `stock`,
+  `cost_per_hr`, `validate_creates`, `edit_create_answer`, ...). Every answer goes through
+  FakeRunpod's v2 contract check.
 
 - `FakeServingExec`: `SshExec` answering the pod exec protocol of `loom_poolmgr.bootstrap`
   for those pods:
@@ -103,7 +106,13 @@ from redis.asyncio import Redis
 from loom_bench.experiment import RUNPOD_GPU_TYPE_IDS
 from loom_bench.mock.config import MockConfig
 from loom_bench.mock.server import MockServer, create_app
-from loom_bench.providers.runpod_fake import REST, FakeRunpod
+from loom_bench.providers.runpod_fake import (
+    GRAPHQL_PATH,
+    FakeRunpod,
+    Problem,
+    injected,
+    rest_path,
+)
 from loom_bench.providers.runpod_ssh import ExecResult, SshTarget
 from loom_bench.registry import Registry, load_registry
 from loom_platform.db import libpq_url
@@ -135,6 +144,7 @@ from loom_poolmgr.spend import usd_micros
 CLOCK_LAG_S = 3600.0
 GRAPHQL_URL = "https://api.runpod.io/graphql"
 TOKEN_HEADER = "X-Loom-Pod-Token"
+_PODS = rest_path("/pods")
 # FakeRunpod's datacenters listing stock: two US ones and one elsewhere.
 US_STOCK = ("US-TX-3", "US-TX-4", "EUR-IS-2")
 # Mock engine timing: ~20 ms per token at low load, so a 100-token stream takes ~2 s.
@@ -868,84 +878,80 @@ class FakeServingRunpod(FakeRunpod):
         self.proxy_port = proxy_port
         self.stock = [list(stock)]
         self.stock_gpu = "NVIDIA L40S"
-        # Listings/GETs answered before a created pod gets its IP and port mappings.
+        # A create whose body names no datacenter lands here (a US one, as M4 asks).
+        self.data_center_id = US_STOCK[0]
+        # GETs by id answered before a created pod's ports appear in `runtime.ports`.
         self.mapping_delay = 0
         # Creates that make the pod but answer this status, or time out ("timeout").
         self.ambiguous: list[int | str] = []
-        # When set: a POST /pods waits (in RunPod's worker thread) until the event is set.
+        # When set: a POST /v2/pods waits (in RunPod's worker thread) until the event is set.
         self.create_gate: threading.Event | None = None
         # REST DELETE and GraphQL podTerminate both answer 500 (nothing is terminated).
         self.terminate_fails = False
-        self.create_times: list[float] = []  # the fake clock at each POST /pods
+        self.create_times: list[float] = []  # the fake clock at each POST /v2/pods
         self.terminated: list[str] = []  # pod ids terminated through the API
-        self._pending: dict[str, tuple[int, dict[str, int]]] = {}
+        self._pending: dict[str, tuple[int, dict[int, int]]] = {}
         self._rlock = threading.RLock()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        rest = request.url.path.removeprefix(httpx.URL(REST).path)
         gate = self.create_gate
-        if gate is not None and request.method == "POST" and rest == "/pods":
+        if gate is not None and request.method == "POST" and request.url.path == _PODS:
             gate.wait(60)  # outside the lock: listings and terminates still answer
         with self._rlock:
-            return self._handle(request)
+            response = self._handle(request)
+            self.check_response(request, response)
+            return response
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
-        rest = request.url.path.removeprefix(httpx.URL(REST).path)
-        on_rest = request.url.host == httpx.URL(REST).host
-        terminate = (on_rest and request.method == "DELETE" and rest.startswith("/pods/")) or (
-            not on_rest and b"podTerminate" in request.content
+        path = request.url.path
+        graphql = path == GRAPHQL_PATH
+        by_id = path.startswith(_PODS + "/")
+        terminate = (request.method == "DELETE" and by_id) or (
+            graphql and b"podTerminate" in request.content
         )
         if terminate and self.terminate_fails:
             self.requests.append(request)
-            return httpx.Response(500, json={"error": "injected: terminate failed"})
-        if on_rest and request.method == "POST" and rest == "/pods":
+            return injected(Problem(500, "injected: terminate failed"), graphql=graphql)
+        if request.method == "POST" and path == _PODS:
             self.create_times.append(self.clock())
             mode = self.ambiguous.pop(0) if self.ambiguous else None
-            response = super().handle(request)
+            response = self.respond(request)
             if response.status_code == 201:
                 self._serve(self.pods[response.json()["id"]])
                 if mode == "timeout":
                     raise httpx.ReadTimeout("injected: the create timed out", request=request)
                 if isinstance(mode, int):
-                    return httpx.Response(mode, json={"error": "injected", "status": mode})
+                    return injected(Problem(mode, "injected: the create made the pod"))
             return response
-        if on_rest and request.method == "GET" and (rest == "/pods" or rest.startswith("/pods/")):
+        if request.method == "GET" and by_id:
             self._count_get()
-        response = super().handle(request)
-        if (
-            on_rest
-            and request.method == "DELETE"
-            and rest.startswith("/pods/")
-            and response.status_code < 300
-        ):
-            self._gone(rest.removeprefix("/pods/"))
-        if not on_rest and b"podTerminate" in request.content:
+        response = self.respond(request)
+        if request.method == "DELETE" and by_id and 200 <= response.status_code < 300:
+            self._gone(path.removeprefix(_PODS + "/"))
+        if graphql and b"podTerminate" in request.content and response.status_code == 200:
             body = json.loads(request.content)
             self._gone(str((body.get("variables") or {}).get("podId")))
         return response
 
     def _serve(self, pod: dict[str, Any]) -> None:
+        """A created pod runs a fake serving pod; RunPod maps its 22/tcp and proxy port on
+        127.0.0.1 (served by `GET /v2/pods/{id}` only, after `mapping_delay` of them)."""
         fake = self.serving.register(pod["id"], pod["name"], dict(pod.get("env") or {}))
-        pod["desiredStatus"] = "RUNNING"
-        dcs = pod.get("dataCenterIds") or []
-        pod["machine"] = {**(pod.get("machine") or {}), "dataCenterId": dcs[0] if dcs else ""}
-        mappings = {"22": fake.ssh_port, str(self.proxy_port): fake.proxy_port}
+        pod["status"] = "RUNNING"
+        mappings = {22: fake.ssh_port, self.proxy_port: fake.proxy_port}
         if self.mapping_delay > 0:
-            pod["publicIp"] = ""
-            pod["portMappings"] = {}
+            self.set_ports(pod["id"], None)
             self._pending[pod["id"]] = (self.mapping_delay, mappings)
         else:
-            pod["publicIp"] = "127.0.0.1"
-            pod["portMappings"] = mappings
+            self.set_ports(pod["id"], "127.0.0.1", mappings)
 
     def _count_get(self) -> None:
+        """One GET by id answered: pending mappings come one step closer."""
         for pod_id, (left, mappings) in list(self._pending.items()):
-            pod = self.pods.get(pod_id)
-            if pod is None:
+            if pod_id not in self.pods:
                 self._pending.pop(pod_id)
             elif left <= 1:
-                pod["publicIp"] = "127.0.0.1"
-                pod["portMappings"] = mappings
+                self.set_ports(pod_id, "127.0.0.1", mappings)
                 self._pending.pop(pod_id)
             else:
                 self._pending[pod_id] = (left - 1, mappings)
@@ -957,7 +963,7 @@ class FakeServingRunpod(FakeRunpod):
     # Test controls --------------------------------------------------------------
 
     def snapshot(self) -> list[dict[str, Any]]:
-        """Every pod RunPod lists now (a copy)."""
+        """Every pod RunPod lists now (a copy, as stored: `runtime` null)."""
         with self._rlock:
             return [dict(p) for p in self.pods.values()]
 
@@ -975,25 +981,30 @@ class FakeServingRunpod(FakeRunpod):
         """RunPod lost the pod: it is no longer listed (not through the API)."""
         with self._rlock:
             self.pods.pop(pod_id, None)
+            self.set_ports(pod_id, None)
+            self._pending.pop(pod_id, None)
         self.serving.pod_gone(pod_id)
 
     def set_status(self, pod_id: str, status: str) -> None:
         """E.g. EXITED: still listed, but its container (proxy, engine) is gone."""
         with self._rlock:
-            self.pods[pod_id]["desiredStatus"] = status
+            self.pods[pod_id]["status"] = status
         if status != "RUNNING":
             self.serving.pod_gone(pod_id)
 
     def creates(self) -> list[dict[str, Any]]:
-        """Every POST /pods body."""
-        return [b for b in self.bodies("POST", "/v1/pods") if isinstance(b, dict)]
+        """Every POST /v2/pods body."""
+        return [b for b in self.bodies("POST", _PODS) if isinstance(b, dict)]
 
     def terminate_requests(self, pod_id: str) -> int:
         """REST DELETEs and GraphQL podTerminates of `pod_id` (answered or refused)."""
         n = 0
         for r in list(self.requests):
-            if (r.method == "DELETE" and r.url.path == f"/v1/pods/{pod_id}") or (
-                r.method == "POST" and b"podTerminate" in r.content and pod_id.encode() in r.content
+            if (r.method == "DELETE" and r.url.path == f"{_PODS}/{pod_id}") or (
+                r.method == "POST"
+                and r.url.path == GRAPHQL_PATH
+                and b"podTerminate" in r.content
+                and pod_id.encode() in r.content
             ):
                 n += 1
         return n

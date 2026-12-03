@@ -151,8 +151,9 @@ How it works:
    rejects any source address other than the gateway's Elastic IP, forwards only `POST
    /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, `GET /health` and
    `GET /metrics`, flushes every streamed chunk immediately, logs no request bodies.
-6. **Gateway.** Connects to `<public ip>:<mapped port>` (read from the RunPod API, as
-   `runpod_api.public_ssh` reads the SSH mapping), verifies the server certificate
+6. **Gateway.** Connects to `<public ip>:<mapped port>` (read from the RunPod API's
+   `runtime.ports` on `GET /v2/pods/{id}`, as `runpod_api.public_ssh` reads the SSH
+   mapping; listings carry no ports), verifies the server certificate
    against the CA **and** that its name is the expected pod id, and keeps pooled
    HTTP/1.1 keep-alive connections (the proxy offers only `http/1.1`): one per concurrent
    request, closed after httpx's default 5 s idle, so a request after an idle gap pays a
@@ -199,7 +200,7 @@ a broken pod is replaced, not repaired.
 
 | Check | How often | Unhealthy when | Action |
 |---|---|---|---|
-| Pod state (RunPod API, `pod_loss()` from the bench) | 30 s | `EXITED`, `TERMINATED` or gone | Out of routing at once; replace |
+| Pod state (RunPod API, `pod_loss()` from the bench) | 30 s | `EXITED`, `ERROR`, `TERMINATED` or gone | Out of routing at once; replace |
 | Proxy + engine `GET /health` | 10 s | 3 failures in a row (30 s) | Out of routing; replace if not back within 2 min |
 | Engine progress (`/metrics`) | 10 s | requests running but no new tokens for 60 s | Out of routing; replace |
 | Live traffic (gateway) | per request | 3 connect errors or 5xx in a row | Circuit open for 30 s, then one probe |
@@ -317,7 +318,7 @@ the gateway's last read, until it aborts (about one round trip and one step).
 | Running and waiting requests, KV-cache use, preemptions, prefix-cache hit rate, prompt and generation token counters | vLLM `/metrics` through the proxy, scraped every 15 s | The same metrics the Lab records server-side |
 | GPU utilisation and memory | RunPod API pod runtime (per-GPU utilisation, as the console shows) | No exporter in the pod; to verify the fields in M4 |
 | Replica states, cold-start stages, pod hourly price | Pool manager | Stages named as the bench's (`pod_created` ... `first_token`) |
-| **Cost per 1M tokens served** per model | (pod-hours x the pod's API `costPerHr` + streaming egress) / tokens billed in `usage_events`, per hour and per day | Next to the Lab's prediction at SLO (8B: $0.1032 per 1M blended on chat; 70B FP8: $0.546 at 1k/1k). Their ratio is the **effective utilisation**, the number that says whether the prices hold |
+| **Cost per 1M tokens served** per model | (pod-hours x the pod's API `cost` + streaming egress) / tokens billed in `usage_events`, per hour and per day | Next to the Lab's prediction at SLO (8B: $0.1032 per 1M blended on chat; 70B FP8: $0.546 at 1k/1k). Their ratio is the **effective utilisation**, the number that says whether the prices hold |
 | Token reconciliation | Hourly: sum of `usage_events` tokens against the vLLM counters' increase | Must match exactly; any gap alerts |
 | RunPod spend | Pool manager accrual against the RunPod balance | Only exact with a RunPod account Loom does not share (open question 2) |
 
@@ -347,7 +348,7 @@ affected (cached input is priced as input).
 
 ### Always on (24/7)
 
-Measured hourly rates: RunPod's API `costPerHr` plus container disk, as accrued in the
+Measured hourly rates: RunPod's API price (`costPerHr` in v1, `cost` in v2) plus container disk, as accrued in the
 real runs (1x L40S in 7a8237d0, 80 GB disk; 2x H100 SXM in 9f0853d7, 260 GB disk).
 
 | | Per hour | Per day | Per month (730 h) |

@@ -8,23 +8,43 @@ from typing import Any
 
 from loom_bench.providers import runpod_fake
 from loom_bench.providers.aws_ssm import required_vars
-from loom_bench.providers.runpod_fake import FAKE_KEY, GRAPHQL, REST
+from loom_bench.providers.runpod_fake import (
+    FAKE_KEY,
+    GRAPHQL,
+    GRAPHQL_PATH,
+    REST,
+    REST_PATH,
+    Problem,
+    rest_path,
+)
 from loom_bench.providers.runpod_ssh import ExecResult, SshTarget
 
-__all__ = ["FAKE_KEY", "GRAPHQL", "REST", "FakeRunpod", "create_response_fixture"]
+__all__ = [
+    "FAKE_KEY",
+    "GRAPHQL",
+    "GRAPHQL_PATH",
+    "REST",
+    "REST_PATH",
+    "FakeRunpod",
+    "Problem",
+    "create_response_fixture",
+    "rest_path",
+]
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def create_response_fixture() -> dict[str, Any]:
-    """Shape of a real `POST /pods` response (spike, 2026-10-06), ids and env redacted.
-    Tests monkeypatch this name to change the shape of the pods `FakeRunpod` creates."""
+    """A v2 `POST /v2/pods` 201 answer (`runpod_fake.create_response_fixture`). Tests
+    monkeypatch this name to change the shape of the pods `FakeRunpod` creates."""
     return runpod_fake.create_response_fixture()
 
 
 class FakeRunpod(runpod_fake.FakeRunpod):
     """`loom_bench.providers.runpod_fake.FakeRunpod` (moved there so other packages can
-    use it), with its pod template taken from this module's `create_response_fixture`."""
+    use it; it models RunPod REST v2: wrapped, paginated lists, `rest_path()` for `fail`
+    keys and `bodies()`), with its pod template taken from this module's
+    `create_response_fixture`."""
 
     def _pod_template(self) -> dict[str, Any]:
         return create_response_fixture()

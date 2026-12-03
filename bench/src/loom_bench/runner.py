@@ -1747,7 +1747,7 @@ class ReapedResource(BaseModel):
     resource_id: str
     experiment_id: uuid.UUID | None
     ttl_at: datetime | None  # None: found by a provider reaper, never recorded in this DB
-    action: str  # terminated | gone | would terminate | skipped: ...
+    action: str  # terminated | gone | would terminate | terminate failed | skipped: ...
 
 
 async def reap(
@@ -1768,7 +1768,9 @@ async def reap(
     instance AWS no longer lists ended itself at its TTL (`self-ttl`). With a
     RunPod API client (`runpod`), `runpod_reaper` does the same for pods named
     `{runpod_prefix}-…` that carry `LOOM_MANAGED=true`; an expired recorded pod
-    RunPod no longer lists was terminated by its own TTL watchdog.
+    RunPod no longer lists was terminated by its own TTL watchdog. A pod whose
+    terminate failed (`runpod_reaper.ReapFailed`) is still running: its action is
+    `terminate failed` and its row stays live, so the next run retries it.
     """
     from loom_bench.providers.mock import MockProvider
 
@@ -1787,12 +1789,17 @@ async def reap(
         clients = list(ec2) if isinstance(ec2, list | tuple) else [ec2]
         aws_ids = await asyncio.to_thread(aws_reaper.reap_regions, clients, now, dry_run=dry_run)
     pod_ids: list[str] = []
+    pod_failed: list[str] = []
     if runpod is not None:
         from loom_bench.providers import runpod_reaper
 
-        pod_ids = await asyncio.to_thread(
-            runpod_reaper.reap, runpod, now, prefix=runpod_prefix, dry_run=dry_run
-        )
+        try:
+            pod_ids = await asyncio.to_thread(
+                runpod_reaper.reap, runpod, now, prefix=runpod_prefix, dry_run=dry_run
+            )
+        except runpod_reaper.ReapFailed as e:
+            # Those still run: never "gone", never marked terminated; the next run retries.
+            pod_ids, pod_failed = e.reaped, e.failed
     out: list[ReapedResource] = []
     for provider, resource_id, experiment_id, ttl_at in expired:
         by = TerminatedBy.REAPER
@@ -1802,12 +1809,14 @@ async def reap(
             action = "skipped: runpod not configured"
         elif dry_run:
             action = "would terminate"
+        elif provider == "runpod" and resource_id in pod_failed:
+            action = "terminate failed"
         elif provider in ("aws_ec2", "runpod"):
             gone = resource_id not in (aws_ids if provider == "aws_ec2" else pod_ids)
             action, by = ("gone", TerminatedBy.SELF_TTL) if gone else ("terminated", by)
         else:
             action = "terminated" if resource_id in killed else "gone"
-        if not dry_run and not action.startswith("skipped"):
+        if not dry_run and action in ("terminated", "gone"):
             with session_scope(db_url) as s:
                 repo.mark_terminated(s, provider=provider, resource_id=resource_id, by=by, at=now)
         out.append(
@@ -1826,9 +1835,13 @@ async def reap(
             resource_id=rid,
             experiment_id=None,
             ttl_at=None,
-            action="would terminate" if dry_run else "terminated",
+            action=action,
         )
-        for provider, ids in (("aws_ec2", aws_ids), ("runpod", pod_ids))
+        for provider, ids, action in (
+            ("aws_ec2", aws_ids, "would terminate" if dry_run else "terminated"),
+            ("runpod", pod_ids, "would terminate" if dry_run else "terminated"),
+            ("runpod", pod_failed, "terminate failed"),
+        )
         for rid in ids
         if rid not in recorded
     ]

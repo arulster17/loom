@@ -21,10 +21,16 @@ from poolmgr_fakes import (
     unique_model_id,
 )
 
+from loom_bench.providers.runpod_fake import rest_path
 from loom_platform.pool import PoolState, Replica, set_pool
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr.manager import ManagerLocked
-from loom_poolmgr.provider import pod_name
+from loom_poolmgr.provider import ProviderError, pod_name
+
+
+def pod_gets(env: FakeServing, pod_id: str) -> int:
+    """GETs by id of `pod_id` (the only read that carries its ports in RunPod v2)."""
+    return len(env.runpod.bodies("GET", rest_path(f"/pods/{pod_id}")))
 
 
 def add_listed_pods(env: FakeServing, model: str) -> dict[str, str]:
@@ -34,20 +40,20 @@ def add_listed_pods(env: FakeServing, model: str) -> dict[str, str]:
     return {
         "orphan": env.runpod.add_pod(
             name=pod_name(model, t),
-            desiredStatus="RUNNING",
+            status="RUNNING",
             env={"LOOM_MANAGED": "true", "LOOM_ROLE": "serving", "LOOM_MODEL": model},
         )["id"],
         "bench": env.runpod.add_pod(
             name=f"loom-bench-exp-{t + 3600}-abcdef",
-            desiredStatus="RUNNING",
+            status="RUNNING",
             env={"LOOM_MANAGED": "true", "LOOM_EXPERIMENT": "exp"},
         )["id"],
         "unmanaged": env.runpod.add_pod(
             name=pod_name(model, t),  # an exact serving name, but no LOOM_MANAGED=true
-            desiredStatus="RUNNING",
+            status="RUNNING",
             env={"LOOM_MODEL": model},
         )["id"],
-        "other": env.runpod.add_pod(name="jupyter-notebook", desiredStatus="RUNNING", env={})["id"],
+        "other": env.runpod.add_pod(name="jupyter-notebook", status="RUNNING", env={})["id"],
     }
 
 
@@ -113,6 +119,60 @@ async def test_ready_pod_is_adopted_and_rekeyed(env: FakeServing) -> None:
     assert len(env.runpod.creates()) == 1
     (row,) = await env.rows(model)
     assert row["state"] == "ready" and row["pod_id"] == pod.pod_id
+
+
+async def test_adoption_reads_each_ready_pod_by_id(env: FakeServing) -> None:
+    """docs/runpod-v2-migration-spec.md D4: RunPod v2 lists pods without ports
+    (`runtime: null`), so adoption reads each ready pod by id before re-keying it; on the
+    listing record alone every adoption would fail and terminate a healthy pod."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    listing = env.runpod.api().list_pods()
+    (listed,) = [p for p in listing if p["id"] == pod.pod_id]
+    assert listed["runtime"] is None, "the fake's listing carries ports: this test is moot"
+    gets = pod_gets(env, pod.pod_id)
+
+    second = env.manager(config)
+    await second.start()
+    assert pod_gets(env, pod.pod_id) > gets, "adoption did not read the pod by id"
+    assert pod.bootstraps[-1] == "reloaded"
+    pool = await env.pool(model)
+    assert pool.state == "ready" and pool.replicas == (pod.replica(),)
+    assert env.runpod.terminate_requests(pod.pod_id) == 0
+    (row,) = await env.rows(model)
+    assert row["state"] == "ready" and row["failure"] is None
+
+
+async def test_failed_get_at_adoption_fails_start_and_touches_no_pod(env: FakeServing) -> None:
+    """D4, §10 item 11: the GET runs before any action, outside `_adopt`'s failure path:
+    when it fails, `start()` fails like a failed listing, no pod is failed or terminated,
+    and the next manager adopts the pod."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    # Every attempt of one GET (the client tries 3 times).
+    env.runpod.fail[("GET", rest_path(f"/pods/{pod.pod_id}"))] = [(503, "unavailable")] * 3
+
+    second = env.manager(config)
+    with pytest.raises(ProviderError):
+        await second.start()
+    assert env.runpod.has(pod.pod_id)
+    assert env.runpod.terminate_requests(pod.pod_id) == 0
+    (row,) = await env.rows(model)
+    assert row["state"] == "ready" and row["failure"] is None, row
+
+    third = env.manager(config)
+    await third.start()
+    pool = await env.pool(model)
+    assert pool.state == "ready" and pool.replicas == (pod.replica(),)
+    assert env.runpod.terminate_requests(pod.pod_id) == 0
 
 
 async def test_orphan_terminated_and_other_pods_untouched(

@@ -42,7 +42,7 @@ from loom_bench.store.db import session_scope, upgrade
 from loom_bench.store.models import BenchExperiment
 from loom_bench.workloads.profiles import load_profile
 
-from .fakes import FakeRunpod, ok, script_array, script_var
+from .fakes import FakeRunpod, ok, rest_path, script_array, script_var
 from .test_runpod_e2e import BUCKET, PodSim, s3_key
 
 pytestmark = [pytest.mark.timeout(240), pytest.mark.xdist_group("runpod-e2e")]
@@ -219,23 +219,26 @@ def test_the_reproduction_completes_and_terminates_its_pod(repro):
     result, fake, _, _, _ = repro
     assert result.outcome.status.value == "completed", result.outcome.reason
     assert result.new_run_id is not None
-    assert len(fake.bodies("POST", "/v1/pods")) == 1
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1
     assert fake.pods == {}
 
 
 def test_the_pod_is_the_originals(repro):
     _, fake, _, _, runs = repro
-    (body,) = fake.bodies("POST", "/v1/pods")
+    (body,) = fake.bodies("POST", rest_path("/pods"))
     hw = runs[0]["provenance"]["config"]["hardware"]
     launch = runs[0]["provenance"]["config"]["launch"]
-    assert body["cloudType"] == "SECURE"
-    assert body["gpuTypeIds"] == [hw["gpu_type_id"]] == ["NVIDIA L40S"]
-    assert body["gpuCount"] == hw["gpus"] == 1
-    assert body["containerDiskInGb"] == hw["disk_gb"] == 80
-    assert body["volumeInGb"] == 0
-    assert body["allowedCudaVersions"] == hw["allowed_cuda_versions"] == ["13.0"]
-    assert body["imageName"] == launch["image"]
-    assert body["interruptible"] is False
+    assert body["cloud"] == "SECURE"
+    assert body["gpu"]["id"] == hw["gpu_type_id"] == "NVIDIA L40S"
+    assert body["gpu"]["count"] == hw["gpus"] == 1
+    assert body["disk"] == hw["disk_gb"] == 80
+    assert "mounts" not in body
+    # The stored hardware keeps v1's list (its config hash is unchanged, D1); v2 gets
+    # its lowest version as the floor.
+    assert hw["allowed_cuda_versions"] == ["13.0"]
+    assert body["gpu"]["minCudaVersion"] == "13.0"
+    assert "allowedCudaVersions" not in body["gpu"]
+    assert body["image"] == launch["image"]
 
 
 def test_the_engine_command_is_the_stored_launch(repro):

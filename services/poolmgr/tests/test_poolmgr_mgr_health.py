@@ -75,12 +75,12 @@ async def replacements(
 # ----------------------------------------------------------------- pod state
 
 
-@pytest.mark.parametrize("loss", ["gone", "exited"])
+@pytest.mark.parametrize("loss", ["gone", "exited", "error"])
 @pytest.mark.parametrize("demand", [True, False])
 async def test_pod_lost_is_out_of_routing_and_replaced_only_with_demand(
     env: FakeServing, loss: str, demand: bool
 ) -> None:
-    """Pod state rule: gone from the listing or EXITED: out of routing now,
+    """Pod state rule: gone from the listing, EXITED or ERROR: out of routing now,
     `terminated_by = runpod`; replaced if there is demand, not otherwise."""
     model = unique_model_id()
     manager, pod = await ready(env, model)
@@ -88,7 +88,7 @@ async def test_pod_lost_is_out_of_routing_and_replaced_only_with_demand(
     if loss == "gone":
         env.runpod.remove_pod(pod.pod_id)
     else:
-        env.runpod.set_status(pod.pod_id, "EXITED")
+        env.runpod.set_status(pod.pod_id, loss.upper())
     await set_demand(env, model, demand)
     await tick(manager, env.clock, advance=5)
     assert not await routed(env, model, pod)

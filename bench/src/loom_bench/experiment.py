@@ -123,9 +123,11 @@ RUNPOD_GPU_TYPE_IDS: dict[str, str] = {
 }
 
 
-# The values RunPod's REST API accepts in a pod's `allowedCudaVersions` (its schema enum,
-# from a 400 on 2026-11-02 that rejected "13.1"/"13.2": "value must be one of '13.0',
-# '12.9', ... '11.8'"). Hosts whose drivers report a newer CUDA still fall under "13.0".
+# The CUDA floors Loom accepts for a RunPod pod: REST v1's `allowedCudaVersions` enum (a
+# 400 on 2026-11-02 rejected "13.1"/"13.2": "value must be one of '13.0', '12.9', ...
+# '11.8'"), kept as is (docs/runpod-v2-migration-spec.md D1). REST v2 gets the lowest
+# listed version as `gpu.minCudaVersion`, a numeric floor that hosts reporting newer
+# CUDA (13.2 today) meet; v2's own `allowedCudaVersions` matches exactly and is not sent.
 RunpodCudaVersion = Literal[
     "13.0", "12.9", "12.8", "12.7", "12.6", "12.5", "12.4", "12.3", "12.2", "12.1", "12.0", "11.8"
 ]
@@ -140,9 +142,10 @@ class RunpodProviderSpec(_Strict):
     instance_type: str | None = None  # default: the cell's hardware.instance_types.runpod
     gpu_type_id: str | None = None  # default: RUNPOD_GPU_TYPE_IDS[hardware.gpu]
     container_disk_gb: PositiveInt = 80
-    # CUDA versions the host driver must support; the pinned vLLM image needs 13.0.
-    # RunPod's REST API accepts only `RunpodCudaVersion` values here (newest "13.0", which
-    # hosts with newer drivers fall under): anything else is a 400 at pod create.
+    # CUDA versions the host driver must support; the pinned vLLM image needs 13.0. Only
+    # `RunpodCudaVersion` values load. The pod create sends the lowest as v2's
+    # `gpu.minCudaVersion` floor (D1), so hosts with newer drivers qualify. Part of the
+    # config hash: the stored value stays a list.
     allowed_cuda_versions: Annotated[list[RunpodCudaVersion], Field(min_length=1)] = Field(
         default_factory=lambda: list[RunpodCudaVersion](["13.0"])
     )

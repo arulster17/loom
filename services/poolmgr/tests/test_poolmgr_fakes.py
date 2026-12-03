@@ -11,7 +11,9 @@ import asyncio
 import hashlib
 import secrets
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 from poolmgr_fakes import (
     FakeClock,
@@ -25,7 +27,11 @@ from poolmgr_fakes import (
     proxy_get,
     unique_model_id,
 )
+from poolmgr_faults import RunpodFaults
 
+from loom_bench.providers import runpod_contract as contract
+from loom_bench.providers.runpod_contract import ContractError
+from loom_bench.providers.runpod_fake import REST, rest_path
 from loom_bench.providers.runpod_ssh import RemoteCommandError, SshTarget, run_detached
 from loom_poolmgr import scripts
 from loom_poolmgr.bootstrap import (
@@ -82,6 +88,34 @@ def pod_secrets(pki: Pki, pod_id: str) -> PodSecrets:
     )
 
 
+def serving_body(model: str, **kw: Any) -> dict[str, Any]:
+    """A v2 create body shaped like the pool manager's (docs/runpod-v2-migration-spec.md
+    §4.2), written out here so these tests do not depend on `RunpodServing.pod_body`."""
+    body: dict[str, Any] = {
+        "name": f"loom-serve-{model}-1790000000-abcdef",
+        "image": "vllm/vllm-openai@sha256:" + "0" * 64,
+        "cloud": "SECURE",
+        "gpu": {"id": "NVIDIA L40S", "count": 1, "minCudaVersion": "13.0"},
+        "disk": 40,
+        "ports": ["22/tcp", "8443/tcp"],
+        "entrypoint": ["bash", "-c"],
+        "cmd": ["echo serve"],
+        "env": {"LOOM_MANAGED": "true", "LOOM_ROLE": "serving", "LOOM_MODEL": model},
+        "dataCenterIds": ["US-TX-3", "US-TX-4"],
+    }
+    body.update(kw)
+    return body
+
+
+def mapped(pod: dict[str, Any]) -> dict[int, tuple[str, int]]:
+    """private port -> (ip, public port) from a v2 pod's `runtime.ports`."""
+    return {
+        e["private"]: (e["ip"], e["public"])
+        for e in (pod.get("runtime") or {}).get("ports") or []
+        if e.get("type") == "tcp" and isinstance(e.get("public"), int)
+    }
+
+
 class Pod:
     """One fake pod created through the fake RunPod API, plus how to reach it."""
 
@@ -95,19 +129,16 @@ class Pod:
         self.model = unique_model_id()
 
     async def create(self) -> tuple[str, SshTarget]:
-        body = {
-            "name": f"loom-serve-{self.model}-1790000000-abcdef",
-            "ports": ["22/tcp", "8443/tcp"],
-            "env": {"LOOM_MANAGED": "true", "LOOM_ROLE": "serving", "LOOM_MODEL": self.model},
-        }
-        created = await asyncio.to_thread(self.api.create_pod, body)
+        created = await asyncio.to_thread(self.api.create_pod, serving_body(self.model))
+        assert created["status"] == "PROVISIONING"
         pod = await asyncio.to_thread(self.api.get_pod, created["id"])
         assert pod is not None
-        assert pod["publicIp"] == "127.0.0.1"
-        assert set(pod["portMappings"]) == {"22", "8443"}
+        ports = mapped(pod)
+        assert set(ports) == {22, 8443}
+        assert {ip for ip, _ in ports.values()} == {"127.0.0.1"}
         target = SshTarget(
             host="127.0.0.1",
-            port=int(pod["portMappings"]["22"]),
+            port=ports[22][1],
             key_path=Path("/nonexistent"),
             known_hosts=Path("/nonexistent"),
         )
@@ -270,3 +301,150 @@ async def test_fake_clock_sleep_waits_for_advance() -> None:
     assert not task.done()
     clock.advance(1)
     await asyncio.wait_for(task, 1)
+
+
+# --- FakeServingRunpod and RunpodFaults speak RunPod REST v2 -------------------------------
+# (docs/runpod-v2-migration-spec.md D14, §6.2): every answer passes FakeRunpod's contract
+# check (closed v2 schemas, no v1 keys), and the helpers the manager tests assert with
+# (`creates()`, `terminate_requests()`) see real requests, so a negative assertion built on
+# them can fail.
+
+
+@pytest.fixture
+def serving(tmp_path: Path) -> FakeServingRunpod:
+    clock = FakeClock()
+    return FakeServingRunpod(FakeServingExec(tmp_path / "pods", clock=clock), clock=clock)
+
+
+def http(rp: FakeServingRunpod) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(rp.handle), base_url=REST)
+
+
+def test_serving_create_list_and_get_are_v2(serving: FakeServingRunpod) -> None:
+    model = unique_model_id()
+    with http(serving) as c:
+        r = c.post("/pods", json=serving_body(model))
+        assert r.status_code == 201, r.text
+        created = r.json()
+        contract.check(created, "PodClosed")
+        assert created["status"] == "PROVISIONING" and created["dataCenterId"] == "US-TX-3"
+        listed = c.get("/pods", params={"includeClusterPods": "true", "limit": "1000"}).json()
+        contract.check(listed, "ListPodsResponseClosed")
+        (pod,) = listed["pods"]
+        assert pod["status"] == "RUNNING"
+        assert pod["runtime"] is None and pod["ssh"]["direct"] is None
+        got = c.get(f"/pods/{created['id']}").json()
+    contract.check(got, "PodClosed")
+    ports = mapped(got)
+    assert set(ports) == {22, 8443} and {ip for ip, _ in ports.values()} == {"127.0.0.1"}
+    assert got["ssh"]["direct"]["port"] == ports[22][1]
+    assert serving.creates() == [serving_body(model)]  # the positive sibling of `== []`
+    assert serving.of(model) == [created["id"]]
+    assert serving.contract_errors == []
+
+
+def test_a_v1_serving_body_is_refused_and_creates_no_pod(serving: FakeServingRunpod) -> None:
+    v1 = {
+        "name": "loom-serve-x-1790000000-abcdef",
+        "imageName": "vllm/vllm-openai",
+        "gpuTypeIds": ["NVIDIA L40S"],
+        "gpuCount": 1,
+        "dockerStartCmd": ["echo"],
+    }
+    with http(serving) as c:
+        r = c.post("/pods", json=v1)
+    assert r.status_code == 422 and r.headers["content-type"] == "application/problem+json"
+    assert serving.pods == {} and len(serving.creates()) == 1
+
+
+def test_mapping_delay_counts_gets_by_id_not_listings(serving: FakeServingRunpod) -> None:
+    serving.mapping_delay = 2
+    with http(serving) as c:
+        pod_id = c.post("/pods", json=serving_body(unique_model_id())).json()["id"]
+        for _ in range(3):
+            c.get("/pods")
+        assert mapped(c.get(f"/pods/{pod_id}").json()) == {}
+        assert set(mapped(c.get(f"/pods/{pod_id}").json())) == {22, 8443}
+
+
+def test_set_status_is_the_v2_status(serving: FakeServingRunpod) -> None:
+    with http(serving) as c:
+        pod_id = c.post("/pods", json=serving_body(unique_model_id())).json()["id"]
+        serving.set_status(pod_id, "EXITED")
+        got = c.get(f"/pods/{pod_id}").json()
+    assert got["status"] == "EXITED" and got["runtime"] is None
+
+
+def test_terminate_requests_count_rest_deletes_and_graphql(serving: FakeServingRunpod) -> None:
+    with http(serving) as c:
+        first = c.post("/pods", json=serving_body(unique_model_id())).json()["id"]
+        second = c.post("/pods", json=serving_body(unique_model_id())).json()["id"]
+        assert serving.terminate_requests(first) == 0
+        r = c.delete(f"/pods/{first}")
+        assert (r.status_code, r.content) == (204, b"")
+        r = c.post(
+            "https://api.runpod.test/graphql",
+            json={
+                "query": "mutation T($podId: String!) { podTerminate(input: {podId: $podId}) }",
+                "variables": {"podId": second},
+            },
+        )
+        assert r.status_code == 200
+    assert serving.terminate_requests(first) == 1 and serving.terminate_requests(second) == 1
+    assert serving.terminated == [first, second]
+    assert not serving.has(first) and not serving.has(second)
+
+
+def test_terminate_fails_answers_problem_json(serving: FakeServingRunpod) -> None:
+    serving.terminate_fails = True
+    with http(serving) as c:
+        pod_id = c.post("/pods", json=serving_body(unique_model_id())).json()["id"]
+        r = c.delete(f"/pods/{pod_id}")
+        assert r.status_code == 500 and r.headers["content-type"] == "application/problem+json"
+        contract.check(r.json(), "ErrorResponseClosed")
+    assert serving.has(pod_id) and serving.terminate_requests(pod_id) == 1
+
+
+def test_an_ambiguous_create_makes_the_pod_and_answers_an_error(
+    serving: FakeServingRunpod,
+) -> None:
+    serving.ambiguous = [502]
+    with http(serving) as c:
+        r = c.post("/pods", json=serving_body(unique_model_id()))
+    assert r.status_code == 502 and r.headers["content-type"] == "application/problem+json"
+    assert len(serving.pods) == 1
+
+
+def test_injected_create_failures_use_rest_path_keys(serving: FakeServingRunpod) -> None:
+    serving.fail[("POST", rest_path("/pods"))] = [
+        (400, "There are no instances currently available")
+    ]
+    with http(serving) as c:
+        r = c.post("/pods", json=serving_body(unique_model_id()))
+        assert r.status_code == 400
+        assert r.json()["detail"] == "There are no instances currently available"
+    assert serving.pods == {}
+    with pytest.raises(ValueError):
+        serving.fail[("POST", "/v1/pods")] = [500]
+
+
+def test_runpod_faults_hide_pods_in_the_v2_envelope(serving: FakeServingRunpod) -> None:
+    faults = RunpodFaults(serving)
+    faults.lag = 1
+    with http(serving) as c:
+        pod_id = c.post("/pods", json=serving_body(unique_model_id())).json()["id"]
+        first = c.get("/pods").json()
+        assert first["pods"] == [] and first["pagination"]["hasNextPage"] is False
+        assert [p["id"] for p in c.get("/pods").json()["pods"]] == [pod_id]
+        assert c.get(f"/pods/{pod_id}").status_code == 200
+        faults.listing_fails = True
+        r = c.get("/pods")
+        assert r.status_code == 503 and r.headers["content-type"] == "application/problem+json"
+    assert faults.listings == 2
+    assert serving.contract_errors == []
+
+
+def test_a_serving_answer_with_a_v1_key_fails_the_contract(serving: FakeServingRunpod) -> None:
+    serving.add_pod(name="other", desiredStatus="RUNNING")
+    with http(serving) as c, pytest.raises(ContractError, match="desiredStatus"):
+        c.get("/pods")

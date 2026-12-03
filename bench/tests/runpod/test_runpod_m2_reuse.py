@@ -13,7 +13,16 @@ from loom_bench.providers.runpod_api import public_ssh
 from loom_bench.providers.runpod_fake import FakeRunpod, create_response_fixture
 from loom_bench.providers.runpod_ssh import generate_keypair
 
-POD = {"publicIp": "203.0.113.7", "portMappings": {"22": 28813, "8443": 28814}}
+IP = "203.0.113.7"
+
+
+def ports(*mapped: tuple[int, int], ip: str | None = IP) -> dict:
+    """A pod as `GET /v2/pods/{id}` answers it: its mapped ports in `runtime.ports` (D4)."""
+    entries = [{"private": p, "public": pub, "type": "tcp", "ip": ip} for p, pub in mapped]
+    return {"runtime": {"uptime": 10, "ports": entries}}
+
+
+POD = ports((22, 28813), (8443, 28814))
 
 
 def public_port(pod: dict, port: int) -> tuple[str, int] | None:
@@ -44,7 +53,9 @@ def test_user_agent_is_sent_on_every_call() -> None:
     api.list_pods()
     api.get_pod(pod["id"])
     api.terminate_pod(pod["id"])
-    assert {r.url.host for r in rp.requests} == {"rest.runpod.test", "api.runpod.test"}
+    # v2: REST and GraphQL share one host; both were called.
+    assert {r.url.host for r in rp.requests} == {"api.runpod.test"}
+    assert {r.url.path for r in rp.requests} >= {"/v2/pods", "/graphql"}
     assert [r.headers["User-Agent"] for r in rp.requests] == ["loom-poolmgr"] * len(rp.requests)
     # Still authenticated as before.
     assert all(r.headers["Authorization"].startswith("Bearer ") for r in rp.requests)
@@ -61,8 +72,8 @@ def test_public_port_finds_any_mapped_port() -> None:
 def test_public_port_generalises_public_ssh() -> None:
     for pod in (
         POD,
-        {"publicIp": "203.0.113.7", "portMappings": {"8443": 1}},
-        {"publicIp": "", "portMappings": {"22": 1}},
+        ports((8443, 1)),
+        ports((22, 1), ip=None),
         create_response_fixture(),
     ):
         assert public_port(pod, 22) == public_ssh(pod)
@@ -71,11 +82,11 @@ def test_public_port_generalises_public_ssh() -> None:
 @pytest.mark.parametrize(
     "pod",
     [
-        {"publicIp": "203.0.113.7", "portMappings": {"22": 28813}},  # 8443 not mapped yet
-        {"publicIp": "", "portMappings": {"8443": 28814}},  # no IP yet
-        {"publicIp": None, "portMappings": {"8443": 28814}},
-        {"publicIp": "203.0.113.7", "portMappings": {}},
-        {"publicIp": "203.0.113.7", "portMappings": None},
+        ports((22, 28813)),  # 8443 not mapped yet
+        ports((8443, 28814), ip=None),  # no IP yet
+        ports(),
+        {"runtime": {"ports": None}},
+        {"runtime": None},  # a listing's record, or a pod not RUNNING
         {},
     ],
 )
@@ -84,7 +95,7 @@ def test_public_port_is_none_until_runpod_assigns_it(pod: dict) -> None:
 
 
 def test_public_port_on_the_create_response_is_none() -> None:
-    """RunPod's create answer has no IP or mappings yet."""
+    """RunPod's create answer has no runtime (no IP or mappings) yet."""
     assert public_port(create_response_fixture(), 8443) is None
 
 

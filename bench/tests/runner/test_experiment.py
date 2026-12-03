@@ -406,8 +406,9 @@ def test_runpod_spec_defaults_and_rejects_bad_fields():
 
 @pytest.mark.parametrize("version", ["13.1", "13.2", "14.0"])
 def test_runpod_cuda_versions_outside_runpods_list_fail_at_load(version):
-    # RunPod's REST API refused "13.1"/"13.2" with a 400 at pod create (2b2b18f6,
-    # 2026-11-02); the spec now refuses them before anything is created.
+    # REST v1 refused "13.1"/"13.2" with a 400 at pod create (2b2b18f6, 2026-11-02). v2
+    # takes the lowest listed version as a floor (D1), but the accepted set stays v1's:
+    # widening it is a separate decision, and the pinned images need 13.0.
     with pytest.raises(ValidationError):
         RunpodProviderSpec(kind="runpod", allowed_cuda_versions=["13.0", version])
     assert RunpodProviderSpec(kind="runpod").allowed_cuda_versions == ["13.0"]

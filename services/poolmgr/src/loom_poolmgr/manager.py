@@ -27,13 +27,13 @@ leaves the pool hash at once, and is terminated on the first tick at least
 
 **Failures** (§11 "Failure and restart rules"). A pod is lost only after two consecutive
 listings requested after its id was known leave it out, or a GET confirms it gone (or a
-listing shows it EXITED/TERMINATED); a lost pod is terminated before its row is marked.
-A terminate RunPod refuses leaves the row `failed`, counted against `max_replicas` and
-spend, and is retried every tick. A row whose pod id is unknown (an ambiguous create, a
-create task that crashed or was stopped mid-way) stays `failed` and counted until a later
-listing shows no pod with its name, or the pod found by name is terminated. Any
-unexpected exception in a create task fails the row; a `creating`/`bootstrapping` row
-with no live task is failed by the next tick.
+listing shows it ERROR/EXITED/TERMINATED); a lost pod is terminated before its row is
+marked. A terminate RunPod refuses leaves the row `failed`, counted against
+`max_replicas` and spend, and is retried every tick. A row whose pod id is unknown (an
+ambiguous create, a create task that crashed or was stopped mid-way) stays `failed` and
+counted until a later listing shows no pod with its name, or the pod found by name is
+terminated. Any unexpected exception in a create task fails the row; a
+`creating`/`bootstrapping` row with no live task is failed by the next tick.
 
 **Demand** (§5 step 1): a live wake key `loom:pool:<model>:wake`, or a ready model with a
 request within `idle_stop_s` (0: never idle): one in flight on a pod's `/metrics`, or a
@@ -49,7 +49,20 @@ serving.yaml) is permanent. After a restart `crash_loop` and `price_too_high` ar
 recomputed from the last hour's rows, counting only failures after the model's last
 `reset` (kept in Redis, `loom:poolmgr:reset:<model>`), by the same rule as live; the spend
 guard trips again by itself. Adopted pods count as demand at adoption, and adoption takes
-every pod out of the pool hashes before re-keying them.
+every pod out of the pool hashes before re-keying them. Each pod to adopt is read by id
+first (RunPod's v2 listings carry no ports); a failed read fails `start()` before any pod is
+touched.
+
+**Refused pods** (docs/runpod-v2-migration-spec.md D5, D9, D10). A pod RunPod made but the
+provider refuses (`PodInfo.refusal`) gets its id and cost on the row first, so its spend
+counts; then no price (`price_unknown`) holds the model `price_too_high`, and a GPU, cloud
+or datacenter mismatch fails the pod (counted toward `crash_loop`). A row's rate is
+`max(RunPod's cost, the listed price) + disk`, and a pod of 2 or more GPUs whose cost x GPUs
+is under 1.5 x the listed per-pod price is refused `price_too_high` (the cost reads per GPU).
+An ambiguous create (no answer, a 5xx, or a 2xx Loom cannot use) whose pod is found by name
+and terminated gets that pod's id and a cost floor (listed + disk) on the row; a 2xx Loom
+cannot use repeats on every attempt, so it fails as `create_unusable` (counted toward
+`crash_loop`), while a timeout or 5xx stays `create_failed` (backoff only).
 
 **No capacity.** A create refused for capacity (or failing without making a pod) is
 retried while demand lasts, `capacity.backoff_s[n]` after the n-th consecutive refusal
@@ -132,6 +145,7 @@ from loom_poolmgr.pki import (
     write_gateway_cert,
 )
 from loom_poolmgr.provider import (
+    PRICE_UNKNOWN,
     CreateFailed,
     Deployment,
     Endpoints,
@@ -183,7 +197,8 @@ class ManagerLocked(RuntimeError):
 
 
 class PodLost(RuntimeError):
-    """RunPod no longer lists the pod, or lists it EXITED/TERMINATED."""
+    """RunPod no longer lists the pod, or lists it in a gone status (ERROR, EXITED,
+    TERMINATED: `provider.GONE_STATUSES`)."""
 
 
 class CaExpiring(RuntimeError):
@@ -1283,9 +1298,25 @@ class PoolManager:
             self._capacity_failure(model, created, no_capacity=False)
             failure = f"create_failed: {e}"[:500]
             if isinstance(e, CreateFailed) and e.ambiguous:
+                if e.unusable:
+                    # A 2xx Loom cannot use repeats on every attempt: counted toward
+                    # `crash_loop` (not a NOT_REPLACEMENTS prefix), so a persistent one holds
+                    # the model rather than looping on the backoff (spec D10).
+                    failure = f"create_unusable: {e}"[:500]
                 if e.cleaned:
-                    # The pod the create made anyway was found by name and terminated.
+                    # The pod the create made anyway was found by name and terminated. It
+                    # was billed for its short life: record its id and a cost floor (listed
+                    # + disk; RunPod's own price never arrived), so its spend counts.
                     pod.known_id = e.cleaned[0]
+                    floor = (dep.listed_price_per_hr_micros or 0) + dep.disk_per_hr_micros
+                    await self._update(
+                        pod,
+                        pod_id=e.cleaned[0],
+                        cost_per_hr_micros=floor or None,
+                        gpu_type_id=dep.gpu_type_id,
+                        gpu_count=dep.gpu_count,
+                    )
+                    self._count_failure(pod, failure, self.clock())
                     await self._terminated(pod, by="manager", failure=failure)
                 else:
                     # A pod may still appear under this name: keep the row counted until
@@ -1301,9 +1332,11 @@ class PoolManager:
         self._capacity.pop(model, None)
         now = self.clock()
         api_cost = info.cost_per_hr_micros
-        cost = (api_cost if api_cost is not None else dep.listed_price_per_hr_micros or 0) + (
-            dep.disk_per_hr_micros
-        )
+        listed = dep.listed_price_per_hr_micros
+        # Spend never counts less than the listed price (docs/runpod-v2-migration-spec.md
+        # D10): whether RunPod's v2 `cost` is per pod or per GPU is unverified on
+        # multi-GPU pods. The disk is billed apart from `cost`.
+        cost = max(api_cost or 0, listed or 0) + dep.disk_per_hr_micros
         await self._update(
             pod,
             pod_id=info.pod_id,
@@ -1313,8 +1346,36 @@ class PoolManager:
             data_center=info.data_center,
             stages={"pod_created": round(now - created, 3)},
         )
-        listed = dep.listed_price_per_hr_micros
+        if info.refusal is not None:
+            await self._refused(pod, info)
+            await self._publish(model)
+            return
         ratio = Decimal(str(self.config.spend.max_price_ratio))
+        if (
+            listed is not None
+            and api_cost is not None
+            and dep.gpu_count >= 2
+            and api_cost * dep.gpu_count * 2 < listed * 3
+        ):
+            # cost x count < 1.5 x listed: RunPod's `cost` reads as per GPU, where Loom
+            # (prices.yaml, the ratio guard, the spend) needs per pod (D10). A real price cut
+            # deeper than 25% on a 2-GPU pod trips this too: update bench/prices.yaml.
+            log.error(
+                "pod %s (%s) has %d GPUs and costs $%.4f/h, under 1.5 x bench/prices.yaml "
+                "$%.4f: RunPod's cost looks per GPU, not per pod; terminating; check the "
+                "price, then `loom-poolmgr reset %s`",
+                info.pod_id,
+                model,
+                dep.gpu_count,
+                api_cost / 1e6,
+                listed / 1e6,
+                model,
+            )
+            self.metrics.creates.labels(model, "price_too_high").inc()
+            self._holds[model] = "price_too_high"
+            await self._fail(pod, "price_too_high", now=now)
+            await self._publish(model)
+            return
         if listed is not None and api_cost is not None and Decimal(api_cost) > listed * ratio:
             log.error(
                 "pod %s (%s) costs $%.4f/h, above bench/prices.yaml $%.4f x %s: terminating; "
@@ -1346,6 +1407,31 @@ class PoolManager:
             log.error("bootstrap of pod %s (%s) failed: %s", pod.pod_id, model, _describe(e))
             await self._fail(pod, f"bootstrap: {_describe(e)}", now=self.clock())
         await self._publish(model)
+
+    async def _refused(self, pod: _Pod, info: PodInfo) -> None:
+        """The provider made the pod but refuses it (`PodInfo.refusal`; its id and cost are
+        already on the row, so it is billed). No price: hold the model `price_too_high`, as
+        the ratio guard does (the hold outlives a restart and needs a `reset`); any other
+        refusal (wrong GPU or cloud, outside the datacenters) is a counted failure, so a
+        repeating one ends in `crash_loop`. Both terminate the pod through `_fail`."""
+        model = pod.model
+        now = self.clock()
+        if info.refusal == PRICE_UNKNOWN:
+            log.error(
+                "pod %s (%s): RunPod reported no cost for it, so the price check cannot run; "
+                "terminating; once RunPod reports one, `loom-poolmgr reset %s`",
+                info.pod_id,
+                model,
+                model,
+            )
+            self.metrics.creates.labels(model, "price_too_high").inc()
+            self._holds[model] = "price_too_high"
+            await self._fail(pod, "price_too_high", now=now)
+            return
+        refusal = info.refusal or "refused"
+        log.error("pod %s (%s) refused at create: %s", info.pod_id, model, refusal)
+        self.metrics.creates.labels(model, "error").inc()
+        await self._fail(pod, refusal, now=now)
 
     async def _bootstrap(self, pod: _Pod, dep: Deployment, info: PodInfo) -> None:
         h = self.config.health
@@ -1620,22 +1706,39 @@ class PoolManager:
         by_name = {p.name: p for p in listing}
         matched: set[str] = set()
         adopt: list[tuple[_Pod, PodInfo]] = []
+        # Every read before any action: a provider error here (a listing or a GET) fails
+        # start() with no pod failed or terminated, and the restarted manager tries again.
+        found: list[tuple[PodRow, PodInfo | None, str | None]] = []
         for row in rows:
-            pod = _Pod(row, watch_seq=self._listing_seq)
-            self._pods[row.id] = pod
             info = by_id.get(row.pod_id) if row.pod_id else by_name.get(row.pod_name)
+            listed_id = None if info is None else info.pod_id
             if info is None and row.pod_id is not None:
                 info = await self.provider.get(row.pod_id)  # the listing may lag
-            if info is not None:
-                matched.add(info.pod_id)
-                pod.known_id = info.pod_id
+            elif (
+                info is not None
+                and not info.gone
+                and row.state == "ready"
+                and row.model_id in self.config.models
+            ):
+                # A listing record has no ports (RunPod v2: `runtime` is null in listings),
+                # so a pod to adopt is read by id. Here, not in `_adopt`, whose failures
+                # terminate the pod (docs/runpod-v2-migration-spec.md D4).
+                info = await self.provider.get(info.pod_id)
+            found.append((row, info, listed_id))
+        for row, info, listed_id in found:
+            pod = _Pod(row, watch_seq=self._listing_seq)
+            self._pods[row.id] = pod
+            known_id = info.pod_id if info is not None else listed_id
+            if known_id is not None:
+                matched.add(known_id)
+                pod.known_id = known_id
             if info is None or info.gone:
                 log.warning(
                     "pod %s (%s) went away while no manager ran",
                     row.pod_id or row.pod_name,
                     row.model_id,
                 )
-                if row.pod_id is None and info is None:
+                if row.pod_id is None and known_id is None:
                     pod.no_pod = True  # the listing shows no pod with its name
                 await self._terminate(pod, by="runpod")
                 continue

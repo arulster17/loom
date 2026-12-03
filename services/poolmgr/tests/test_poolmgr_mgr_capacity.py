@@ -22,6 +22,7 @@ from poolmgr_fakes import (
     unique_model_id,
 )
 
+from loom_bench.providers.runpod_fake import rest_path
 from loom_platform.pool import wake_key
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr.manager import PoolManager
@@ -31,11 +32,12 @@ NO_CAPACITY = "There are no instances currently available"
 
 def no_capacity(env: FakeServing, how: str) -> None:
     """RunPod answers no capacity: no US datacenter lists stock, or the create is refused
-    with RunPod's no-capacity message (RunpodApiError.no_capacity)."""
+    with a v2 capacity 400 (`RunpodApiError.no_capacity`, docs/runpod-v2-migration-spec.md
+    D2)."""
     if how == "stock":
         env.runpod.stock = [["EUR-IS-2"]]
     else:
-        env.runpod.fail[("POST", "/v1/pods")] = [(500, NO_CAPACITY)] * 50
+        env.runpod.fail[("POST", rest_path("/pods"))] = [(400, NO_CAPACITY)] * 50
 
 
 async def attempts(env: FakeServing, model: str) -> list[float]:
@@ -180,6 +182,102 @@ async def test_ambiguous_create_finds_pod_by_name_and_terminates_it(
     (made,) = [p for p in env.pods.snapshot() if p.name == first["name"]]
     assert not env.runpod.has(made.pod_id), "the pod an ambiguous create made was left"
     assert env.runpod.terminate_requests(made.pod_id) >= 1
-    for row in await env.rows(model):
-        if row["pod_name"] == first["name"]:
-            assert row["state"] in ("failed", "terminated"), row
+    (row,) = [r for r in await env.rows(model) if r["pod_name"] == first["name"]]
+    assert row["state"] == "terminated", row
+    # The pod was billed for its short life: its id and a cost floor (listed + disk) are
+    # on the row, so its spend counts toward the month. A transient answer is not counted
+    # toward `crash_loop` (`create_failed`, backoff only).
+    assert row["pod_id"] == made.pod_id, row
+    assert row["cost_per_hr_micros"] is not None and row["cost_per_hr_micros"] >= 1_000_000, row
+    assert row["failure"].startswith("create_failed"), row["failure"]
+
+
+async def test_unusable_2xx_create_answer_is_counted_and_billed(env: FakeServing) -> None:
+    """A 2xx create answer Loom cannot use (here a 200; also a 201 without an `id` or a
+    202) repeats on every attempt: the pod it made is found by name and terminated, its
+    id and a cost floor are recorded, and the failure counts toward `crash_loop`, so a
+    persistent bad answer holds the model instead of creating and terminating a paid pod
+    every backoff step outside the spend guard (docs/runpod-v2-migration-spec.md D10)."""
+    model = unique_model_id()
+    config = serving_config([model], lifecycle={"max_replacements_per_hour": 1})
+    manager = env.manager(config)
+    await manager.start()
+    env.runpod.ambiguous = [200] * 10
+    for _ in range(60):
+        await env.wake(model)
+        await tick(manager, env.clock, advance=5)
+        if (await env.pool(model)).reason == "crash_loop":
+            break
+    pool = await env.pool(model)
+    assert (pool.state, pool.reason) == ("unavailable", "crash_loop")
+    rows = await env.rows(model)
+    assert len(rows) == 2, rows
+    for row in rows:
+        assert row["failure"].startswith("create_unusable"), row["failure"]
+        assert row["state"] == "terminated", row
+        assert row["pod_id"] and not env.runpod.has(row["pod_id"]), row
+        assert row["cost_per_hr_micros"] >= 1_000_000, row
+    await run_ticks(env, manager, model, 30, wake=True)
+    assert len(env.runpod.creates()) == 2, "a create while held"
+
+
+async def test_queued_create_answer_is_counted(env: FakeServing) -> None:
+    """A 202 (queued; Loom never sends `queue`) is cancelled and nothing is found by name:
+    the row waits for a listing to settle its name, and the failure counts toward
+    `crash_loop` like any unusable 2xx answer."""
+    model = unique_model_id()
+    config = serving_config([model], lifecycle={"max_replacements_per_hour": 1})
+    manager = env.manager(config)
+    await manager.start()
+    env.runpod.queue_creates = True
+    for _ in range(60):
+        await env.wake(model)
+        await tick(manager, env.clock, advance=5)
+        if (await env.pool(model)).reason == "crash_loop":
+            break
+    pool = await env.pool(model)
+    assert (pool.state, pool.reason) == ("unavailable", "crash_loop")
+    rows = await env.rows(model)
+    assert len(rows) == 2, rows
+    for row in rows:
+        assert row["failure"].startswith("create_unusable"), row["failure"]
+        assert row["pod_id"] is None, row
+
+
+async def test_capacity_400_at_create_is_no_capacity(env: FakeServing) -> None:
+    """D2: a create refused with a v2 capacity 400 is `no_capacity` (the pool's reason,
+    the row's failure), with no pod; the next attempt waits for the backoff."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    no_capacity(env, "create")
+    t0 = env.clock()
+    await env.wake(model)
+    await tick(manager, env.clock)
+    assert len(env.runpod.creates()) == 1
+    (row,) = await env.rows(model)
+    assert row["failure"] == "no_capacity" and row["pod_id"] is None, row
+    assert (await env.pool(model)).reason == "no_capacity"
+    await run_ticks(env, manager, model, 12, wake=True)
+    offsets = [round(t - t0) for t in await attempts(env, model)]
+    assert offsets == [0, 10], offsets
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [(400, "request could not be processed"), (500, NO_CAPACITY), (422, NO_CAPACITY)],
+)
+async def test_create_refusal_without_capacity_text_at_400_is_create_failed(
+    env: FakeServing, refusal: tuple[int, str]
+) -> None:
+    """D2: only a 400 with a capacity phrase is capacity. A rule violation (400), a 5xx
+    (even naming capacity) or a 422 is `create_failed`."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    env.runpod.fail[("POST", rest_path("/pods"))] = [refusal]
+    await env.wake(model)
+    await tick(manager, env.clock)
+    (row,) = await env.rows(model)
+    assert row["failure"].startswith("create_failed"), row["failure"]
+    assert (await env.pool(model)).reason != "no_capacity"

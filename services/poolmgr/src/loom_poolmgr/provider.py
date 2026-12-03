@@ -30,8 +30,13 @@ POD_NAME_RE = re.compile(
     r"^loom-serve-(?P<model>[a-z0-9.-]+)-(?P<epoch>\d{10})-(?P<hex>[0-9a-f]{6})$"
 )
 
-# RunPod's desiredStatus values that mean the pod can no longer serve (bench `pod_loss`).
-GONE_STATUSES = frozenset({"EXITED", "TERMINATED"})
+# RunPod's (v2) `status` values that mean the pod can no longer serve (bench `pod_loss`).
+# PROVISIONING and STARTING are not lost, nor is a status RunPod adds later: the ready or
+# bootstrap timeout ends those (docs/runpod-v2-migration-spec.md D6).
+GONE_STATUSES = frozenset({"ERROR", "EXITED", "TERMINATED"})
+# `PodInfo.refusal` of a created pod whose price RunPod did not report (the manager holds
+# the model as `price_too_high`, as for a price above the ratio).
+PRICE_UNKNOWN = "price_unknown"
 
 
 def pod_name(model_id: str, created_epoch: float, suffix: str | None = None) -> str:
@@ -60,13 +65,15 @@ class Deployment:
     gpu_type_id: str  # RunPod id, from RUNPOD_GPU_TYPE_IDS[spec.hardware.gpu]
     gpu_count: int  # spec.hardware.gpus_per_replica
     container_disk_gb: int  # placement.container_disk_gb[model_id]
-    # bench/prices.yaml's price of spec.hardware.instance_types.runpod: the price check, and
-    # the spend when RunPod reports no costPerHr. None with `provider: local`
+    # bench/prices.yaml's price of spec.hardware.instance_types.runpod (per pod, all GPUs):
+    # the price check, and the floor of the spend rate (the manager accrues
+    # max(RunPod's `cost`, this) + disk). None with `provider: local`
     # (`build_deployments`): no price check and nothing accrues to the month's spend.
     # Tests on the fake provider set their own.
     listed_price_per_hr_micros: int | None
-    # The container disk's price per hour (bench/prices.yaml storage), added to RunPod's
-    # costPerHr for spend; 0 when unknown, and with `provider: local`.
+    # The container disk's price per hour (bench/prices.yaml storage), added to the pod's
+    # rate for spend (RunPod's `cost` is compute only); 0 when unknown, and with
+    # `provider: local`.
     disk_per_hr_micros: int = 0
 
 
@@ -85,7 +92,8 @@ class PodInfo:
 
     pod_id: str
     name: str
-    # RunPod's desiredStatus: CREATED, RUNNING, EXITED, TERMINATED (local: RUNNING/EXITED).
+    # RunPod's `status`: PROVISIONING, STARTING, RUNNING, EXITED, ERROR, TERMINATED (local:
+    # RUNNING/EXITED).
     status: str
     # The pod's env as the provider reports it (LOOM_MANAGED, LOOM_ROLE, LOOM_MODEL);
     # never holds a secret (the manager puts none in a pod's env).
@@ -94,8 +102,15 @@ class PodInfo:
     gpu_type_id: str | None = None
     gpu_count: int | None = None
     data_center: str | None = None
-    # The provider's own record (RunPod's pod JSON: publicIp, portMappings, ...).
+    # The provider's own record (RunPod's v2 pod JSON; `runtime.ports` only from a GET by
+    # id, listings carry `runtime: null`).
     raw: Mapping[str, Any] = field(default_factory=dict)
+    # Set only by `RunpodServing.create`: the pod was made but must not be used
+    # (docs/runpod-v2-migration-spec.md D5, D9, D10). `PRICE_UNKNOWN` (no positive `cost`,
+    # even after one GET), "mismatch: ..." (the answer's GPU type, GPU count or cloud is not
+    # what was asked), "placement: <datacenter>" (outside the configured prefixes). The
+    # manager records the pod's id and cost, then fails it.
+    refusal: str | None = None
 
     @property
     def managed(self) -> bool:
@@ -113,23 +128,33 @@ class ProviderError(RuntimeError):
 
 
 class NoCapacity(ProviderError):
-    """No GPU of the type in any allowed datacenter (RunPod's no-capacity answer, or no
-    US datacenter listing stock). Nothing was created."""
+    """No GPU of the type in any allowed datacenter (RunPod's no-capacity answer: a create
+    400 whose `detail` names capacity, `RunpodApiError.no_capacity`; or no US datacenter
+    listing stock). Nothing was created."""
 
 
 class CreateFailed(ProviderError):
-    """A create failed. `ambiguous`: it failed without a clear answer (timeout, 5xx), so
-    a pod may exist under its name; `cleaned` lists the pods found by that name and
-    terminated before this was raised. An ambiguous create with nothing cleaned may still
-    surface a pod later: the caller keeps the name accounted for until a later listing
-    shows no pod with it (spec §11 "Failure and restart rules")."""
+    """A create failed. `ambiguous`: it failed without a clear answer (timeout, 5xx, a
+    2xx Loom cannot use such as a 202 "queued"), so a pod may exist under its name;
+    `cleaned` lists the pods found by that name and terminated before this was raised. An
+    ambiguous create with nothing cleaned may still surface a pod later: the caller keeps
+    the name accounted for until a later listing shows no pod with it (spec §11 "Failure
+    and restart rules"). `unusable`: the answer was a 2xx Loom cannot use (a 200, a 202, a
+    201 without an `id`); unlike a timeout or a 5xx it repeats on every attempt, so the
+    manager counts it toward `crash_loop` (docs/runpod-v2-migration-spec.md D10)."""
 
     def __init__(
-        self, message: str, *, ambiguous: bool = False, cleaned: tuple[str, ...] = ()
+        self,
+        message: str,
+        *,
+        ambiguous: bool = False,
+        cleaned: tuple[str, ...] = (),
+        unusable: bool = False,
     ) -> None:
         super().__init__(message)
         self.ambiguous = ambiguous
         self.cleaned = cleaned
+        self.unusable = unusable
 
 
 class ServingProvider(Protocol):
@@ -146,13 +171,18 @@ class ServingProvider(Protocol):
         ...
 
     async def get(self, pod_id: str) -> PodInfo | None:
-        """One pod by id (RunPod's GET /pods/{id}), or None once it is gone."""
+        """One pod by id (RunPod's GET /v2/pods/{id}, the only read that carries its
+        ports), or None once it is gone."""
         ...
 
     async def terminate(self, pod_id: str) -> None:
-        """Terminate (never stop). Idempotent: an unknown or gone pod (404) is success."""
+        """Terminate (never stop). Idempotent: an unknown or gone pod (RunPod's 404 `pod
+        not found`) is success."""
         ...
 
     def endpoints(self, pod: PodInfo) -> Endpoints | None:
-        """The pod's public IP and mapped proxy and SSH ports, or None until assigned."""
+        """The pod's public IP and mapped proxy and SSH ports, or None until assigned.
+        Needs a record read by id (`get`, or the create answer), not a listing record.
+        Raises `ProviderError` for a pod that can never serve (RunPod: placed outside the
+        configured datacenters, or a port mapped on a hostname)."""
         ...

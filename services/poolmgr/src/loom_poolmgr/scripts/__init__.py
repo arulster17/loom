@@ -1,6 +1,6 @@
 """The serving pod's shell scripts (docs/phase1-m2-spec.md §5, §11 "Serve scripts").
 
-- `serve_start`: the pod's start command (RunPod's `dockerStartCmd`, `bash -c`): the
+- `serve_start`: the pod's start command (RunPod's `cmd`, under `bash -c`): the
   lease watchdog and sshd;
 - `serve_bootstrap`: over SSH (`bash -s`) with the secrets after it on stdin: the two
   uids, the proxy's files, the proxy;

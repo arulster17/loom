@@ -1,0 +1,1817 @@
+{
+ "x-loom-source": {
+  "url": "https://api.runpod.io/v2/openapi.json",
+  "title": "Runpod REST API",
+  "version": "2.0.0",
+  "openapi": "3.1.0",
+  "sha256": "ee63b7d169e48cfdd7bc7caf28c0c595c07bea8e9507c73cea67cbee6aa8f180",
+  "fetched": "2026-12-03",
+  "generator": "scripts/vendor_runpod_openapi.py",
+  "roots": [
+   "Pod",
+   "CreatePodRequest",
+   "ListPodsResponse",
+   "ListNetworkVolumesResponse",
+   "ListQueuedPodsResponse",
+   "NetworkVolume",
+   "QueuedPod",
+   "ErrorResponse",
+   "ConflictResponse",
+   "Pagination"
+  ],
+  "closed": [
+   "ConflictResponseClosed",
+   "CpuConfigClosed",
+   "ErrorResponseClosed",
+   "GpuConfigClosed",
+   "ListNetworkVolumesResponseClosed",
+   "ListPodsResponseClosed",
+   "ListQueuedPodsResponseClosed",
+   "NetworkVolumeClosed",
+   "PaginationClosed",
+   "PodClosed",
+   "PodGlobalNetworkingClosed",
+   "PodGpuUtilizationClosed",
+   "PodRuntimeClosed",
+   "PodRuntimePortClosed",
+   "PodSshClosed",
+   "PodSshEndpointClosed",
+   "QueuedPodClosed",
+   "UtilizationClosed"
+  ]
+ },
+ "components": {
+  "schemas": {
+   "Pod": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/ContainerConfig"
+     },
+     {
+      "type": "object",
+      "required": [
+       "id",
+       "name",
+       "status",
+       "actions",
+       "image",
+       "args",
+       "disk",
+       "mounts",
+       "ports",
+       "env",
+       "registry",
+       "cloud",
+       "dataCenterId",
+       "cudaVersion",
+       "ssh",
+       "template",
+       "cost",
+       "locked",
+       "runtime",
+       "createdAt",
+       "startedAt",
+       "globalNetworking"
+      ],
+      "properties": {
+       "costCenter": {
+        "$ref": "#/components/schemas/ResourceCostCenter"
+       },
+       "tags": {
+        "$ref": "#/components/schemas/ResourceTags"
+       },
+       "id": {
+        "type": "string",
+        "examples": [
+         "pod_abc123"
+        ]
+       },
+       "name": {
+        "type": "string",
+        "examples": [
+         "my-training-pod"
+        ]
+       },
+       "status": {
+        "$ref": "#/components/schemas/PodStatus"
+       },
+       "actions": {
+        "type": "array",
+        "description": "Valid state transitions for the current status.",
+        "items": {
+         "$ref": "#/components/schemas/PodAction"
+        }
+       },
+       "mounts": {
+        "$ref": "#/components/schemas/Mounts"
+       },
+       "gpu": {
+        "description": "Present for GPU pods; omitted from CPU pods.",
+        "allOf": [
+         {
+          "$ref": "#/components/schemas/GpuConfig"
+         }
+        ]
+       },
+       "cpu": {
+        "description": "Present for CPU pods; omitted from GPU pods.",
+        "allOf": [
+         {
+          "$ref": "#/components/schemas/CpuConfig"
+         }
+        ]
+       },
+       "cloud": {
+        "$ref": "#/components/schemas/Cloud"
+       },
+       "dataCenterId": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "description": "Data center where the pod is running (assigned by scheduler)",
+        "examples": [
+         "US-TX-3"
+        ]
+       },
+       "cudaVersion": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "description": "CUDA version reported by the host machine. Retained while the pod is stopped — a stopped pod keeps its machine assignment and resumes onto the same host. Null means unknown or not applicable (CPU pods, or a host that has not reported one), not that CUDA is absent.",
+        "examples": [
+         "12.8"
+        ]
+       },
+       "ssh": {
+        "allOf": [
+         {
+          "$ref": "#/components/schemas/PodSsh"
+         }
+        ],
+        "description": "SSH connection details, via the Runpod proxy or directly to the pod's published `22/tcp` port."
+       },
+       "cluster": {
+        "description": "Cluster membership; omitted from a standalone pod. Member pods are managed through `/v2/clusters/{id}` — they are excluded from `GET /v2/pods` by default (pass `includeClusterPods=true` to include them) and cannot be modified or deleted via the pod endpoints.",
+        "allOf": [
+         {
+          "$ref": "#/components/schemas/PodCluster"
+         }
+        ]
+       },
+       "template": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "description": "ID of the template this pod was created from",
+        "examples": [
+         null
+        ]
+       },
+       "cost": {
+        "type": "number",
+        "format": "float",
+        "description": "The pod's hourly compute rate in USD. It's returned in every status, including `EXITED`, so it isn't what you're paying right now: a stopped pod isn't billed for compute, only for its volume disk.",
+        "examples": [
+         0.35
+        ]
+       },
+       "locked": {
+        "type": "boolean",
+        "description": "Whether the pod is locked (prevents stopping or resetting)",
+        "examples": [
+         false
+        ]
+       },
+       "globalNetworking": {
+        "$ref": "#/components/schemas/PodGlobalNetworking"
+       },
+       "runtime": {
+        "description": "Live utilization metrics. Null when the pod is not RUNNING, and when listing pods with `GET /v2/pods`; fetch a single pod by ID to obtain metrics.",
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/PodRuntime"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "createdAt": {
+        "type": "string",
+        "format": "date-time",
+        "examples": [
+         "2026-03-13T20:00:00Z"
+        ]
+       },
+       "startedAt": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "format": "date-time",
+        "examples": [
+         "2026-03-13T20:00:00Z"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "CreatePodRequest": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/ContainerConfig"
+     },
+     {
+      "if": {
+       "not": {
+        "required": [
+         "templateId"
+        ]
+       }
+      },
+      "then": {
+       "required": [
+        "image"
+       ]
+      }
+     },
+     {
+      "type": "object",
+      "required": [
+       "name"
+      ],
+      "description": "Request body for creating a pod. Exactly one of `gpu` or `cpu`\nmust be set — enforced at the handler layer. For CPU pods, memory\nis derived by the API from the selected flavor's RAM multiplier;\nclients provide only CPU flavor and vCPU count. CPU pods support\ncontainer disk, network volumes, and a global volume;\n`mounts.persistent` is invalid when `cpu` is set.\n\n`image` is required unless `templateId` is set.\n",
+      "properties": {
+       "name": {
+        "type": "string",
+        "minLength": 1,
+        "examples": [
+         "my-training-pod"
+        ]
+       },
+       "cloud": {
+        "allOf": [
+         {
+          "$ref": "#/components/schemas/Cloud"
+         }
+        ],
+        "default": "SECURE",
+        "description": "Cloud tier. Defaults to `SECURE` when omitted."
+       },
+       "cpu": {
+        "$ref": "#/components/schemas/CreateCpuConfig"
+       },
+       "dataCenterIds": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        },
+        "description": "Preferred data centers for placement. Omit or pass an empty\narray to let the scheduler choose.\n",
+        "examples": [
+         [
+          "US-TX-3"
+         ]
+        ]
+       },
+       "globalNetworking": {
+        "type": "boolean",
+        "default": false,
+        "description": "Enable global networking, giving the pod a private IP reachable across data centers. Requires an NVIDIA GPU and a global-networking-enabled data center. See `GET /v2/catalog/datacenters` (`globalNetwork`) for eligible data centers.",
+        "examples": [
+         false
+        ]
+       },
+       "gpu": {
+        "$ref": "#/components/schemas/CreateGpuConfig"
+       },
+       "mounts": {
+        "$ref": "#/components/schemas/Mounts"
+       },
+       "startJupyter": {
+        "type": "boolean",
+        "default": false,
+        "description": "Create-time flag telling the provisioner to start JupyterLab:\ninjects a generated `JUPYTER_PASSWORD` environment variable,\nunless the request already sets one. Only images that honor\nthe convention start Jupyter from it (Runpod official images\ndo); expose `8888/http` in `ports` to reach it.\n\nNot part of the pod's readable config — never returned by\nGET and not changeable by PATCH.\n",
+        "examples": [
+         true
+        ]
+       },
+       "startSsh": {
+        "type": "boolean",
+        "default": false,
+        "description": "Create-time flag telling the provisioner to set up SSH\naccess: injects a `PUBLIC_KEY` environment variable carrying\nyour account's registered SSH public keys, unless the request\nalready sets one. **Requires registered keys** (`PUT\n/v2/account/ssh-keys`); with none registered the flag does\nnothing and the pod has no SSH access. Only images that honor\nthe convention start sshd from it (all Runpod official images\ndo). Connect using the pod's `ssh` block; the `ssh.direct`\nvariant additionally needs a `22/tcp` entry in `ports`.\n\nNot part of the pod's readable config — never returned by\nGET and not changeable by PATCH.\n",
+        "examples": [
+         true
+        ]
+       },
+       "templateId": {
+        "type": "string",
+        "minLength": 1,
+        "description": "ID of a pod template to base this pod on. The template is\nresolved at create time into the same container settings you\ncould otherwise spread into this body (image, args, disk,\nports, env, registry, persistent mount, startSsh,\nstartJupyter, allowedCudaVersions); explicit body fields\noverride the template's, except `env`, which is merged per\nkey with body values winning. Sending either CUDA field\n(`gpu.allowedCudaVersions` or `gpu.minCudaVersion`) replaces\nthe template's CUDA constraint entirely, and CPU pods ignore\nit (like the persistent mount). The template is a one-time\nsource of settings: later template edits do not affect the\npod, and the created pod does not retain a link to the\ntemplate (`template` stays null). The template may be one\nof your own or a public catalog template — see\n`GET /v2/catalog/templates` (unknown or inaccessible ID →\n404) — and must not be a serverless template (→ 422). CPU\npods do not inherit a template's persistent mount.\n",
+        "examples": [
+         "30zmvf89kd"
+        ]
+       },
+       "queue": {
+        "$ref": "#/components/schemas/PodQueueOptions"
+       }
+      }
+     }
+    ],
+    "unevaluatedProperties": false
+   },
+   "ListPodsResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/PodList"
+     },
+     {
+      "$ref": "#/components/schemas/Paginated"
+     }
+    ]
+   },
+   "ListNetworkVolumesResponse": {
+    "type": "object",
+    "required": [
+     "networkVolumes",
+     "pagination"
+    ],
+    "properties": {
+     "networkVolumes": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/NetworkVolume"
+      }
+     },
+     "pagination": {
+      "$ref": "#/components/schemas/Pagination"
+     }
+    }
+   },
+   "ListQueuedPodsResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/QueuedPodList"
+     },
+     {
+      "$ref": "#/components/schemas/Paginated"
+     }
+    ]
+   },
+   "NetworkVolume": {
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "size",
+     "dataCenter",
+     "type"
+    ],
+    "properties": {
+     "costCenter": {
+      "$ref": "#/components/schemas/ResourceCostCenter"
+     },
+     "tags": {
+      "$ref": "#/components/schemas/ResourceTags"
+     },
+     "id": {
+      "type": "string",
+      "description": "Unique network volume identifier",
+      "examples": [
+       "agv6w2qcg7"
+      ]
+     },
+     "name": {
+      "type": "string",
+      "description": "Human-readable name (not required to be unique)",
+      "examples": [
+       "my-dataset"
+      ]
+     },
+     "size": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 4096,
+      "description": "Allocated storage in GB",
+      "examples": [
+       50
+      ]
+     },
+     "dataCenter": {
+      "type": "string",
+      "description": "Data center location; immutable after creation",
+      "examples": [
+       "EU-RO-1"
+      ]
+     },
+     "type": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/VolumeType"
+       }
+      ],
+      "description": "Storage tier of this volume. Set at creation and immutable."
+     }
+    }
+   },
+   "QueuedPod": {
+    "type": "object",
+    "description": "A pod waiting for capacity, or the record of one that waited. It\ncarries what identifies and schedules the request; the full container\nsettings are not echoed back, keep your create request.\n",
+    "required": [
+     "id",
+     "status",
+     "podId",
+     "failureReason",
+     "name",
+     "image",
+     "templateId",
+     "gpu",
+     "cloud",
+     "dataCenterIds",
+     "queue",
+     "createdAt",
+     "resolvedAt"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "examples": [
+       "clz1x9k4a0000qw3h8s7d2f1g"
+      ]
+     },
+     "status": {
+      "$ref": "#/components/schemas/QueuedPodStatus"
+     },
+     "podId": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The pod created once capacity came; null until then. Read it with `GET /v2/pods/{id}`.",
+      "examples": [
+       null
+      ]
+     },
+     "failureReason": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/QueuedPodFailureReason"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Set only when `status` is `FAILED`."
+     },
+     "name": {
+      "type": "string",
+      "description": "The name the pod will carry.",
+      "examples": [
+       "pytorch-training"
+      ]
+     },
+     "image": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The image the pod will run. Null when it comes from `templateId` at deploy time.",
+      "examples": [
+       "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+      ]
+     },
+     "templateId": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The template the scheduler resolves at deploy time. Null for queued\npods from this API, which expands `templateId` into `image` when\nthe request is made.\n",
+      "examples": [
+       null
+      ]
+     },
+     "gpu": {
+      "$ref": "#/components/schemas/BaseGpuConfig"
+     },
+     "cloud": {
+      "$ref": "#/components/schemas/Cloud"
+     },
+     "dataCenterIds": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The data centers the deploy is limited to; empty when any will do.",
+      "examples": [
+       [
+        "EU-RO-1"
+       ]
+      ]
+     },
+     "queue": {
+      "$ref": "#/components/schemas/QueuedPodSchedule"
+     },
+     "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "examples": [
+       "2026-06-01T12:00:00Z"
+      ]
+     },
+     "resolvedAt": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "format": "date-time",
+      "description": "When the queued pod deployed, failed or expired. Null while it waits, and after a cancel.",
+      "examples": [
+       null
+      ]
+     }
+    }
+   },
+   "ErrorResponse": {
+    "type": "object",
+    "required": [
+     "title",
+     "status",
+     "detail"
+    ],
+    "properties": {
+     "title": {
+      "type": "string",
+      "description": "Short human-readable summary",
+      "examples": [
+       "Not Found"
+      ]
+     },
+     "status": {
+      "type": "integer",
+      "description": "HTTP status code",
+      "examples": [
+       404
+      ]
+     },
+     "detail": {
+      "type": "string",
+      "description": "Human-readable explanation",
+      "examples": [
+       "pod not found"
+      ]
+     },
+     "errors": {
+      "type": "array",
+      "description": "Individual request-validation failures.",
+      "items": {
+       "type": "string"
+      },
+      "examples": [
+       [
+        "$: additional properties 'bogus' not allowed"
+       ]
+      ]
+     },
+     "code": {
+      "type": "string",
+      "description": "Machine-readable reason for the error. Absent when there is none.\nRoutes that set it declare which values they send; branch on\n`code`, not on `detail`.\n"
+     }
+    }
+   },
+   "ConflictResponse": {
+    "description": "Problem body for a `409`: the standard error fields, plus `code` when\nthe conflict has a machine-readable reason. `code` is absent for the\nother reasons a route answers `409`, such as a pod whose status does\nnot allow the action.\n",
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/ErrorResponse"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "code": {
+        "$ref": "#/components/schemas/ConflictCode"
+       }
+      }
+     }
+    ]
+   },
+   "Pagination": {
+    "type": "object",
+    "required": [
+     "nextCursor",
+     "hasNextPage"
+    ],
+    "description": "Cursor-pagination metadata, uniform across list endpoints. Every response carries it: follow `nextCursor` while `hasNextPage` is true to walk the full result set.\n",
+    "properties": {
+     "nextCursor": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Pass as the `cursor` query parameter to fetch the next page. Null on the last page.\n",
+      "examples": [
+       null
+      ]
+     },
+     "hasNextPage": {
+      "type": "boolean",
+      "description": "Whether more items exist after this page.",
+      "examples": [
+       false
+      ]
+     }
+    }
+   },
+   "ContainerConfig": {
+    "description": "Reusable container configuration shared across templates, pods, serverless endpoints, and clusters. Adding a field here automatically propagates to all of them.\n",
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/BaseContainerConfig"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "registry": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "description": "Container registry credential ID for a private image: one of\nyour credentials from `/v2/registries`. Leave it unset for a\nprivate Amazon ECR image. Runpod pulls those with an ECR\ndelegation (`/v2/registries/delegations`) matched to the\nimage's account, region and repository at pull time, so there\nis no delegation ID to pass here (a delegation ID is not a\ncredential ID). A credential set here is used instead of any\ndelegation.\n",
+        "examples": [
+         null
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "ResourceCostCenter": {
+    "description": "Cost center this resource's spend is attributed to. Absent when the resource is not attributed to a cost center, or when the caller lacks permission to view cost centers. Managed through `/v2/cost-centers`.",
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/CostCenter"
+     }
+    ]
+   },
+   "ResourceTags": {
+    "type": "array",
+    "description": "The tags on this resource that are visible to the caller. Keys and values are returned exactly as stored. Tags under the reserved `runpod:` prefix, such as the cost center, are never listed here. Absent when the resource's tags are unavailable to the caller; an empty array means none are visible.",
+    "items": {
+     "$ref": "#/components/schemas/TagReference"
+    }
+   },
+   "PodStatus": {
+    "type": "string",
+    "description": "Lifecycle status of a pod.\n- `PROVISIONING` — pod is being allocated\n- `STARTING`     — container is starting\n- `RUNNING`      — container is healthy\n- `EXITED`       — container exited (stopped)\n- `ERROR`        — container is in an unrecoverable error state\n- `TERMINATED`   — pod has been permanently deleted\n",
+    "enum": [
+     "PROVISIONING",
+     "STARTING",
+     "RUNNING",
+     "EXITED",
+     "ERROR",
+     "TERMINATED"
+    ]
+   },
+   "PodAction": {
+    "type": "string",
+    "description": "State transition to trigger on a pod.",
+    "enum": [
+     "start",
+     "stop",
+     "restart",
+     "terminate"
+    ]
+   },
+   "Mounts": {
+    "description": "Storage mounts attached to a pod. `persistent` (the volume disk) is\nmutually exclusive with both `network` and `global` (enforced at the\nhandler with 400 if combined). A pod takes up to 4 network volumes\nand 1 global volume. Every network volume must be in the pod's data\ncenter, each volume may be listed once, and mount paths must not\noverlap; a request that breaks one of these is rejected. To change a\npod's mounts after creation, see `UpdatePodMounts`.\n",
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/BaseMounts"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "network": {
+        "type": "array",
+        "maxItems": 4,
+        "description": "Up to 4 network volumes, all in the pod's data center.\n",
+        "items": {
+         "$ref": "#/components/schemas/NetworkMount"
+        }
+       },
+       "global": {
+        "type": "array",
+        "maxItems": 1,
+        "description": "At most one global volume, with no data center constraint.\nCombinable with `network` but not with `persistent` (rejected\nwith 400): a persistent disk is dropped whenever a volume is\nattached. Same PATCH rules as `network`.\n",
+        "items": {
+         "$ref": "#/components/schemas/GlobalMount"
+        }
+       },
+       "external": {
+        "type": "array",
+        "maxItems": 1,
+        "description": "At most one external volume, with no data center constraint. A\npod mounts at most one global or external volume, so `external`\ncannot be combined with `global`; it is combinable with\n`network` but not with `persistent` (both rejected with 400).\nSame PATCH rules as `global`.\n",
+        "items": {
+         "$ref": "#/components/schemas/ExternalMount"
+        }
+       }
+      }
+     }
+    ],
+    "unevaluatedProperties": false
+   },
+   "GpuConfig": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/BaseGpuConfig"
+     },
+     {
+      "type": "object",
+      "required": [
+       "vcpuCount",
+       "memory"
+      ],
+      "properties": {
+       "vcpuCount": {
+        "type": "number",
+        "format": "double",
+        "minimum": 1,
+        "description": "Total vCPU count allocated to the pod across all requested GPUs.",
+        "examples": [
+         2
+        ]
+       },
+       "memory": {
+        "type": "number",
+        "format": "double",
+        "minimum": 1,
+        "description": "Total system RAM in GB allocated to the pod across all requested GPUs.",
+        "examples": [
+         8
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "CpuConfig": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/BaseCpuConfig"
+     },
+     {
+      "type": "object",
+      "required": [
+       "memory"
+      ],
+      "properties": {
+       "memory": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Memory allocated to the pod in GB.",
+        "examples": [
+         16
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "Cloud": {
+    "type": "string",
+    "description": "Cloud tier.\n- `SECURE`    — Runpod-owned datacenter hardware\n- `COMMUNITY` — community-hosted hardware\n",
+    "enum": [
+     "SECURE",
+     "COMMUNITY"
+    ]
+   },
+   "PodSsh": {
+    "type": "object",
+    "required": [
+     "proxy",
+     "direct"
+    ],
+    "description": "How to connect to this pod over SSH. Both variants authenticate with the account's registered SSH public keys (`PUT /v2/account/ssh-keys`), which reach the pod only if it was created with `startSsh` — a pod created without it has no SSH access regardless of what this block reports.",
+    "properties": {
+     "proxy": {
+      "description": "Connection through Runpod's SSH proxy. Works without exposing a port and without a public IP, but carries an interactive shell only — SCP, SFTP, rsync, and port forwarding need `direct`. Null until the pod has a machine assignment.",
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodSshEndpoint"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "direct": {
+      "description": "Connection straight to the pod's sshd over its published `22/tcp` mapping. Supports the full SSH feature set. Null unless `22/tcp` is in `ports` and the running pod has been assigned a public port for it — so it is usually absent while the pod is provisioning or stopped. It can still appear on a stopped pod, so check that `status` is `RUNNING` before connecting. Also null when listing pods with `GET /v2/pods`; fetch a single pod by ID to obtain the live mapping.",
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodSshEndpoint"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "PodCluster": {
+    "type": "object",
+    "additionalProperties": false,
+    "description": "A pod's membership in a cluster.",
+    "required": [
+     "id",
+     "rank"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "ID of the cluster this pod belongs to.",
+      "examples": [
+       "cluster_abc123"
+      ]
+     },
+     "rank": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The pod's node rank within the cluster (NODE_RANK), or null until the index is assigned during provisioning. Rank 0 is the cluster's entry node (`Cluster.primary`); for SLURM it is the controller.",
+      "examples": [
+       0
+      ]
+     },
+     "role": {
+      "description": "SLURM or RAY role; omitted for TRAINING/APPLICATION clusters, which do not assign roles.",
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/PodClusterRole"
+       }
+      ]
+     },
+     "ip": {
+      "type": "string",
+      "description": "The pod's address on the cluster's private overlay network; omitted until the address is assigned.",
+      "examples": [
+       "10.65.0.2"
+      ]
+     }
+    }
+   },
+   "PodGlobalNetworking": {
+    "type": "object",
+    "required": [
+     "enabled"
+    ],
+    "properties": {
+     "enabled": {
+      "type": "boolean",
+      "description": "Whether global networking is enabled, giving the pod a private IP reachable across data centers. Derived from whether the pod has an assigned global-network address.",
+      "examples": [
+       true
+      ]
+     },
+     "ip": {
+      "type": "string",
+      "description": "The pod's assigned global-networking IP. Present only when enabled.",
+      "examples": [
+       "10.65.1.42"
+      ]
+     },
+     "internalDns": {
+      "type": "string",
+      "description": "Internal DNS name (`<podId>.runpod.internal`), reachable from other globally-networked pods in the same account. Present only when enabled.",
+      "examples": [
+       "gfj8b292vyg08g.runpod.internal"
+      ]
+     }
+    }
+   },
+   "PodRuntime": {
+    "type": "object",
+    "description": "Live utilization metrics for a running pod.",
+    "properties": {
+     "uptime": {
+      "type": "integer",
+      "description": "Seconds since the container started",
+      "examples": [
+       3600
+      ]
+     },
+     "gpus": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodGpuUtilization"
+      }
+     },
+     "cpu": {
+      "$ref": "#/components/schemas/Utilization"
+     },
+     "memory": {
+      "$ref": "#/components/schemas/Utilization"
+     },
+     "ports": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodRuntimePort"
+      }
+     }
+    }
+   },
+   "CreateCpuConfig": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/BaseCpuConfig"
+     }
+    ],
+    "unevaluatedProperties": false
+   },
+   "CreateGpuConfig": {
+    "description": "GPU request for a pod create. Carries the CUDA host constraints, which\nlive here rather than at the body's top level so they are\nunrepresentable on a CPU pod.\n",
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/BaseGpuConfig"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "allowedCudaVersions": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "pattern": "^\\d+\\.\\d+$"
+        },
+        "description": "Acceptable CUDA versions for the host machine, as `major.minor`.\nOmit to accept any version. Matching is exact, so a version no\nmachine reports yields a capacity error rather than a fallback —\ndiscover valid values per GPU type via\n`GET /v2/catalog/gpus?include=AVAILABILITY&product=POD`\n(`cudaVersions`).\n\nA non-empty set is mutually exclusive with minCudaVersion (400\nif both are sent). An explicit `[]` states no constraint, so it\nmay accompany a floor.\n",
+        "examples": [
+         [
+          "12.8",
+          "12.6"
+         ]
+        ]
+       },
+       "minCudaVersion": {
+        "type": "string",
+        "pattern": "^\\d+\\.\\d+$",
+        "description": "Lowest acceptable CUDA version for the host machine, as\n`major.minor`, compared numerically rather than as a decimal —\nso 12.11 is above 12.2. Use this for an open-ended floor and\nallowedCudaVersions for an exact set.\n\nMutually exclusive with a non-empty allowedCudaVersions (400 if\nboth are sent); an explicit `[]` there states no constraint and\nmay accompany this floor.\n",
+        "examples": [
+         "12.1"
+        ]
+       },
+       "minRamPerGpu": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65536,
+        "description": "Minimum host system RAM in GB per requested GPU. This is a placement filter, not a resource request. The actual total allocated system RAM may be higher and is returned in gpu.memory.",
+        "examples": [
+         8
+        ]
+       },
+       "minVcpuCountPerGpu": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4096,
+        "description": "Minimum host vCPU count per requested GPU. This is a placement filter, not a resource request. The actual total allocated vCPU count may be higher and is returned in gpu.vcpuCount.",
+        "examples": [
+         2
+        ]
+       }
+      }
+     }
+    ],
+    "unevaluatedProperties": false
+   },
+   "PodQueueOptions": {
+    "type": "object",
+    "description": "Queue the pod for deploy-when-available instead of failing when the\nrequested GPU has no capacity. The create call still tries to deploy\nfirst; only a capacity failure queues the request, and any other\nfailure is returned as it would be without `queue`. A queued pod is\nplaced by a scheduler that retries about every five minutes, in plan\npriority order, during `allowedHours`, until `expiresAt`. An empty\nobject queues with the defaults.\n\nGPU pods on the secure cloud only: `queue` with `cpu` or\n`globalNetworking` is rejected with `400`. A plan without\ndeploy-when-available is refused with `403`, and one whose queue is\nfull with `409`. A request that matches a pod still queued (same GPU\ntype and count, same settings) returns that queued pod rather than a\nsecond one.\n",
+    "properties": {
+     "startsAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Begin waiting at this future time instead of now. The create call\nthen does not try to deploy first; the pod is queued at once. A\ntime already past is a `400`.\n",
+      "examples": [
+       "2026-06-02T08:00:00Z"
+      ]
+     },
+     "expiresAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Stop waiting at this time; the queued pod then reports `EXPIRED`.\nDefaults to, and is capped at, 30 days after `startsAt` (or after\nthe request when `startsAt` is omitted). A time already past, or\none not after `startsAt`, is a `400`.\n",
+      "examples": [
+       "2026-06-03T08:00:00Z"
+      ]
+     },
+     "allowedHours": {
+      "$ref": "#/components/schemas/PodQueueAllowedHours"
+     },
+     "notifyEmail": {
+      "type": "string",
+      "format": "email",
+      "description": "Also email this address when the pod deploys, or when the queued\npod fails or expires. Must be an address on your account (`422`\notherwise).\n",
+      "examples": [
+       "ops@example.com"
+      ]
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "PodList": {
+    "type": "object",
+    "description": "A bare list of pods. `GET /v2/clusters/{id}/pods` returns it as-is (a cluster's members are a small, complete set); `GET /v2/pods` composes it with the pagination block via ListPodsResponse.\n",
+    "required": [
+     "pods"
+    ],
+    "properties": {
+     "pods": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Pod"
+      }
+     }
+    }
+   },
+   "Paginated": {
+    "type": "object",
+    "description": "Mixin for cursor-paginated list responses. Compose it with `allOf` next to the resource's bare list schema so that a list shape shared with a non-paginated endpoint (e.g. a cluster's member pods) does not inherit a pagination block it cannot honour.\n",
+    "required": [
+     "pagination"
+    ],
+    "properties": {
+     "pagination": {
+      "$ref": "#/components/schemas/Pagination"
+     }
+    }
+   },
+   "QueuedPodList": {
+    "type": "object",
+    "required": [
+     "queuedPods"
+    ],
+    "properties": {
+     "queuedPods": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/QueuedPod"
+      }
+     }
+    }
+   },
+   "VolumeType": {
+    "type": "string",
+    "description": "Data center network volume storage type.",
+    "enum": [
+     "STANDARD",
+     "HIGH_PERFORMANCE"
+    ]
+   },
+   "QueuedPodStatus": {
+    "type": "string",
+    "description": "Where a queued pod is in its life.\n- `QUEUED`    — waiting for capacity (from `queue.startsAt` when set)\n- `DEPLOYED`  — capacity came and a pod was created; `podId` names it\n- `FAILED`    — capacity came but the deploy was refused for good; `failureReason` says why\n- `EXPIRED`   — `queue.expiresAt` passed without capacity\n- `CANCELLED` — cancelled with `DELETE /v2/queued-pods/{id}`\n",
+    "x-enum-varnames": [
+     "QueuedPodStatusQueued",
+     "QueuedPodStatusDeployed",
+     "QueuedPodStatusFailed",
+     "QueuedPodStatusExpired",
+     "QueuedPodStatusCancelled"
+    ],
+    "enum": [
+     "QUEUED",
+     "DEPLOYED",
+     "FAILED",
+     "EXPIRED",
+     "CANCELLED"
+    ]
+   },
+   "QueuedPodFailureReason": {
+    "type": "string",
+    "description": "Why a `FAILED` queued pod could not deploy once capacity came.\n- `INSUFFICIENT_BALANCE`     — the account balance was too low\n- `SPENDING_LIMIT`           — the deploy would have passed the spending limit\n- `GPU_QUOTA_EXCEEDED`       — the account's quota for this GPU type was reached\n- `GPU_CONCURRENCY_EXCEEDED` — the plan's concurrent GPU cap was reached\n- `ORG_RESTRICTED`           — the account joined an organization, which cannot use queued deploys\n- `UNKNOWN`                  — anything else; contact support\n",
+    "x-enum-varnames": [
+     "QueuedPodFailureReasonInsufficientBalance",
+     "QueuedPodFailureReasonSpendingLimit",
+     "QueuedPodFailureReasonGpuQuotaExceeded",
+     "QueuedPodFailureReasonGpuConcurrencyExceeded",
+     "QueuedPodFailureReasonOrgRestricted",
+     "QueuedPodFailureReasonUnknown"
+    ],
+    "enum": [
+     "INSUFFICIENT_BALANCE",
+     "SPENDING_LIMIT",
+     "GPU_QUOTA_EXCEEDED",
+     "GPU_CONCURRENCY_EXCEEDED",
+     "ORG_RESTRICTED",
+     "UNKNOWN"
+    ]
+   },
+   "BaseGpuConfig": {
+    "type": "object",
+    "required": [
+     "id"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "GPU type identifier",
+      "examples": [
+       "NVIDIA GeForce RTX 4090"
+      ]
+     },
+     "count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1024,
+      "default": 1,
+      "description": "Number of GPUs",
+      "examples": [
+       1
+      ]
+     }
+    }
+   },
+   "QueuedPodSchedule": {
+    "type": "object",
+    "description": "The `queue` options as stored, with the defaults applied.",
+    "required": [
+     "startsAt",
+     "expiresAt",
+     "allowedHours",
+     "notifyEmail"
+    ],
+    "properties": {
+     "startsAt": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "format": "date-time",
+      "description": "When waiting begins. Null when it began with the request.",
+      "examples": [
+       null
+      ]
+     },
+     "expiresAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When waiting ends.",
+      "examples": [
+       "2026-07-01T12:00:00Z"
+      ]
+     },
+     "allowedHours": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodQueueAllowedHours"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Null when any hour is allowed."
+     },
+     "notifyEmail": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "format": "email",
+      "description": "Null when no email was asked for.",
+      "examples": [
+       null
+      ]
+     }
+    }
+   },
+   "ConflictCode": {
+    "type": "string",
+    "x-enum-varnames": [
+     "ConflictCodeGpuConcurrencyExceeded",
+     "ConflictCodeHighPerformanceGpuConcurrencyExceeded",
+     "ConflictCodeCpuConcurrencyExceeded",
+     "ConflictCodeInstantClusterNodeLimitExceeded",
+     "ConflictCodeFlashbootEndpointLimitExceeded",
+     "ConflictCodeNetworkVolumeSizeExceeded"
+    ],
+    "enum": [
+     "GPU_CONCURRENCY_EXCEEDED",
+     "HIGH_PERFORMANCE_GPU_CONCURRENCY_EXCEEDED",
+     "CPU_CONCURRENCY_EXCEEDED",
+     "INSTANT_CLUSTER_NODE_LIMIT_EXCEEDED",
+     "FLASHBOOT_ENDPOINT_LIMIT_EXCEEDED",
+     "NETWORK_VOLUME_SIZE_EXCEEDED"
+    ],
+    "description": "Machine-readable reason the request conflicts with the account's\ncurrent state. Branch on this, not on `detail`, whose wording can\nchange. Retrying unchanged does not help; `detail` says what to\nchange.\n\nNew values may be added. Treat a `code` you do not recognize as a\nconflict you cannot resolve automatically.\n"
+   },
+   "BaseContainerConfig": {
+    "type": "object",
+    "description": "Container configuration universal to every containerized resource. ContainerConfig composes it and adds `registry`; resources compose ContainerConfig.\n",
+    "properties": {
+     "args": {
+      "type": "string",
+      "description": "The container's command, as a single raw string. This is the field `entrypoint` and `cmd` encode into, exposed in its stored form.\n\nTwo shapes are accepted. A bare shell string is treated as CMD and split into arguments, which is what the console's \"Container start command\" field writes. A JSON object of the form `{\"entrypoint\":[...],\"cmd\":[...]}` sets either or both explicitly.\n\nResponses always return both representations: `args` exactly as stored, plus the deconstructed `entrypoint` and `cmd`. Supplying `args` together with `entrypoint` or `cmd` is allowed only when they describe the same command, so a read-modify-write client can send back everything it received. Send `\"\"` to clear, omit to leave unchanged.\n",
+      "examples": [
+       "--model meta-llama/Llama-3-8B --max-model-len 8192",
+       "{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"python -u main.py\"]}",
+       ""
+      ]
+     },
+     "cmd": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Container CMD in exec form. When the image defines an ENTRYPOINT, this is the argument list passed to it. Encoded into the `args` field; supplying both is allowed only when they describe the same command. Send `[]` to clear, omit to leave unchanged.\n",
+      "examples": [
+       [
+        "--model",
+        "meta-llama/Llama-3-8B",
+        "--max-model-len",
+        "8192"
+       ]
+      ]
+     },
+     "entrypoint": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Container ENTRYPOINT in exec form, overriding the image's own. Encoded into `args` field; supplying both is allowed only when they describe the same command. Send `[]` to clear, omit to leave unchanged.\n",
+      "examples": [
+       [
+        "/bin/bash",
+        "-c"
+       ]
+      ]
+     },
+     "disk": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Container disk in GB (ephemeral, wiped on restart). On CPU, bounded\nby the selected vCPU count times `maxContainerDiskGbPerVcpu` from\n`GET /v2/catalog/cpus`; a larger value is a 400.\n",
+      "examples": [
+       50
+      ]
+     },
+     "env": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "Environment variables as key-value pairs",
+      "examples": [
+       {
+        "JUPYTER_PASSWORD": "hunter2"
+       }
+      ]
+     },
+     "image": {
+      "type": "string",
+      "description": "Docker image reference",
+      "examples": [
+       "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+      ]
+     },
+     "ports": {
+      "type": "array",
+      "description": "Exposed ports, formatted as port/protocol",
+      "items": {
+       "type": "string"
+      },
+      "examples": [
+       [
+        "8888/http",
+        "22/tcp"
+       ]
+      ]
+     }
+    }
+   },
+   "CostCenter": {
+    "type": "object",
+    "required": [
+     "id",
+     "value"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "examples": [
+       "clz1x9k4a0000qw3h8s7d2f1g"
+      ]
+     },
+     "value": {
+      "type": "string",
+      "description": "Cost center name exactly as stored, so it matches billing breakdowns.",
+      "examples": [
+       "team-ml"
+      ]
+     }
+    }
+   },
+   "TagReference": {
+    "type": "object",
+    "required": [
+     "id",
+     "key",
+     "value"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "ID of the tag itself, shared by every resource it is attached to.",
+      "examples": [
+       "clz1x9k4a0000qw3h8s7d2f1g"
+      ]
+     },
+     "key": {
+      "type": "string",
+      "examples": [
+       "env"
+      ]
+     },
+     "value": {
+      "type": "string",
+      "description": "May be empty.",
+      "examples": [
+       "dev"
+      ]
+     }
+    }
+   },
+   "BaseMounts": {
+    "type": "object",
+    "description": "Shared base type for all resources that mount storage volumes.\n`persistent` and `network` cannot both be set (rejected with 400).\nEach resource that uses this type sets its own limit on network\nvolumes.\n",
+    "properties": {
+     "persistent": {
+      "$ref": "#/components/schemas/PersistentMount"
+     },
+     "network": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/NetworkMount"
+      }
+     }
+    }
+   },
+   "NetworkMount": {
+    "type": "object",
+    "required": [
+     "volumeId",
+     "path"
+    ],
+    "additionalProperties": false,
+    "description": "Reference to a NetworkVolume. Custom paths are honored at runtime on\nboth GPU and CPU pods. On a pod, the volume can be mounted, moved,\nor unmounted after creation (see `UpdatePodMounts`).\n",
+    "properties": {
+     "volumeId": {
+      "type": "string",
+      "description": "ID of an existing NetworkVolume in the same data center as the pod.",
+      "examples": [
+       "vol_xyz"
+      ]
+     },
+     "path": {
+      "type": "string",
+      "description": "Mount path inside the container. No default — must be specified explicitly.",
+      "examples": [
+       "/runpod-volume"
+      ]
+     }
+    }
+   },
+   "GlobalMount": {
+    "type": "object",
+    "required": [
+     "volumeId"
+    ],
+    "additionalProperties": false,
+    "description": "Reference to a GlobalVolume. Usage-billed, so it has no size. On a\npod, the volume can be mounted, moved, or unmounted after creation\n(see `UpdatePodMounts`).\n",
+    "properties": {
+     "volumeId": {
+      "type": "string",
+      "description": "ID of an existing GlobalVolume.",
+      "examples": [
+       "gsb_abc"
+      ]
+     },
+     "path": {
+      "type": "string",
+      "description": "Mount path inside the container. Optional; a default is chosen for you when omitted.",
+      "examples": [
+       "/data"
+      ]
+     }
+    }
+   },
+   "ExternalMount": {
+    "type": "object",
+    "required": [
+     "volumeId"
+    ],
+    "additionalProperties": false,
+    "description": "Reference to an ExternalVolume. On a pod, the volume can be mounted,\nmoved, or unmounted after creation (see `UpdatePodMounts`).\n",
+    "properties": {
+     "volumeId": {
+      "type": "string",
+      "description": "ID of an existing ExternalVolume.",
+      "examples": [
+       "ext_abc"
+      ]
+     },
+     "path": {
+      "type": "string",
+      "description": "Mount path inside the container. Optional; a default is chosen for you when omitted.",
+      "examples": [
+       "/data"
+      ]
+     }
+    }
+   },
+   "BaseCpuConfig": {
+    "type": "object",
+    "required": [
+     "id",
+     "vcpuCount"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "CPU flavor identifier, as returned by GET /v2/catalog/cpus.",
+      "examples": [
+       "cpu5c"
+      ],
+      "minLength": 1
+     },
+     "vcpuCount": {
+      "type": "integer",
+      "minimum": 2,
+      "description": "Number of vCPUs. Must be valid for the selected CPU flavor and must be a power of two.",
+      "examples": [
+       4
+      ]
+     }
+    }
+   },
+   "PodSshEndpoint": {
+    "type": "object",
+    "required": [
+     "host",
+     "port",
+     "username",
+     "command"
+    ],
+    "description": "One way to reach the pod over SSH, as both its parts and a ready-to-run invocation.",
+    "properties": {
+     "host": {
+      "type": "string",
+      "description": "Hostname or IP to connect to.",
+      "examples": [
+       "ssh.runpod.io"
+      ]
+     },
+     "port": {
+      "type": "integer",
+      "description": "TCP port to connect to.",
+      "examples": [
+       22
+      ]
+     },
+     "username": {
+      "type": "string",
+      "description": "SSH username. For the proxy this is an opaque routing token, not a user account on the pod.",
+      "examples": [
+       "7h9k2m4n6p-64411eb2"
+      ]
+     },
+     "command": {
+      "type": "string",
+      "description": "The equivalent `ssh` invocation, ready to run. Add `-i <path>` if the matching private key is not one of your default identities, and `-o StrictHostKeyChecking=no` to skip the host-key prompt on short-lived pods.",
+      "examples": [
+       "ssh 7h9k2m4n6p-64411eb2@ssh.runpod.io"
+      ]
+     }
+    }
+   },
+   "PodClusterRole": {
+    "type": "string",
+    "description": "A cluster member's role. Assigned for SLURM and RAY clusters; omitted for TRAINING/APPLICATION members.",
+    "enum": [
+     "SLURM_CONTROLLER",
+     "SLURM_COMPUTE",
+     "RAY_HEAD",
+     "RAY_WORKER"
+    ]
+   },
+   "PodGpuUtilization": {
+    "type": "object",
+    "description": "Per-GPU utilization metrics.",
+    "properties": {
+     "util": {
+      "type": "integer",
+      "examples": [
+       94
+      ]
+     },
+     "memoryUtil": {
+      "type": "integer",
+      "examples": [
+       78
+      ]
+     }
+    }
+   },
+   "Utilization": {
+    "type": "object",
+    "description": "Single-value utilization percentage (0–100). Shared by `cpu` and `memory`.",
+    "properties": {
+     "util": {
+      "type": "integer",
+      "examples": [
+       45
+      ]
+     }
+    }
+   },
+   "PodRuntimePort": {
+    "type": "object",
+    "description": "Live port mapping for a running pod.",
+    "properties": {
+     "private": {
+      "type": "integer",
+      "examples": [
+       8888
+      ]
+     },
+     "public": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "examples": [
+       43210
+      ]
+     },
+     "type": {
+      "type": "string",
+      "examples": [
+       "http"
+      ]
+     },
+     "ip": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "examples": [
+       "45.23.12.1"
+      ]
+     }
+    }
+   },
+   "PodQueueAllowedHours": {
+    "type": "object",
+    "description": "Hours of the day, in UTC, during which the queued pod may deploy, per\nweekday. Omit the object to allow any time. A weekday that is omitted\nis unrestricted; an empty array blocks that whole day. Each entry is\nan hour from 0 to 23 and allows deploys from that hour to the next.\n",
+    "properties": {
+     "monday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     },
+     "tuesday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     },
+     "wednesday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     },
+     "thursday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     },
+     "friday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     },
+     "saturday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     },
+     "sunday": {
+      "$ref": "#/components/schemas/PodQueueHours"
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "PersistentMount": {
+    "type": "object",
+    "required": [
+     "size",
+     "path"
+    ],
+    "additionalProperties": false,
+    "description": "Host-local persistent storage. Pinned to the pod's host machine — data\ndoes not survive a host failure. Disallowed on CPU pods. Mutually\nexclusive with NetworkMount. Deprecated: prefer NetworkMount for any\ndata you cannot recreate.\n",
+    "properties": {
+     "size": {
+      "type": "integer",
+      "minimum": 10,
+      "description": "Host-local persistent storage in GB. Minimum 10 GB.",
+      "examples": [
+       20
+      ]
+     },
+     "path": {
+      "type": "string",
+      "description": "Mount path inside the container. May be changed via PATCH.",
+      "examples": [
+       "/workspace"
+      ]
+     }
+    }
+   },
+   "PodQueueHours": {
+    "type": "array",
+    "items": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 23
+    },
+    "examples": [
+     [
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    ]
+   },
+   "PodRuntimePortClosed": {
+    "$ref": "#/components/schemas/PodRuntimePort",
+    "unevaluatedProperties": false
+   },
+   "PodGpuUtilizationClosed": {
+    "$ref": "#/components/schemas/PodGpuUtilization",
+    "unevaluatedProperties": false
+   },
+   "UtilizationClosed": {
+    "$ref": "#/components/schemas/Utilization",
+    "unevaluatedProperties": false
+   },
+   "PodRuntimeClosed": {
+    "$ref": "#/components/schemas/PodRuntime",
+    "properties": {
+     "ports": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodRuntimePortClosed"
+      }
+     },
+     "gpus": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodGpuUtilizationClosed"
+      }
+     },
+     "cpu": {
+      "$ref": "#/components/schemas/UtilizationClosed"
+     },
+     "memory": {
+      "$ref": "#/components/schemas/UtilizationClosed"
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "GpuConfigClosed": {
+    "$ref": "#/components/schemas/GpuConfig",
+    "unevaluatedProperties": false
+   },
+   "CpuConfigClosed": {
+    "$ref": "#/components/schemas/CpuConfig",
+    "unevaluatedProperties": false
+   },
+   "PodSshEndpointClosed": {
+    "$ref": "#/components/schemas/PodSshEndpoint",
+    "unevaluatedProperties": false
+   },
+   "PodSshClosed": {
+    "$ref": "#/components/schemas/PodSsh",
+    "properties": {
+     "proxy": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodSshEndpointClosed"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "direct": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodSshEndpointClosed"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "PodGlobalNetworkingClosed": {
+    "$ref": "#/components/schemas/PodGlobalNetworking",
+    "unevaluatedProperties": false
+   },
+   "PodClosed": {
+    "$ref": "#/components/schemas/Pod",
+    "properties": {
+     "runtime": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/PodRuntimeClosed"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "gpu": {
+      "$ref": "#/components/schemas/GpuConfigClosed"
+     },
+     "cpu": {
+      "$ref": "#/components/schemas/CpuConfigClosed"
+     },
+     "ssh": {
+      "$ref": "#/components/schemas/PodSshClosed"
+     },
+     "globalNetworking": {
+      "$ref": "#/components/schemas/PodGlobalNetworkingClosed"
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "NetworkVolumeClosed": {
+    "$ref": "#/components/schemas/NetworkVolume",
+    "unevaluatedProperties": false
+   },
+   "QueuedPodClosed": {
+    "$ref": "#/components/schemas/QueuedPod",
+    "unevaluatedProperties": false
+   },
+   "PaginationClosed": {
+    "$ref": "#/components/schemas/Pagination",
+    "unevaluatedProperties": false
+   },
+   "ErrorResponseClosed": {
+    "$ref": "#/components/schemas/ErrorResponse",
+    "unevaluatedProperties": false
+   },
+   "ConflictResponseClosed": {
+    "$ref": "#/components/schemas/ConflictResponse",
+    "unevaluatedProperties": false
+   },
+   "ListPodsResponseClosed": {
+    "$ref": "#/components/schemas/ListPodsResponse",
+    "properties": {
+     "pods": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/PodClosed"
+      }
+     },
+     "pagination": {
+      "$ref": "#/components/schemas/PaginationClosed"
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "ListNetworkVolumesResponseClosed": {
+    "$ref": "#/components/schemas/ListNetworkVolumesResponse",
+    "properties": {
+     "networkVolumes": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/NetworkVolumeClosed"
+      }
+     },
+     "pagination": {
+      "$ref": "#/components/schemas/PaginationClosed"
+     }
+    },
+    "unevaluatedProperties": false
+   },
+   "ListQueuedPodsResponseClosed": {
+    "$ref": "#/components/schemas/ListQueuedPodsResponse",
+    "properties": {
+     "queuedPods": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/QueuedPodClosed"
+      }
+     },
+     "pagination": {
+      "$ref": "#/components/schemas/PaginationClosed"
+     }
+    },
+    "unevaluatedProperties": false
+   }
+  }
+ }
+}

@@ -39,6 +39,7 @@ from .fakes import (
     FakeRunpod,
     engine_stdout,
     ok,
+    rest_path,
     script_array,
     script_pairs,
     script_var,
@@ -292,11 +293,13 @@ def runpod_run(tmp_path_factory):
 def test_two_engine_images_get_two_pods_each_cold_started_and_terminated(runpod_run):
     outcome, fake, _, ctx = runpod_run
     assert outcome.status.value == "completed", outcome.reason
-    bodies = fake.bodies("POST", "/v1/pods")
-    assert [b["imageName"] for b in bodies] == [VLLM, SGLANG]
-    assert all(b["volumeInGb"] == 0 and b["interruptible"] is False for b in bodies)
+    bodies = fake.bodies("POST", rest_path("/pods"))
+    assert [b["image"] for b in bodies] == [VLLM, SGLANG]
+    # v2 bodies: no persistent volume asked for, Secure cloud (on-demand: v2 has no spot).
+    assert all("mounts" not in b and b["cloud"] == "SECURE" for b in bodies)
     assert fake.pods == {}  # both terminated
-    assert not any("/stop" in r.url.path for r in fake.requests)
+    assert len([r for r in fake.requests if r.method == "DELETE"]) >= 2
+    assert not any("/stop" in r.url.path or "/action" in r.url.path for r in fake.requests)
     with session_scope(ctx.db_url) as s:
         starts = list(s.scalars(select(BenchColdStart)))
         resources = list(s.scalars(select(BenchResource)))
@@ -397,6 +400,58 @@ def test_reap_terminates_recorded_and_unrecorded_managed_pods(db):
         rows = {r.resource_id: r for r in s.scalars(select(BenchResource))}
     assert rows[recorded["id"]].terminated_by == "reaper"
     assert rows["gonepod0001"].terminated_by == "self-ttl"
+
+
+def test_a_failed_terminate_is_reported_not_taken_for_gone(db):
+    """A recorded pod whose terminate fails is still running: it must not be marked
+    terminated (least of all by its own TTL), and the failure is in the result."""
+    fake = FakeRunpod()
+    now = datetime.now(UTC)
+    past = now - timedelta(minutes=5)
+    epoch = int(past.timestamp())
+    env = {"LOOM_MANAGED": "true", "LOOM_TTL": str(epoch)}
+    stuck = fake.add_pod(name=f"loom-bench-e1-{epoch}-aaa111", env=env)
+    stuck_unrecorded = fake.add_pod(name=f"loom-bench-e2-{epoch}-bbb222", env=env)
+    ended = fake.add_pod(name=f"loom-bench-e3-{epoch}-ccc333", env=env)
+    for pod in (stuck, stuck_unrecorded):
+        fake.fail[("DELETE", rest_path(f"/pods/{pod['id']}"))] = [(503, "unavailable")] * 10
+    with session_scope(db) as s:
+        for rid in (stuck["id"], ended["id"], "gonepod0001"):
+            repo.record_resource(
+                s, provider="runpod", resource_type="runpod_pod", resource_id=rid, ttl_at=past
+            )
+
+    out = {r.resource_id: r for r in asyncio.run(reap(db, runpod=fake.api()))}
+    assert out[stuck["id"]].action == "terminate failed"
+    assert out[stuck_unrecorded["id"]].action == "terminate failed"
+    assert out[stuck_unrecorded["id"]].ttl_at is None
+    assert out[ended["id"]].action == "terminated"
+    assert out["gonepod0001"].action == "gone"
+    assert set(fake.pods) == {stuck["id"], stuck_unrecorded["id"]}
+    with session_scope(db) as s:
+        rows = {r.resource_id: r for r in s.scalars(select(BenchResource))}
+    assert rows[stuck["id"]].terminated_at is None and rows[stuck["id"]].terminated_by is None
+    assert rows[ended["id"]].terminated_by == "reaper"
+    assert rows["gonepod0001"].terminated_by == "self-ttl"
+    with session_scope(db) as s:  # the next `bench reap` tries it again
+        assert [r.resource_id for r in repo.list_expired_resources(s, now)] == [stuck["id"]]
+
+
+def test_cli_reap_exits_non_zero_when_a_terminate_failed(db, monkeypatch):
+    from loom_bench import cli
+
+    fake = FakeRunpod()
+    epoch = int((datetime.now(UTC) - timedelta(minutes=5)).timestamp())
+    pod = fake.add_pod(
+        name=f"loom-bench-e1-{epoch}-aaa111", env={"LOOM_MANAGED": "true", "LOOM_TTL": str(epoch)}
+    )
+    fake.fail[("DELETE", rest_path(f"/pods/{pod['id']}"))] = [(503, "unavailable")] * 10
+    monkeypatch.setattr(cli, "_ec2_client", lambda: None)
+    monkeypatch.setattr(cli, "_runpod_reaper", lambda: (fake.api(), "loom-bench"))
+    result = CliRunner().invoke(app, ["reap", "--db", db])
+    assert result.exit_code == 1, result.output
+    assert "terminate failed" in result.output
+    assert pod["id"] in fake.pods
 
 
 def test_recorded_pods_are_skipped_without_a_runpod_client(db):

@@ -7,8 +7,11 @@ restart stops and restarts the engine process inside the same container.
 
 Safety rails, in the order they act:
 1. the runner's budget guard accrues `Host.hourly_micros`: the larger of the pod's API
-   `costPerHr` and the prices.yaml on-demand price, plus its container disk. A pod whose
-   API price is above prices.yaml x `max_price_ratio` is terminated before any work;
+   `cost` (RunPod REST v2) and the prices.yaml on-demand price, plus its container disk.
+   A pod is terminated before any work when its API price is missing, above prices.yaml
+   x `max_price_ratio`, or looks per GPU on a multi-GPU pod; when the create answer's
+   GPU type, GPU count or cloud is not what was asked for; or when it was placed outside
+   the spec's `data_center_ids`;
 2. the pod's start command arms a TTL watchdog first, at an absolute epoch (a container
    restart cannot extend it), which terminates the pod with the pod-scoped key RunPod
    injects;
@@ -70,6 +73,8 @@ from loom_bench.providers.runpod_api import (
     REST_URL,
     RunpodApi,
     RunpodApiError,
+    check_rest_url,
+    cuda_floor,
     public_ssh,
     usd_to_micros,
 )
@@ -97,7 +102,9 @@ SETTINGS_ENV_PREFIX = "LOOM_RUNPOD_"
 MANAGED_ENV = runpod_reaper.MANAGED_ENV
 TTL_ENV = runpod_reaper.TTL_ENV
 SSH_PUBKEY_ENV = "LOOM_SSH_PUBKEY"
-GONE_STATES = frozenset({"TERMINATED", "EXITED"})
+# v2 pod statuses that can no longer serve (D6); PROVISIONING and STARTING are waited
+# out, and an unknown future status is "not gone" (the ready timeout ends the wait).
+GONE_STATES = frozenset({"TERMINATED", "EXITED", "ERROR"})
 ENGINE_HOST = "127.0.0.1"
 STOP_TIMEOUT_S = 60
 # Weight download allowance on top of the engine's ready timeout (Llama 70B is ~141 GB).
@@ -121,9 +128,13 @@ _SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _PINNED_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*[a-z0-9]@sha256:[0-9a-f]{64}$")
-# RunPod documents no limit on dockerStartCmd; keep the rendered start command small.
+# RunPod documents no limit on the start command (v2 `cmd`; a create body is capped at
+# 102,400 bytes); keep the rendered start command small.
 MAX_START_CMD_BYTES = 8192
 POD_NAME_MAX = 191  # RunPod's documented limit on `name`
+# A multi-GPU pod whose API cost x GPU count is under this x the listed per-pod price looks
+# priced per GPU, not per pod (D10: v2's scale is unverified for multi-GPU pods).
+PER_GPU_COST_FACTOR = Fraction(3, 2)
 
 log = logging.getLogger(__name__)
 
@@ -195,10 +206,16 @@ class RunpodSettings(BaseModel):
             raise ValueError("pods must never reference the aws_* RunPod secrets")
         return v
 
-    @field_validator("rest_url", "graphql_url", "client_python_url")
+    @field_validator("graphql_url", "client_python_url")
     @classmethod
     def _https(cls, v: str) -> str:
         return check_url(v)
+
+    @field_validator("rest_url")
+    @classmethod
+    def _rest_v2(cls, v: str) -> str:
+        """RunPod REST v2 only: a stale `rest.runpod.io/v1` setting fails at load (D12)."""
+        return check_rest_url(check_url(v))
 
 
 def load_runpod_settings(
@@ -219,28 +236,53 @@ def load_runpod_settings(
 def pod_loss(
     pod: Mapping[str, Any] | None, host_id: str, launched_at: datetime, now: datetime
 ) -> HostLost | None:
-    """Why `pod` can no longer serve, or None if it can."""
-    state = "not-found" if pod is None else str(pod.get("desiredStatus") or "")
+    """Why `pod` can no longer serve, or None if it can. v2 gives no reason (v1's
+    `lastStatusChange` is gone), so `reason_message` is None."""
+    state = "not-found" if pod is None else str(pod.get("status") or "")
     if pod is not None and state not in GONE_STATES:
         return None
     return HostLost(
         host_id,
         state=state.lower(),
         reason_code=None,
-        reason_message=None if pod is None else str(pod.get("lastStatusChange") or "") or None,
+        reason_message=None,
         detected_at=now,
         seconds_since_launch=(now - launched_at).total_seconds(),
     )
 
 
-def _data_center(machine: object) -> tuple[str | None, str | None]:
-    """(datacenter id, location) from a pod's `machine`. RunPod sometimes returns an
-    empty or missing `dataCenterId` with only `location` (a country code such as "SE")."""
-    if not isinstance(machine, Mapping):
-        return None, None
-    data_center = str(machine.get("dataCenterId") or "").strip() or None
-    location = str(machine.get("location") or "").strip() or None
-    return data_center, location
+def _data_center(pod: Mapping[str, Any]) -> str | None:
+    """A pod's datacenter: v2's top-level `dataCenterId` ("string or null", assigned by
+    the scheduler), or None. v2 has no `machine.location` to fall back on (D9)."""
+    value = pod.get("dataCenterId")
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _positive_cost(value: Any) -> Any:
+    """`value` if it is a positive number (v2 `cost`, USD/h), else None: missing, null, 0,
+    a bool or a string are not a price Loom understands (D10)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return value if value > 0 and math.isfinite(value) else None
+
+
+def _answer_mismatch(pod: Mapping[str, Any], body: Mapping[str, Any]) -> str | None:
+    """Why a create answer is not the pod that was asked for (D5): its `gpu.id`,
+    `gpu.count` (v2's default 1 when missing) and `cloud` must equal the request."""
+    asked = body["gpu"]
+    gpu = pod.get("gpu")
+    if not isinstance(gpu, Mapping):
+        return f"answer has no gpu (asked for {asked['count']}x {asked['id']})"
+    count = gpu.get("count", 1)
+    whole = isinstance(count, int) and not isinstance(count, bool)
+    if gpu.get("id") != asked["id"] or not whole or count != asked["count"]:
+        return (
+            f"answer's gpu is {count!r}x {gpu.get('id')!r}, "
+            f"asked for {asked['count']}x {asked['id']!r}"
+        )
+    if pod.get("cloud") != body["cloud"]:
+        return f"answer's cloud is {pod.get('cloud')!r}, asked for {body['cloud']!r}"
+    return None
 
 
 def _rm_tree(path: Path) -> None:
@@ -405,27 +447,35 @@ class RunpodProvider:
         pubkey: str,
         data_centers: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """The create body. `data_centers` (datacenters seen with stock) narrows where
-        RunPod may place the pod; otherwise the spec's `data_center_ids`, else any."""
+        """The RunPod REST v2 create body (`CreatePodRequest`, docs/runpod-v2-migration-spec.md
+        §4.2). `data_centers` (datacenters seen with stock) aims where RunPod may place
+        the pod; otherwise the spec's `data_center_ids`, else any.
+
+        One GPU type with its count and a CUDA floor: `minCudaVersion` is the lowest of
+        `allowed_cuda_versions` (D1; v2's `allowedCudaVersions` matches exactly, and no
+        host reports "13.0" itself). The start script goes in `cmd` with `entrypoint`
+        `bash -c`, so its argv stays exact (`args` would be shell-split). No `mounts`: no
+        volume is asked for (v1 needed `volumeInGb: 0`); every v2 pod is on-demand.
+        `startSsh` only with `authorize_account_key`: v2 injects the account's registered
+        key (`PUBLIC_KEY`) only then (D5)."""
         assert req.instance_type is not None
         body: dict[str, Any] = {
             "name": name,
-            "imageName": req.image,
-            "cloudType": self.spec.cloud_type.upper(),
-            "computeType": "GPU",
-            "interruptible": False,
-            "gpuTypeIds": [self._gpu_type_id(req.instance_type)],
-            "gpuCount": req.gpus,
-            "allowedCudaVersions": list(self.spec.allowed_cuda_versions),
-            "containerDiskInGb": req.disk_gb,
-            # Explicit: the API's default is a 20 GB pod volume, billed while stopped too.
-            # A per-sweep network volume would attach here (networkVolumeId) later.
-            "volumeInGb": 0,
+            "image": req.image,
+            "cloud": self.spec.cloud_type.upper(),
+            "gpu": {
+                "id": self._gpu_type_id(req.instance_type),
+                "count": req.gpus,
+                "minCudaVersion": cuda_floor(self.spec.allowed_cuda_versions),
+            },
+            "disk": req.disk_gb,
             "ports": ["22/tcp"],
-            "dockerEntrypoint": ["bash", "-c"],
-            "dockerStartCmd": [self.start_command(ttl_at)],
+            "entrypoint": ["bash", "-c"],
+            "cmd": [self.start_command(ttl_at)],
             "env": self.pod_env(experiment, ttl_at, pubkey),
         }
+        if self.settings.authorize_account_key:
+            body["startSsh"] = True
         if data_centers:
             body["dataCenterIds"] = list(data_centers)
         elif self.spec.data_center_ids:
@@ -434,11 +484,15 @@ class RunpodProvider:
 
     def _create(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """POST /pods; when the request fails without a clear refusal, terminate any pod
-        it created anyway (found by its unique name) before re-raising."""
+        it created anyway (found by its unique name, over every page) before re-raising:
+        no answer, a 5xx (never a capacity refusal in v2, D2), or any 2xx Loom cannot use
+        (D2): a 202 (a queued create Loom never asks for: `create_pod` cancelled the
+        entry; this catches a pod it had already become), a 201 whose body is not JSON or
+        has no pod id, or another 2xx. The pool manager's `_create` does the same."""
         try:
             return self.api.create_pod(body)
         except RunpodApiError as e:
-            if e.status is None or e.status >= 500:
+            if e.status is None or e.status >= 500 or 200 <= e.status < 300:
                 for pod in self.api.find_pods_by_name(str(body["name"])):
                     self.api.terminate_pod(str(pod["id"]))
             raise
@@ -467,48 +521,22 @@ class RunpodProvider:
         pod_id = str(pod["id"])
         created_s = (self.clock() - now).total_seconds()
         try:
-            if pod.get("costPerHr") in (None, 0, ""):
-                pod = self.api.get_pod(pod_id) or pod
-            cost = pod.get("costPerHr")
-            observed = usd_to_micros(cost) if cost not in (None, 0, "") else None
-            if observed is not None and Fraction(observed) > Fraction(listed) * Fraction(
-                self.settings.max_price_ratio
-            ):
-                raise RuntimeError(
-                    f"pod {pod_id} costs {observed / 1e6:.4f} $/h, above prices.yaml "
-                    f"{listed / 1e6:.4f} x {self.settings.max_price_ratio}: terminated; "
-                    "update bench/prices.yaml or raise max_price_ratio"
-                )
+            observed, cost, pod = self._check_created(req, body, pod, listed, data_centers)
         except BaseException:
             self.api.terminate_pod(pod_id)
             raise
-        machine = pod.get("machine") if isinstance(pod.get("machine"), Mapping) else {}
-        data_center, location = _data_center(machine)
-        # A bare location (e.g. "SE") is a country, not a datacenter: prefixed so it is
-        # never read as one.
-        zone = data_center or (f"location:{location}" if location else None)
-        if observed is not None:
-            as_run = self.prices.with_storage(
-                "runpod", region, Fraction(observed), req.disk_gb, allow_unverified=True
-            )
-            basis = PriceBasis(
-                market=Market.ON_DEMAND,
-                source="observed_api",
-                observed_at=now,
-                availability_zone=zone,
-                storage_gb=req.disk_gb,
-            )
-        else:
-            as_run = self.prices.with_storage(
-                "runpod", region, listed, req.disk_gb, allow_unverified=True
-            )
-            basis = PriceBasis(
-                market=Market.ON_DEMAND,
-                source="prices_yaml",
-                availability_zone=zone,
-                storage_gb=req.disk_gb,
-            )
-        instance = max(observed or 0, listed)
+        data_center = _data_center(pod)
+        as_run = self.prices.with_storage(
+            "runpod", region, Fraction(observed), req.disk_gb, allow_unverified=True
+        )
+        basis = PriceBasis(
+            market=Market.ON_DEMAND,
+            source="observed_api",
+            observed_at=now,
+            availability_zone=data_center,
+            storage_gb=req.disk_gb,
+        )
+        instance = max(observed, listed)
         tags = {**req.tags, POD_NAME_TAG: name}
         return Host(
             provider=PROVIDER_NAME,
@@ -523,12 +551,11 @@ class RunpodProvider:
                 "pod_name": name,
                 "cloud_type": region,
                 "instance_type": req.instance_type,
-                "gpu_type_id": body["gpuTypeIds"][0],
+                "gpu_type_id": body["gpu"]["id"],
                 "data_center": data_center,
-                "data_center_location": location,
                 "pod_created_s": round(created_s, 3),
                 "accrual_basis": {
-                    "api_cost_per_hr": None if cost in (None, 0, "") else str(cost),
+                    "api_cost_per_hr": str(cost),
                     "api_micros_per_hour": observed,
                     "prices_yaml_micros_per_hour": listed,
                     "disk_micros_per_hour": disk,
@@ -536,6 +563,75 @@ class RunpodProvider:
                 "tags": tags,
             },
         )
+
+    def _check_created(
+        self,
+        req: HostRequest,
+        body: Mapping[str, Any],
+        pod: dict[str, Any],
+        listed: Micros,
+        data_centers: Sequence[str] | None,
+    ) -> tuple[Micros, Any, dict[str, Any]]:
+        """(the API price in micros/h, the raw `cost`, the pod record) of a created pod,
+        or `RuntimeError` when it must not be used (the caller terminates it):
+        - the answer's gpu.id, gpu.count or cloud differ from the request (D5);
+        - no positive `cost` in the answer nor in one follow-up GET, or that GET fails
+          (D10: the price guard would be off);
+        - the price is above prices.yaml x `max_price_ratio`;
+        - a multi-GPU pod whose cost x GPUs is under 1.5 x the listed per-pod price: it
+          looks priced per GPU (D10);
+        - a datacenter outside the spec's `data_center_ids` (D9). Outside a stock-steered
+          list only warns: steering aims, the spec restricts."""
+        pod_id = str(pod["id"])
+        mismatch = _answer_mismatch(pod, body)
+        if mismatch is not None:
+            raise RuntimeError(f"pod {pod_id} is not the pod asked for: {mismatch}; terminated")
+        cost = _positive_cost(pod.get("cost"))
+        if cost is None:
+            try:
+                fresh = self.api.get_pod(pod_id)
+            except Exception as e:
+                raise RuntimeError(
+                    f"pod {pod_id}: the create answer has no cost and reading it failed "
+                    f"({e}); terminated"
+                ) from e
+            if fresh is not None:
+                pod = fresh
+            cost = _positive_cost(pod.get("cost"))
+            if cost is None:
+                raise RuntimeError(
+                    f"pod {pod_id} has no positive cost ({pod.get('cost')!r}) in its create "
+                    "answer or on a second read: the price guard cannot run; terminated"
+                )
+        observed = usd_to_micros(cost)
+        if Fraction(observed) > Fraction(listed) * Fraction(self.settings.max_price_ratio):
+            raise RuntimeError(
+                f"pod {pod_id} costs {observed / 1e6:.4f} $/h, above prices.yaml "
+                f"{listed / 1e6:.4f} x {self.settings.max_price_ratio}: terminated; "
+                "update bench/prices.yaml or raise max_price_ratio"
+            )
+        gpus = int(body["gpu"]["count"])
+        if gpus >= 2 and Fraction(observed) * gpus < Fraction(listed) * PER_GPU_COST_FACTOR:
+            raise RuntimeError(
+                f"pod {pod_id} ({gpus} GPUs) costs {observed / 1e6:.4f} $/h, which looks "
+                f"per GPU: x{gpus} is under 1.5 x the listed per-pod {listed / 1e6:.4f} $/h; "
+                "terminated (a real price cut: update bench/prices.yaml)"
+            )
+        data_center = _data_center(pod)
+        allowed = self.spec.data_center_ids
+        if data_center is not None and allowed and data_center not in allowed:
+            raise RuntimeError(
+                f"pod {pod_id} was placed in {data_center}, outside the spec's "
+                f"data_center_ids {', '.join(allowed)}; terminated"
+            )
+        if data_center is not None and data_centers and data_center not in data_centers:
+            log.warning(
+                "pod %s was placed in %s, not in the stocked %s it was aimed at",
+                pod_id,
+                data_center,
+                ", ".join(data_centers),
+            )
+        return observed, cost, pod
 
     async def provision(self, req: HostRequest) -> Host:
         """Create the pod. While RunPod has no matching GPU in stock, keep trying for up
@@ -641,11 +737,23 @@ class RunpodProvider:
         return pod
 
     async def _wait_for_ssh_address(self, host: Host) -> dict[str, Any]:
+        """The pod once it is RUNNING with a public SSH address (v2 `runtime.ports`, read
+        by id). With the spec's `data_center_ids`, a RUNNING pod outside them fails (the
+        run's teardown terminates it), and a null `dataCenterId` keeps waiting (D9)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.settings.pod_ready_timeout_s
+        allowed = self.spec.data_center_ids
         while True:
             pod = await self.check_host(host)
-            if pod.get("desiredStatus") == "RUNNING" and public_ssh(pod) is not None:
+            running = pod.get("status") == "RUNNING"
+            data_center = _data_center(pod)
+            if running and allowed and data_center is not None and data_center not in allowed:
+                raise RuntimeError(
+                    f"{host.host_id} runs in {data_center}, outside the spec's "
+                    f"data_center_ids {', '.join(allowed)}"
+                )
+            placed = not allowed or data_center is not None
+            if running and placed and public_ssh(pod) is not None:
                 return pod
             if loop.time() > deadline:
                 raise TimeoutError(
@@ -765,15 +873,8 @@ class RunpodProvider:
             "gpu_type_id": host.info.get("gpu_type_id"),
             "data_center": host.info.get("data_center") or system.get("data_center"),
         }
-        location = host.info.get("data_center_location")
         if pod is not None:
-            pod_dc, pod_location = _data_center(pod.get("machine"))
-            info["data_center"] = pod_dc or info["data_center"]
-            location = pod_location or location
-        if not info["data_center"] and location:
-            # Neither the API nor the pod's RUNPOD_DC_ID named the datacenter: record the
-            # machine's location under its own key, never as a datacenter id.
-            info["data_center_location"] = location
+            info["data_center"] = _data_center(pod) or info["data_center"]
         if "gpus" in info:
             info["gpus"] = [g.strip() for g in str(info["gpus"]).split(",") if g.strip()]
         if "gpu_count" in info:

@@ -39,6 +39,11 @@ output "runpod_reaper_secret_name" {
   value       = aws_secretsmanager_secret.runpod_reaper_key.name
 }
 
+output "alerts_topic_arn" {
+  description = "The SNS topic the RunPod reaper's alarms notify (confirm the email subscription)."
+  value       = aws_sns_topic.alerts.arn
+}
+
 output "runner_policy_arn" {
   description = "Attach to the user or role that runs `bench run`."
   value       = aws_iam_policy.runner.arn
