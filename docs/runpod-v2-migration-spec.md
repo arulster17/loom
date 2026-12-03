@@ -537,10 +537,12 @@ raises every run, also trips (a). Its own topic keeps the bench stack standalone
 extra confirmation mail). Platform: P1a
 (`infra/aws/platform/alarms.tf:25-40`) already alarms on the serving reaper's `Errors`
 (`Sum >= 1` in an hour), with `actions_enabled = var.serving_reaper_enabled`, and P1b on
-missing invocations; both mail from M4 on. **No platform alarm change.** The only platform
-change at apply time is `ops_email = "ops@jacamar.dev"` in the gitignored `terraform.tfvars`
-(see §9 step 2: it is more than the alarm address). The bench stack has no Terraform CI job
-(`.github/workflows/ci.yml:334-335` covers only `platform` and `state`); its checks are the
+missing invocations; both mail from M4 on. **No platform alarm change.** The platform
+gains one optional variable, `site_email` (default `ops_email`), for the site parameter's
+`ops_email` key, so that at apply time `ops_email = "ops@jacamar.dev"` in the gitignored
+`terraform.tfvars` moves only the alarm and budget mail (see §9 step 2).
+The bench stack has no Terraform CI job (`.github/workflows/ci.yml:334-335` covers only
+`platform` and `state`); its checks are the
 regex tests in `bench/tests/aws/test_terraform.py`, which gain the three alarms and the
 filter. The bench
 state and `terraform.tfvars` are in neither checkout (Windows, WSL); they are probably on
@@ -946,7 +948,8 @@ Living passages to change (line numbers as of f47b705):
   `docs/runpod-v2-migration-spec.md`, PR #N): `rest.runpod.io` died about 2026-11-15; the
   bench, the FP8 smoke and M4 were blocked until it merged; post-merge steps in the spec §9."
 - No change: `docs/phase1-contracts.md` (D4 keeps it true), `infra/aws/platform/README.md`
-  (no new platform alarm), `README.md`, `docs/runbook.md`.
+  (no new platform alarm; the later `site_email` change, decided 2026-12-03, adds one row
+  there, §9 step 2), `README.md`, `docs/runbook.md`.
 
 Historical records, left alone: `docs/phase0-acceptance.md` (72, 118, 282, 420-470, 1001);
 `docs/benchmark-lab.md` 755, 844-847; the dated result paragraphs inside
@@ -1160,17 +1163,27 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    neither mail. The queued-pod alarm's metric has no datapoint until a queued find; with
    missing data `notBreaching` it settles in `OK` (it may show `INSUFFICIENT_DATA` for the
    first minutes). `describe-alarms` for all three after about 45 minutes: all `OK`.
-2. **Platform apply.** `ops_email = "ops@jacamar.dev"` in the gitignored
-   `infra/aws/platform/terraform.tfvars`. Warn first: `ops_email` is also the site
-   parameter's `ops_email` (`site.tf:14`), which `loom-deploy` uses as Caddy's TLS contact
-   (`deploy.py:1559`) and as the acceptance run's `--admin-email` (`deploy.py:2671`), and
-   SES sends sign-in mail only to verified addresses until production access; the user
-   decides whether that address changes too. `terraform plan`, show the summary (the serving
-   reaper's code; the SNS subscription, budget subscribers and site parameter if
-   `ops_email` changes), **the user says yes**, apply.
-3. **User**: confirm the SNS subscription mails in the jacamar.ops inbox (Claude cannot
-   read it). Then `aws sns list-subscriptions-by-topic` (free read): expect a real
-   subscription ARN, not `PendingConfirmation`. Optional, with the user's yes: one `aws
+2. **Platform apply.** In the gitignored `infra/aws/platform/terraform.tfvars`, set
+   `ops_email = "ops@jacamar.dev"` and `site_email` = the current `ops_email` value (e.g.
+   `site_email = "you@example.com"`). `site_email` (default `ops_email`; decided
+   2026-12-03) feeds the site parameter's `ops_email` key (`site.tf`), which `loom-deploy`
+   uses as Caddy's TLS contact (`deploy.py:1559`) and as the acceptance run's
+   `--admin-email` (`deploy.py:2671`); the admin account and the SES sandbox's verified
+   recipient are tied to that address, so the site parameter does not change. `terraform
+   plan`, show the summary. Expected: `Plan: 1 to add, 2 to change, 1 to destroy`;
+   `aws_lambda_function.serving_reaper` updated in place (code hash);
+   `aws_budgets_budget.monthly` updated in place (its 4 notifications' subscriber);
+   `aws_sns_topic_subscription.ops_email` replaced (`endpoint` forces a new subscription,
+   pending confirmation until step 3, so no platform alarm mail until then);
+   `aws_ssm_parameter.site` not in the plan. If the plan shows any change to
+   `aws_ssm_parameter.site`, stop: `site_email` does not equal the current address; fix
+   `terraform.tfvars` and plan again, never apply a site parameter change here. Anything
+   else in the plan: stop and report. Then **the user says yes**, apply.
+3. **User**: confirm both subscription mails in the jacamar.ops inbox (Claude cannot
+   read it): the bench topic `loom-bench-alerts` (step 1) and the platform topic
+   `loom-platform-alerts` (step 2). Then `aws sns list-subscriptions-by-topic` (free read)
+   for each topic ARN: expect a real subscription ARN, not `PendingConfirmation`, for
+   both. Optional, with the user's yes: one `aws
    cloudwatch set-alarm-state --state-value ALARM` on the bench errors alarm to prove
    delivery (the next evaluation sets it back; one mail each way). The not-running alarm
    shares the topic, so that proves its delivery too.
@@ -1294,8 +1307,9 @@ Open questions:
 24. Where the bench Terraform state and tfvars are (§9 step 1): probably the user's
     MacBook (user, 2026-12-03); copy them into this checkout's `infra/aws/bench`
     (gitignored) or apply there. Blocks the bench apply until confirmed.
-25. Whether the platform `ops_email` change should also change the site's TLS contact and
-    acceptance admin address (§9 step 2).
+25. *(Decided 2026-12-03: no.)* Whether the platform `ops_email` change should also change
+    the site's TLS contact and acceptance admin address: they stay on the current address
+    through the new `site_email` variable (§9 step 2).
 26. *(Decided 2026-12-03: added.)* A bench "reaper not running" alarm: the first draft
     recommended against it (no Terraform switch on the schedule, mail noise); the user
     chose to add it (D15 (b): `Invocations` `Sum < 1`, 4 of 4 periods of 900 s,

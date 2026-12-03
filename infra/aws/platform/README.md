@@ -32,6 +32,7 @@ its local state.
 | `brand_name` | none | The product name users see |
 | `releases_bucket` | none | Name of the releases bucket (S3 names are global) |
 | `ops_email` | none | Alarm and budget mail; confirm the SNS subscription |
+| `site_email` | `null` (= `ops_email`) | The site parameter's `ops_email` key: Caddy's TLS contact and the acceptance run's admin sign-in address (SES sandbox: must be a verified recipient). Set it to keep those on one address while alarm and budget mail moves to another `ops_email` |
 | `budget_usd` | none | Monthly budget in USD (the plan: 75) |
 | `route53_zone_id` | `null` | When set, Terraform writes the DNS records; when `null`, they are the `dns_records` output |
 | `serving_reaper_enabled` | `false` | Turns on the reaper's schedule and the P1 alarms' actions (M4) |

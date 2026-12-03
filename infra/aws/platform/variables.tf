@@ -44,6 +44,17 @@ variable "ops_email" {
   }
 }
 
+variable "site_email" {
+  description = "The site's TLS contact (Caddy) and the acceptance run's admin sign-in address; default ops_email. Set it to keep those on one address while alarm and budget mail goes to ops_email."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.site_email == null || can(regex("^[^@[:space:]]+@[^@[:space:]]+$", var.site_email))
+    error_message = "site_email must be an email address (or unset, to use ops_email)."
+  }
+}
+
 variable "budget_usd" {
   description = "Monthly AWS cost budget in USD (§15 D12); mail at 50%, 80% and 100% actual and 100% forecast."
   type        = number
