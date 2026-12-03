@@ -54,7 +54,9 @@ by manual dispatch on a commit of `main` and nothing else:
 Remote state first (`infra/aws/state`, its own local state, which you keep), then the
 platform stack; see `infra/aws/platform/README.md` for the variables (`domain`,
 `brand_name`, `ops_email`, `releases_bucket`, `budget_usd`; no defaults for the first
-four).
+four). `ops_email` gets the alarm and budget mail; the optional `site_email` (default
+`ops_email`) is the site's TLS contact and the acceptance run's admin sign-in address,
+which must be an SES-verified recipient while SES is in the sandbox.
 
 - B1: apply `infra/aws/state`; write `infra/aws/platform/backend.hcl` from
   `backend.hcl.example`; `terraform init -backend-config=backend.hcl`.

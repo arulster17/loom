@@ -8,10 +8,13 @@ resource "aws_ssm_parameter" "site" {
   type = "String"
   tier = "Standard"
 
+  # ops_email: site_email when set, else ops_email. The key keeps its name: loom-deploy
+  # reads it as Caddy's TLS contact and the acceptance run's admin address (§6.12), so a
+  # rename would change that contract for no gain.
   insecure_value = jsonencode({
     domain               = var.domain
     brand_name           = var.brand_name
-    ops_email            = var.ops_email
+    ops_email            = coalesce(var.site_email, var.ops_email)
     releases_bucket      = aws_s3_bucket.releases.bucket
     db_host              = aws_db_instance.platform.address
     db_port              = aws_db_instance.platform.port

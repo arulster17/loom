@@ -5,8 +5,9 @@
 # come from the bucket), db_host, db_port (a JSON number) and db_master_secret_arn (from
 # the RDS instance's address, port and master_user_secret[0].secret_arn), plus M4's
 # elastic_ip and lease_bucket (docs/phase1-m4-spec.md §2 P10; platform_m4_prereqs); only the
-# instance role may read it. (The scan for domain literals and loom-deploy's rendering are
-# pytest, another area.)
+# instance role may read it. The ops_email key is var.site_email when set, else
+# var.ops_email; alarm and budget mail always go to var.ops_email. (The scan for domain
+# literals and loom-deploy's rendering are pytest, another area.)
 #
 # Addresses this file expects (the spec names none):
 #   aws_ssm_parameter.site                         the site parameter (value or insecure_value)
@@ -169,6 +170,81 @@ run "site_parameter_follows_the_variables" {
     })
     error_message = "The site parameter changes with var.domain, var.brand_name, var.ops_email and var.releases_bucket."
   }
+}
+
+# site_email (user, 2026-12-03): the site parameter's ops_email key (Caddy's TLS contact
+# and the acceptance run's admin sign-in, read by loom-deploy) is var.site_email when set,
+# else var.ops_email; the alarm topic's subscription and the budget's subscribers always
+# mail var.ops_email.
+
+run "site_email_unset_site_parameter_gets_ops_email" {
+  command = plan
+
+  assert {
+    condition = jsondecode(
+      aws_ssm_parameter.site.insecure_value == null || aws_ssm_parameter.site.insecure_value == ""
+      ? nonsensitive(aws_ssm_parameter.site.value)
+      : aws_ssm_parameter.site.insecure_value
+    ).ops_email == "ops@example.test"
+    error_message = "With site_email unset (default null), the site parameter's ops_email is var.ops_email."
+  }
+}
+
+run "site_email_set_splits_site_from_alarm_and_budget_mail" {
+  command = plan
+
+  variables {
+    ops_email  = "alerts@example.test"
+    site_email = "site-admin@example.test"
+  }
+
+  assert {
+    condition = jsondecode(
+      aws_ssm_parameter.site.insecure_value == null || aws_ssm_parameter.site.insecure_value == ""
+      ? nonsensitive(aws_ssm_parameter.site.value)
+      : aws_ssm_parameter.site.insecure_value
+    ).ops_email == "site-admin@example.test"
+    error_message = "With site_email set, the site parameter's ops_email key (TLS contact, acceptance admin) is var.site_email."
+  }
+
+  assert {
+    condition     = aws_sns_topic_subscription.ops_email.endpoint == "alerts@example.test"
+    error_message = "The alarm topic's subscription mails var.ops_email, not var.site_email; got ${aws_sns_topic_subscription.ops_email.endpoint}."
+  }
+
+  assert {
+    condition = length(aws_budgets_budget.monthly.notification) == 4 && alltrue([
+      for n in aws_budgets_budget.monthly.notification :
+      toset(n.subscriber_email_addresses) == toset(["alerts@example.test"])
+    ])
+    error_message = "Every budget notification (4) mails var.ops_email only, not var.site_email; got ${jsonencode([for n in aws_budgets_budget.monthly.notification : n.subscriber_email_addresses])}."
+  }
+}
+
+run "site_email_must_be_an_email_address" {
+  command = plan
+
+  variables {
+    site_email = "not-an-email"
+  }
+
+  expect_failures = [
+    var.site_email,
+  ]
+}
+
+# An empty site_email is rejected too: coalesce() would otherwise skip it and fall back
+# to ops_email without a word.
+run "site_email_must_not_be_empty" {
+  command = plan
+
+  variables {
+    site_email = ""
+  }
+
+  expect_failures = [
+    var.site_email,
+  ]
 }
 
 run "only_the_instance_role_reads_the_site_parameter" {
