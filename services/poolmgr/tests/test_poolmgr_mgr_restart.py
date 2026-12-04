@@ -13,10 +13,12 @@ import pytest
 from poolmgr_fakes import (
     FakeServing,
     bring_up,
+    clear_row_address,
     env_fixture,  # noqa: F401
     metric_value,
     proxy_get,
     serving_config,
+    set_row_address,
     tick,
     unique_model_id,
 )
@@ -145,6 +147,108 @@ async def test_adoption_reads_each_ready_pod_by_id(env: FakeServing) -> None:
     assert env.runpod.terminate_requests(pod.pod_id) == 0
     (row,) = await env.rows(model)
     assert row["state"] == "ready" and row["failure"] is None
+
+
+@pytest.mark.parametrize("keep", [(), (22,)], ids=["runtime-null", "only-22"])
+async def test_a_runtime_gap_at_adoption_uses_the_stored_address(
+    env: FakeServing, caplog: pytest.LogCaptureFixture, keep: tuple[int, ...]
+) -> None:
+    """docs/runpod-v2-migration-spec.md D4, "Runtime gaps": live (smoke 57733138), a
+    RUNNING pod that had served answered `runtime: null` for ~30 s. When adoption's one
+    GET lands in such a gap, the pod is adopted on the address its row was bootstrapped
+    with (proved by the re-key, the strict lease, health and the probe), not failed and
+    terminated as "has no endpoints"."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    (before,) = await env.rows(model)
+    env.runpod.runtime_gap(pod.pod_id, 1, keep=keep)
+
+    caplog.set_level(logging.WARNING, logger="loom_poolmgr.manager")
+    second = env.manager(config)
+    await second.start()
+    assert pod.bootstraps[-1] == "reloaded"
+    pool = await env.pool(model)
+    assert pool.state == "ready" and pool.replicas == (pod.replica(),)
+    assert env.runpod.terminate_requests(pod.pod_id) == 0
+    assert len(env.runpod.creates()) == 1
+    (row,) = await env.rows(model)
+    assert row["state"] == "ready" and row["failure"] is None, row
+    assert (row["public_ip"], row["proxy_port"], row["ssh_port"]) == (
+        before["public_ip"],
+        before["proxy_port"],
+        before["ssh_port"],
+    )
+    (warning,) = [r for r in caplog.records if "stored address" in r.getMessage()]
+    assert warning.levelno == logging.WARNING and pod.pod_id in warning.getMessage()
+
+
+async def test_a_runtime_gap_at_adoption_without_a_stored_address_still_fails(
+    env: FakeServing,
+) -> None:
+    """No stored address to fall back on: the pod fails adoption as before."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    await clear_row_address(env.database_url, pod.pod_id)
+    env.runpod.runtime_gap(pod.pod_id, 1)
+
+    second = env.manager(config)
+    await second.start()
+    (row,) = [r for r in await env.rows(model) if r["pod_id"] == pod.pod_id]
+    assert row["state"] in ("failed", "terminated"), row
+    assert "has no endpoints" in (row["failure"] or ""), row
+
+
+async def test_a_runtime_gap_with_a_dead_stored_address_still_fails(env: FakeServing) -> None:
+    """The stored address is proved, not trusted: when nothing answers on it (here the
+    row's SSH port is wrong; live, a pod whose sshd is gone), the re-key fails and the
+    pod fails adoption as before. No time-based grace period is involved."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    await set_row_address(env.database_url, pod.pod_id, ssh_port=1)
+    env.runpod.runtime_gap(pod.pod_id, 1)
+
+    second = env.manager(config)
+    await second.start()
+    (row,) = [r for r in await env.rows(model) if r["pod_id"] == pod.pod_id]
+    assert row["state"] in ("failed", "terminated"), row
+    assert (row["failure"] or "").startswith("adoption:"), row
+    assert "has no endpoints" not in row["failure"], row
+
+
+async def test_a_moved_address_at_adoption_is_used_and_logged(
+    env: FakeServing, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fresh endpoints win over the row's (and are written back): a row whose stored
+    address differs from RunPod's is adopted on RunPod's, with a warning."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    (before,) = await env.rows(model)
+    await set_row_address(env.database_url, pod.pod_id, ssh_port=1)
+
+    caplog.set_level(logging.WARNING, logger="loom_poolmgr.manager")
+    second = env.manager(config)
+    await second.start()
+    pool = await env.pool(model)
+    assert pool.state == "ready" and pool.replicas == (pod.replica(),)
+    (row,) = await env.rows(model)
+    assert row["state"] == "ready" and row["ssh_port"] == before["ssh_port"]
+    assert any("differs from its row" in r.getMessage() for r in caplog.records)
 
 
 async def test_failed_get_at_adoption_fails_start_and_touches_no_pod(env: FakeServing) -> None:

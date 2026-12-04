@@ -512,6 +512,52 @@ def test_without_gets_before_ssh_ports_appear_only_by_hand() -> None:
         rp.set_ports(pod["id"], None)
 
 
+def test_a_running_pod_without_ports_answers_runtime_null() -> None:
+    """Live (docs/runpod-v2-migration-spec.md D4): a RUNNING pod whose ports are not
+    mapped yet answers `runtime: null` and `ssh.direct: null` to a GET by id."""
+    rp = FakeRunpod()
+    pod = rp.add_pod(ports=["22/tcp"])
+    with client(rp) as c:
+        got = c.get(f"/pods/{pod['id']}").json()
+    contract.check(got, "PodClosed")
+    assert got["status"] == "RUNNING"
+    assert got["runtime"] is None and got["ssh"]["direct"] is None
+
+
+def test_runtime_gap_drops_runtime_for_n_gets_then_the_same_ports_return() -> None:
+    """Smoke 57733138 (2026-12-04): a RUNNING pod that had served answered `runtime: null`
+    for ~30 s, then its ports again. `runtime_gap` serves that for the next N GETs."""
+    rp = FakeRunpod(gets_before_ssh=0)
+    pod = rp.add_pod(ports=["22/tcp", "8443/tcp"])
+    with client(rp) as c:
+        before = c.get(f"/pods/{pod['id']}").json()
+        ssh = _public(before, 22)
+        assert ssh is not None
+        rp.runtime_gap(pod["id"], 2)
+        gap = [c.get(f"/pods/{pod['id']}").json() for _ in range(2)]
+        after = c.get(f"/pods/{pod['id']}").json()
+    for got in gap:
+        contract.check(got, "PodClosed")
+        assert got["status"] == "RUNNING"
+        assert got["runtime"] is None and got["ssh"]["direct"] is None
+    contract.check(after, "PodClosed")
+    assert _public(after, 22) == ssh and _public(after, 8443) == _public(before, 8443)
+    assert after["ssh"]["direct"]["port"] == ssh[1]
+
+
+def test_runtime_gap_can_keep_some_ports() -> None:
+    rp = FakeRunpod()
+    pod = rp.add_pod(ports=["22/tcp", "8443/tcp"])
+    rp.set_ports(pod["id"], "203.0.113.9", {22: 2222, 8443: 2443})
+    rp.runtime_gap(pod["id"], 1, keep=(22,))
+    with client(rp) as c:
+        gap = c.get(f"/pods/{pod['id']}").json()
+        after = c.get(f"/pods/{pod['id']}").json()
+    contract.check(gap, "PodClosed")
+    assert _public(gap, 22) == ("203.0.113.9", 2222) and _public(gap, 8443) is None
+    assert _public(after, 8443) == ("203.0.113.9", 2443)
+
+
 def test_unknown_ids_and_routes_give_the_live_404_texts() -> None:
     with client(FakeRunpod()) as c:
         assert_problem(c.get("/pods/fakepod999999"), 404, "pod not found")
