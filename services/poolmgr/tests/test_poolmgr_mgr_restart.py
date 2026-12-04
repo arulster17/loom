@@ -206,6 +206,33 @@ async def test_a_runtime_gap_at_adoption_without_a_stored_address_still_fails(
     assert "has no endpoints" in (row["failure"] or ""), row
 
 
+@pytest.mark.parametrize("status", ["STARTING", "PROVISIONING"])
+async def test_a_pod_that_is_not_running_at_adoption_still_fails(
+    env: FakeServing, caplog: pytest.LogCaptureFixture, status: str
+) -> None:
+    """The stored address is used for a RUNNING pod only (D4, "Runtime gaps"): a ready
+    row whose pod is STARTING or PROVISIONING at a restart (e.g. RunPod restarting its
+    container; not a gone status, and `runtime` is null) fails adoption as before, with
+    "has no endpoints", even though its row holds an address."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    (before,) = await env.rows(model)
+    assert before["public_ip"] is not None and before["ssh_port"] is not None, before
+    env.runpod.set_status(pod.pod_id, status)
+
+    caplog.set_level(logging.WARNING, logger="loom_poolmgr.manager")
+    second = env.manager(config)
+    await second.start()
+    (row,) = [r for r in await env.rows(model) if r["pod_id"] == pod.pod_id]
+    assert row["state"] in ("failed", "terminated"), row
+    assert "has no endpoints" in (row["failure"] or ""), row
+    assert not [r for r in caplog.records if "stored address" in r.getMessage()]
+
+
 async def test_a_runtime_gap_with_a_dead_stored_address_still_fails(env: FakeServing) -> None:
     """The stored address is proved, not trusted: when nothing answers on it (here the
     row's SSH port is wrong; live, a pod whose sshd is gone), the re-key fails and the
