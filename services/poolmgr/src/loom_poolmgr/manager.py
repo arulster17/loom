@@ -1499,15 +1499,16 @@ class PoolManager:
         await check()
         await self._rekey(pod, new_token=True)
         await check()
-        # serve_engine ends ENGINE_SCRIPT_MARGIN_S before this bootstrap's deadline, so a
-        # start that hangs fails on the pod with its log tail (EngineStartFailed) rather
-        # than as a BootstrapTimeout with none.
+        # serve_engine gets what is left of the bootstrap now (after SSH, the lease and
+        # serve_bootstrap) less ENGINE_SCRIPT_MARGIN_S, so a start that hangs fails on the
+        # pod with its log tail (EngineStartFailed) rather than as a BootstrapTimeout with
+        # none.
         left = math.floor(deadline - self.clock())
         start_s = left - bootstrap.ENGINE_SCRIPT_MARGIN_S
         if start_s <= 0:
             raise BootstrapTimeout(
                 f"no first token within {h.bootstrap_timeout_s} s: {max(left, 0)} s left "
-                "after SSH, too little to start the engine (serve_engine ends "
+                "before serve_engine, too little to start the engine (it ends "
                 f"{bootstrap.ENGINE_SCRIPT_MARGIN_S} s before the deadline)"
             )
         script = bootstrap.engine_script(
@@ -1524,6 +1525,9 @@ class PoolManager:
             poll_s=ENGINE_POLL_S,
             check_host=check,
             sleep=self.sleep,
+            # A failure the script reported and the poll read just after the deadline
+            # keeps its reason and log tail.
+            deadline_errors=(BootstrapTimeout,),
         )
         stages.update(stage_offsets(pod_stages, created))
         replica = pod.replica()

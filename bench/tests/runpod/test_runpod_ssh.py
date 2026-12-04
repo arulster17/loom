@@ -296,6 +296,41 @@ async def test_host_lost_wins_over_command_failure(tmp_path: Path) -> None:
         )
 
 
+async def test_check_hosts_exception_keeps_a_failed_scripts_result(tmp_path: Path) -> None:
+    # check_host still wins over a nonzero exit, but the result already read (exit code,
+    # stdout, stderr tail) stays on its exception as the cause, for a caller that ranks
+    # the script's own failure higher (the pool manager's deadline against serve_engine's
+    # loom-error).
+    ex = LocalExec(stub_bin(tmp_path))
+
+    class Deadline(RuntimeError):
+        pass
+
+    async def deadline_once_read() -> None:
+        if 'cat "$d/stdout"' in ex.scripts[-1]:  # the result has been collected
+            raise Deadline("no first token within 1200 s")
+
+    script = "echo 'loom-stage weights_ready 1'\necho 'tail' >&2\necho 'loom-error x' >&2\nexit 1\n"
+    with pytest.raises(Deadline) as e:
+        await run_detached(
+            ex,
+            target(tmp_path),
+            script,
+            what="start",
+            timeout_s=10,
+            poll_s=0,
+            check_host=deadline_once_read,
+            ctl_root=str(tmp_path / "ctl"),
+            sleep=short_sleep,
+        )
+    cause = e.value.__cause__
+    assert isinstance(cause, RemoteCommandError)
+    assert cause.returncode == 1
+    assert cause.stdout == "loom-stage weights_ready 1\n"
+    assert cause.stderr == "tail\nloom-error x\n"
+    assert list((tmp_path / "ctl").iterdir()) == []
+
+
 async def test_rejects_unsafe_input(tmp_path: Path) -> None:
     ex = LocalExec(stub_bin(tmp_path))
     with pytest.raises(ValueError, match="heredoc"):

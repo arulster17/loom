@@ -6,8 +6,8 @@
 # detached (`run_detached`); it carries no secrets. The served checkpoints are ungated,
 # so the download uses no Hugging Face token, and the engine runs offline against it.
 # FETCH_WEIGHTS / CACHED_WEIGHTS: flat repo revision pairs, as in the bench.
-# Nothing before the first token may wait forever (the bench's start_engine guards, bench
-# smoke bb8c6d53): a weights step with no progress for ENGINE_STALL_S, an nvidia-smi call
+# Nothing before the first token may wait forever (bench smoke bb8c6d53; PR #62 gives the
+# bench's start_engine the same guards): a weights step with no progress for ENGINE_STALL_S, an nvidia-smi call
 # that does not answer within SMI_TIMEOUT_S, a first completion with no answer for
 # ENGINE_STALL_S, or the whole start passing START_TIMEOUT_S (the manager sets it to end
 # before its own bootstrap deadline) fails the start with the step's log tail, so the

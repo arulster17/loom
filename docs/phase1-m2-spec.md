@@ -278,7 +278,7 @@ parallel across models.
    bound to `127.0.0.1:8000`, from `render_launch`/`engine_process_argv` on the registry
    row plus `--enable-prompt-tokens-details` (plan §9). Stall detection uses
    `bootstrap_stall_s` (for the weights step and the engine), each `nvidia-smi` call must
-   answer within 120 s, and the script ends by its own deadline, 60 s before the
+   answer within 120 s, and the script ends by its own deadline, 120 s before the
    manager's (a failure carries its log tail; `services/poolmgr/README.md`, "A bootstrap
    that hangs"). Stage markers are recorded as the bench records them. It also
    checks that `loomengine` cannot read `/etc/loom/proxy/*` or `/proc/1/environ`.
@@ -531,8 +531,11 @@ tested without sleeping. Timing rules, fixed after the wave 2a test review:
   `check_host` that raises). `bootstrap_stall_s` is enforced on the pod by
   `serve_engine` (rendered as `ENGINE_STALL_S`, the bench's stall check, real time).
   `serve_engine`'s own deadline (`START_TIMEOUT_S`, real time) is what is left of
-  `bootstrap_timeout_s` when it starts, less 60 s (`ENGINE_SCRIPT_MARGIN_S`); with no
-  more than that left, the bootstrap fails without starting it.
+  `bootstrap_timeout_s` when the manager renders it, less 120 s
+  (`ENGINE_SCRIPT_MARGIN_S`: a launch call retried after its 60 s SSH timeout, the
+  script's overrun and the poll that sees it exit); with no more than that left, the
+  bootstrap fails without starting it. A failure the script reported and the manager
+  read after its deadline anyway keeps its reason (`EngineStartFailed`).
 - `bootstrap_timeout_s` runs from the create (the row's `created_at`).
 - Idle time runs from the last demand the manager observed (a wake key, a change in
   `last_request`, or an in-flight request seen on some tick), not from `ready_at`.
@@ -610,7 +613,7 @@ prepended. `required_vars(name)` lists them. Required variables:
 | `serve_start` (the start command) | `LEASE_FILE` (`/run/loom/lease`), `LEASE_POLL_S` (30), `STAGE_FILE`, `LOOM_ROOT`, `SSH_DIR`, `SSHD_CONFIG`, `GRAPHQL_URL` | `LOOM_LEASE_EPOCH`, `LOOM_SSH_PUBKEY`, and for the terminate call `RUNPOD_API_KEY`, `RUNPOD_POD_ID` |
 | `serve_lease` | `LEASE_FILE`, `LEASE_EPOCH` | |
 | `serve_bootstrap` | `PROXY_DIR` (`/etc/loom/proxy`), `PROXY_VENV` (`/opt/loom/proxy-venv`), `PROXY_PORT`, `UPSTREAM`, `BUNDLE_SHA256`, `PROXY_UID`, `ENGINE_UID` | secrets arrive on stdin after the script, never as variables |
-| `serve_engine` | as the bench's `start_engine` minus `JOB_UID`/`JOB_HOME`, plus `ENGINE_UID`, `PROXY_DIR`; with `START_TIMEOUT_S` and `SMI_TIMEOUT_S` (120), the bench's own since its start-stall fix (PR #62) | |
+| `serve_engine` | as the bench's `start_engine` minus `JOB_UID`/`JOB_HOME`, plus `ENGINE_UID`, `PROXY_DIR`; `START_TIMEOUT_S` and `SMI_TIMEOUT_S` (120) are serve_engine's own (PR #62 gives the bench's `start_engine` the same guards) | |
 
 The watchdog terminates the pod as the bench's does: `python3 -c <terminate code>
 "$GRAPHQL_URL"` with the pod-scoped key from the environment, retried every 30 s. The

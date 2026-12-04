@@ -29,8 +29,8 @@ pytestmark = [
 T0 = 1_790_000_000
 
 # §11 table. serve_engine: the bench's start_engine requires line minus JOB_UID and
-# JOB_HOME, plus ENGINE_UID and PROXY_DIR; START_TIMEOUT_S and SMI_TIMEOUT_S as the
-# bench's start-stall fix (PR #62) added them.
+# JOB_HOME, plus ENGINE_UID and PROXY_DIR; START_TIMEOUT_S and SMI_TIMEOUT_S are
+# serve_engine's own (PR #62 gives the bench's start_engine the same guards).
 VALUES: dict[str, dict[str, Any]] = {
     "serve_start": {
         "LEASE_FILE": "/run/loom/lease",

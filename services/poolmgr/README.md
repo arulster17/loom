@@ -134,11 +134,17 @@ manager serves exists at 0 from start, so the alarms never see a missing series.
 ## A bootstrap that hangs
 
 `bootstrap_timeout_s` runs from the create (the row's `created_at`). `serve_engine` gets
-what is left of it when it starts, less 60 s (`ENGINE_SCRIPT_MARGIN_S` in `bootstrap.py`),
-as its own deadline `START_TIMEOUT_S`, so a start that hangs fails on the pod, with its log
-tail, before the manager's deadline ends it with none. With 60 s or less left after SSH,
-the bootstrap fails (`BootstrapTimeout`) without starting it. On the pod, as in the
-bench's `start_engine` (bench smoke bb8c6d53 hung silently before its engine started):
+what is left of it when the manager renders it (after SSH, the lease and
+`serve_bootstrap`), less 120 s (`ENGINE_SCRIPT_MARGIN_S` in `bootstrap.py`), as its own
+deadline `START_TIMEOUT_S`, so a start that hangs fails on the pod, with its log tail,
+before the manager's deadline ends it with none. The script counts from when it starts on
+the pod, so the margin covers a launch call that hangs to its 60 s SSH timeout and is
+retried, the script's overrun past its deadline (up to 15 s) and the poll that sees it
+exit. A failure the script reported and the manager read after its deadline anyway (a
+slower poll) still keeps its reason and log. With 120 s or less left before
+`serve_engine`, the bootstrap fails (`BootstrapTimeout`) without starting it. On the pod
+(bench smoke bb8c6d53 hung silently before its engine started; PR #62 gives the bench's
+`start_engine` the same guards):
 
 - each `nvidia-smi` call (the host facts, first) must answer within 120 s
   (`SMI_TIMEOUT_S`): `nvidia-smi … did not answer within 120s: the GPU or its driver is
@@ -157,9 +163,12 @@ whole stderr tail at ERROR (`pod <id> (<model>) serve_engine stderr:`). It is a 
 failure like any other: the pod is terminated and counted toward
 `max_replacements_per_hour` (`crash_loop` past it), and a replacement needs demand and
 passes the spend guard. With M4's settings (1200 s, stall 600 s), a download that stops at
-its first byte on a pod that reached SSH after 300 s fails about 900 s after the create
-instead of at 1200 s with no log. Steps the script does not bound (the isolation checks
-after the first token) still end at `bootstrap_timeout_s` as `BootstrapTimeout`.
+its first byte, on a pod whose `serve_engine` starts 300 s after the create (SSH, the
+lease and `serve_bootstrap` together), fails about 900 s after the create instead of at
+1200 s with no log; time spent before `serve_engine` moves that later one for one. Steps
+the script does not bound (the isolation checks after the first token), and a start still
+running at the manager's deadline (SSH slower than the margin: two hung launch calls),
+still end at `bootstrap_timeout_s` as `BootstrapTimeout`.
 
 ## The mock backend outside dev (M3)
 

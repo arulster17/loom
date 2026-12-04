@@ -105,13 +105,25 @@ BOOTSTRAP_CALL_TIMEOUT_S = 600.0
 LEASE_CALL_TIMEOUT_S = 60.0
 PROBE_CALL_TIMEOUT_S = 30.0
 PROMPT_TOKENS_DETAILS = "--enable-prompt-tokens-details"
-# serve_engine's own deadline (START_TIMEOUT_S) comes this long before the manager's
-# bootstrap deadline, so a start that hangs fails on the pod, with its log tail, before
-# the manager's timeout ends it with none (bench smoke bb8c6d53). It covers the polls
-# (`ENGINE_POLL_S`) and the calls that read the result.
-ENGINE_SCRIPT_MARGIN_S = 60
-# How long one nvidia-smi call in serve_engine may take (it can hang on a broken GPU);
-# the bench's `SMI_TIMEOUT_S`.
+# Each SSH call `run_detached` makes for serve_engine (its launch, polls and reads) may
+# take this long; one that does not finish counts as a connection failure and is retried
+# after a poll.
+ENGINE_CALL_TIMEOUT_S = 60.0
+# How far serve_engine may run past its own deadline before it exits: a /health check
+# (curl --max-time 10) and its 2 s sleep, then the log tail.
+ENGINE_SCRIPT_OVERRUN_S = 15
+# serve_engine's own deadline (START_TIMEOUT_S) is what is left of the bootstrap when the
+# manager renders it, less this, so a start that hangs fails on the pod, with its log
+# tail, before the manager's deadline ends it with none (bench smoke bb8c6d53). The
+# script counts from when it starts on the pod, so the margin covers a launch call that
+# hangs to ENGINE_CALL_TIMEOUT_S and is retried after a poll (60 + 5 s), the script's
+# ENGINE_SCRIPT_OVERRUN_S, and the poll that sees it exit (5 s and a round trip): 85 s
+# and more, rounded up. A failure the script reported and the manager read after its
+# deadline anyway (slower SSH) still keeps its reason (`start_engine`'s
+# `deadline_errors`).
+ENGINE_SCRIPT_MARGIN_S = 120
+# How long one nvidia-smi call in serve_engine may take (it can hang on a broken GPU).
+# PR #62 gives the bench's start_engine the same guard.
 SMI_TIMEOUT_S = 120
 # The most of serve_engine's stderr tail the manager logs (its fail_log tails are 50 or
 # 100 lines).
@@ -252,7 +264,10 @@ class EngineStartFailed(BootstrapError):
     serve_engine carries none)."""
 
     def __init__(self, returncode: int | None, stdout: str, stderr: str) -> None:
-        *_, last = _ERROR_RE.finditer(stderr)  # the caller checked there is one
+        found = list(_ERROR_RE.finditer(stderr))
+        if not found:
+            raise ValueError("serve_engine's stderr has no loom-error line")
+        last = found[-1]  # the script's own reason; earlier ones are in the log it quotes
         reason = last.group(1).strip()
         status = "timed out" if returncode is None else f"exited {returncode}"
         before = stderr[: last.start()]
@@ -265,6 +280,15 @@ class EngineStartFailed(BootstrapError):
         self.reason = reason
         self.stdout = stdout
         self.stderr = stderr
+
+
+def reported_failure(err: RemoteCommandError) -> EngineStartFailed | None:
+    """serve_engine's failure as the script reported it (a `loom-error` line in its
+    stderr tail), or None when it reported none (killed by a signal, SSH unreachable, a
+    timeout with nothing said): that one stays the `RemoteCommandError` it is."""
+    if _ERROR_RE.search(err.stderr) is None:
+        return None
+    return EngineStartFailed(err.returncode, err.stdout, err.stderr)
 
 
 def bootstrap_script(bundle: ProxyBundle, *, proxy_port: int) -> str:
@@ -401,13 +425,17 @@ async def start_engine(
     poll_s: float,
     check_host: Callable[[], Awaitable[None]],
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    deadline_errors: tuple[type[Exception], ...] = (),
 ) -> dict[str, float]:
     """Run the rendered serve_engine detached; returns the stage epochs it reported.
 
     `run_detached`'s own deadline is real time (`timeout_s`); callers on an injected clock
     enforce theirs in `check_host`, which runs every poll. A failure the script reports
     (its `loom-error` line, after a log tail) raises `EngineStartFailed`; any other
-    `RemoteCommandError` passes through."""
+    `RemoteCommandError` passes through. `check_host`'s exception wins over the script's
+    result, except one of `deadline_errors` raised once that result is read: a failure
+    the script reported before the caller's deadline, and read just after it, keeps its
+    reason and log (`EngineStartFailed`, from the deadline error)."""
     try:
         stdout = await run_detached(
             pod_exec,
@@ -418,12 +446,21 @@ async def start_engine(
             poll_s=poll_s,
             check_host=check_host,
             ctl_root=CTL_ROOT,
+            call_timeout_s=ENGINE_CALL_TIMEOUT_S,
             sleep=sleep,
         )
     except RemoteCommandError as e:
-        if _ERROR_RE.search(e.stderr) is None:
+        failed = reported_failure(e)
+        if failed is None:
             raise
-        raise EngineStartFailed(e.returncode, e.stdout, e.stderr) from e
+        raise failed from e
+    except deadline_errors as e:
+        # run_detached keeps a nonzero exit it read as the cause of check_host's exception.
+        result = e.__cause__
+        failed = reported_failure(result) if isinstance(result, RemoteCommandError) else None
+        if failed is None:
+            raise
+        raise failed from e
     stages, system = parse_markers(stdout)
     if system.get("engine_isolation") != "ok":
         raise BootstrapError("serve_engine did not prove the engine's isolation")
