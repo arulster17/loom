@@ -321,6 +321,10 @@ class RunpodProvider:
         self._ssh_dir = ssh_dir
         self._key: tuple[Path, str] | None = None
         self.weights = HostWeights()  # what each pod's HF cache holds
+        # Each pod's last public SSH address (ip, port), and the pods in a gap now: a
+        # ready pod's GET can lack a public 22/tcp for a while (D4, "Runtime gaps").
+        self._ssh_addr: dict[str, tuple[str, int]] = {}
+        self._runtime_gap: set[str] = set()
 
     # -- SSH identity -----------------------------------------------------------
 
@@ -340,10 +344,45 @@ class RunpodProvider:
             self._key = generate_keypair(self._ssh_root() / "key")
         return self._key
 
+    def _ssh_address(self, host: Host, pod: Mapping[str, Any]) -> tuple[str, int]:
+        """The pod's public SSH (ip, port): `runtime.ports` of this read, remembered.
+
+        Live (smoke 57733138, 2026-12-04; docs/runpod-v2-migration-spec.md D4, "Runtime
+        gaps"), a pod that had served answered for about 30 s without a usable 22/tcp in
+        `runtime.ports`, then jobs worked again on it. The responses were not logged:
+        `runtime` may have been null or lacked the entry, and the status was only "not
+        gone" (`check_host` let it through), RUNNING or not. So while a pod that is not
+        gone has no address, the one last seen is used; a fresh address always wins. No
+        grace period: a pod whose sshd is really gone fails `run_detached`'s unreachable
+        limit, and a gone pod raises `HostLost` from `check_host`. A pod never seen with
+        an address raises as before."""
+        pod_id = host.host_id
+        fresh = public_ssh(pod)
+        known = self._ssh_addr.get(pod_id)
+        if fresh is not None:
+            if pod_id in self._runtime_gap:
+                self._runtime_gap.discard(pod_id)
+                log.info("%s: runtime is back (%s:%d)", pod_id, *fresh)
+            if known is not None and known != fresh:
+                log.warning("%s: SSH address moved from %s:%d to %s:%d", pod_id, *known, *fresh)
+            self._ssh_addr[pod_id] = fresh
+            return fresh
+        status = str(pod.get("status") or "")
+        if known is not None and status not in GONE_STATES:
+            if pod_id not in self._runtime_gap:
+                self._runtime_gap.add(pod_id)
+                log.warning(
+                    "%s: %s but this read has no public 22/tcp (runtime null or no 22/tcp "
+                    "entry); using the last known SSH address %s:%d",
+                    pod_id,
+                    status or "no status",
+                    *known,
+                )
+            return known
+        raise RuntimeError(f"{pod_id}: no public SSH address yet")
+
     def _target(self, host: Host, pod: Mapping[str, Any]) -> SshTarget:
-        addr = public_ssh(pod)
-        if addr is None:
-            raise RuntimeError(f"{host.host_id}: no public SSH address yet")
+        addr = self._ssh_address(host, pod)
         root = self._ssh_root()
         control = root / "cm"
         control.mkdir(mode=0o700, exist_ok=True)
@@ -1107,6 +1146,8 @@ class RunpodProvider:
         """Terminate (never stop) the pod; a pod that is already gone is fine."""
         await asyncio.to_thread(self.api.terminate_pod, host.host_id)
         self.weights.forget(host.host_id)
+        self._ssh_addr.pop(host.host_id, None)
+        self._runtime_gap.discard(host.host_id)
 
     async def reap(self, now: datetime) -> list[str]:
         return await asyncio.to_thread(

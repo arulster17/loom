@@ -16,7 +16,12 @@ It models RunPod's REST API v2 (`https://api.runpod.io/v2`, docs/runpod-v2-migra
   are hidden unless `includeClusterPods=true`.
 - Listed pods carry `runtime: null` and `ssh.direct: null`; `GET /v2/pods/{id}` fills
   both for a RUNNING pod once RunPod "assigned" its ports (`gets_before_ssh` GETs by id,
-  or `set_ports`).
+  or `set_ports`). Until then a RUNNING pod answers `runtime: null`, as live.
+  `runtime_gap(id, n)` makes the next `n` GETs by id of a mapped RUNNING pod answer
+  `runtime: null` again (or only the ports in `keep`), then the same ports: a model of
+  smoke 57733138 (spec D4 "Runtime gaps"), where a pod that had served had no usable
+  22/tcp for about 30 s; that run did not log the responses, so whether `runtime` was
+  null, the status RUNNING, or the ports the same afterwards is not known.
 - `POST /v2/pods` checks the body against the vendored `CreatePodRequest` (422 with
   `errors`, as v2; `validate_creates=False` turns that off) and answers 201 with a
   `PROVISIONING` pod built from the body; the stored pod is RUNNING from then on.
@@ -200,7 +205,8 @@ class FakeRunpod:
     `volume_delete_status` (volume DELETE answers this, e.g. 409), `stock`/`stock_gpu`
     (GraphQL availability), `data_center_id` (a created pod's datacenter when the body
     names none), `validate_creates`, `queue_creates`, `edit_create_answer` (edits each 201
-    answer, not the stored pod), `check_responses`.
+    answer, not the stored pod), `check_responses`; and `runtime_gap` (GETs by id of a
+    ready pod that answer `runtime: null`).
     """
 
     def __init__(
@@ -236,6 +242,7 @@ class FakeRunpod:
         self.contract_errors: list[str] = []
         self._gets: dict[str, int] = {}
         self._ports: dict[str, tuple[str, dict[int, int]]] = {}
+        self._gaps: dict[str, tuple[int, frozenset[int]]] = {}  # pod -> (GETs left, kept)
         self._cursors: dict[str, tuple[tuple[Any, ...], int]] = {}
         self._cursor_ids = itertools.count(1)
         self._ids = (f"fakepod{n:06d}" for n in itertools.count(1))
@@ -334,6 +341,17 @@ class FakeRunpod:
             self._ports.pop(pod_id, None)
         else:
             self._ports[pod_id] = (ip, dict(ports or {}))
+
+    def runtime_gap(self, pod_id: str, gets: int, *, keep: tuple[int, ...] = ()) -> None:
+        """The next `gets` GETs by id of `pod_id`, while it is RUNNING with mapped ports,
+        answer `runtime: null` and `ssh.direct: null` (with `keep`, `runtime.ports` lists
+        only those private ports); the mapping is kept, so the same ports come back
+        afterwards. `gets=0` ends a gap. Modelled on smoke 57733138 (2026-12-04), whose
+        responses were not logged (spec D4 "Runtime gaps")."""
+        if gets > 0:
+            self._gaps[pod_id] = (gets, frozenset(keep))
+        else:
+            self._gaps.pop(pod_id, None)
 
     def bodies(self, method: str, path: str) -> list[Any]:
         """JSON bodies (None when empty) of the recorded requests to `path` (full path, e.g.
@@ -476,21 +494,34 @@ class FakeRunpod:
         if out.get("runtime") is not None:
             return out  # a test set it by hand
         mapped = self._runtime_ports(pod["id"])
-        ports: list[dict[str, Any]] = []
+        gap = self._gaps.get(pod["id"]) if mapped is not None else None
+        if mapped is not None and gap is not None:
+            left, keep = gap
+            if left > 1:
+                self._gaps[pod["id"]] = (left - 1, keep)
+            else:
+                del self._gaps[pod["id"]]
+            kept = {p: pub for p, pub in mapped[1].items() if p in keep}
+            mapped = (mapped[0], kept) if kept else None
         direct: dict[str, Any] | None = None
-        if mapped is not None:
-            ip, mapping = mapped
-            ports = [
-                {"private": p, "public": pub, "type": "tcp", "ip": ip}
-                for p, pub in sorted(mapping.items())
-            ]
-            if 22 in mapping:
-                direct = {
-                    "host": ip,
-                    "port": mapping[22],
-                    "username": "root",
-                    "command": f"ssh root@{ip} -p {mapping[22]}",
-                }
+        if mapped is None:
+            # Live: a RUNNING pod without mapped ports answers `runtime: null`.
+            out["runtime"] = None
+            if isinstance(out.get("ssh"), dict):
+                out["ssh"]["direct"] = None
+            return out
+        ip, mapping = mapped
+        ports = [
+            {"private": p, "public": pub, "type": "tcp", "ip": ip}
+            for p, pub in sorted(mapping.items())
+        ]
+        if 22 in mapping:
+            direct = {
+                "host": ip,
+                "port": mapping[22],
+                "username": "root",
+                "command": f"ssh root@{ip} -p {mapping[22]}",
+            }
         out["runtime"] = {"uptime": 0, "ports": ports}
         if isinstance(out.get("ssh"), dict):
             out["ssh"]["direct"] = direct
@@ -506,6 +537,7 @@ class FakeRunpod:
             return problem(409, CLUSTER_CONFLICT)
         del self.pods[pod_id]
         self._ports.pop(pod_id, None)
+        self._gaps.pop(pod_id, None)
         return httpx.Response(204)
 
     def _delete_volume(self, volume_id: str) -> httpx.Response:
@@ -689,6 +721,7 @@ class FakeRunpod:
             pod_id = str((body.get("variables") or {}).get("podId"))
             self.pods.pop(pod_id, None)
             self._ports.pop(pod_id, None)
+            self._gaps.pop(pod_id, None)
             return httpx.Response(200, json={"data": {"podTerminate": None}})
         if "dataCenters" in query and self.stock is not None:
             self.stock_queries += 1

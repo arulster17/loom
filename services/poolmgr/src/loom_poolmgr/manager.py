@@ -1773,11 +1773,60 @@ class PoolManager:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._publish_all(self.clock())
 
+    def _adoption_endpoints(self, pod: _Pod, info: PodInfo) -> Endpoints:
+        """Where to reach a pod to adopt: the provider's fresh endpoints, else (a RUNNING
+        pod whose read has none now) the address its row was bootstrapped with.
+
+        Live (smoke 57733138, 2026-12-04; docs/runpod-v2-migration-spec.md D4, "Runtime
+        gaps"), a pod that had served answered GETs for about 30 s without a usable
+        22/tcp (the bench saw it; the responses were not logged). `endpoints()` is also
+        None for a RUNNING pod with a null `dataCenterId` (D9), which this adopts on the
+        row's address too: placement was checked at bootstrap. A pod that is not RUNNING
+        still fails, as before (a restarting container has lost the proxy's state). The
+        stored address needs no grace period: the re-key, the strict lease renewal,
+        health and the probe that follow prove it, and a wrong one fails adoption as a
+        missing one did. Fresh endpoints always win (and are written back)."""
+        endpoints = self.provider.endpoints(info)
+        row = pod.row
+        stored = (
+            Endpoints(ip=row.public_ip, proxy_port=row.proxy_port, ssh_port=row.ssh_port)
+            if row.public_ip is not None and row.proxy_port is not None and row.ssh_port is not None
+            else None
+        )
+        if endpoints is not None:
+            if stored is not None and stored != endpoints:
+                log.warning(
+                    "pod %s (%s): RunPod's address %s (proxy %d, ssh %d) differs from its "
+                    "row's %s (proxy %d, ssh %d); using RunPod's",
+                    info.pod_id,
+                    pod.model,
+                    endpoints.ip,
+                    endpoints.proxy_port,
+                    endpoints.ssh_port,
+                    stored.ip,
+                    stored.proxy_port,
+                    stored.ssh_port,
+                )
+            return endpoints
+        if stored is None or info.status != "RUNNING":
+            raise PodLost(f"{info.pod_id} has no endpoints")
+        log.warning(
+            "pod %s (%s): RUNNING but this read has no usable endpoints (%s); adopting it "
+            "on the stored address %s (proxy %d, ssh %d)",
+            info.pod_id,
+            pod.model,
+            "no datacenter yet"
+            if info.data_center is None
+            else "runtime null, a port missing or split across IPs",
+            stored.ip,
+            stored.proxy_port,
+            stored.ssh_port,
+        )
+        return stored
+
     async def _adopt(self, pod: _Pod, info: PodInfo) -> None:
         try:
-            endpoints = self.provider.endpoints(info)
-            if endpoints is None:
-                raise PodLost(f"{info.pod_id} has no endpoints")
+            endpoints = self._adoption_endpoints(pod, info)
             pod.endpoints = endpoints
             await self._rekey(pod, new_token=True)
             await self._renew_lease(pod, self.clock(), strict=True)

@@ -195,7 +195,10 @@ serving:
    `127.0.0.1:8000` with `HF_HUB_OFFLINE=1` after the download.
 3. **Ports.** RunPod maps `8443/tcp` publicly (`public_port(pod, 8443)`, read from the
    pod's `runtime.ports` on `GET /v2/pods/{id}`, since listings carry no ports) next to
-   `22/tcp`, on the same IP;
+   `22/tcp`, on the same IP (a ready pod's read can lack a usable 22/tcp for a while, as
+   in smoke 57733138: if adoption's read of a RUNNING pod has no endpoints, adoption uses
+   the row's stored address and proves it by the re-key; a pod that is not RUNNING still
+   fails adoption; docs/runpod-v2-migration-spec.md D4 "Runtime gaps");
    the proxy's allowlist (`gateway_egress_cidrs`) sees the control plane's egress IP as
    the source address (no NAT in between); the gateway and the manager reach
    `https://<ip>:<mapped 8443>` with `server_name` = the pod id.

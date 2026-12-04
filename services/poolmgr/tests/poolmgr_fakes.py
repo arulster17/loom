@@ -985,6 +985,12 @@ class FakeServingRunpod(FakeRunpod):
             self._pending.pop(pod_id, None)
         self.serving.pod_gone(pod_id)
 
+    def runtime_gap(self, pod_id: str, gets: int, *, keep: tuple[int, ...] = ()) -> None:
+        """The next `gets` GETs by id answer `runtime: null` (or only `keep`'s ports) for
+        the RUNNING pod; then its ports come back (`FakeRunpod.runtime_gap`)."""
+        with self._rlock:
+            super().runtime_gap(pod_id, gets, keep=keep)
+
     def set_status(self, pod_id: str, status: str) -> None:
         """E.g. EXITED: still listed, but its container (proxy, engine) is gone."""
         with self._rlock:
@@ -1484,6 +1490,22 @@ async def insert_pod_row(database_url: str, **columns: Any) -> uuid.UUID:
         )
     row_id: uuid.UUID = columns["id"]
     return row_id
+
+
+async def set_row_address(database_url: str, pod_id: str, **columns: Any) -> None:
+    """Overwrite a pod's stored address columns (`public_ip`, `proxy_port`, `ssh_port`)."""
+    assert set(columns) <= {"public_ip", "proxy_port", "ssh_port"}, columns
+    sets = ", ".join(f"{name} = %s" for name in columns)
+    async with await _connect(database_url) as conn:
+        await conn.execute(
+            f"UPDATE serving_pods SET {sets} WHERE pod_id = %s",  # type: ignore[arg-type]
+            (*columns.values(), pod_id),
+        )
+
+
+async def clear_row_address(database_url: str, pod_id: str) -> None:
+    """A row without the address it was bootstrapped with (all three columns null)."""
+    await set_row_address(database_url, pod_id, public_ip=None, proxy_port=None, ssh_port=None)
 
 
 async def delete_pod_rows(database_url: str, model_id: str) -> None:
