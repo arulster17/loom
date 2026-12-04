@@ -321,8 +321,9 @@ class RunpodProvider:
         self._ssh_dir = ssh_dir
         self._key: tuple[Path, str] | None = None
         self.weights = HostWeights()  # what each pod's HF cache holds
-        # Each pod's last public SSH address (ip, port) and whether its runtime is null
-        # now: a RUNNING pod's runtime can be null for a while after it was ready (D4).
+        # Each pod's last public SSH address (ip, port), and the pods whose runtime is
+        # null now: a RUNNING pod's runtime can be null for a while after it was ready
+        # (D4, "Runtime gaps").
         self._ssh_addr: dict[str, tuple[str, int]] = {}
         self._runtime_gap: set[str] = set()
 

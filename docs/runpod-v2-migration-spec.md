@@ -259,10 +259,10 @@ pod never seen with an address, or one that is not RUNNING, fails as before.** N
 time-based grace: the remembered address is used only to dial, so a dead pod is still
 caught. Where it applies:
 - Bench: `RunpodProvider._ssh_address` (used by `_target`) remembers each pod's address,
-  logs a WARNING once when a gap starts and once when it ends, and forgets it at teardown.
-  Every command re-reads the pod (`_run` → `check_host`), so before the fix a gap failed
-  `run_job` (the run is `RUN_FAILED`), `run_eval` (the cell's whole suite; for the
-  baseline, every gate), profile windows, and `stop_engine`/`start_engine` (the whole
+  logs a WARNING once when a gap starts and an INFO line when it ends, and forgets it at
+  teardown. Every command re-reads the pod (`_run` → `check_host`), so before the fix a
+  gap failed `run_job` (the run is `RUN_FAILED`), `run_eval` (the cell's whole suite; for
+  the baseline, every gate), profile windows, and `stop_engine`/`start_engine` (the whole
   experiment). A pod whose runtime stays null and whose sshd is gone still fails after
   `run_detached`'s 5 unreachable calls; a gone status still raises `HostLost`.
 - Poolmgr: only adoption re-reads `runtime` (live ticks use the endpoints cached at
