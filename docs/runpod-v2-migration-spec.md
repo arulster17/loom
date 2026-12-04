@@ -1293,7 +1293,7 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
 9. **User**: fund the serving account (≤ $32.50, auto-pay and auto-reload off).
    *(Funded with $50 by 2026-12-04; the user raised the bound to $50 the same day, M4
    spec P5 and §9 Q8: the balance is a backstop, M4's cap stays $35 and the guard 32.5.
-   Auto-pay and auto-reload off: still to confirm.)*
+   Auto-pay and auto-reload off: confirmed by the user 2026-12-04.)*
 10. **M4**: the M4 release becomes the migration's merge commit (update the M4 spec and
     handoff); the user runs the `images` dispatch; M4's apply with
     `serving_reaper_enabled = true`, `serving_reaper_dry_run = false` (P1a/P1b actions on).

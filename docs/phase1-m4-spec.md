@@ -12,7 +12,7 @@ CSVs in the image, and P13's `loom-m4-requests` (PR #38). With PR #39 (branch
 `m4-driver`): P12's driver, `loom-m4-acceptance` (§7), and its local rehearsal on the dev
 stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it after M2's).
 Not done: P1 (M3 Stage B), P5 (the serving account: funded with $50 by the user, 2026-12-04, §9
-Q8; auto-pay and auto-reload off still to confirm), P16 (the RunPod REST v2 migration,
+Q8; auto-pay and auto-reload off, confirmed by the user 2026-12-04), P16 (the RunPod REST v2 migration,
 added 2026-12-03), the apply and `images` dispatch under P14's yes, the box rehearsal (§3 step 1) and both sessions. M4 runs after
 M3 Stage B, from the AWS box (order decided 2026-12-01, [PLAN.md](PLAN.md), "Remaining
 Phase 1 order"). Background: [phase1-runpod-plan.md](phase1-runpod-plan.md) §3-§11 and
@@ -714,8 +714,8 @@ follow them (8 was the user's own decision, not a question).
    `monthly_cap_usd` stays 32.5 with both FP8 smoke caps held out, and the open-cap
    arithmetic (§3) is unchanged; those, the guard and `plan` bound M4's spend. C0's
    MANUAL half takes a balance of at most $50 (`SERVING_BALANCE_MAX_USD`, §7) and at least
-   the session's plan; auto-pay and auto-reload must still be off (not yet confirmed by
-   the user on 2026-12-04). C18's balance-drop comparison is unchanged. No top-up during
+   the session's plan; auto-pay and auto-reload must still be off (the user confirmed both off on
+   2026-12-04). C18's balance-drop comparison is unchanged. No top-up during
    M4 without the user's yes (P5, C0's `no_top_up`), so $50 bounds the serving spend of
    all of M4, not of each session. The cost: the lost-manager case (§6) is no longer held
    under $35 by the balance. So that no step could cross $35 (CLAUDE.md), the driver's
@@ -727,8 +727,12 @@ follow them (8 was the user's own decision, not a question).
    after a ready pod is lost mid-session (up to $21.05 over the cap on the 70B, so up
    to the backstop: the $50 balance plus $2.50 of smoke runs, **$52.50**). Each needs
    two failures in one session, and is held under $35 only by P11 and the operator
-   watching the console. **For the user before M4:** accept that residual risk, or ask
-   for it to be closed too.
+   watching the console. **Answered 2026-12-04: accepted.** The user, verbatim: "you can
+   spend up to 50 dont worry about it. like its ok if it goes a bit over." M4 is still
+   planned and guarded at $35 (the driver's rules and the 32.5 guard are unchanged); an
+   overrun from these manager-started creates, up to the $50 balance, is accepted and is
+   not a reason to stop M4. The operator still watches the console during the 70B session
+   and terminates a stranded pod by hand.
 
 The questions as first asked:
 
