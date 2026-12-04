@@ -985,9 +985,58 @@ async def test_a_start_far_from_its_ttl_keeps_its_full_allowance(
     host = await p.provision(request(ttl_s=8 * 3600))
     await p.start_engine(host, vllm_launch(), warm=False)
     full = 1800 + runpod_mod.DOWNLOAD_ALLOWANCE_S
-    assert seen == [full]
+    # The script gets the whole allowance; the runner waits the margin longer, so the
+    # script's own deadline still fires first (with its log tail).
+    assert seen == [full + runpod_mod.START_SCRIPT_MARGIN_S]
     (script,) = ssh.scripts("start_engine")
-    assert script_var(script, "START_TIMEOUT_S") == str(full - runpod_mod.START_SCRIPT_MARGIN_S)
+    assert script_var(script, "START_TIMEOUT_S") == str(full)
+
+
+async def test_a_warm_restart_keeps_its_full_ready_timeout(fake, s3, tmp_path, monkeypatch) -> None:
+    # No fetch: the allowance is the ready timeout alone, and the script's deadline is
+    # not cut below it (an engine healthy just before ready_timeout_s still passes).
+    seen = record_timeouts(monkeypatch)
+    ssh = FakePodExec()
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, ssh=ssh, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request(ttl_s=8 * 3600))
+    await p.start_engine(host, vllm_launch(), warm=False)
+    await p.start_engine(host, vllm_launch(), warm=True)
+    _, warm_script = ssh.scripts("start_engine")
+    assert script_array(warm_script, "FETCH_WEIGHTS") == []
+    assert script_var(warm_script, "START_TIMEOUT_S") == "1800"
+    assert seen[-1] == 1800 + runpod_mod.START_SCRIPT_MARGIN_S
+
+
+async def test_a_start_the_runner_times_out_keeps_what_the_script_printed(
+    fake, s3, tmp_path, monkeypatch
+) -> None:
+    # The script's own deadline should end a start first. If the runner's timeout fires
+    # anyway (the script itself wedged), the host facts and stages it printed so far are
+    # kept in engine_start_failed: bb8c6d53 kept none.
+    real = runpod_mod.run_detached
+
+    async def quick(*a: Any, timeout_s: float, **kw: Any) -> str:
+        return await real(*a, timeout_s=0.01, **kw)
+
+    monkeypatch.setattr(runpod_mod, "run_detached", quick)
+    printed = (
+        "loom-sys gpus NVIDIA L40S\n"
+        "loom-sys gpu_topology GPU0:X\n"
+        "loom-stage image_pulled 1000.0\n"
+        "loom-stage sshd_ready 1001.5\n"
+    )
+    ssh = FakePodExec({"start_engine": lambda t, s: (None, printed, "Fetching 5 files\n")})
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, ssh=ssh, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request())
+    with pytest.raises(EngineStartFailed, match="timed out: Fetching 5 files") as e:
+        await p.start_engine(host, vllm_launch(), warm=False)
+    assert e.value.system["gpus"] == "NVIDIA L40S"
+    assert e.value.system["gpu_topology"] == "GPU0:X"
+    assert e.value.system["pod_id"] == host.host_id
+    assert {"pod_created", "ssh_online", "image_pulled", "sshd_ready"} <= set(e.value.stages)
+    assert len(ssh.killed) == 1  # the hung script's process group
 
 
 async def test_an_engine_start_too_close_to_its_ttl_fails_before_it_runs(

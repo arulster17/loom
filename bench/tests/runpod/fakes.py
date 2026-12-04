@@ -52,7 +52,9 @@ class FakeRunpod(runpod_fake.FakeRunpod):
 
 # --- SSH into fake pods ------------------------------------------------------------
 
-PodResult = tuple[int, str, str]  # (exit code, stdout, stderr) of one pod script
+# (exit code, stdout, stderr) of one pod script; exit code None: it never finishes (a
+# hang), so `run_detached` times out, reads its stdout and stderr so far, and kills it.
+PodResult = tuple[int | None, str, str]
 Handler = Callable[[SshTarget, str], PodResult | Awaitable[PodResult]]
 TEMPLATES = ("pod_start", "start_engine", "stop_engine", "run_job", "collect_profile")
 _REQUIRES = {
@@ -141,6 +143,7 @@ class FakePodExec:
         self.probes = 0
         self.launched: list[tuple[SshTarget, str, str]] = []  # (target, template, script)
         self._results: dict[str, PodResult] = {}
+        self.killed: list[str] = []  # control dirs of scripts killed on timeout
 
     def scripts(self, template: str) -> list[str]:
         return [s for _, name, s in self.launched if name == template]
@@ -152,9 +155,10 @@ class FakePodExec:
                 self.offline -= 1
                 return ExecResult(255, "", "Connection timed out")
             return ExecResult(0, "loom-online\n", "")
-        tail = re.match(r"^tail -c \d+ (\S+)/stderr", script)
+        tail = re.match(r"^tail -c \d+ (\S+)/(stdout|stderr)", script)
         if tail:
-            return ExecResult(0, self._results[tail.group(1)][2], "")
+            _, stdout, stderr = self._results[tail.group(1)]
+            return ExecResult(0, stdout if tail.group(2) == "stdout" else stderr, "")
         m = re.search(r"^d=(\S+)$", script, re.MULTILINE)
         assert m, f"unexpected SSH script: {script[:200]}"
         ctl = m.group(1)
@@ -167,7 +171,10 @@ class FakePodExec:
             self._results[ctl] = result
             return ExecResult(0, "loom-launched\n", "")
         if "loom-running" in script:
-            return ExecResult(0, f"loom-rc {self._results[ctl][0]}\n", "")
+            rc = self._results[ctl][0]
+            return ExecResult(0, "loom-running\n" if rc is None else f"loom-rc {rc}\n", "")
         if "kill -KILL" in script:
+            self.killed.append(ctl)
+            self._results.pop(ctl, None)
             return ExecResult(0, "", "")
         return ExecResult(0, self._results.pop(ctl)[1], "")

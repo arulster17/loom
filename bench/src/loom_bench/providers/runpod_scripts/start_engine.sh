@@ -9,11 +9,12 @@
 # the HF token (every one on a cold start; on a warm restart those no earlier start on this
 # pod downloaded, e.g. the FP8 checkpoint after its BF16 baseline). CACHED_WEIGHTS: already
 # downloaded by an earlier start on this pod, checked offline (loom_bench.providers.weights).
-# Nothing before health may wait forever: a weights step with no progress for
-# ENGINE_STALL_S, an nvidia-smi call that does not answer within SMI_TIMEOUT_S, or the
-# whole start passing START_TIMEOUT_S (the runner sets it to end before the pod's TTL)
-# fails the start with the step's log tail. bb8c6d53 sat silent for an hour instead,
-# until the TTL watchdog terminated the pod and took its logs with it.
+# Nothing before the first token may wait forever: a weights step with no progress for
+# ENGINE_STALL_S, an nvidia-smi call that does not answer within SMI_TIMEOUT_S, a first
+# completion with no answer for ENGINE_STALL_S, or the whole start passing
+# START_TIMEOUT_S (the runner sets it to end before the pod's TTL) fails the start with
+# the step's log tail. bb8c6d53 sat silent for an hour instead, until the TTL watchdog
+# terminated the pod and took its logs with it.
 
 DOWNLOAD_PY='import sys
 from huggingface_hub import snapshot_download
@@ -32,18 +33,25 @@ mkdir -p "$LOG_DIR" "$WEIGHTS_DIR"
 # nvidia-smi "$@" on stdout, or fail the start. On a broken GPU or driver nvidia-smi can
 # block in the kernel, where neither timeout(1) nor SIGKILL ends it (and a command
 # substitution reading its output would wait as long): it runs in the background into a
-# file and is abandoned if it has not answered within SMI_TIMEOUT_S.
+# file and is abandoned if it has not answered within SMI_TIMEOUT_S, or by the start's
+# deadline when that comes first (a start the pod's TTL leaves short).
 smi() {
-  local out="$LOG_DIR/nvidia-smi.out" pid i
+  local out="$LOG_DIR/nvidia-smi.out" pid i wait_s late
+  wait_s=$((start_deadline - $(date +%s)))
+  late="not done within the start's ${START_TIMEOUT_S}s"
+  if [ "$wait_s" -ge "$SMI_TIMEOUT_S" ]; then
+    wait_s=$SMI_TIMEOUT_S
+    late="did not answer within ${SMI_TIMEOUT_S}s: the GPU or its driver is hung"
+  fi
   nvidia-smi "$@" >"$out" 2>"$LOG_DIR/nvidia-smi.log" </dev/null &
   pid=$!
-  for ((i = 0; i < SMI_TIMEOUT_S * 10; i++)); do
+  for ((i = 0; i < wait_s * 10; i++)); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
   done
   if kill -0 "$pid" 2>/dev/null; then
     kill -KILL "$pid" 2>/dev/null || true
-    fail "nvidia-smi $* did not answer within ${SMI_TIMEOUT_S}s: the GPU or its driver is hung"
+    fail "nvidia-smi $* $late"
   fi
   wait "$pid" || fail_log "nvidia-smi $* failed" "$LOG_DIR/nvidia-smi.log"
   cat "$out"
@@ -51,15 +59,17 @@ smi() {
 
 # Wait for the background weights step $1 (logging to weights.log) and return its exit
 # status. With progress bars off, huggingface_hub logs nothing while a large file
-# downloads, so progress is growth of weights.log or of the weights cache (a download
-# writes its blobs there as *.incomplete). No progress for ENGINE_STALL_S, or the start's
-# deadline passing, kills the step and fails the start with weights.log's tail.
+# downloads, so progress is growth of weights.log or of the bytes in the weights cache (a
+# download writes its blobs there as *.incomplete). Bytes, not blocks: XFS reserves blocks
+# far past a growing file's end, so `du -k` can stay flat for minutes while data lands.
+# No progress for ENGINE_STALL_S, or the start's deadline passing, kills the step and
+# fails the start with weights.log's tail.
 wait_weights() {
   local pid="$1" what="$2" seen now size last=""
   seen=$(date +%s)
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
-    size="$(wc -c <"$LOG_DIR/weights.log") $(du -sk "$WEIGHTS_DIR" 2>/dev/null | cut -f1 || true)"
+    size="$(wc -c <"$LOG_DIR/weights.log") $(du -sb "$WEIGHTS_DIR" 2>/dev/null | cut -f1 || true)"
     if [ "$size" != "$last" ]; then
       last="$size"
       seen=$now
@@ -207,9 +217,22 @@ until curl -fs --max-time 10 -o /dev/null "http://127.0.0.1:$PORT/health"; do
 done
 stage engine_healthy
 
-curl -fsS --max-time "$ENGINE_STALL_S" -o /dev/null -H 'Content-Type: application/json' \
+# The first completion gets ENGINE_STALL_S, or what is left of the start when that is
+# shorter: an engine healthy just before the deadline that then never answers fails at
+# the deadline with engine.log's tail, before the runner's timeout ends it with none.
+completion_s=$((start_deadline - $(date +%s)))
+late="first completion not done within the start's ${START_TIMEOUT_S}s"
+if [ "$completion_s" -ge "$ENGINE_STALL_S" ]; then
+  completion_s=$ENGINE_STALL_S
+  late="first completion did not answer within ${ENGINE_STALL_S}s"
+fi
+[ "$completion_s" -ge 1 ] || completion_s=1
+completion_rc=0
+curl -fsS --max-time "$completion_s" -o /dev/null -H 'Content-Type: application/json' \
   -d "{\"model\":\"$SERVED_MODEL\",\"prompt\":\"Hello\",\"max_tokens\":1}" \
-  "http://127.0.0.1:$PORT/v1/completions" || engine_fail "first completion failed"
+  "http://127.0.0.1:$PORT/v1/completions" || completion_rc=$?
+[ "$completion_rc" != 28 ] || engine_fail "$late" # 28: curl's --max-time ran out
+[ "$completion_rc" = 0 ] || engine_fail "first completion failed"
 stage first_token
 
 # Job isolation, checked on every engine start and again before every job:

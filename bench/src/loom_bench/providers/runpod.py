@@ -114,7 +114,8 @@ DOWNLOAD_ALLOWANCE_S = 3600
 # the TTL watchdog terminates the pod (bb8c6d53).
 START_TTL_MARGIN_S = 300
 # The start script's own deadline comes this long before the runner's timeout, so the
-# script fails first, with its log tail.
+# script fails first, with its log tail. The runner adds it to the start's allowance; a
+# start the TTL limits has it taken from the script's share instead.
 START_SCRIPT_MARGIN_S = 60
 # How long one nvidia-smi call in the start may take (it can hang on a broken GPU).
 SMI_TIMEOUT_S = 120
@@ -865,9 +866,9 @@ class RunpodProvider:
         start_timeout_s: int | None = None,
     ) -> str:
         """The rendered start_engine; `start_timeout_s` is the script's own deadline
-        (default: the full allowance less `START_SCRIPT_MARGIN_S`)."""
+        (default: the full allowance)."""
         if start_timeout_s is None:
-            start_timeout_s = self.start_allowance_s(launch, weights) - START_SCRIPT_MARGIN_S
+            start_timeout_s = self.start_allowance_s(launch, weights)
         return render_script(
             "start_engine",
             template_dir=TEMPLATE_DIR,
@@ -911,11 +912,13 @@ class RunpodProvider:
         # a warm restart onto a checkpoint no earlier start downloaded fetches it too.
         weights = self.weights.plan(host.host_id, launch, warm=warm)
         # End before the pod's TTL (with time to read the logs and tear down), so a start
-        # that hangs fails with its stderr tail rather than as HostLost with nothing.
+        # that hangs fails with its stderr tail rather than as HostLost with nothing. The
+        # script's own deadline (`script_s`) comes START_SCRIPT_MARGIN_S before the
+        # runner's timeout, so it fails first, with its log tail.
         allowance = self.start_allowance_s(launch, weights)
         to_ttl = math.floor((host.ttl_at - self.clock()).total_seconds())
-        timeout = min(allowance, to_ttl - START_TTL_MARGIN_S)
-        if timeout <= START_SCRIPT_MARGIN_S:
+        script_s = min(allowance, to_ttl - START_TTL_MARGIN_S - START_SCRIPT_MARGIN_S)
+        if script_s <= 0:
             stages = {k: round(v, 3) for k, v in controller.items()}
             raise EngineStartFailed(
                 f"{host.host_id}: {to_ttl}s left to the pod's TTL: no time to start "
@@ -924,23 +927,18 @@ class RunpodProvider:
                 stages=stages,
                 system={"pod_id": host.host_id},
             )
-        if timeout < allowance:
+        if script_s < allowance:
             log.info(
                 "%s: engine start limited to %ds (of %ds) by the pod's TTL",
                 host.host_id,
-                timeout,
+                script_s,
                 allowance,
             )
         try:
             stdout = await self._run(
                 host,
-                self.engine_script(
-                    launch,
-                    warm=warm,
-                    weights=weights,
-                    start_timeout_s=timeout - START_SCRIPT_MARGIN_S,
-                ),
-                timeout_s=timeout,
+                self.engine_script(launch, warm=warm, weights=weights, start_timeout_s=script_s),
+                timeout_s=script_s + START_SCRIPT_MARGIN_S,
                 what=f"start {launch.engine} {launch.served_model} ({launch.model_repo})",
             )
         except RemoteCommandError as e:

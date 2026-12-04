@@ -277,27 +277,37 @@ watchdog terminated the pod first. The run failed as `HostLost` ("not-found afte
 3616s") with $1.11 spent and no pod-side log, so which step hung is not known. The
 first smoke (`57733138`, another host) did the same steps in about 9 minutes.
 
-Since then no step before the engine is healthy can wait forever:
+Since then no step before the first token can wait forever:
 
 - **`nvidia-smi`** (the host facts, printed first): each call must answer within 120 s
-  (`SMI_TIMEOUT_S` in `runpod.py`). It runs in the background, so a call stuck in the
-  driver cannot hold the start. The error reads `nvidia-smi … did not answer within 120s:
-  the GPU or its driver is hung`, or `nvidia-smi … failed` with its stderr.
+  (`SMI_TIMEOUT_S` in `runpod.py`), or by the start's own deadline if that comes first.
+  It runs in the background, so a call stuck in the driver cannot hold the start. The
+  error reads `nvidia-smi … did not answer within 120s: the GPU or its driver is hung`
+  (`nvidia-smi … not done within the start's Ns` at the deadline), or `nvidia-smi …
+  failed` with its stderr.
 - **Weights** (the download, or the offline check of held weights): the step fails when
-  neither `weights.log` nor the weights cache (`/opt/loom/hf`) has grown for
-  `engine_stall_s` (600 s). With progress bars off, a download logs nothing while a large
-  file transfers, but its `*.incomplete` blob in the cache grows, so a slow download is
-  not failed. The error reads `weight download stalled: no progress for 600s …` (or
-  `cached weights check stalled: …`), after `weights.log`'s tail.
+  neither `weights.log` nor the bytes in the weights cache (`/opt/loom/hf`) have grown
+  for `engine_stall_s` (600 s). With progress bars off, a download logs nothing while a
+  large file transfers, but its `*.incomplete` blob in the cache grows. The check counts
+  bytes written (`du -sb`), not blocks allocated: XFS reserves blocks far past a growing
+  file's end, so its block count can stay flat for minutes while data arrives. So a slow
+  download is not failed. The error reads `weight download stalled: no progress for 600s
+  …` (or `cached weights check stalled: …`), after `weights.log`'s tail.
 - **Engine**: as before, no new `engine.log` output for `engine_stall_s` fails the start
   (`engine stalled: …`).
-- **The whole start**: the runner's timeout is the start's allowance or the time left to
-  the pod's TTL less 300 s (kept for logs and teardown), whichever is shorter. The
-  script's own deadline is 60 s earlier, so it fails first, with its log tail (`… not
-  done within the start's Ns`, `engine not healthy within the start's Ns`). A start
-  with no time left before its TTL fails without running. If the runner's timeout still
-  fires, its error carries the script's stderr tail, and the host facts it printed are
-  kept.
+- **First completion** (after `/health` answers): it must answer within
+  `engine_stall_s`, or by the start's deadline if that comes first (`first completion
+  did not answer within 600s`, or `first completion not done within the start's Ns`),
+  after `engine.log`'s tail.
+- **The whole start**: the script's own deadline is the start's allowance, or the time
+  left to the pod's TTL less 300 s (kept for logs and teardown) and less 60 s, whichever
+  is shorter. The runner's timeout is 60 s after the script's deadline, so the script
+  fails first, with its log tail (`… not done within the start's Ns`, `engine not
+  healthy within the start's Ns`). A start with no time left before its TTL fails
+  without running. If the runner's timeout still fires (the script itself wedged, e.g.
+  in the job isolation checks after the first token, which the deadline does not
+  bound), its error carries the script's stderr tail, and the host facts and stages it
+  printed are kept.
 
 The error with its log tail is in the runner's log and in the `engine_start_failed` event
 (`error`; `system` holds the host facts, `stages` how far it got). A GPU that does not
