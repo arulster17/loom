@@ -239,9 +239,13 @@ async def test_pod_env_holds_only_the_secret_reference_loom_values_and_a_public_
     assert env["LOOM_SSH_PUBKEY"].startswith("ssh-ed25519 ")
     assert env["LOOM_SSH_PUBKEY"] == p._keypair()[1]
     assert set(env) - {"HF_TOKEN"} <= {k for k in env if k.startswith("LOOM_")}
-    assert "aws" not in json.dumps(env).lower()
+    # The public key is random base64, so it may contain "aws" or "http" by chance:
+    # check every other value, and the key's own shape above.
+    checked = {k: v for k, v in env.items() if k != "LOOM_SSH_PUBKEY"}
+    assert "aws" not in json.dumps(checked).lower()
+    assert not [k for k in env if "aws" in k.lower()]
     assert "RUNPOD_SECRET_aws" not in json.dumps(body)
-    for value in env.values():
+    for value in checked.values():
         assert "http" not in value
     start = body["cmd"][0]
     assert "X-Amz" not in start and "RUNPOD_SECRET" not in start
