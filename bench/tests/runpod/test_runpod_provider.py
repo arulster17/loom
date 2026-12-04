@@ -945,6 +945,11 @@ async def test_engine_stall_window_reaches_the_start_script(fake, s3, tmp_path) 
     (script,) = ssh.scripts("start_engine")
     assert script_var(script, "ENGINE_STALL_S") == "600"
     assert script_var(script, "SMI_TIMEOUT_S") == str(runpod_mod.SMI_TIMEOUT_S)
+    assert script_var(script, "WEIGHTS_STALL_S") == str(runpod_mod.WEIGHTS_STALL_S)
+    assert script_var(script, "WEIGHTS_MIN_PROGRESS_BYTES") == str(
+        runpod_mod.WEIGHTS_MIN_PROGRESS_BYTES
+    )
+    assert script_var(script, "WEIGHTS_RESTARTS") == str(runpod_mod.WEIGHTS_RESTARTS)
 
 
 def record_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[float]:

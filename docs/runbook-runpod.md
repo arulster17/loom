@@ -81,7 +81,7 @@ Run through all of it before every real run.
   | `max_price_ratio` | 1.25 | refuse a pod whose API price is above prices.yaml × this |
   | `capacity_wait_s` | 1800 | how long to keep retrying a create refused for lack of stock (0: fail at once) |
   | `availability_poll_s` | 30 | during that wait, how often to read per-datacenter GPU availability; creates go out only when stock shows |
-  | `engine_stall_s` | 600 | fail an engine start that makes no progress for this long before the engine is healthy: during the weights step, `weights.log` and the weights cache did not grow; after launch, `engine.log` did not grow |
+  | `engine_stall_s` | 600 | fail an engine start whose engine makes no progress for this long before it is healthy (`engine.log` did not grow), or whose first completion does not answer within it. The weights step has its own guard (64 MiB in 120 s, 3 restarts; "An engine start that hangs before the engine prints anything") |
 
   RunPod's REST API moved to `https://api.runpod.io/v2` (`rest.runpod.io` is gone). Remove
   any old `LOOM_RUNPOD_REST_URL` or `rest_url:` in the config file: a `rest.runpod.io`
@@ -285,14 +285,19 @@ Since then no step before the first token can wait forever:
   error reads `nvidia-smi … did not answer within 120s: the GPU or its driver is hung`
   (`nvidia-smi … not done within the start's Ns` at the deadline), or `nvidia-smi …
   failed` with its stderr.
-- **Weights** (the download, or the offline check of held weights): the step fails when
-  neither `weights.log` nor the bytes in the weights cache (`/opt/loom/hf`) have grown
-  for `engine_stall_s` (600 s). With progress bars off, a download logs nothing while a
-  large file transfers, but its `*.incomplete` blob in the cache grows. The check counts
-  bytes written (`du -sb`), not blocks allocated: XFS reserves blocks far past a growing
-  file's end, so its block count can stay flat for minutes while data arrives. So a slow
-  download is not failed. The error reads `weight download stalled: no progress for 600s
-  …` (or `cached weights check stalled: …`), after `weights.log`'s tail.
+- **Weights** (the download, or the offline check of held weights): the step is stalled
+  when the weights cache (`/opt/loom/hf`) grew by under 64 MiB in 120 s
+  (`WEIGHTS_MIN_PROGRESS_BYTES` and `WEIGHTS_STALL_S` in `runpod.py`). With progress
+  bars off, a download logs nothing while a large file transfers, but its `*.incomplete`
+  blob in the cache grows. The check counts bytes written (`du -sb`) or bytes allocated
+  (`du -sB1`), whichever grew more: XFS reserves blocks far past a growing file's end,
+  so its block count can stay flat for minutes while data arrives, and a file sized up
+  front grows only in blocks. Log lines are not progress. A stalled download is
+  restarted up to 3 times (`WEIGHTS_RESTARTS`; "A weight download that trickles"
+  below); still stalled after that, the error reads `weight download stalled: under
+  67108864 bytes in 120s after 3 restarts`, after `weights.log`'s tail. The offline
+  check is never restarted (`cached weights check stalled: under 67108864 bytes in
+  120s`).
 - **Engine**: as before, no new `engine.log` output for `engine_stall_s` fails the start
   (`engine stalled: …`).
 - **First completion** (after `/health` answers): it must answer within
@@ -313,6 +318,47 @@ The error with its log tail is in the runner's log and in the `engine_start_fail
 (`error`; `system` holds the host facts, `stages` how far it got). A GPU that does not
 answer `nvidia-smi` is a host fault: run again (a new pod usually lands on another
 host), and if one datacenter repeats it, leave it out of `provider.data_center_ids`.
+
+### A weight download that trickles
+
+On 2026-12-04 the third `runpod-smoke` run (pod `7q9xg8xwplf4gc`, EU-NL-1, code
+`899ab7b` with the guards above) sat in its weight download for about 45 min: the
+`snapshot_download` process (~6% CPU) had written 3.85 GB of Qwen3-8B's ~16 GB, its
+five `*.incomplete` blobs last modified between 18:13 and 18:40 UTC (the download began
+about 18:12), and at 18:50 the cache grew 19,680 bytes in 30 s (656 B/s).
+status.huggingface.co showed all systems operational, and a home PC fetched the same
+file at about 1.1 MB/s through the Hub's xet bridge (`us.aws.cdn.hf.co/xet-bridge-us`).
+The connections were stuck, not the Hub. The stall check then counted any growth as
+progress, so the trickle would have run to the start's deadline. The first smoke run
+(US-NC-1) downloaded the same ~16 GB within a 9 min cold start.
+
+Now (`start_engine.sh`'s `wait_weights`, the same in the pool manager's
+`serve_engine.sh`):
+
+- under 64 MiB in 120 s is a stall: about 0.5 MiB/s, two orders of magnitude under a
+  healthy pod's download and well above a trickle. 120 s outlasts huggingface_hub's own
+  recovery of a dead HTTP connection (a 10 s read timeout, `HF_HUB_DOWNLOAD_TIMEOUT`,
+  and 5 resumed retries), which a trickle never trips;
+- a stall kills the download's process group (it runs under `setsid`), logs a line to
+  `weights.log` (`loom: weight download stalled: <bytes> bytes in <s>s (<rate> B/s),
+  <bytes> bytes in the weights cache; restart 1 of 3`), removes the partial
+  `*.incomplete` files and starts the download again on fresh connections. Files
+  already complete are kept; partial ones start over, since huggingface_hub resumes
+  none after a kill (1.x writes each to a per-process temporary name, and the xet path
+  rewrites a file from its start);
+- restarts take huggingface_hub's plain HTTP path (`HF_HUB_DISABLE_XET=1`): nothing a
+  restart could resume is lost by leaving the xet path, the HTTP path reads with a
+  timeout and resumes a dead connection itself, and a fault in one transport is not
+  retried on the same one. Each attempt logs its huggingface_hub and hf_xet versions
+  and `HF_HUB_DISABLE_XET` as its first `weights.log` line (`loom: huggingface_hub …`);
+- after 3 restarts (`WEIGHTS_RESTARTS`) still stalled, the start fails (`weight
+  download stalled: under 67108864 bytes in 120s after 3 restarts`), about 8 min after
+  the first stall began. The start's deadline still bounds the whole step, restarts
+  included (`weight download not done within the start's Ns`).
+
+A download that fails outright (an HTTP error after huggingface_hub's own retries) is not
+restarted: `weight download failed`, with its log. If restarts recur on one datacenter,
+leave it out of `provider.data_center_ids`.
 
 ### A multi-GPU engine hangs at start (NCCL peer-to-peer)
 

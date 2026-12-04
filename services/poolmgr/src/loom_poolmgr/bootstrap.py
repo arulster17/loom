@@ -125,6 +125,16 @@ ENGINE_SCRIPT_MARGIN_S = 120
 # How long one nvidia-smi call in serve_engine may take (it can hang on a broken GPU).
 # PR #62 gives the bench's start_engine the same guard.
 SMI_TIMEOUT_S = 120
+# serve_engine's weight download stall guard, as the bench's start_engine has it
+# (`loom_bench.providers.runpod`, same numbers and reasons): under
+# WEIGHTS_MIN_PROGRESS_BYTES added to the weights cache within WEIGHTS_STALL_S is a stall
+# (a trickle too); the download is killed and started again, at most WEIGHTS_RESTARTS
+# times, before the start fails. SMI_TIMEOUT_S plus (1 + WEIGHTS_RESTARTS) stall windows
+# (600 s) fit M4's serve_engine window, so a download stalled from its first byte fails
+# on this guard, with its log tail, before the script's deadline.
+WEIGHTS_STALL_S = 120
+WEIGHTS_MIN_PROGRESS_BYTES = 64 * 1024 * 1024
+WEIGHTS_RESTARTS = 3
 # The most of serve_engine's stderr tail the manager logs (its fail_log tails are 50 or
 # 100 lines).
 ENGINE_LOG_TAIL_CHARS = 20_000
@@ -350,6 +360,9 @@ def engine_script(
         SERVED_MODEL=launch.served_model,
         READY_TIMEOUT_S=int(ready_timeout_s),
         ENGINE_STALL_S=int(stall_s),
+        WEIGHTS_STALL_S=WEIGHTS_STALL_S,
+        WEIGHTS_MIN_PROGRESS_BYTES=WEIGHTS_MIN_PROGRESS_BYTES,
+        WEIGHTS_RESTARTS=WEIGHTS_RESTARTS,
         START_TIMEOUT_S=int(start_timeout_s),
         SMI_TIMEOUT_S=SMI_TIMEOUT_S,
         LOG_DIR=runpod_layout.LOG_DIR,

@@ -119,6 +119,18 @@ START_TTL_MARGIN_S = 300
 START_SCRIPT_MARGIN_S = 60
 # How long one nvidia-smi call in the start may take (it can hang on a broken GPU).
 SMI_TIMEOUT_S = 120
+# The weight download's stall guard (start_engine's wait_weights): a download that adds
+# under WEIGHTS_MIN_PROGRESS_BYTES to the weights cache within WEIGHTS_STALL_S is stalled
+# (a trickle too: smoke run 3 on 2026-12-04 got 656 B/s on stuck connections), and is
+# killed and started again, at most WEIGHTS_RESTARTS times, before the start fails. 64 MiB
+# in 120 s is about 0.5 MiB/s, two orders of magnitude under a healthy pod's download
+# (16 GB in under 9 min on the first smoke). 120 s outlasts huggingface_hub's own
+# recovery of a dead HTTP connection (a 10 s read timeout, 5 retries). With the host
+# facts' nvidia-smi calls, (1 + WEIGHTS_RESTARTS) stall windows fit M4's serving window
+# (loom_poolmgr.bootstrap keeps the same numbers).
+WEIGHTS_STALL_S = 120
+WEIGHTS_MIN_PROGRESS_BYTES = 64 * 1024 * 1024
+WEIGHTS_RESTARTS = 3
 # Run-time allowance for a job on top of its own time budget (Python + wheel install, drain).
 JOB_ALLOWANCE_S = 900
 LOAD_JOB_CMD = ("job", "run")
@@ -880,6 +892,9 @@ class RunpodProvider:
             SERVED_MODEL=launch.served_model,
             READY_TIMEOUT_S=math.ceil(launch.ready_timeout_s),
             ENGINE_STALL_S=self.settings.engine_stall_s,
+            WEIGHTS_STALL_S=WEIGHTS_STALL_S,
+            WEIGHTS_MIN_PROGRESS_BYTES=WEIGHTS_MIN_PROGRESS_BYTES,
+            WEIGHTS_RESTARTS=WEIGHTS_RESTARTS,
             START_TIMEOUT_S=start_timeout_s,
             SMI_TIMEOUT_S=SMI_TIMEOUT_S,
             LOG_DIR=runpod_layout.LOG_DIR,

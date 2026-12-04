@@ -1,4 +1,4 @@
-# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON JOB_UID JOB_HOME SCAN_DIRS
+# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON JOB_UID JOB_HOME SCAN_DIRS
 # Download the weights this pod does not hold yet at their pinned revisions, start the
 # engine as a process in this container (RunPod has no Docker in the pod) bound to
 # loopback, wait until it serves one token, and prove the job user is isolated from
@@ -9,15 +9,24 @@
 # the HF token (every one on a cold start; on a warm restart those no earlier start on this
 # pod downloaded, e.g. the FP8 checkpoint after its BF16 baseline). CACHED_WEIGHTS: already
 # downloaded by an earlier start on this pod, checked offline (loom_bench.providers.weights).
-# Nothing before the first token may wait forever: a weights step with no progress for
-# ENGINE_STALL_S, an nvidia-smi call that does not answer within SMI_TIMEOUT_S, a first
-# completion with no answer for ENGINE_STALL_S, or the whole start passing
+# Nothing before the first token may wait forever: a weights step that stays stalled
+# (under WEIGHTS_MIN_PROGRESS_BYTES in WEIGHTS_STALL_S) through WEIGHTS_RESTARTS restarts,
+# an nvidia-smi call that does not answer within SMI_TIMEOUT_S, an engine with no output
+# or a first completion with no answer for ENGINE_STALL_S, or the whole start passing
 # START_TIMEOUT_S (the runner sets it to end before the pod's TTL) fails the start with
 # the step's log tail. bb8c6d53 sat silent for an hour instead, until the TTL watchdog
 # terminated the pod and took its logs with it.
 
-DOWNLOAD_PY='import sys
+DOWNLOAD_PY='import os, sys
+from importlib.metadata import PackageNotFoundError, version
 from huggingface_hub import snapshot_download
+def v(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return "none"
+xet = os.environ.get("HF_HUB_DISABLE_XET", "unset")
+print("loom: huggingface_hub %s, hf_xet %s, HF_HUB_DISABLE_XET=%s" % (v("huggingface_hub"), v("hf_xet"), xet), flush=True)
 a = sys.argv[1:]
 assert len(a) % 2 == 0, "repo/revision pairs"
 for repo, rev in zip(a[::2], a[1::2]):
@@ -57,35 +66,79 @@ smi() {
   cat "$out"
 }
 
-# Wait for the background weights step $1 (logging to weights.log) and return its exit
-# status. With progress bars off, huggingface_hub logs nothing while a large file
-# downloads, so progress is growth of weights.log or of the bytes in the weights cache (a
-# download writes its blobs there as *.incomplete). Bytes, not blocks: XFS reserves blocks
-# far past a growing file's end, so `du -k` can stay flat for minutes while data lands.
-# No progress for ENGINE_STALL_S, or the start's deadline passing, kills the step and
-# fails the start with weights.log's tail.
+# The running weights step: it runs in the background in its own session and process
+# group (setsid), so a stall can kill all of it.
+weights_pid=""
+
+# The bytes in the weights cache, written and allocated (`du -sb`, `du -sB1`), on stdout.
+weights_bytes() {
+  local written allocated
+  written="$(du -sb "$WEIGHTS_DIR" 2>/dev/null | cut -f1)" || true
+  allocated="$(du -sB1 "$WEIGHTS_DIR" 2>/dev/null | cut -f1)" || true
+  echo "${written:-0} ${allocated:-0}"
+}
+
+# Kill the weights step's process group (the process alone, if it has no group of its own).
+kill_weights() {
+  kill -KILL -- "-$weights_pid" 2>/dev/null || kill -KILL "$weights_pid" 2>/dev/null || true
+}
+
+# Run the weights step $1 (its name in errors), started by the function $2 (given the
+# attempt: 0, then 1, 2, ... on restarts), restarting it up to $3 times when it stalls;
+# return its exit status. With progress bars off, huggingface_hub logs nothing while a
+# large file downloads, so progress is bytes landing in the weights cache, where blobs
+# grow as *.incomplete: bytes written or bytes allocated, whichever grew more. Written,
+# because XFS reserves blocks far past a growing file's end, so allocation can stay flat
+# for minutes while data lands; allocated, because a file sized up front grows only
+# there. Log lines are not progress: a trickling download can keep logging retries.
+# The step stalls when the cache has not grown by WEIGHTS_MIN_PROGRESS_BYTES within
+# WEIGHTS_STALL_S, so a trickle is a stall (smoke run 3, 2026-12-04: stuck connections
+# delivered 656 B/s, which counting any growth as progress let run until the deadline).
+# A stall kills the step's process group, logs the bytes and rate to weights.log,
+# removes the partial *.incomplete files (huggingface_hub resumes none after a kill:
+# 1.x names each one per process, and the xet path rewrites a file from its start), and
+# starts the step again on fresh connections. A stall after the last restart, or the
+# start's deadline passing, kills the step and fails the start with weights.log's tail.
 wait_weights() {
-  local pid="$1" what="$2" seen now size last=""
+  local what="$1" launch="$2" restarts="$3" attempt=0 seen now el after=""
+  local base_w base_a cur_w cur_a grown stalled
+  [ "$restarts" -eq 0 ] || after=" after $restarts restarts"
+  "$launch" 0
   seen=$(date +%s)
-  while kill -0 "$pid" 2>/dev/null; do
+  read -r base_w base_a <<<"$(weights_bytes)"
+  while kill -0 "$weights_pid" 2>/dev/null; do
     now=$(date +%s)
-    size="$(wc -c <"$LOG_DIR/weights.log") $(du -sb "$WEIGHTS_DIR" 2>/dev/null | cut -f1 || true)"
-    if [ "$size" != "$last" ]; then
-      last="$size"
-      seen=$now
-    elif [ $((now - seen)) -ge "$ENGINE_STALL_S" ]; then
-      kill -KILL "$pid" 2>/dev/null || true
-      fail_log "$what stalled: no progress for ${ENGINE_STALL_S}s (weights.log and the weights cache did not grow)" "$LOG_DIR/weights.log"
-    fi
     if [ "$now" -ge "$start_deadline" ]; then
-      kill -KILL "$pid" 2>/dev/null || true
+      kill_weights
       fail_log "$what not done within the start's ${START_TIMEOUT_S}s" "$LOG_DIR/weights.log"
+    fi
+    read -r cur_w cur_a <<<"$(weights_bytes)"
+    # A cache that shrank is measured from its new size.
+    [ "$cur_w" -ge "$base_w" ] || base_w=$cur_w
+    [ "$cur_a" -ge "$base_a" ] || base_a=$cur_a
+    grown=$((cur_w - base_w))
+    [ $((cur_a - base_a)) -le "$grown" ] || grown=$((cur_a - base_a))
+    el=$((now - seen))
+    if [ "$grown" -ge "$WEIGHTS_MIN_PROGRESS_BYTES" ]; then
+      base_w=$cur_w base_a=$cur_a seen=$now
+    elif [ "$el" -ge "$WEIGHTS_STALL_S" ]; then
+      kill_weights
+      stalled="loom: $what stalled: $grown bytes in ${el}s ($((grown / el)) B/s), $cur_w bytes in the weights cache"
+      if [ "$attempt" -ge "$restarts" ]; then
+        echo "$stalled; no restart left" >>"$LOG_DIR/weights.log"
+        fail_log "$what stalled: under $WEIGHTS_MIN_PROGRESS_BYTES bytes in ${WEIGHTS_STALL_S}s$after" "$LOG_DIR/weights.log"
+      fi
+      attempt=$((attempt + 1))
+      echo "$stalled; restart $attempt of $restarts" >>"$LOG_DIR/weights.log"
+      find "$WEIGHTS_DIR" -name '*.incomplete' -type f -delete 2>/dev/null || true
+      "$launch" "$attempt"
+      seen=$(date +%s)
+      read -r base_w base_a <<<"$(weights_bytes)"
     fi
     sleep 1
   done
-  wait "$pid"
+  wait "$weights_pid"
 }
-
 # The value of NAME in PID 1's environment, on stdout (captured, never echoed).
 proc1_value() {
   local kv
@@ -141,23 +194,45 @@ if [ "$WARM" = 0 ]; then
   sed 's/^/loom-stage /' "$STAGE_FILE"
 fi
 [ $((${#FETCH_WEIGHTS[@]} + ${#CACHED_WEIGHTS[@]})) -gt 0 ] || fail "the launch names no weights"
-if [ "${#CACHED_WEIGHTS[@]}" -gt 0 ]; then
+
+# The weights step's launchers (wait_weights). The offline check of CACHED_WEIGHTS
+# ignores the attempt: it is never restarted.
+check_cached_weights() {
   HF_HOME="$WEIGHTS_DIR" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 \
-    "$image_python" -c "$DOWNLOAD_PY" "${CACHED_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
-  wait_weights $! "cached weights check" \
+    setsid "$image_python" -c "$DOWNLOAD_PY" "${CACHED_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
+  weights_pid=$!
+}
+
+# The download of FETCH_WEIGHTS, attempt $1. The token is read from PID 1 for each
+# attempt and lives only in this shell variable and the download's environment; it is
+# never exported, written to disk, logged, or given to the engine. A restart (attempt 1
+# on) takes huggingface_hub's plain HTTP path (HF_HUB_DISABLE_XET=1): the xet path
+# resumes nothing a restart could lose, and the HTTP path reads with a timeout
+# (HF_HUB_DOWNLOAD_TIMEOUT, 10 s by default) and resumes a dead connection itself, so a
+# restart also tries another transport.
+fetch_weights() {
+  local tok no_xet=()
+  [ "$1" -eq 0 ] || no_xet=(HF_HUB_DISABLE_XET=1)
+  tok="$(proc1_value HF_TOKEN)"
+  HF_TOKEN="$tok" HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    setsid env ${no_xet[@]+"${no_xet[@]}"} "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" \
+    >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
+  weights_pid=$!
+  tok=""
+}
+
+if [ "${#CACHED_WEIGHTS[@]}" -gt 0 ]; then
+  wait_weights "cached weights check" check_cached_weights 0 \
     || fail_log "weights for ${CACHED_WEIGHTS[*]} are not cached" "$LOG_DIR/weights.log"
 fi
 if [ "${#FETCH_WEIGHTS[@]}" -gt 0 ]; then
-  # The token lives only in this shell variable and the download child's
-  # environment; it is never exported, written to disk, logged, or given to the engine.
   tok="$(proc1_value HF_TOKEN)"
   case "$tok" in
     *'{{'*) fail "the RunPod secret for HF_TOKEN was not substituted" ;;
   esac
-  HF_TOKEN="$tok" HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 \
-    "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
   tok=""
-  wait_weights $! "weight download" || fail_log "weight download failed" "$LOG_DIR/weights.log"
+  wait_weights "weight download" fetch_weights "$WEIGHTS_RESTARTS" \
+    || fail_log "weight download failed" "$LOG_DIR/weights.log"
 fi
 stage weights_ready
 

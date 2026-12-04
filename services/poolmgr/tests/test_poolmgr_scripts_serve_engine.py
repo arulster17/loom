@@ -11,8 +11,10 @@ forever, and each failure carries its log tail:
 
 - each nvidia-smi call must answer within SMI_TIMEOUT_S (it runs in the background: a
   call stuck in the driver cannot hold the start);
-- the weights step fails when neither weights.log nor the bytes in the weights cache
-  grew for ENGINE_STALL_S (a slow download that keeps writing is not failed);
+- the weights step stalls when the weights cache grew by under
+  WEIGHTS_MIN_PROGRESS_BYTES in WEIGHTS_STALL_S (a trickle too: bench smoke run 3); a
+  stalled download's process group is killed and the download started again, up to
+  WEIGHTS_RESTARTS times, before the start fails (a steady download is never restarted);
 - the whole start ends by START_TIMEOUT_S, which the manager sets to end before its own
   bootstrap deadline, so the script fails first, with its log tail.
 
@@ -113,6 +115,9 @@ class World:
             "SERVED_MODEL": "qwen3-8b",
             "READY_TIMEOUT_S": 1200,
             "ENGINE_STALL_S": 600,
+            "WEIGHTS_STALL_S": 120,
+            "WEIGHTS_MIN_PROGRESS_BYTES": 64 * 1024 * 1024,
+            "WEIGHTS_RESTARTS": 3,
             "START_TIMEOUT_S": 1100,
             "SMI_TIMEOUT_S": 120,
             "LOG_DIR": str(self.log_dir),
@@ -215,14 +220,78 @@ def test_serve_engine_starts_the_engine_and_proves_its_isolation(w: World) -> No
 # ---------------------------------------------------------------------------- weights
 
 
+def _between(text: str, start: str, end: str) -> str:
+    i = text.index(start)
+    return text[i : text.index(end, i) + len(end)]
+
+
+def test_the_weights_guard_is_the_benchs() -> None:
+    # serve_engine keeps the bench's weights step (PR #62's guard and its restarts): the
+    # same download code, the same wait_weights, the same numbers.
+    from importlib.resources import files
+
+    from loom_bench.providers import runpod as bench_runpod
+    from loom_poolmgr import bootstrap
+
+    bench = (files("loom_bench.providers") / "runpod_scripts" / "start_engine.sh").read_text()
+    ours = (files("loom_poolmgr.scripts") / "serve_engine.sh").read_text()
+    for start, end in [("DOWNLOAD_PY='", "])'\n"), ('weights_pid=""', 'wait "$weights_pid"\n}\n')]:
+        assert _between(ours, start, end) == _between(bench, start, end), start
+    for name in ("WEIGHTS_STALL_S", "WEIGHTS_MIN_PROGRESS_BYTES", "WEIGHTS_RESTARTS"):
+        assert getattr(bootstrap, name) == getattr(bench_runpod, name), name
+
+
+BLOBS = 'blobs="$HF_HOME/hub/models--Qwen--Qwen3-8B/blobs"; mkdir -p "$blobs"\n'
+# The weights stall guard, shrunk for tests: under 256 KiB in 2 s is a stall.
+FAST_GUARD: dict[str, Any] = {"WEIGHTS_STALL_S": 2, "WEIGHTS_MIN_PROGRESS_BYTES": 256 * 1024}
+
+
+def attempts_python(w: World, bodies: dict[int, str], default: str) -> None:
+    """The image's python3 as a weights step that counts its attempts. Attempt n (from
+    1) appends `attempt <n> HF_HUB_DISABLE_XET=<value|unset>` to logs/attempts, saves its
+    environment as logs/env.<n>, logs a line to weights.log (its stdout), makes the blobs
+    directory ($blobs), then runs bodies[n] (else `default`)."""
+    q = shlex.quote
+    cases = "".join(f"  {n}) {body}\n  ;;\n" for n, body in bodies.items())
+    count, logs = q(str(w.logs / "count")), q(str(w.logs))
+    stub(
+        w.bin,
+        "python3",
+        f'n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo "$n" >{count}\n'
+        f'echo "attempt $n HF_HUB_DISABLE_XET=${{HF_HUB_DISABLE_XET:-unset}}" >>{logs}/attempts\n'
+        f'env >{logs}/env."$n"\n'
+        'echo "Fetching 5 files for $3"\n'
+        + BLOBS
+        + 'case "$n" in\n'
+        + cases
+        + f"  *) {default} ;;\n"
+        "esac\n",
+    )
+
+
+def attempts(w: World) -> list[str]:
+    path = w.logs / "attempts"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def alive(pid: int) -> bool:
+    """Whether `pid` runs (a zombie, killed and not yet reaped, does not)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
 def test_a_hung_weight_download_fails_after_the_stall_window_with_its_log(w: World) -> None:
     # A download that writes nothing more and never returns (a dead connection).
     w.python("exec sleep 120\n")
     t0 = time.monotonic()
-    proc = w.run(timeout=40, ENGINE_STALL_S=3)
+    proc = w.run(timeout=40, WEIGHTS_STALL_S=3, WEIGHTS_RESTARTS=0)
     assert proc.returncode == 1
-    assert "loom-error weight download stalled: no progress for 3s" in proc.stderr
+    assert "loom-error weight download stalled: under 67108864 bytes in 3s" in proc.stderr
     assert f"Fetching 5 files for {REPO}" in proc.stderr  # weights.log's tail
+    assert "no restart left" in proc.stderr
     assert time.monotonic() - t0 < 30  # not the start's 1100 s
     assert not w.engine_started()
     assert not stage(proc, "weights_ready")
@@ -231,10 +300,14 @@ def test_a_hung_weight_download_fails_after_the_stall_window_with_its_log(w: Wor
 
 
 def test_a_hung_cached_weights_check_fails_after_the_stall_window(w: World) -> None:
-    w.python("exec sleep 120\n")
-    proc = w.run(timeout=40, ENGINE_STALL_S=3, FETCH_WEIGHTS=[], CACHED_WEIGHTS=[REPO, REV], WARM=1)
+    # The offline check downloads nothing: a hang there is never restarted.
+    attempts_python(w, {}, "exec sleep 120")
+    proc = w.run(
+        timeout=40, WEIGHTS_STALL_S=3, FETCH_WEIGHTS=[], CACHED_WEIGHTS=[REPO, REV], WARM=1
+    )
     assert proc.returncode == 1
-    assert "loom-error cached weights check stalled: no progress for 3s" in proc.stderr
+    assert "loom-error cached weights check stalled: under 67108864 bytes in 3s" in proc.stderr
+    assert len(attempts(w)) == 1
     assert not w.engine_started()
 
 
@@ -242,21 +315,165 @@ def test_a_slow_download_that_keeps_writing_blobs_is_not_stalled(w: World) -> No
     # With progress bars off, huggingface_hub logs nothing while a large file (a 70B
     # shard) downloads: the growing *.incomplete blob in the cache is the only sign.
     w.python(
-        'blobs="$HF_HOME/hub/models--Qwen--Qwen3-8B/blobs"; mkdir -p "$blobs"\n'
-        "for i in 1 2 3 4 5 6 7 8; do\n"
+        BLOBS + "for i in 1 2 3 4 5 6 7 8; do\n"
         '  head -c 65536 /dev/urandom >>"$blobs/abc.incomplete"; sleep 1\n'
         "done\n"
     )
-    proc = w.run(timeout=40, ENGINE_STALL_S=3)
+    proc = w.run(timeout=40, WEIGHTS_STALL_S=3, WEIGHTS_MIN_PROGRESS_BYTES=128 * 1024)
     assert proc.returncode == 0, proc.stderr
     assert stage(proc, "weights_ready") and stage(proc, "first_token")
 
 
-def test_a_slow_download_that_keeps_logging_is_not_stalled(w: World) -> None:
-    w.python('for i in 1 2 3 4 5 6 7 8; do echo "file $i"; sleep 1; done\n')
-    proc = w.run(timeout=40, ENGINE_STALL_S=3)
+def test_a_download_into_a_file_sized_up_front_is_not_stalled(w: World) -> None:
+    # A downloader that sizes its file first and fills it in place leaves the bytes
+    # written (du -sb) flat while the blocks allocated grow.
+    w.python(
+        BLOBS + 'truncate -s 8M "$blobs/abc.incomplete"\n'
+        "for i in 0 1 2 3 4 5 6 7; do\n"
+        '  dd if=/dev/urandom of="$blobs/abc.incomplete" bs=64K count=1 seek="$i" '
+        "conv=notrunc status=none; sleep 1\n"
+        "done\n"
+    )
+    proc = w.run(
+        timeout=40, ENGINE_STALL_S=3, WEIGHTS_STALL_S=3, WEIGHTS_MIN_PROGRESS_BYTES=128 * 1024
+    )
     assert proc.returncode == 0, proc.stderr
     assert stage(proc, "weights_ready")
+
+
+# Bench smoke run 3 (2026-12-04, pod 7q9xg8xwplf4gc): 45 min into the cold start the
+# download had written 3.85 GB of Qwen3-8B's ~16 GB, its five *.incomplete blobs growing
+# at 656 B/s in total (stuck connections). Any growth counted as progress, so the stall
+# guard never fired. M4 downloads the 70B here: under WEIGHTS_MIN_PROGRESS_BYTES in
+# WEIGHTS_STALL_S is now a stall, and a stalled download is killed and started again on
+# fresh connections, WEIGHTS_RESTARTS times, before the start fails.
+
+
+def test_a_trickling_download_is_a_stall(w: World) -> None:
+    # Bytes and log lines keep coming, far too slowly: still a stall.
+    w.python(
+        BLOBS + "while :; do\n"
+        '  head -c 100 /dev/urandom >>"$blobs/abc.incomplete"\n'
+        '  echo "Error while downloading: timed out. Trying to resume download..."\n'
+        "  sleep 0.2\n"
+        "done\n"
+    )
+    t0 = time.monotonic()
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=0)
+    assert proc.returncode == 1
+    assert "loom-error weight download stalled: under 262144 bytes in 2s" in proc.stderr
+    assert re.search(r"loom: weight download stalled: \d+ bytes in \ds \(\d+ B/s\)", proc.stderr)
+    assert time.monotonic() - t0 < 30
+    assert not w.engine_started()
+
+
+def test_a_download_that_only_logs_is_stalled(w: World) -> None:
+    # Log lines are not progress: weights.log growing is not bytes landing.
+    w.python('while :; do echo "file $RANDOM"; sleep 0.5; done\n')
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=0)
+    assert proc.returncode == 1
+    assert "loom-error weight download stalled: under 262144 bytes in 2s" in proc.stderr
+
+
+def test_a_stalled_download_restarts_and_then_completes(w: World) -> None:
+    attempts_python(
+        w,
+        {
+            # A partial blob, then a stuck connection.
+            1: 'head -c 1000 /dev/urandom >"$blobs/abc.1a2b3c4d.incomplete"; exec sleep 120',
+            # The restart finds the partial removed and downloads at speed.
+            2: '[ -e "$blobs/abc.1a2b3c4d.incomplete" ] && echo partial-kept >&2;'
+            ' head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert stage(proc, "weights_ready") and stage(proc, "first_token")
+    # The first attempt takes the image's default path; the restart the plain HTTP one.
+    assert attempts(w) == ["attempt 1 HF_HUB_DISABLE_XET=unset", "attempt 2 HF_HUB_DISABLE_XET=1"]
+    weights_log = (w.log_dir / "weights.log").read_text()
+    assert "partial-kept" not in weights_log
+    assert re.search(
+        r"^loom: weight download stalled: \d+ bytes in \ds \(\d+ B/s\), \d+ bytes in the "
+        r"weights cache; restart 1 of 3$",
+        weights_log,
+        re.MULTILINE,
+    ), weights_log
+    # No secret reaches the download or its log (the served checkpoints are ungated).
+    for n in (1, 2):
+        assert POD_KEY not in (w.logs / f"env.{n}").read_text()
+    assert POD_KEY not in weights_log + proc.stdout + proc.stderr
+
+
+def test_a_download_still_stalled_after_its_restarts_fails_with_its_log(w: World) -> None:
+    attempts_python(w, {}, "exec sleep 120")
+    t0 = time.monotonic()
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=2)
+    assert proc.returncode == 1
+    assert (
+        "loom-error weight download stalled: under 262144 bytes in 2s after 2 restarts"
+        in proc.stderr
+    )
+    for line in ("restart 1 of 2", "restart 2 of 2", "no restart left", "Fetching 5 files"):
+        assert line in proc.stderr, line  # weights.log's tail
+    assert len(attempts(w)) == 3
+    assert time.monotonic() - t0 < 30
+    assert not w.engine_started()
+
+
+def test_a_steady_download_is_never_restarted(w: World) -> None:
+    # A healthy download (the 70B's shards) must never be killed: 512 KiB/s against a
+    # guard of 256 KiB in 3 s, for longer than two stall windows.
+    attempts_python(
+        w,
+        {
+            1: "for i in $(seq 32); do head -c 131072 /dev/urandom >>"
+            '"$blobs/abc.incomplete"; sleep 0.25; done; exit 0'
+        },
+        "exit 3",
+    )
+    proc = w.run(timeout=40, **{**FAST_GUARD, "WEIGHTS_STALL_S": 3}, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 1
+    assert "stalled" not in (w.log_dir / "weights.log").read_text()
+
+
+@pytest.mark.skipif(shutil.which("setsid") is None, reason="needs util-linux setsid")
+def test_a_restart_kills_the_whole_download(w: World) -> None:
+    # The download runs in its own process group (setsid): a stall kills every process
+    # in it, so a stuck child cannot keep writing next to the restarted download.
+    real_setsid = shutil.which("setsid", path="/usr/bin:/bin")
+    assert real_setsid is not None
+    stub(w.bin, "setsid", f'exec {real_setsid} "$@"\n')
+    child = w.logs / "child.pid"
+    attempts_python(
+        w,
+        {
+            1: '(while :; do head -c 100 /dev/urandom >>"$blobs/abc.incomplete"; sleep 0.2;'
+            f" done) & echo $! >{shlex.quote(str(child))}; wait",
+            2: 'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 2
+    assert not alive(int(child.read_text()))
+
+
+def test_the_starts_deadline_wins_over_restarts(w: World) -> None:
+    # Restarts left, but the start's deadline (before the manager's) comes first: it
+    # fails the start with the log tail, restarts and all.
+    attempts_python(w, {}, "exec sleep 120")
+    t0 = time.monotonic()
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=10, START_TIMEOUT_S=7)
+    assert proc.returncode == 1
+    assert "loom-error weight download not done within the start's 7s" in proc.stderr
+    assert "restart 1 of 10" in proc.stderr
+    assert "stalled: under" not in proc.stderr
+    assert time.monotonic() - t0 < 30
+    assert not w.engine_started()
 
 
 def test_a_failing_download_fails_with_its_log(w: World) -> None:
@@ -272,12 +489,19 @@ def test_a_download_past_the_starts_deadline_fails_with_its_log(w: World) -> Non
     # Progressing, but not done before the start's deadline (the manager sets it before
     # its own bootstrap deadline): it fails with the log tail, before the manager's
     # timeout ends the bootstrap with none.
-    w.python("while :; do echo still going; sleep 1; done\n")
+    w.python(
+        BLOBS + "while :; do\n"
+        '  echo still going; head -c 131072 /dev/urandom >>"$blobs/abc.incomplete"; sleep 1\n'
+        "done\n"
+    )
     t0 = time.monotonic()
-    proc = w.run(timeout=40, ENGINE_STALL_S=3, START_TIMEOUT_S=6)
+    proc = w.run(
+        timeout=40, WEIGHTS_STALL_S=3, WEIGHTS_MIN_PROGRESS_BYTES=128 * 1024, START_TIMEOUT_S=6
+    )
     assert proc.returncode == 1
     assert "loom-error weight download not done within the start's 6s" in proc.stderr
     assert "still going" in proc.stderr
+    assert "stalled" not in proc.stderr
     assert time.monotonic() - t0 < 30
     assert not w.engine_started()
 

@@ -944,8 +944,8 @@ window, make no client calls during a switch.
 
 **A pod that fails its bootstrap.** The reason is in `serving_pods.failure` and in the
 poolmgr's log (CloudWatch `/loom/platform`). A start that hangs on the pod (a stuck
-`nvidia-smi`, a weight download with no progress for `bootstrap_stall_s`, an engine that
-goes silent) fails before `bootstrap_timeout_s`, as `bootstrap: EngineStartFailed:
+`nvidia-smi`, a weight download still stalled after its restarts, an engine silent for
+`bootstrap_stall_s`) fails before `bootstrap_timeout_s`, as `bootstrap: EngineStartFailed:
 serve_engine exited 1: <reason>; log: …`, and the log has the whole stderr tail (`pod <id>
 (<model>) serve_engine stderr:`); see `services/poolmgr/README.md`, "A bootstrap that
 hangs". A bare `BootstrapTimeout` means the manager's own deadline ended it; with `… s
