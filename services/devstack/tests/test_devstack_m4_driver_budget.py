@@ -23,6 +23,7 @@ from loom_devstack.m4_session import (
     M4_CAP_USD,
     MAX_SMOKE_RUNS,
     MONTHLY_CAP_CEILING_USD,
+    REAPER_FAILED_RUNS_COVERED,
     REAPER_SCHEDULE_S,
     REAPER_TAIL_S,
     SERVING_BALANCE_MAX_USD,
@@ -102,7 +103,10 @@ def test_open_cap_holds_out_a_smoke_cap_per_run_still_allowed() -> None:
     # two runs would have crossed $35.
     to_date = s8 + 1_190_000 + 930_000
     assert open_cap_micros(to_date, smoke_runs_left=0) >= 32_500_000 - s8
-    assert 33_750_000 + 2 * 1_250_000 > 35_000_000
+    two_runs = MAX_SMOKE_RUNS * usd_micros(FP8_SMOKE_CAP_USD)
+    cap = usd_micros(M4_CAP_USD)
+    assert open_cap_micros(0, smoke_runs_left=2) + two_runs == cap
+    assert open_cap_micros(0, smoke_runs_left=1) + two_runs > cap
 
 
 @pytest.mark.parametrize(
@@ -125,22 +129,28 @@ def test_step_need_is_live_pods_for_the_step_plus_a_lease() -> None:
     # 600 s + 1200 s at $8.42/h = $4.21.
     assert step_need_micros(live, 600, 1200) == 4_210_000
     # A step that creates a pod adds it at the price ceiling, for at least the reaper's
-    # tail (§6 "Lost manager": 2 h + the 15-minute schedule): $1.16/h x 2.25 h = $2.61.
-    assert step_need_micros([], 420, 1200, create_per_hr_micros=PRICE_8B) == 2_610_000
-    # A create longer than the tail counts its own length: 7200 + 1200 s at $1.16/h.
-    assert step_need_micros([], 7200, 1200, create_per_hr_micros=PRICE_8B) == 2_706_667
+    # tail (§6 "Lost manager": 2 h + two 15-minute runs, one of them failed): $1.16/h x
+    # 2.5 h = $2.90.
+    assert step_need_micros([], 420, 1200, create_per_hr_micros=PRICE_8B) == 2_900_000
+    # A create longer than the tail counts its own length: 9000 + 1200 s at $1.16/h.
+    assert step_need_micros([], 9000, 1200, create_per_hr_micros=PRICE_8B) == 3_286_667
     assert step_need_micros([], 420, 1200) == 0
 
 
 def test_the_reaper_tail_matches_the_serving_reaper() -> None:
     """§6 "Lost manager": the reaper takes a pod with no lease once it is SERVING_MIN_AGE
-    old, on a 15-minute schedule (reaper_serving.tf), so up to 2.25 h; at the 70B's
-    ceiling that is $18.945, which crosses $35 after more than $16.05 of earlier spend."""
+    old, on a 15-minute schedule (reaper_serving.tf), and never retries a failed run (the
+    next run is the retry). So the first run past 2 h, up to 2.25 h, and one failed run
+    more: 2.5 h. At the 70B's ceiling that is $21.05, which crosses $35 after more than
+    $13.95 of earlier spend."""
     tf = (REPO / "infra" / "aws" / "platform" / "reaper_serving.tf").read_text()
     assert 'schedule_expression = "rate(15 minutes)"' in tf
+    assert "maximum_retry_attempts = 0" in tf
     assert REAPER_SCHEDULE_S == 900
-    assert REAPER_TAIL_S == 2.25 * 3600
-    assert step_need_micros([], 0, 0, create_per_hr_micros=PRICE_70B) == 18_945_000
+    assert REAPER_FAILED_RUNS_COVERED == 1
+    assert REAPER_TAIL_S == 2.5 * 3600
+    assert step_need_micros([], 0, 0, create_per_hr_micros=PRICE_70B) == 21_050_000
+    assert usd_micros(M4_CAP_USD) - 21_050_000 == usd_micros("13.95")
 
 
 def test_require_budget_refuses_and_records(tmp_path: Path) -> None:
@@ -183,7 +193,8 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
     assert v8.ok
     # 8B: its steps and two C10 re-runs exceed the 120 min box, so the box bounds it.
     assert v8.session_s == 7200
-    assert v8.estimate_micros == usd_micros("2.706667")
+    # Its box and a lease (8400 s) are shorter than the reaper's tail (9000 s): $2.90.
+    assert v8.estimate_micros == usd_micros("2.90")
     assert v8.open_cap_micros == 32_500_000 and v8.smoke_runs_left == 2
     v70 = m4.plan_verdict(
         "70b",
@@ -195,9 +206,9 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
         smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
     )
     assert v70.ok and v70.session_s == 6000
-    # The 70B's box and a lease (7200 s) are shorter than the reaper's tail (8100 s), so a
-    # wake whose manager is lost before the container starts sets the estimate: $18.945.
-    assert v70.estimate_micros == usd_micros("18.945")
+    # The 70B's box and a lease (7200 s) are shorter than the reaper's tail (9000 s), so a
+    # wake whose manager is lost before the container starts sets the estimate: $21.05.
+    assert v70.estimate_micros == usd_micros("21.05")
     assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 0
     # A retried smoke: both runs count in M4-to-date.
     retried = m4.plan_verdict(
@@ -220,7 +231,7 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
     )
     spent = [row("p", 20_000_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
     v = m4.plan_verdict("70b", m4.run_order("70b"), spent, start, T0, lease_ttl_s=1200)
-    assert not v.ok  # 20 + 1.19 + 18.945 > 35
+    assert not v.ok  # 20 + 1.19 + 21.05 > 35
     doc = v.to_json()
     assert doc["ok"] is False and doc["cap_usd"] == "35"
     # On the 70B the reaper's tail sets the floor: fewer steps still wake a pod, which a
@@ -229,15 +240,22 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
     assert not m4.plan_verdict("70b", short, spent, start, T0, lease_ttl_s=1200).ok
 
 
-def test_plan_fits_fewer_steps_on_the_8b() -> None:
-    # §6: the fix is shorter steps, never a higher cap. The 8B's whole plan ($2.7067, its
-    # 120 min box) does not fit an open cap of 32.50 - 29.85 = $2.65; c13 and c14 alone
-    # ($2.61, the reaper's tail at $1.16/h) do.
-    spent = [row("p", 29_850_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
+@pytest.mark.parametrize(("phase", "tail"), [("8b", "2.90"), ("70b", "21.05")])
+def test_the_reaper_tail_sets_the_plan_whatever_the_steps(phase: str, tail: str) -> None:
+    # §6 "Bounds": every session wakes a pod, and its box and a lease are shorter than the
+    # reaper's tail, so the tail is the estimate on both models and fewer steps do not lower
+    # it. The open cap at the edge: the 8B's $32.50 less $29.60, the 70B's $35 less $13.95.
+    # Before the 70B the smoke passed at $0.93, so r is 0 and the pods' edge is $13.02.
+    smoke = [SmokeRun("r1", Decimal("0.93"))] if phase == "70b" else []
+    edge = Decimal({"8b": "29.60", "70b": "13.02"}[phase])
     start = M4Start(started_at=T0 - 5 * HOUR)
-    assert not m4.plan_verdict("8b", m4.run_order("8b"), spent, start, T0, lease_ttl_s=1200).ok
-    short = m4.select_items("8b", "c13,c14")
-    assert m4.plan_verdict("8b", short, spent, start, T0, lease_ttl_s=1200).ok
+    short = m4.select_items(phase, "c13,c14")
+    for spent_usd, ok in ((edge, True), (edge + Decimal("0.000001"), False)):
+        spent = [row("p", usd_micros(spent_usd), T0 - 5 * HOUR, T0 - 4 * HOUR)]
+        for items in (m4.run_order(phase), short):
+            v = m4.plan_verdict(phase, items, spent, start, T0, lease_ttl_s=1200, smoke_runs=smoke)
+            assert v.estimate_micros == usd_micros(tail)
+            assert v.ok is ok
 
 
 def test_start_file_round_trip(tmp_path: Path) -> None:

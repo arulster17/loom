@@ -650,6 +650,27 @@ def test_c0_takes_a_serving_balance_up_to_50(
     assert (ctx.acceptance_dir / START_FILE).exists()
 
 
+@pytest.mark.parametrize(("balance", "ok"), [("21.05", True), ("21.049999", False)])
+def test_the_70b_c0_needs_a_balance_of_at_least_the_sessions_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: str, ok: bool
+) -> None:
+    # P5: RunPod stops the pods when the balance runs out, so C0 takes no less than the
+    # session's own plan: on the 70B the reaper's tail, 2.5 h x $8.42/h = $21.05 (§6).
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    confirm = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
+    answer_manual(ctx, k.clock, "c0", {**confirm, "balance_usd": balance}, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.numbers["plan"]["estimate_usd"] == "21.0500"
+    if ok:
+        assert res.status == "PASS", res.notes
+    else:
+        assert res.status == "FAIL"
+        assert any("< the session's plan $21.05" in n for n in res.notes), res.notes
+        assert not M4Start.load(ctx.acceptance_dir / START_FILE).fp8_smoke_runs
+
+
 def test_the_70b_c0_refuses_without_the_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -68,7 +68,7 @@ all of them hold (C0 checks the ones it can see).
 | P8 | The pinned pod proxy bundle in the release: the `images` workflow builds it (`loom-podproxy-bundle`), its sha256 matches `config/serving-artifacts.lock`, `LOOM_POOLMGR_PROXY_BUNDLE` points at it (required with provider runpod, `settings.py:122-126`) | This spec; `images.yml`, `compose.prod.yml` |
 | P9 | Lease records from the poolmgr container. IMDS hop limit 1 cuts it off from the instance role (`phase1-m3-spec.md` §5.6). Route (b), chosen 2026-12-01 (§9 Q2): a narrow IAM user (`s3:PutObject`, `GetObject`, `DeleteObject` on `serving/leases/*` only, `ListBucket` on that prefix), its access key created by the operator and stored in its own Secrets Manager container `poolmgr-lease-writer` (+$0.40 a month) like the SES SMTP user, rendered 0400 into the poolmgr's secrets with `AWS_SHARED_CREDENTIALS_FILE` pointing at it. The hop limit stays 1. The instance role had M3's put, get and delete on `serving/leases/*`, unused after (b); the user removed them (2026-12-01; `iam.tf:97-99`, `phase1-m3-spec.md` §5.2, §5.6, A6's test pins their absence), so a lease check on the box host now fails with `AccessDenied`; C0 runs the check from the poolmgr container and first proves the caller is the lease writer (`infra/aws/platform/README.md`, "Live check") | This spec; Terraform (`iam.tf`, `secrets.tf`) and `deploy.py` |
 | P10 | **Serving modes.** `compose.prod.yml` hard-codes the mock backend today (`LOOM_POOLMGR_MOCK_BACKEND`, `LOOM_POOLMGR_LOCAL_HOST`, `LOOM_POOLMGR_ALLOW_CIDRS`, `compose.prod.yml:146,159-160`) and mounts `./serving.m3.yaml` into the gateway and poolmgr (`:93,162`). M4 adds a mode chosen per apply (`loom-deploy apply --serving m3\|m4-8b\|m4-70b`, recorded in `release.json`) that sets the serving file and the env set together through `compose.env`: `m3` = `serving.m3.yaml` plus the three mock variables (the M3 state, also the rehearsal and the resting mode after M4); `m4-*` = the M4 file (§3), no mock variables, `LOOM_POOLMGR_LEASE_BUCKET`, and the EIP rendered into `gateway_egress_cidrs`. The manager refuses provider local outside dev without the mock flag (`settings.py:166-168`) and refuses the flag with provider runpod (`settings.py:129-134`), so a mismatched pair does not start. Also `LOOM_CLOUD=runpod` on the gateway in `m4-*` (`loom_gateway/settings.py:25` defaults to `local`, and usage events carry it). Two new keys in `/loom/platform/site` (`site.tf:11-19` has neither): `elastic_ip` (output `elastic_ip`, `outputs.tf:16`) and `lease_bucket` | This spec; `compose.prod.yml`, `deploy.py`, `site.tf` |
-| P11 | The serving reaper live: `LOOM_RUNPOD_REAPER_DRY_RUN` follows a variable instead of the hard-coded `"true"` (`reaper_serving.tf:35`), `serving_reaper_enabled = true` (schedule, and P1a/P1b actions, `alarms.tf:37,55`). The operator puts the reaper's key into `loom/platform/serving-runpod-key`. `LOOM_RUNPOD_REAPER_PREFIX` stays at its default: the serving rule matches `loom-serve-` whatever the prefix (`runpod_reaper_lambda.py`, the module docstring and `SERVING_PREFIX`/`SERVING_NAME_RE`); the stale note at `reaper_serving.tf:5-6` is fixed in the same change. A hard gate before the 70B session (§6, "Lost manager") | This spec; Terraform |
+| P11 | The serving reaper live: `LOOM_RUNPOD_REAPER_DRY_RUN` follows a variable instead of the hard-coded `"true"` (`reaper_serving.tf:41`), `serving_reaper_enabled = true` (schedule, and P1a/P1b actions, `alarms.tf:37,55`). The operator puts the reaper's key into `loom/platform/serving-runpod-key`. `LOOM_RUNPOD_REAPER_PREFIX` stays at its default: the serving rule matches `loom-serve-` whatever the prefix (`runpod_reaper_lambda.py`, the module docstring and `SERVING_PREFIX`/`SERVING_NAME_RE`); the stale note at `reaper_serving.tf:5-6` is fixed in the same change. A hard gate before the 70B session (§6, "Lost manager") | This spec; Terraform |
 | P12 | `loom-m4-acceptance` (§7); an open-loop mode for the load generator; the Lab CSVs (`reports/8b-config-sweep-v1/leaderboard.csv`, `reports/70b-h100-v2/leaderboard.csv`, `docs/img/data/70b-h100-9f0853d7-load-sweep.csv`) copied into the devstack image (`services/devstack/Dockerfile:34-40` copies neither `reports/` nor `docs/`); and `loom-deploy acceptance --driver m4`, which today hard-codes `loom-m3-acceptance` and its m3-only options and host check (`--p4-release`, `--domain`, `--release`, `--webhook-secret-file`, m3-p; `deploy.py:1968-2011`). The m4 path takes its own arguments, writes `m4-<phase>.json`, skips m3-p, and starts the container detached (§7). C3's signing tool (§4, C3), run in the poolmgr container | This spec; PR #38 (branch `m4-acceptance-plumbing`): `--driver m4` (`deploy.py` `cmd_acceptance_m4`: passes `--json`, `--release`, `--domain` and `--elastic-ip`, copies `release.json` into the acceptance directory, an `--only` run's report is `m4-<phase>-only-<items>.json` and an earlier report is moved aside; `docker stop` waits 12 min, `stop_grace_period` in `compose.prod.yml`) and the Lab CSVs at their repository paths under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default; `loom_devstack/m4_lab.py`) |
 | P13 | The prepared request sets: built off the box (the `images` workflow, which has the network) from the `chat-sharegpt` dataset (673 MB, pinned sha256) and `fixed-1k-1k` with both tokenizers at their registry revisions, each set a few MB with its own sha256, uploaded with the release and placed by `loom-deploy apply` under `/var/lib/loom/acceptance/requests/` (already mounted into `acceptance`, `compose.prod.yml:269`). The bench's ShareGPT reader `json.load`s the whole file (`sharegpt.py:36`), several GB of RAM on a 4 GiB box shared with every service, so the dataset never goes on the box | Branch `m4-acceptance-plumbing`: `loom-m4-requests` (`loom_devstack/m4_requests.py`; the Lab's seeds, arrivals and bodies; refuses a seed or workload profile hash other than the Lab's), the `images` step "Acceptance request sets", the manifest's `acceptance_requests`, placed by a full apply. Files: `chat-sharegpt-8b.jsonl`, `fixed-1k-1k-70b.jsonl`, `sets.json` (provenance) and `manifest.json` (`{file name: sha256}` of the others) |
 | P14 | The user's yes for the Terraform apply (P6, P7, P9's IAM user and `poolmgr-lease-writer`, P10's site keys, P11) and the `images` dispatch that builds the M4 release (CLAUDE.md: never without a yes). **Given 2026-12-01** (§9 Q1): one yes covers that apply and that dispatch; the reaper and P1 alarms stay live after M4. Any further apply or dispatch (a fix found in a session) asks again | §9 Q1 |
@@ -185,11 +185,13 @@ playground.
   session's first create, recorded in `/var/lib/loom/acceptance/m4-start.json`), not
   month to date (`spend.py:33-36` resets on the 1st), plus the reported cost of every
   FP8 smoke run, the failed one too (recorded in the same file by the 70B's C0). Holding
-  out the caps of the runs still to come keeps M4's planned and guarded spend, the smoke
-  runs included, within $35 (with the per-step rule below, which counts a new pod's
-  reaper tail): the bench account pays the smoke, so neither the serving guard nor the
-  serving balance sees it. The one exception is §6, "Lost manager": a second create the
-  manager starts after a failed bootstrap, then lost before `ssh_online`. Example: the 8B session runs under an open cap of $32.50 and spends
+  out the caps of the runs still to come keeps the creates the driver starts, and the
+  smoke runs, within $35 (with the per-step rule below, which counts a new pod's reaper
+  tail): the bench account pays the smoke, so neither the serving guard nor the serving
+  balance sees it. The exceptions are the creates the manager starts on its own, then
+  loses before `ssh_online` (§6, "Lost manager"): a second create after a failed
+  bootstrap, and a replacement after a ready pod is lost mid-session. Example: the 8B
+  session runs under an open cap of $32.50 and spends
   s8; the smoke passes at $0.93; before the 70B the open cap is $35 − s8 − $0.93 =
   $34.07 − s8. The serving balance (P5, at most $50 since 2026-12-04, §9 Q8) is not part
   of this arithmetic; C0 checks only that it is at most $50 and covers the session's plan.
@@ -205,10 +207,11 @@ playground.
   $35 − $1.25 × r: ≤ $32.50 in the 8B session, ≤ $35 in the 70B session, where r is 0).
   The `lease_ttl_s` term covers a driver or manager that dies mid-step. A step that
   creates a pod (the wake, the 8B's C6 replacement) adds it at the phase's price ceiling
-  for at least 2.25 h (`REAPER_TAIL_S`): until its container starts it has no watchdog,
-  and a lost manager leaves it to the reaper (§6, "Lost manager"). So no create starts
-  that a lost manager could take past $35: on the 70B ($18.95) none once M4-to-date is
-  above $16.05, on the 8B ($2.61) none above $29.89 ($32.39 once r is 0). Otherwise
+  for at least 2.5 h (`REAPER_TAIL_S`): until its container starts it has no watchdog,
+  and a lost manager leaves it to the reaper (§6, "Lost manager"; 2 h, the reaper's
+  15-minute schedule and one failed reaper run). So no create the driver starts could be
+  taken past $35 by a lost manager: on the 70B ($21.05) none once M4-to-date is above
+  $13.95, on the 8B ($2.90) none above $29.60 ($32.10 once r is 0). Otherwise
   `loom-poolmgr stop <model>`, wait for no live pod, report, exit. With the 70B up at the
   ratio's price ($8.42/h) this stops the run at about $32.19 M4-to-date ($35 − 1200 s ×
   $8.42/h), less the step.
@@ -404,35 +407,57 @@ UTC month (`spend.py:33-36`) and cannot see the FP8 smoke: if a session falls in
 month than M4's start, that mode's `monthly_cap_usd` is set to 32.5 minus M4's
 `serving_pods` spend in earlier months (C0 checks it). The driver's own rule (§3) uses
 M4-to-date, the smoke runs included, and counts each create for at least the reaper's
-tail (2.25 h, "Lost manager" below). Stop and report before any step that could cross
+tail (2.5 h, "Lost manager" below). Stop and report before any step that could cross
 $35; the driver's `plan` exits 3 instead of starting it, and the fix is shorter steps or
 fewer load points, never a higher cap. `plan` also counts the session for at least the
-reaper's tail: on the 70B that sets its estimate ($18.95, above the box and a lease,
-$16.84), so on the 70B fewer steps do not help. M5's serving file carries M5's own cap.
+reaper's tail, which sets its estimate on both models (8B $2.90, above the box and a
+lease, $2.71; 70B $21.05, above $16.84), so fewer steps do not lower `plan`'s estimate;
+they still lower each step's need. M5's serving file carries M5's own cap.
 
 **Lost manager before the container starts.** The lease is enforced by `serve_start.sh`'s
 watchdog inside the container (`serve_start.sh:58-75`). If the manager or the box is lost
 while a pod still pulls the image, nothing on the pod ends it. The serving reaper then
 reaps it once it is 2 h old with no lease record (`runpod_reaper_lambda.py`, `SERVING_MIN_AGE` and `LEASE_STALE_AFTER`) on its
-15-minute schedule (`reaper_serving.tf:57`): up to 2.25 h × $8.42, about $18.95 on the 70B,
-which crosses $35 after more than $16.05 of earlier spend. Until 2026-12-04 the bound
+15-minute schedule (`reaper_serving.tf:57`), so the first run that may reap it comes up to
+2.25 h after the create. A failed run is not retried (`reaper_serving.tf:51`,
+`maximum_retry_attempts = 0`): a listing oddity, a call timeout or a Lambda timeout makes
+the run raise, and the next scheduled run is the retry. The bound counts one failed run:
+up to 2.5 h × $8.42, $21.05 on the 70B, which crosses $35 after more than $13.95 of
+earlier spend. Two failed runs in a row are outside it: P1a (reaper errors) reports any
+failed run, and after a second the operator terminates the pod by hand. Until 2026-12-04
+the bound
 for this case was the account balance, held at most at M4's open cap (§3), so M4 as a
 whole, the smoke runs included, still ended at or under $35. Since the user's decision of
 2026-12-04 (§9 Q8, P5) the balance may be up to $50 and no longer bounds it, so the
 driver does (CLAUDE.md: stop before a run that could cross a cap): its per-step rule and
-`plan` count each create for at least this 2.25 h (§3, "Before each step";
-`REAPER_TAIL_S`), so no wake or replacement starts that this case could take past $35.
-One create stays outside that rule: after a failed 70B bootstrap the driver ends the
-session, but a second create the manager started anyway (§3) is not a driver step. If
-the manager is then lost before that pod reaches `ssh_online`, M4 can pass $35: from the
-§6 worst case before the 70B ($4.82: the 8B's box and two smoke runs), one failed
-bootstrap ($2.81) and that tail ($18.95), about $26.58, but from a higher M4-to-date
-more. Its backstop is the serving balance (at most $50 for all of M4, P5's no top-up)
-plus the smoke runs on the bench account (at most $2.50). The guards against it are
-P11, a C0 gate before the 70B session, and the operator, who watches the RunPod console
-until the 70B reaches `ssh_online`, terminating it by hand if the box is lost before
-then. If it happens anyway, stop and report to the user (CLAUDE.md: anything over a cap
-goes to the user).
+`plan` count each create the driver starts (the wake, the 8B's C6 replacement) for at
+least this 2.5 h (§3, "Before each step"; `REAPER_TAIL_S`), so no such create starts
+that this case could take past $35. Two kinds of create stay outside that rule, because
+the manager starts them on its own and the driver does not price them:
+
+- *A second create after a failed bootstrap.* The driver ends the session (§3), but a
+  second create the manager started anyway is not a driver step. The wake fit only if
+  M4-to-date + the tail ≤ the open cap, so if the manager is lost before the second pod
+  reaches `ssh_online`, M4 ends at most the failed pod's cost over $35: on the 70B a
+  wake at the highest M4-to-date the driver allows ($13.95), one failed bootstrap
+  (1200 s, $2.81 at the ratio, "Worst case") and the second pod's tail ($21.05), **$37.81**; on the
+  8B $0.39 over, $35.39 with both smoke runs. (From the worst case before the 70B,
+  $4.82, the 8B's box and two smoke runs, it is $28.68.)
+- *A replacement after a ready pod is lost mid-session* (`pod_lost`). The trickle keeps
+  the wake alive, and the manager replaces the pod (`max_replacements_per_hour: 1`,
+  within its guard). The driver priced the lost pod for its step and a lease, not the
+  replacement's tail, so if the manager is lost before the replacement reaches
+  `ssh_online`, M4 can end up to that tail over $35 ($21.05 on the 70B, $2.90 on the
+  8B).
+
+The backstop for both is the serving balance (at most $50 for all of M4, P5's no
+top-up) plus the smoke runs on the bench account (at most $2.50): M4 ends at **$52.50**
+at most. Each case needs two events, a failed bootstrap or a lost ready pod, then the
+manager or the box lost before the new pod's container starts. The guards against it
+are P11, a C0 gate before the 70B session, and the operator, who watches the RunPod
+console during the 70B session and terminates by hand any pod not yet at `ssh_online`
+if the box is lost. If it happens anyway, stop and report to the user (CLAUDE.md:
+anything over a cap goes to the user).
 
 **AWS side** (Q1's yes, given 2026-12-01; route (b) for Q2): three secret containers,
 `poolmgr-runpod-key` (P6), `poolmgr-ssh` (P7) and `poolmgr-lease-writer` (P9, the lease
@@ -511,10 +536,10 @@ raised it on 2026-12-01 (the plan stays about $25), and the open cap is the rule
 first, so $32.50; `MAX_SMOKE_RUNS`), with every run's cost in M4-to-date and the serving
 files' `monthly_cap_usd` at most 32.5 less earlier months (the committed files hold 32.5).
 `SERVING_BALANCE_MAX_USD` is $50, the most C0's MANUAL half accepts for the serving
-balance (P5, §9 Q8); the least is the session's `plan` estimate. `REAPER_TAIL_S` (2.25 h:
-the reaper's `SERVING_MIN_AGE`, imported from `runpod_reaper_lambda.py`, and its 15-minute
-schedule) is the least a create counts for, in `step_need_micros` and `plan` (§6, "Lost
-manager").
+balance (P5, §9 Q8); the least is the session's `plan` estimate. `REAPER_TAIL_S` (2.5 h:
+the reaper's `SERVING_MIN_AGE`, imported from `runpod_reaper_lambda.py`, and two runs of
+its 15-minute schedule, `REAPER_FAILED_RUNS_COVERED` = 1) is the least a create counts
+for, in `step_need_micros` and `plan` (§6, "Lost manager").
 `m4_pod_ops.py` is piped into the poolmgr container (`RunpodApi.list_pods`,
 `terminate_pod`, C0's prerequisite booleans, and `lease-check`, the lease writer check of
 `infra/aws/platform/README.md`; it prints the caller as `user/loom-poolmgr-lease-writer`,
@@ -621,7 +646,8 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   the results note.
 - C0's balance (≤ $50, P5's backstop, §9 Q8, and ≥ the session's plan), no top-up since
   the $50 funding (P5), and auto-pay and auto-reload check, and before the 70B that P11 is live and the FP8 smoke
-  passed; watching the RunPod console until the 70B reaches `ssh_online`.
+  passed; watching the RunPod console during the 70B session, and terminating by hand
+  any pod not yet at `ssh_online` if the box is lost (§6, "Lost manager").
 - The FP8 smoke (§3 step 3): `bench plan`, then `bench run` of `runpod-smoke-fp8` on the
   release's commit with a clean tree, from the operator's machine with the bench account,
   and its checks per [runbook-runpod.md](runbook-runpod.md), "Smoke test".
@@ -693,13 +719,16 @@ follow them (8 was the user's own decision, not a question).
    M4 without the user's yes (P5, C0's `no_top_up`), so $50 bounds the serving spend of
    all of M4, not of each session. The cost: the lost-manager case (§6) is no longer held
    under $35 by the balance. So that no step could cross $35 (CLAUDE.md), the driver's
-   per-step rule and `plan` now count each create for at least the reaper's 2.25 h tail
-   (§3; on the 70B no create once M4-to-date is above $16.05). What is left, a second
-   create the manager starts after a failed 70B bootstrap and is lost before
-   `ssh_online` (§6, about $26.58 at the worst case before the 70B), is held under $35
-   only by P11 and the operator watching the console, with the $50 balance as the
-   backstop. **For the user before M4:** accept that residual risk, or ask for it to be
-   closed too.
+   per-step rule and `plan` now count each create the driver starts for at least the
+   reaper's tail, 2.5 h with one failed reaper run (§3; on the 70B no create once
+   M4-to-date is above $13.95). What is left are the creates the manager starts on its
+   own, then loses before `ssh_online` (§6, "Lost manager"): a second create after a
+   failed bootstrap (M4 up to $37.81 on the 70B, $2.81 over the cap) and a replacement
+   after a ready pod is lost mid-session (up to $21.05 over the cap on the 70B, so up
+   to the backstop: the $50 balance plus $2.50 of smoke runs, **$52.50**). Each needs
+   two failures in one session, and is held under $35 only by P11 and the operator
+   watching the console. **For the user before M4:** accept that residual risk, or ask
+   for it to be closed too.
 
 The questions as first asked:
 

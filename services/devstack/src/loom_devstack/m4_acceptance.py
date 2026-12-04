@@ -392,7 +392,7 @@ def plan_verdict(
     smoke_runs: Sequence[SmokeRun] = (),
 ) -> PlanVerdict:
     """§3, §6: the session's planned length (its steps, C10's re-runs, at most the time
-    box) plus `lease_ttl_s`, but at least the reaper's tail (`REAPER_TAIL_S`, 2.25 h: a
+    box) plus `lease_ttl_s`, but at least the reaper's tail (`REAPER_TAIL_S`, 2.5 h: a
     wake whose manager is lost before the container starts, §6 "Lost manager"), at the
     phase's price ceiling, must fit in M4's open cap ($35 − M4-to-date − $1.25 x the FP8
     smoke runs still allowed). `smoke_runs` are the
