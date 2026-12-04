@@ -20,7 +20,8 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
 
 Exit codes: 0 every item passed (or was recorded as not run) and no stop rule fired; 1
 otherwise; 2 a usage error (an `--only` that leaves out a dependency, a missing
-argument); 3 `plan` refused (§6: shorter steps or fewer load points, never a higher cap).
+argument); 3 `plan` refused (§6, "Bounds": never a higher cap; the reaper's tail sets the
+estimate on both models, so fewer steps cannot lower it: stop and go to the user).
 
 `run` also needs `--elastic-ip` (`loom-deploy acceptance --driver m4` passes it) and waits
 at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
@@ -29,9 +30,10 @@ The cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-1
 plan stays about $25); M4's open cap is $35 − M4-to-date − $1.25 x the FP8 smoke runs still
 allowed (PR #37). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
-cap), every exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no
-live pod with a 630 s fallback terminate from the poolmgr container, a failed or
-terminated row while waiting for readiness stops the wake, a 30 min no-capacity wait, the
+cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h), every
+exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
+with a 630 s fallback terminate from the poolmgr container, a failed or terminated row
+while waiting for readiness stops the wake, a 30 min no-capacity wait, the
 time boxes from the first create (8B 120 min, 70B 100 min), MANUAL steps at most 300 s,
 and the one-a-minute canaried trickle between steps, paused in counter windows.
 
@@ -83,6 +85,8 @@ from loom_devstack.m4_session import (
     MONTHLY_CAP_CEILING_USD,
     POLL_S,
     PRICE_CEILING_USD_PER_H,
+    REAPER_TAIL_S,
+    SERVING_BALANCE_MAX_USD,
     SERVING_MODE,
     SIGNAL_SETTLE_S,
     START_FILE,
@@ -355,7 +359,7 @@ def default_table() -> ItemTable:
 class PlanVerdict:
     phase: str
     session_s: float  # planned, re-runs included, at most the time box
-    estimate_micros: int  # (session_s + lease_ttl_s) at the phase's price ceiling
+    estimate_micros: int  # max(session_s + lease_ttl_s, reaper tail) at the price ceiling
     to_date_micros: int
     open_cap_micros: int
     smoke_runs_left: int
@@ -390,8 +394,10 @@ def plan_verdict(
     smoke_runs: Sequence[SmokeRun] = (),
 ) -> PlanVerdict:
     """§3, §6: the session's planned length (its steps, C10's re-runs, at most the time
-    box) plus `lease_ttl_s`, at the phase's price ceiling, must fit in M4's open cap
-    ($35 − M4-to-date − $1.25 x the FP8 smoke runs still allowed). `smoke_runs` are the
+    box) plus `lease_ttl_s`, but at least the reaper's tail (`REAPER_TAIL_S`, 2.5 h: a
+    wake whose manager is lost before the container starts, §6 "Lost manager"), at the
+    phase's price ceiling, must fit in M4's open cap ($35 − M4-to-date − $1.25 x the FP8
+    smoke runs still allowed). `smoke_runs` are the
     runs given on the command line (the 70B's, after a passed smoke): added to the ones
     `start` records, and none is held out any more."""
     steps = session_steps(phase, selected)
@@ -400,9 +406,9 @@ def plan_verdict(
     session_s = min(planned, TIME_BOX_S[phase])
     price = usd_micros(PRICE_CEILING_USD_PER_H[phase])
     estimate = int(
-        (Decimal(price) * Decimal(str(session_s + lease_ttl_s)) / 3600).to_integral_value(
-            rounding=ROUND_CEILING
-        )
+        (
+            Decimal(price) * Decimal(str(max(session_s + lease_ttl_s, REAPER_TAIL_S))) / 3600
+        ).to_integral_value(rounding=ROUND_CEILING)
     )
     if smoke_runs:
         start = start.with_runs(smoke_runs, passed=True)
@@ -941,14 +947,18 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
 
 def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
     """C0's MANUAL half (§4, §8): the operator confirms CLAUDE.md's cap, the RunPod
-    balance (at most M4's open cap) with auto-pay and auto-reload off, and before the 70B
-    that P11 is live and the FP8 smoke passed. Refused on a timeout or a wrong answer."""
-    need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off"]
+    serving balance (at most $50, the backstop of P5, and at least the session's plan)
+    with auto-pay and auto-reload off and no top-up since its $50 funding (P5: else the
+    $50 bound is per session, not for M4), and before the 70B that P11 is live and the FP8
+    smoke passed. Refused on a timeout or a wrong answer."""
+    need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off", "no_top_up"]
     if ctx.phase == "70b":
         need += ["p11_reaper_live", "fp8_smoke_passed"]
     prompt = (
         f"confirm {', '.join(need)}: CLAUDE.md's standing approval gives M4 a ${M4_CAP_USD} cap;"
-        f" the RunPod serving balance is at most ${usd(plan.open_cap_micros)} (M4's open cap)"
+        f" the RunPod serving balance is at least ${usd(plan.estimate_micros)} (the session's"
+        f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop), with no top-up since"
+        f" its ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5)"
     )
     try:
         answer = ctx.manual("c0", prompt)
@@ -966,10 +976,15 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
         ) from None
     if cap != M4_CAP_USD:
         raise AcceptanceError(f"preflight refused: CLAUDE.md's cap is ${cap}, not ${M4_CAP_USD}")
-    if usd_micros(balance) > plan.open_cap_micros:
+    if usd_micros(balance) > usd_micros(SERVING_BALANCE_MAX_USD):
         raise AcceptanceError(
-            f"preflight refused: the balance ${balance}"
-            f" > M4's open cap ${usd(plan.open_cap_micros)}"
+            f"preflight refused: the balance ${balance} > ${SERVING_BALANCE_MAX_USD},"
+            " the serving account's backstop (P5)"
+        )
+    if usd_micros(balance) < plan.estimate_micros:
+        raise AcceptanceError(
+            f"preflight refused: the balance ${balance} < the session's plan"
+            f" ${usd(plan.estimate_micros)} (RunPod stops the pods when it runs out)"
         )
     flags = [k for k in need if k not in ("cap_usd", "balance_usd") and answer[k] is not True]
     if flags:

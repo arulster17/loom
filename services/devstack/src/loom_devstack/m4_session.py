@@ -42,6 +42,7 @@ from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from loom_bench.providers.runpod_reaper_lambda import SERVING_MIN_AGE
 from loom_devstack.acceptance import AcceptanceError, ItemResult, Report, say
 
 # ---------------------------------------------------------------------------- constants
@@ -76,6 +77,24 @@ MAX_SMOKE_RUNS = 2
 # The serving files' `monthly_cap_usd` ceiling in M4's first month: the cap less two smoke
 # caps (32.5, §3 "Serving files"), less M4's spend in earlier UTC months.
 MONTHLY_CAP_CEILING_USD = M4_CAP_USD - MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
+# The most the RunPod serving account may hold at C0 (P5, §9 Q8). The user, 2026-12-04:
+# "can you just allow 50 dollars because i put that much in. tell it to keep the cap at
+# 32 or 35 or whatever". A backstop, not the bound on spend: the open cap (§3), the
+# guard's `monthly_cap_usd` and `plan` bound M4; the cap above stays $35.
+SERVING_BALANCE_MAX_USD = Decimal("50")
+# §6 "Lost manager": a pod whose container has not started yet has no watchdog, so if the
+# manager or the box is lost then, only the serving reaper ends it: once it is
+# `SERVING_MIN_AGE` (2 h) old, on its 15-minute schedule (`reaper_serving.tf:57`), so the
+# first run that may reap it comes up to 2.25 h after the create. A failed run is never
+# retried (`reaper_serving.tf:51`, `maximum_retry_attempts = 0`: the next run is the
+# retry), so the tail also covers one failed run: 2.5 h. Two failed runs in a row are
+# outside the bound (P1a reports them, §6). A step that creates a pod counts it for at
+# least this long (§3 "Before each step"), and so does `plan`.
+REAPER_SCHEDULE_S = 900.0
+REAPER_FAILED_RUNS_COVERED = 1
+REAPER_TAIL_S = (
+    SERVING_MIN_AGE.total_seconds() + (1 + REAPER_FAILED_RUNS_COVERED) * REAPER_SCHEDULE_S
+)
 # The highest price per hour the M4 serving files' max_price_ratio 1.05 admits, disk
 # included (§6: $7.98 x 1.05 + disk for the 70B, about $1.16/h for the 8B). Used for a pod
 # the step is about to create (no row yet) and by `plan`.
@@ -256,7 +275,13 @@ def m4_to_date_micros(
 def open_cap_micros(to_date_micros: int, *, smoke_runs_left: int) -> int:
     """§3 "M4's open cap": $35 − M4-to-date − $1.25 x r, r the FP8 smoke runs still
     allowed (2 before the first, 1 after a failed first run, 0 once a run passed or two
-    have run), so the serving balance bounds all of M4."""
+    have run), so the serving sessions leave room for every smoke run still allowed. With
+    the per-step rule (`step_need_micros`, which counts a new pod's reaper tail) this keeps
+    the creates the driver starts, and the smoke runs, within $35. The exceptions are the
+    creates the manager starts on its own (§6 "Lost manager"): a second create after a
+    failed bootstrap, and a replacement after a ready pod is lost mid-session. If the
+    manager is then lost before that pod reaches `ssh_online`, its reaper tail is not
+    priced; the serving balance (at most $50 for all of M4, P5) backstops it."""
     held = smoke_runs_left * usd_micros(FP8_SMOKE_CAP_USD)
     return usd_micros(M4_CAP_USD) - to_date_micros - held
 
@@ -271,12 +296,15 @@ def step_need_micros(
     """§3 "Before each step": each live pod's `cost_per_hr_micros` x (the step's planned
     length, MANUAL waits included, + `lease_ttl_s`); the `lease_ttl_s` term covers a driver
     or manager that dies mid-step. A step that creates a pod (the wake, C6's replacement)
-    adds that pod at `create_per_hr_micros` (the phase's price ceiling): it has no row yet."""
+    adds that pod at `create_per_hr_micros` (the phase's price ceiling): it has no row yet.
+    The new pod counts for at least `REAPER_TAIL_S` (2.5 h): until its container starts it
+    has no watchdog, and a lost manager leaves it to the reaper (§6 "Lost manager")."""
     hours = Decimal(str(planned_s + lease_ttl_s)) / 3600
     total = Decimal(0)
     for r in live_rows:
         total += Decimal(r.cost_per_hr_micros or 0) * hours
-    total += Decimal(create_per_hr_micros) * hours
+    create_hours = Decimal(str(max(planned_s + lease_ttl_s, REAPER_TAIL_S))) / 3600
+    total += Decimal(create_per_hr_micros) * create_hours
     return int(total.to_integral_value(rounding=ROUND_CEILING))
 
 

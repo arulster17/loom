@@ -698,7 +698,18 @@ Checklist:
 - [ ] Section 5 passes.
 
 Smoke test result after the move to RunPod REST v2 (`docs/runpod-v2-migration-spec.md`
-§9 step 7): pending; record it here.
+§9 step 7, where each run is recorded in full): four runs on 2026-12-04, $3.87 by the
+balance, none a clean pass. 57733138 (6b7128b, US-NC-1, exit 8, $0.70) ran every step,
+evals and gate included, but 9 of 36 load reps failed on a runtime gap (fixed by PR #61);
+bb8c6d53 (8a97ff5, $1.11) hung in the engine start until the pod's TTL watchdog
+terminated it (PR #62, "An engine start that hangs before the engine prints anything");
+4efc4d31 (899ab7b, $0.99) met a capacity 400, got EU-NL-1, and its weight download
+trickled until the start's deadline (PR #64, "A weight download that trickles");
+56630e3b (eb73cb9, $1.11) got EU-NL-1 again, downloaded at about 6 MB/s (weights ready at
+46 min), completed 18 load runs and hit its 60-min TTL. No clean pass because L40S stock
+was in EU-NL-1 only, where HF downloads do not fit the smoke's TTL (US-NC-1 downloaded
+within a 9-min cold start). The user then stopped paying for smokes (2026-12-04): runs 1-4
+together ran every v2 path live at least once, so v2 counts as verified.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug
