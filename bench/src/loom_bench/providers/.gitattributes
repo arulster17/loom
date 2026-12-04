@@ -1,0 +1,5 @@
+# Terraform zips these two files into Lambdas (infra/aws/bench reaper.tf, runpod_reaper.tf;
+# infra/aws/platform reaper_serving.tf). With CRLF from a Windows checkout the zip, and so
+# source_code_hash, would differ from a Mac or Linux build, and every plan would flip the code.
+aws_reaper.py text eol=lf
+runpod_reaper_lambda.py text eol=lf
