@@ -23,6 +23,8 @@ from loom_devstack.m4_session import (
     M4_CAP_USD,
     MAX_SMOKE_RUNS,
     MONTHLY_CAP_CEILING_USD,
+    REAPER_SCHEDULE_S,
+    REAPER_TAIL_S,
     SERVING_BALANCE_MAX_USD,
     M4Start,
     PodRow,
@@ -36,6 +38,7 @@ from loom_devstack.m4_session import (
 )
 
 HOUR = dt.timedelta(hours=1)
+REPO = Path(__file__).resolve().parents[3]
 
 
 def row(pod: str, price: int, created: dt.datetime, ended: dt.datetime | None = None) -> PodRow:
@@ -121,9 +124,23 @@ def test_step_need_is_live_pods_for_the_step_plus_a_lease() -> None:
     live = [row("p", PRICE_70B, T0)]
     # 600 s + 1200 s at $8.42/h = $4.21.
     assert step_need_micros(live, 600, 1200) == 4_210_000
-    # A step that creates a pod adds it at the price ceiling.
-    assert step_need_micros([], 420, 1200, create_per_hr_micros=PRICE_8B) == 522_000
+    # A step that creates a pod adds it at the price ceiling, for at least the reaper's
+    # tail (§6 "Lost manager": 2 h + the 15-minute schedule): $1.16/h x 2.25 h = $2.61.
+    assert step_need_micros([], 420, 1200, create_per_hr_micros=PRICE_8B) == 2_610_000
+    # A create longer than the tail counts its own length: 7200 + 1200 s at $1.16/h.
+    assert step_need_micros([], 7200, 1200, create_per_hr_micros=PRICE_8B) == 2_706_667
     assert step_need_micros([], 420, 1200) == 0
+
+
+def test_the_reaper_tail_matches_the_serving_reaper() -> None:
+    """§6 "Lost manager": the reaper takes a pod with no lease once it is SERVING_MIN_AGE
+    old, on a 15-minute schedule (reaper_serving.tf), so up to 2.25 h; at the 70B's
+    ceiling that is $18.945, which crosses $35 after more than $16.05 of earlier spend."""
+    tf = (REPO / "infra" / "aws" / "platform" / "reaper_serving.tf").read_text()
+    assert 'schedule_expression = "rate(15 minutes)"' in tf
+    assert REAPER_SCHEDULE_S == 900
+    assert REAPER_TAIL_S == 2.25 * 3600
+    assert step_need_micros([], 0, 0, create_per_hr_micros=PRICE_70B) == 18_945_000
 
 
 def test_require_budget_refuses_and_records(tmp_path: Path) -> None:
@@ -178,7 +195,9 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
         smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
     )
     assert v70.ok and v70.session_s == 6000
-    assert v70.estimate_micros == usd_micros("16.84")
+    # The 70B's box and a lease (7200 s) are shorter than the reaper's tail (8100 s), so a
+    # wake whose manager is lost before the container starts sets the estimate: $18.945.
+    assert v70.estimate_micros == usd_micros("18.945")
     assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 0
     # A retried smoke: both runs count in M4-to-date.
     retried = m4.plan_verdict(
@@ -201,12 +220,24 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
     )
     spent = [row("p", 20_000_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
     v = m4.plan_verdict("70b", m4.run_order("70b"), spent, start, T0, lease_ttl_s=1200)
-    assert not v.ok  # 20 + 1.19 + 16.84 > 35
+    assert not v.ok  # 20 + 1.19 + 18.945 > 35
     doc = v.to_json()
     assert doc["ok"] is False and doc["cap_usd"] == "35"
-    # Fewer steps fit (§6: the fix is shorter steps, never a higher cap).
+    # On the 70B the reaper's tail sets the floor: fewer steps still wake a pod, which a
+    # lost manager could take past $35 (§6 "Lost manager"), so they are refused too.
     short = m4.select_items("70b", "c13,c14")
-    assert m4.plan_verdict("70b", short, spent, start, T0, lease_ttl_s=1200).ok
+    assert not m4.plan_verdict("70b", short, spent, start, T0, lease_ttl_s=1200).ok
+
+
+def test_plan_fits_fewer_steps_on_the_8b() -> None:
+    # §6: the fix is shorter steps, never a higher cap. The 8B's whole plan ($2.7067, its
+    # 120 min box) does not fit an open cap of 32.50 - 29.85 = $2.65; c13 and c14 alone
+    # ($2.61, the reaper's tail at $1.16/h) do.
+    spent = [row("p", 29_850_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
+    start = M4Start(started_at=T0 - 5 * HOUR)
+    assert not m4.plan_verdict("8b", m4.run_order("8b"), spent, start, T0, lease_ttl_s=1200).ok
+    short = m4.select_items("8b", "c13,c14")
+    assert m4.plan_verdict("8b", short, spent, start, T0, lease_ttl_s=1200).ok
 
 
 def test_start_file_round_trip(tmp_path: Path) -> None:

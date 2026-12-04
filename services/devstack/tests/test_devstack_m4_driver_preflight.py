@@ -376,7 +376,13 @@ def box_ready(
     ctx.args.selected = tuple(m4.select_items(phase, None))
 
 
-CONFIRM = {"cap_usd": 35, "balance_usd": 23.5, "auto_pay_off": True, "auto_reload_off": True}
+CONFIRM = {
+    "cap_usd": 35,
+    "balance_usd": 23.5,
+    "auto_pay_off": True,
+    "auto_reload_off": True,
+    "no_top_up": True,
+}
 LEASE_OK = {
     "caller": "user/loom-poolmgr-lease-writer",
     "credentials_method": "shared-credentials-file",
@@ -610,6 +616,8 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
         ({**CONFIRM, "balance_usd": "50.01"}, "balance $50.01 > $50"),
         ({**CONFIRM, "balance_usd": 1}, "balance $1 < the session's plan"),
         ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
+        # P5: a top-up would make the $50 bound per session, not for M4.
+        ({**CONFIRM, "no_top_up": False}, "not confirmed"),
         ({"cap_usd": 35}, "lacks"),
         (None, "no answer within 300 s"),
     ],

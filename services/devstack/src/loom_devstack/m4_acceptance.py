@@ -83,6 +83,7 @@ from loom_devstack.m4_session import (
     MONTHLY_CAP_CEILING_USD,
     POLL_S,
     PRICE_CEILING_USD_PER_H,
+    REAPER_TAIL_S,
     SERVING_BALANCE_MAX_USD,
     SERVING_MODE,
     SIGNAL_SETTLE_S,
@@ -356,7 +357,7 @@ def default_table() -> ItemTable:
 class PlanVerdict:
     phase: str
     session_s: float  # planned, re-runs included, at most the time box
-    estimate_micros: int  # (session_s + lease_ttl_s) at the phase's price ceiling
+    estimate_micros: int  # max(session_s + lease_ttl_s, reaper tail) at the price ceiling
     to_date_micros: int
     open_cap_micros: int
     smoke_runs_left: int
@@ -391,8 +392,10 @@ def plan_verdict(
     smoke_runs: Sequence[SmokeRun] = (),
 ) -> PlanVerdict:
     """§3, §6: the session's planned length (its steps, C10's re-runs, at most the time
-    box) plus `lease_ttl_s`, at the phase's price ceiling, must fit in M4's open cap
-    ($35 − M4-to-date − $1.25 x the FP8 smoke runs still allowed). `smoke_runs` are the
+    box) plus `lease_ttl_s`, but at least the reaper's tail (`REAPER_TAIL_S`, 2.25 h: a
+    wake whose manager is lost before the container starts, §6 "Lost manager"), at the
+    phase's price ceiling, must fit in M4's open cap ($35 − M4-to-date − $1.25 x the FP8
+    smoke runs still allowed). `smoke_runs` are the
     runs given on the command line (the 70B's, after a passed smoke): added to the ones
     `start` records, and none is held out any more."""
     steps = session_steps(phase, selected)
@@ -401,9 +404,9 @@ def plan_verdict(
     session_s = min(planned, TIME_BOX_S[phase])
     price = usd_micros(PRICE_CEILING_USD_PER_H[phase])
     estimate = int(
-        (Decimal(price) * Decimal(str(session_s + lease_ttl_s)) / 3600).to_integral_value(
-            rounding=ROUND_CEILING
-        )
+        (
+            Decimal(price) * Decimal(str(max(session_s + lease_ttl_s, REAPER_TAIL_S))) / 3600
+        ).to_integral_value(rounding=ROUND_CEILING)
     )
     if smoke_runs:
         start = start.with_runs(smoke_runs, passed=True)
@@ -943,15 +946,17 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
 def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
     """C0's MANUAL half (§4, §8): the operator confirms CLAUDE.md's cap, the RunPod
     serving balance (at most $50, the backstop of P5, and at least the session's plan)
-    with auto-pay and auto-reload off, and before the 70B that P11 is live and the FP8
+    with auto-pay and auto-reload off and no top-up since its $50 funding (P5: else the
+    $50 bound is per session, not for M4), and before the 70B that P11 is live and the FP8
     smoke passed. Refused on a timeout or a wrong answer."""
-    need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off"]
+    need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off", "no_top_up"]
     if ctx.phase == "70b":
         need += ["p11_reaper_live", "fp8_smoke_passed"]
     prompt = (
         f"confirm {', '.join(need)}: CLAUDE.md's standing approval gives M4 a ${M4_CAP_USD} cap;"
         f" the RunPod serving balance is at least ${usd(plan.estimate_micros)} (the session's"
-        f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop)"
+        f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop), with no top-up since"
+        f" its ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5)"
     )
     try:
         answer = ctx.manual("c0", prompt)
