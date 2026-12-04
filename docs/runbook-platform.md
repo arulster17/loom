@@ -942,6 +942,19 @@ a wake then can still start a pod the new manager does not own. That pod costs a
 its lease (1200 s) plus the reaper's delay until the reaper ends it. To close that
 window, make no client calls during a switch.
 
+**A pod that fails its bootstrap.** The reason is in `serving_pods.failure` and in the
+poolmgr's log (CloudWatch `/loom/platform`). A start that hangs on the pod (a stuck
+`nvidia-smi`, a weight download with no progress for `bootstrap_stall_s`, an engine that
+goes silent) fails before `bootstrap_timeout_s`, as `bootstrap: EngineStartFailed:
+serve_engine exited 1: <reason>; log: …`, and the log has the whole stderr tail (`pod <id>
+(<model>) serve_engine stderr:`); see `services/poolmgr/README.md`, "A bootstrap that
+hangs". A bare `BootstrapTimeout` means the manager's own deadline ended it; with `… s
+left before serve_engine, too little to start the engine`, the pod's SSH, the lease and
+the proxy bootstrap used up the time before the engine start. Either way the pod is
+terminated and counted: with `max_replacements_per_hour: 1` the second failure in an hour
+holds the model at `crash_loop` until `loom-poolmgr reset <model>`. A GPU that does not
+answer `nvidia-smi` is a host fault: a new pod usually lands on another host.
+
 **After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
 --serving m3`. `loom_deploy acceptance` (loom-m3-acceptance, which calls both models) is
 refused in an m4 mode: it would wake a paid pod.

@@ -29,7 +29,8 @@ pytestmark = [
 T0 = 1_790_000_000
 
 # §11 table. serve_engine: the bench's start_engine requires line minus JOB_UID and
-# JOB_HOME, plus ENGINE_UID and PROXY_DIR.
+# JOB_HOME, plus ENGINE_UID and PROXY_DIR; START_TIMEOUT_S and SMI_TIMEOUT_S are
+# serve_engine's own (PR #62 gives the bench's start_engine the same guards).
 VALUES: dict[str, dict[str, Any]] = {
     "serve_start": {
         "LEASE_FILE": "/run/loom/lease",
@@ -62,6 +63,8 @@ VALUES: dict[str, dict[str, Any]] = {
         "SERVED_MODEL": "qwen3-8b",
         "READY_TIMEOUT_S": 1800,
         "ENGINE_STALL_S": 600,
+        "START_TIMEOUT_S": 1100,
+        "SMI_TIMEOUT_S": 120,
         "LOG_DIR": "/var/log/loom",
         "STAGE_FILE": "/var/lib/loom/stages",
         "ENGINE_ENV": ["VLLM_LOGGING_LEVEL=INFO"],

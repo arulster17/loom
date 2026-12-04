@@ -774,7 +774,7 @@ def c13(ctx: SessionCtx, res: ItemResult) -> None:
         allow=allow,
         engine_log_bytes=int(log_bytes) if log_bytes.isdigit() else None,
         # Implied by readiness (§4 C13): the bootstrap fails without `engine_isolation
-        # ok` (bootstrap.py:373-376), and the proxy runs from the venv.
+        # ok` (`start_engine` in bootstrap.py), and the proxy runs from the venv.
         engine_isolation_ok=row.ready_at is not None,
     )
     problems: list[str] = []

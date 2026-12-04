@@ -277,8 +277,14 @@ async def run_detached(
             stderr = (await call(_stderr_script(ctl))).stdout
             stdout = (await call(_collect_script(ctl))).stdout
             if rc != 0:
-                await check_host()
-                raise RemoteCommandError(what, rc, stdout, stderr)
+                failed = RemoteCommandError(what, rc, stdout, stderr)
+                try:
+                    await check_host()
+                except Exception as e:
+                    # check_host's exception wins; the result read stays on it as its
+                    # cause, for a caller that ranks the script's own failure higher.
+                    raise e from failed
+                raise failed
             return stdout
         await check_host()
         if loop.time() > deadline:

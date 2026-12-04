@@ -53,10 +53,13 @@ Pieces
   Failure injection, per pod (`FakePod.behaviour`), per model for pods created from now
   on (`FakeServingExec.behaviour_for[model]`), or for every new pod
   (`FakeServingExec.behaviour`): `offline_probes`, `fail_bootstrap`, `engine` ("ok" |
-  "fail": serve_engine exits 1 as its stall detection does | "hang": it never finishes
-  until `release_engine`), `fail_lease`. On a running pod's `FakeEngine`: `set_healthy`,
-  `stall`/`resume` (the engine stops stepping while HTTP and /metrics still answer: a
-  progress stall), `kill` (connections cut mid-stream, then gone).
+  "fail": serve_engine exits 1 as its stall detection does, with `engine_stderr` or an
+  engine stall's log tail and `loom-error` line | "hang": it never finishes until
+  `release_engine`), `hung_launches` (serve_engine launch calls that hang for their SSH
+  timeout on the fake clock, then answer 255), `fail_lease`. On a running pod's
+  `FakeEngine`: `set_healthy`, `stall`/`resume` (the engine stops stepping while HTTP and
+  /metrics still answer: a progress stall), `kill` (connections cut mid-stream, then
+  gone).
 
 - `FakeServing`: all of the above wired together, a fresh CA (`Pki.generate`), an SSH
   identity, a proxy bundle, `MemoryLeaseRecords` and an admin queue key of its own;
@@ -89,7 +92,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -414,7 +417,13 @@ class PodBehaviour:
     offline_probes: int = 0  # SSH probes answered 255 before sshd is "up"
     fail_bootstrap: bool = False  # serve_bootstrap exits 1
     engine: EngineMode = "ok"  # serve_engine: ok | fail (exit 1, a stall) | hang
+    # serve_engine's stderr when it fails (`fail`): a log tail, then its `loom-error` line;
+    # None: the engine stall serve_engine reports.
+    engine_stderr: str | None = None
     fail_lease: bool = False  # serve_lease: ssh fails (255)
+    # serve_engine launch calls that hang until their SSH timeout (that much fake time)
+    # and then fail as ssh does (255); run_detached retries the launch.
+    hung_launches: int = 0
 
 
 @dataclass
@@ -504,10 +513,12 @@ class FakeServingExec:
         root: Path,
         *,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         engine_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         self.root = root
         self.clock = clock
+        self.sleep = sleep  # on `clock`: how a hung call takes its time
         self.engine_overrides = dict(engine_overrides or {})
         self.behaviour = PodBehaviour()  # copied onto each pod created from now on
         self.behaviour_for: dict[str, PodBehaviour] = {}  # per LOOM_MODEL, wins over that
@@ -662,7 +673,7 @@ class FakeServingExec:
                 return ExecResult(255, "", "ssh: connect to host: Connection timed out\n")
             return ExecResult(0, "loom-online\n", "")
         if kind == "ctl":
-            return await self._control(pod, script, call)
+            return await self._control(pod, script, call, timeout_s)
         if kind == "serve_bootstrap":
             return await self._bootstrap(pod, head, files)
         if kind == "serve_lease":
@@ -766,7 +777,9 @@ class FakeServingExec:
 
     # serve_engine through run_detached ------------------------------------------
 
-    async def _control(self, pod: FakePod, script: str, call: ExecCall) -> ExecResult:
+    async def _control(
+        self, pod: FakePod, script: str, call: ExecCall, timeout_s: float
+    ) -> ExecResult:
         tail = re.match(r"^tail -c \d+ (\S+)/stderr", script)
         if tail:
             job = self._ctl.get(tail.group(1))
@@ -779,6 +792,10 @@ class FakeServingExec:
             return ExecResult(2, "", "unexpected\n")
         ctl = m.group(1)
         if "loom-launched" in script:
+            if pod.behaviour.hung_launches > 0:
+                pod.behaviour.hung_launches -= 1
+                await self.sleep(timeout_s)
+                return ExecResult(255, "", f"ssh did not finish within {timeout_s}s")
             body = script.split("<<'LOOM_RUN_EOF'\n", 1)[1].rsplit("\nLOOM_RUN_EOF\n", 1)[0]
             try:
                 name = scripts.script_name(body)
@@ -820,8 +837,15 @@ class FakeServingExec:
             pod.released.clear()
         pod.engine_held = False
         if pod.behaviour.engine == "fail":
+            if pod.behaviour.engine_stderr is not None:
+                return 1, "", pod.behaviour.engine_stderr
             stall = _var(body, "ENGINE_STALL_S")
-            return 1, "", f"fail: the engine made no progress for {stall} s\n"
+            return (
+                1,
+                "",
+                "INFO loading weights\n"
+                f"loom-error engine stalled: no output for {stall}s before it was healthy\n",
+            )
         served = _var(body, "SERVED_MODEL")
         pod.served_model = served
         models = list(dict.fromkeys(m for m in (served, pod.model) if m))
@@ -1180,7 +1204,7 @@ class FakeServing:
     ) -> None:
         self.root = root
         self.clock = clock or FakeClock()
-        self.pods = FakeServingExec(root / "pods", clock=self.clock)
+        self.pods = FakeServingExec(root / "pods", clock=self.clock, sleep=self.clock.sleep)
         self.runpod = FakeServingRunpod(self.pods, clock=self.clock, proxy_port=proxy_port)
         self.pki = Pki.generate(root / "pki")
         self.ssh = make_ssh_identity(root / "ssh")

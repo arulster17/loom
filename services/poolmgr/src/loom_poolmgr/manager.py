@@ -1405,6 +1405,14 @@ class PoolManager:
             await self._terminate(pod, by="runpod", failure=failure)
         except Exception as e:
             log.error("bootstrap of pod %s (%s) failed: %s", pod.pod_id, model, _describe(e))
+            if isinstance(e, bootstrap.EngineStartFailed):
+                # The failure keeps 500 characters; the log gets the whole tail.
+                log.error(
+                    "pod %s (%s) serve_engine stderr:\n%s",
+                    pod.pod_id,
+                    model,
+                    e.stderr[-bootstrap.ENGINE_LOG_TAIL_CHARS :].rstrip(),
+                )
             await self._fail(pod, f"bootstrap: {_describe(e)}", now=self.clock())
         await self._publish(model)
 
@@ -1491,17 +1499,35 @@ class PoolManager:
         await check()
         await self._rekey(pod, new_token=True)
         await check()
+        # serve_engine gets what is left of the bootstrap now (after SSH, the lease and
+        # serve_bootstrap) less ENGINE_SCRIPT_MARGIN_S, so a start that hangs fails on the
+        # pod with its log tail (EngineStartFailed) rather than as a BootstrapTimeout with
+        # none.
+        left = math.floor(deadline - self.clock())
+        start_s = left - bootstrap.ENGINE_SCRIPT_MARGIN_S
+        if start_s <= 0:
+            raise BootstrapTimeout(
+                f"no first token within {h.bootstrap_timeout_s} s: {max(left, 0)} s left "
+                "before serve_engine, too little to start the engine (it ends "
+                f"{bootstrap.ENGINE_SCRIPT_MARGIN_S} s before the deadline)"
+            )
         script = bootstrap.engine_script(
-            dep, stall_s=h.bootstrap_stall_s, ready_timeout_s=h.bootstrap_timeout_s
+            dep,
+            stall_s=h.bootstrap_stall_s,
+            ready_timeout_s=h.bootstrap_timeout_s,
+            start_timeout_s=start_s,
         )
         pod_stages = await bootstrap.start_engine(
             self.pod_exec,
             target,
             script,
-            timeout_s=float(h.bootstrap_timeout_s),
+            timeout_s=float(left),
             poll_s=ENGINE_POLL_S,
             check_host=check,
             sleep=self.sleep,
+            # A failure the script reported and the poll read just after the deadline
+            # keeps its reason and log tail.
+            deadline_errors=(BootstrapTimeout,),
         )
         stages.update(stage_offsets(pod_stages, created))
         replica = pod.replica()

@@ -259,7 +259,7 @@ def test_the_installed_ssh_accepts_every_option(tmp_path: Path) -> None:
     option this OpenSSH does not know is an error. This runs the host's ssh (OpenSSH 9.6 on
     CI's ubuntu-24.04), not the image's (bookworm's 9.2), so an option added between 9.2
     and 9.6 passes here and fails in the image. The ControlMaster options (`control_dir`)
-    are left out: the manager never sets it (bootstrap.py:222)."""
+    are left out: the manager never sets it (`ssh_target` in bootstrap.py)."""
     target = SshTarget("203.0.113.7", 22022, tmp_path / "id_ed25519", tmp_path / "kh")
     argv = ssh_argv(target)
     done = subprocess.run(

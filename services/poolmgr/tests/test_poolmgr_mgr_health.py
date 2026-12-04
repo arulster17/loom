@@ -265,11 +265,11 @@ async def test_bootstrap_stall_fails_and_is_replaced_only_with_demand(
 
 
 async def test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s(env: FakeServing) -> None:
-    """Bootstrap timeout: no first token within bootstrap_timeout_s (here 120 s) of the
-    create (the row's created_at, §11): failed, terminated. A slow bootstrap below it is
-    left alone."""
+    """Bootstrap timeout: no first token within bootstrap_timeout_s (here 240 s, room for
+    serve_engine's ENGINE_SCRIPT_MARGIN_S) of the create (the row's created_at, §11):
+    failed, terminated. A slow bootstrap below it is left alone."""
     model = unique_model_id()
-    manager = env.manager(serving_config([model], health={"bootstrap_timeout_s": 120}))
+    manager = env.manager(serving_config([model], health={"bootstrap_timeout_s": 240}))
     await manager.start()
     env.pods.behaviour.engine = "hang"
     await env.wake(model)
@@ -277,14 +277,14 @@ async def test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s(env: FakeS
     await drive(env.clock, lambda: len(env.pods.snapshot()) == 1)
     pod = env.pods.only()
     t0 = (await row_of(env, pod))["created_at"].timestamp()
-    while env.clock() < t0 + 110:
+    while env.clock() < t0 + 230:
         await env.wake(model)
         await step(manager, env.clock, advance=10)
     assert env.runpod.has(pod.pod_id), "failed before bootstrap_timeout_s"
     assert (await row_of(env, pod))["state"] in ("creating", "bootstrapping")
     assert (await env.pool(model)).state == "warming"
     env.pods.behaviour.engine = "ok"
-    while env.clock() < t0 + 140 and env.runpod.has(pod.pod_id):
+    while env.clock() < t0 + 260 and env.runpod.has(pod.pod_id):
         await env.wake(model)
         await step(manager, env.clock, advance=5)
     await wait_until(lambda: not env.runpod.has(pod.pod_id))
