@@ -13,8 +13,9 @@ session, and polls for the exit-code file with short, fresh SSH calls. A dropped
 connection therefore never kills a long job; consecutive connection failures
 (ssh exit 255) are retried, and `check_host` runs every poll so a vanished pod is
 reported as lost rather than as a failed command. On timeout the script's
-process group is killed. The control directory (it holds the script, URLs and
-all) is removed once its output has been read.
+stderr tail (and, if asked, its stdout so far) is read, then its process group is
+killed. The control directory (it holds the script, URLs and all) is removed once
+its output has been read.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ SSH_UNREACHABLE = 255  # OpenSSH's exit status for connection and auth failures
 DEFAULT_CTL_ROOT = "/var/lib/loom/ctl"
 _HEREDOC_END = "LOOM_RUN_EOF"
 _STDERR_TAIL = 20_000
+_STDOUT_TAIL = 100_000  # a timed-out script's stdout so far (its markers)
 _HOST_RE = re.compile(r"^[A-Za-z0-9.:-]+$")
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
 _CTL_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
@@ -202,6 +204,10 @@ def _stderr_script(ctl: str) -> str:
     return f"tail -c {_STDERR_TAIL} {ctl}/stderr 2>/dev/null || true\n"
 
 
+def _stdout_script(ctl: str) -> str:
+    return f"tail -c {_STDOUT_TAIL} {ctl}/stdout 2>/dev/null || true\n"
+
+
 def _collect_script(ctl: str) -> str:
     return f'd={ctl}\ncat "$d/stdout" 2>/dev/null || true\nrm -rf "$d"\n'
 
@@ -229,12 +235,14 @@ async def run_detached(
     max_connection_failures: int = 5,
     call_timeout_s: float = 60.0,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    stdout_on_timeout: bool = False,
 ) -> str:
     """Run `script` detached in the pod and return its stdout.
 
     Raises `RemoteCommandError` on a nonzero exit (with the stderr tail) or a
-    timeout (after killing the script's process group); `check_host`'s exception
-    (e.g. `HostLost`) wins over both when the pod itself is gone.
+    timeout (after killing the script's process group; with `stdout_on_timeout`,
+    carrying the stdout it printed so far); `check_host`'s exception (e.g.
+    `HostLost`) wins over both when the pod itself is gone.
     """
     if not _CTL_RE.match(ctl_root):
         raise ValueError(f"invalid control root {ctl_root!r}")
@@ -275,5 +283,8 @@ async def run_detached(
         await check_host()
         if loop.time() > deadline:
             stderr = (await call(_stderr_script(ctl))).stdout
+            stdout = ""
+            if stdout_on_timeout:  # what it printed so far, e.g. stage and host-fact markers
+                stdout = (await call(_stdout_script(ctl))).stdout
             await call(_kill_script(ctl))
-            raise RemoteCommandError(what, None, "", stderr)
+            raise RemoteCommandError(what, None, stdout, stderr)

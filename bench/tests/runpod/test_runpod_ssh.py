@@ -219,6 +219,30 @@ async def test_timeout_kills_the_process_group(tmp_path: Path) -> None:
     assert list((tmp_path / "ctl").iterdir()) == []
 
 
+async def test_timeout_keeps_what_the_script_printed(tmp_path: Path) -> None:
+    # bb8c6d53: a start that hung kept none of the host facts it had printed. A timed-out
+    # script's stdout so far (its loom-sys/loom-stage markers) and stderr tail come back.
+    ex = LocalExec(stub_bin(tmp_path))
+    script = "echo 'loom-sys gpus NVIDIA L40S'\necho 'weights: fetching' >&2\nsleep 30\n"
+    with pytest.raises(RemoteCommandError) as e:
+        await run_detached(
+            ex,
+            target(tmp_path),
+            script,
+            what="start",
+            timeout_s=0.5,
+            poll_s=0,
+            check_host=alive,
+            ctl_root=str(tmp_path / "ctl"),
+            sleep=short_sleep,
+            stdout_on_timeout=True,
+        )
+    assert e.value.returncode is None
+    assert "loom-sys gpus NVIDIA L40S" in e.value.stdout
+    assert "weights: fetching" in e.value.stderr and "weights: fetching" in str(e.value)
+    assert list((tmp_path / "ctl").iterdir()) == []
+
+
 async def test_transient_connection_failures_are_retried(tmp_path: Path) -> None:
     ex = LocalExec(stub_bin(tmp_path))
     ex.drop = 2
