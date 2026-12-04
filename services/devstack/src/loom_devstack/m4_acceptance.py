@@ -83,6 +83,7 @@ from loom_devstack.m4_session import (
     MONTHLY_CAP_CEILING_USD,
     POLL_S,
     PRICE_CEILING_USD_PER_H,
+    SERVING_BALANCE_MAX_USD,
     SERVING_MODE,
     SIGNAL_SETTLE_S,
     START_FILE,
@@ -941,14 +942,16 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
 
 def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
     """C0's MANUAL half (§4, §8): the operator confirms CLAUDE.md's cap, the RunPod
-    balance (at most M4's open cap) with auto-pay and auto-reload off, and before the 70B
-    that P11 is live and the FP8 smoke passed. Refused on a timeout or a wrong answer."""
+    serving balance (at most $50, the backstop of P5, and at least the session's plan)
+    with auto-pay and auto-reload off, and before the 70B that P11 is live and the FP8
+    smoke passed. Refused on a timeout or a wrong answer."""
     need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off"]
     if ctx.phase == "70b":
         need += ["p11_reaper_live", "fp8_smoke_passed"]
     prompt = (
         f"confirm {', '.join(need)}: CLAUDE.md's standing approval gives M4 a ${M4_CAP_USD} cap;"
-        f" the RunPod serving balance is at most ${usd(plan.open_cap_micros)} (M4's open cap)"
+        f" the RunPod serving balance is at least ${usd(plan.estimate_micros)} (the session's"
+        f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop)"
     )
     try:
         answer = ctx.manual("c0", prompt)
@@ -966,10 +969,15 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
         ) from None
     if cap != M4_CAP_USD:
         raise AcceptanceError(f"preflight refused: CLAUDE.md's cap is ${cap}, not ${M4_CAP_USD}")
-    if usd_micros(balance) > plan.open_cap_micros:
+    if usd_micros(balance) > usd_micros(SERVING_BALANCE_MAX_USD):
         raise AcceptanceError(
-            f"preflight refused: the balance ${balance}"
-            f" > M4's open cap ${usd(plan.open_cap_micros)}"
+            f"preflight refused: the balance ${balance} > ${SERVING_BALANCE_MAX_USD},"
+            " the serving account's backstop (P5)"
+        )
+    if usd_micros(balance) < plan.estimate_micros:
+        raise AcceptanceError(
+            f"preflight refused: the balance ${balance} < the session's plan"
+            f" ${usd(plan.estimate_micros)} (RunPod stops the pods when it runs out)"
         )
     flags = [k for k in need if k not in ("cap_usd", "balance_usd") and answer[k] is not True]
     if flags:

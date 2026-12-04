@@ -607,7 +607,8 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
     ("answer", "why"),
     [
         ({**CONFIRM, "cap_usd": 25}, "cap is $25"),
-        ({**CONFIRM, "balance_usd": 40}, "balance $40"),
+        ({**CONFIRM, "balance_usd": "50.01"}, "balance $50.01 > $50"),
+        ({**CONFIRM, "balance_usd": 1}, "balance $1 < the session's plan"),
         ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
         ({"cap_usd": 35}, "lacks"),
         (None, "no answer within 300 s"),
@@ -624,6 +625,21 @@ def test_c0_refuses_on_the_operators_answer(
     assert res.status == "FAIL"
     assert any(why in n for n in res.notes), res.notes
     assert not (ctx.acceptance_dir / START_FILE).exists()
+
+
+@pytest.mark.parametrize("balance", [50, 40, "32.50"])
+def test_c0_takes_a_serving_balance_up_to_50(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: Any
+) -> None:
+    # The user's decision of 2026-12-04 (spec §9 Q8, P5): the balance may be up to $50, above
+    # M4's open cap ($32.50 before the first session); it is a backstop, not the bound.
+    ctx, k = make_ctx(tmp_path, phase="8b")
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    answer_manual(ctx, k.clock, "c0", {**CONFIRM, "balance_usd": balance}, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    assert res.numbers["plan"]["open_cap_usd"] == "32.5000"
+    assert (ctx.acceptance_dir / START_FILE).exists()
 
 
 def test_the_70b_c0_refuses_without_the_smoke(

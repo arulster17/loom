@@ -76,6 +76,11 @@ MAX_SMOKE_RUNS = 2
 # The serving files' `monthly_cap_usd` ceiling in M4's first month: the cap less two smoke
 # caps (32.5, §3 "Serving files"), less M4's spend in earlier UTC months.
 MONTHLY_CAP_CEILING_USD = M4_CAP_USD - MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
+# The most the RunPod serving account may hold at C0 (P5, §9 Q8). The user, 2026-12-04:
+# "can you just allow 50 dollars because i put that much in. tell it to keep the cap at
+# 32 or 35 or whatever". A backstop, not the bound on spend: the open cap (§3), the
+# guard's `monthly_cap_usd` and `plan` bound M4; the cap above stays $35.
+SERVING_BALANCE_MAX_USD = Decimal("50")
 # The highest price per hour the M4 serving files' max_price_ratio 1.05 admits, disk
 # included (§6: $7.98 x 1.05 + disk for the 70B, about $1.16/h for the 8B). Used for a pod
 # the step is about to create (no row yet) and by `plan`.
@@ -256,7 +261,8 @@ def m4_to_date_micros(
 def open_cap_micros(to_date_micros: int, *, smoke_runs_left: int) -> int:
     """§3 "M4's open cap": $35 − M4-to-date − $1.25 x r, r the FP8 smoke runs still
     allowed (2 before the first, 1 after a failed first run, 0 once a run passed or two
-    have run), so the serving balance bounds all of M4."""
+    have run), so the serving sessions leave room for every smoke run still allowed and
+    M4 as a whole, the smoke runs included, stays within $35."""
     held = smoke_runs_left * usd_micros(FP8_SMOKE_CAP_USD)
     return usd_micros(M4_CAP_USD) - to_date_micros - held
 

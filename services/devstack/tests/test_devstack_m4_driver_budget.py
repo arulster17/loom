@@ -23,6 +23,7 @@ from loom_devstack.m4_session import (
     M4_CAP_USD,
     MAX_SMOKE_RUNS,
     MONTHLY_CAP_CEILING_USD,
+    SERVING_BALANCE_MAX_USD,
     M4Start,
     PodRow,
     SessionStop,
@@ -56,6 +57,13 @@ def test_the_cap_is_35_with_the_users_reason() -> None:
     assert "CLAUDE.md" in M4_CAP_REASON and "2026-12-01" in M4_CAP_REASON
 
 
+def test_the_serving_balance_is_a_50_dollar_backstop_not_the_cap() -> None:
+    # The user's decision of 2026-12-04 (spec §9 Q8): the serving account holds up to $50;
+    # the $35 cap and the guard's 32.5 stay the bounds on spend.
+    assert Decimal("50") == SERVING_BALANCE_MAX_USD
+    assert SERVING_BALANCE_MAX_USD > M4_CAP_USD > MONTHLY_CAP_CEILING_USD
+
+
 def test_billed_micros_matches_the_managers_spend() -> None:
     r = row("p", PRICE_8B, T0, T0 + HOUR)
     assert billed_micros(r, since=T0, now=T0 + 2 * HOUR) == PRICE_8B
@@ -82,14 +90,16 @@ def test_open_cap_holds_out_a_smoke_cap_per_run_still_allowed() -> None:
     assert open_cap_micros(0, smoke_runs_left=2) == 32_500_000  # before the first run
     assert open_cap_micros(0, smoke_runs_left=1) == 33_750_000  # after a failed first run
     assert open_cap_micros(0, smoke_runs_left=0) == 35_000_000
-    # §3's example: funded $32.50; the 8B spent s8, the smoke passed at $0.93.
+    # §3's example: the 8B spent s8, the smoke passed at $0.93.
     s8 = 1_800_000
     assert open_cap_micros(s8 + 930_000, smoke_runs_left=0) == 35_000_000 - s8 - 930_000
-    # A retry: runs of $1.19 (failed) and $0.93. The balance, at most $32.50 − s8, stays
-    # within the open cap before the 70B, which a single held-out cap would not give.
+    # A retry: runs of $1.19 (failed) and $0.93. The 8B session ran under an open cap of
+    # $32.50, so both runs still fit in the $35 cap and the 70B keeps at least
+    # $32.50 − s8; with a single held-out cap the 8B could have spent up to $33.75 and the
+    # two runs would have crossed $35.
     to_date = s8 + 1_190_000 + 930_000
     assert open_cap_micros(to_date, smoke_runs_left=0) >= 32_500_000 - s8
-    assert 33_750_000 - s8 > open_cap_micros(to_date, smoke_runs_left=0)
+    assert 33_750_000 + 2 * 1_250_000 > 35_000_000
 
 
 @pytest.mark.parametrize(
