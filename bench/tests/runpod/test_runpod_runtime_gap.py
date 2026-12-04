@@ -1,10 +1,13 @@
-"""A RUNNING pod whose `GET /v2/pods/{id}` answers `runtime: null` for a while after it
-was ready (docs/runpod-v2-migration-spec.md D4, "Runtime gaps").
+"""A pod whose `GET /v2/pods/{id}` has no public 22/tcp for a while after it was ready
+(docs/runpod-v2-migration-spec.md D4, "Runtime gaps").
 
 Smoke 57733138 (main 6b7128b, 2026-12-04): the vLLM pod had served many jobs when, for
-~30 s, every GET answered `runtime: null`; 9 load jobs in a row failed with "no public
-SSH address yet", then jobs worked again on the same pod. The provider now keeps the
-address it last saw for a pod and dials it while a RUNNING pod has no runtime.
+about 30 s, every GET by id answered a status that was not gone without a usable 22/tcp
+in `runtime.ports` (the responses were not logged: `runtime` null or the entry missing,
+RUNNING or not); 9 load jobs in a row failed with "no public SSH address yet", then jobs
+worked again on the same pod. The provider now keeps the address it last saw for a pod
+and dials it while a pod that is not gone has none. The fakes model the gap as
+`runtime: null`.
 """
 
 import asyncio
@@ -97,8 +100,9 @@ async def started(p: RunpodProvider) -> Any:
 
 
 async def test_jobs_keep_running_through_a_runtime_gap(fake, s3, tmp_path, caplog) -> None:
-    """The 57733138 regression: after readiness, GETs answer `runtime: null` (pod still
-    RUNNING); every job in the gap dials the address seen before it and succeeds."""
+    """The 57733138 regression, modelled as GETs that answer `runtime: null` (pod still
+    RUNNING) after readiness: every job in the gap dials the address seen before it and
+    succeeds."""
     ssh = jobs_exec(s3)
     p = provider(fake, s3, tmp_path, ssh=ssh, wheel_path=wheel(tmp_path))
     host = await started(p)
@@ -111,7 +115,7 @@ async def test_jobs_keep_running_through_a_runtime_gap(fake, s3, tmp_path, caplo
         assert got.nvidia_smi_csv  # the job's results came back
     assert in_gap(fake, host.host_id), "the gap ended early: this test is moot"
     assert dialled(ssh, "run_job") == [known] * 3
-    gap_logs = [r for r in caplog.records if "runtime is null" in r.getMessage()]
+    gap_logs = [r for r in caplog.records if "no public 22/tcp" in r.getMessage()]
     assert len(gap_logs) == 1, "a gap is logged once when it starts, not on every read"
     assert gap_logs[0].levelno == logging.WARNING
     assert host.host_id in gap_logs[0].getMessage()
@@ -130,7 +134,7 @@ async def test_the_end_of_a_gap_is_logged_once(fake, s3, tmp_path, caplog) -> No
     await p.run_job(host, load_job(run_id="run-3"))
     assert dialled(ssh, "run_job") == [known] * 3
     messages = [r.getMessage() for r in caplog.records]
-    assert sum("runtime is null" in m for m in messages) == 1
+    assert sum("no public 22/tcp" in m for m in messages) == 1
     assert sum("runtime is back" in m for m in messages) == 1
 
 
@@ -254,13 +258,23 @@ async def test_startup_without_an_address_still_waits_out_the_ready_timeout(s3, 
 
 
 @pytest.mark.parametrize("status", ["STARTING", "PROVISIONING"])
-async def test_a_gap_on_a_pod_that_is_not_running_still_fails(fake, s3, tmp_path, status) -> None:
-    """The remembered address is used for a RUNNING pod only."""
-    p = provider(fake, s3, tmp_path, ssh=jobs_exec(s3), wheel_path=wheel(tmp_path))
+async def test_a_gap_on_a_pod_that_is_not_gone_uses_the_remembered_address(
+    fake, s3, tmp_path, caplog, status
+) -> None:
+    """57733138 did not log the gap's status, only that it was not gone (`check_host`
+    let it through): any status that is not gone dials the remembered address, so the
+    fix does not rest on the gap having been RUNNING."""
+    ssh = jobs_exec(s3)
+    p = provider(fake, s3, tmp_path, ssh=ssh, wheel_path=wheel(tmp_path))
     host = await started(p)
+    known = readiness_address(fake, host.host_id)
     fake.pods[host.host_id]["status"] = status
-    with pytest.raises(RuntimeError, match="no public SSH address yet"):
-        await p.run_job(host, load_job())
+    assert public_ssh(fake.api().get_pod(host.host_id) or {}) is None
+    caplog.set_level(logging.WARNING, logger=LOG)
+    await p.run_job(host, load_job())
+    assert dialled(ssh, "run_job") == [known]
+    gap_logs = [r.getMessage() for r in caplog.records if "no public 22/tcp" in r.getMessage()]
+    assert len(gap_logs) == 1 and status in gap_logs[0]
 
 
 async def test_a_gap_does_not_hide_a_lost_pod(fake, s3, tmp_path) -> None:

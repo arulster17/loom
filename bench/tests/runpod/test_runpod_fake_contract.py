@@ -525,8 +525,9 @@ def test_a_running_pod_without_ports_answers_runtime_null() -> None:
 
 
 def test_runtime_gap_drops_runtime_for_n_gets_then_the_same_ports_return() -> None:
-    """Smoke 57733138 (2026-12-04): a RUNNING pod that had served answered `runtime: null`
-    for ~30 s, then its ports again. `runtime_gap` serves that for the next N GETs."""
+    """Smoke 57733138 (2026-12-04): a pod that had served had no usable 22/tcp for about
+    30 s (responses not logged). `runtime_gap` models it as `runtime: null` on a RUNNING
+    pod for the next N GETs, then the same ports."""
     rp = FakeRunpod(gets_before_ssh=0)
     pod = rp.add_pod(ports=["22/tcp", "8443/tcp"])
     with client(rp) as c:

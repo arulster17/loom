@@ -18,8 +18,10 @@ It models RunPod's REST API v2 (`https://api.runpod.io/v2`, docs/runpod-v2-migra
   both for a RUNNING pod once RunPod "assigned" its ports (`gets_before_ssh` GETs by id,
   or `set_ports`). Until then a RUNNING pod answers `runtime: null`, as live.
   `runtime_gap(id, n)` makes the next `n` GETs by id of a mapped RUNNING pod answer
-  `runtime: null` again (or only the ports in `keep`), then the same ports: live, a
-  pod that had served did that for ~30 s (smoke 57733138, spec D4 "Runtime gaps").
+  `runtime: null` again (or only the ports in `keep`), then the same ports: a model of
+  smoke 57733138 (spec D4 "Runtime gaps"), where a pod that had served had no usable
+  22/tcp for about 30 s; that run did not log the responses, so whether `runtime` was
+  null, the status RUNNING, or the ports the same afterwards is not known.
 - `POST /v2/pods` checks the body against the vendored `CreatePodRequest` (422 with
   `errors`, as v2; `validate_creates=False` turns that off) and answers 201 with a
   `PROVISIONING` pod built from the body; the stored pod is RUNNING from then on.
@@ -344,7 +346,8 @@ class FakeRunpod:
         """The next `gets` GETs by id of `pod_id`, while it is RUNNING with mapped ports,
         answer `runtime: null` and `ssh.direct: null` (with `keep`, `runtime.ports` lists
         only those private ports); the mapping is kept, so the same ports come back
-        afterwards. `gets=0` ends a gap. Live: smoke 57733138 (2026-12-04)."""
+        afterwards. `gets=0` ends a gap. Modelled on smoke 57733138 (2026-12-04), whose
+        responses were not logged (spec D4 "Runtime gaps")."""
         if gets > 0:
             self._gaps[pod_id] = (gets, frozenset(keep))
         else:

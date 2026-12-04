@@ -245,37 +245,52 @@ None or a gone status takes the existing "went away while no manager ran" branch
 so `start()` fails (`manager.py:540-544`), no pod is failed or terminated, and the
 restarted manager tries again. `_adopt` then works on the fresh record unchanged.
 
-*Runtime gaps (live, after the merge; fixed by the follow-up PR "survive a RUNNING pod's transient runtime: null").* `runtime`
-can be null for a RUNNING pod that was already ready, not only during startup. In the paid
-smoke `runpod-smoke` (experiment 57733138, `main` 6b7128b, 2026-12-04), the vLLM pod had
-served many jobs when, from 05:17:11 to 05:17:39 UTC, every `GET /v2/pods/{id}` answered
-`status: RUNNING` without a usable 22/tcp in `runtime.ports` (`runtime` null or the
-entry missing; the responses were not logged, only `public_ssh` returning None): 9 load jobs in a row failed with "no
-public SSH address yet", then jobs worked again on the same pod from 05:17:59 (about 30 s).
-The SGLang pod, read every 10 s, showed only the startup null and then the same ip:port at
+*Runtime gaps (live, after the merge; fixed by PR #61).* A pod that was already ready can
+answer a `GET /v2/pods/{id}` without a usable 22/tcp in `runtime.ports`, not only during
+startup. In the paid smoke `runpod-smoke` (experiment 57733138, `main` 6b7128b,
+2026-12-04), the vLLM pod had served many jobs when 9 load jobs in a row, failing from
+05:17:11 to 05:17:39 UTC, each read the pod and found no public SSH address ("no public
+SSH address yet"); the next job, started at about 05:17:40 (it logged its result at
+05:17:59), worked on the same pod. So the gap lasted about 30 s. What those GETs answered
+was not logged. The log shows only that the status was not gone (`check_host` let it
+through: not TERMINATED, EXITED or ERROR) and that `public_ssh` returned None (`runtime`
+null or no 22/tcp entry). Whether the status was RUNNING, and whether the address after
+the gap was the same, is not recorded. The SGLang pod, read every 10 s from 05:22:31,
+showed only the startup null (RUNNING with `runtime: null`) and then the same ip:port at
 every read until its DELETE. So a reader that re-reads `runtime.ports` after readiness
 must tolerate a gap. The rule: **after readiness, keep the last address seen and use it
-while a RUNNING pod's runtime is null; a fresh address always wins (logged as a move); a
-pod never seen with an address, or one that is not RUNNING, fails as before.** No
-time-based grace: the remembered address is used only to dial, so a dead pod is still
+while a read has none; a fresh address always wins (logged as a move); a pod never seen
+with an address fails as before.** Which statuses get the fallback differs by reader (below).
+No time-based grace: the remembered address is used only to dial, so a dead pod is still
 caught. Where it applies:
-- Bench: `RunpodProvider._ssh_address` (used by `_target`) remembers each pod's address,
-  logs a WARNING once when a gap starts and an INFO line when it ends, and forgets it at
-  teardown. Every command re-reads the pod (`_run` → `check_host`), so before the fix a
-  gap failed `run_job` (the run is `RUN_FAILED`), `run_eval` (the cell's whole suite; for
-  the baseline, every gate), profile windows, and `stop_engine`/`start_engine` (the whole
-  experiment). A pod whose runtime stays null and whose sshd is gone still fails after
-  `run_detached`'s 5 unreachable calls; a gone status still raises `HostLost`.
+- Bench: `RunpodProvider._ssh_address` (used by `_target`) remembers each pod's address
+  and uses it for any status that is not gone, since 57733138 did not record the status
+  (a gone one has already raised `HostLost` in `check_host`). It logs a WARNING once when
+  a gap starts (naming the status) and an INFO line when it ends, and forgets the address
+  at teardown. Every command re-reads the pod (`_run` → `check_host`), so before the fix
+  a gap failed `run_job` (the run is `RUN_FAILED`), `run_eval` (the cell's whole suite;
+  for the baseline, every gate), profile windows, and `stop_engine`/`start_engine` (the
+  whole experiment). A pod with no address and a dead sshd still fails after
+  `run_detached`'s 5 unreachable calls.
 - Poolmgr: only adoption re-reads `runtime` (live ticks use the endpoints cached at
   bootstrap). `_adopt` (`_adoption_endpoints`) falls back to the row's `public_ip`,
   `proxy_port` and `ssh_port` when the fresh record has no endpoints and is RUNNING, with
   a WARNING; the re-key, strict lease renewal, health check and probe that follow prove the
-  address, and a wrong one fails adoption as before. Fresh endpoints win, are written back
-  as before, and a difference from the row is logged. `ServingProvider.endpoints` and
-  `docs/phase1-contracts.md` do not change.
+  address, and a wrong one fails adoption as before. `endpoints()` is also None for a
+  RUNNING pod with a null `dataCenterId` (D9), so such a pod is now adopted on its row's
+  address too (placement was checked at bootstrap); the WARNING names the cause ("no
+  datacenter yet" or "runtime null, a port missing or split across IPs"). A pod that is
+  not RUNNING at adoption (PROVISIONING, STARTING) still fails it with "has no endpoints",
+  as before: there a restarted container has lost the proxy's state, and adoption is one
+  read per manager restart, not the bench's read per command. If a gap's status is not
+  RUNNING, such an adoption fails and the pod is replaced. Fresh endpoints win, are written
+  back as before, and a difference from the row is logged. `ServingProvider.endpoints`
+  and `docs/phase1-contracts.md` do not change.
 - Fakes: a RUNNING pod without mapped ports now answers `runtime: null` (was
-  `{"uptime": 0, "ports": []}`), as live; `FakeRunpod.runtime_gap(pod_id, gets, keep=())`
-  serves a gap for the next `gets` GETs by id, then the same ports.
+  `{"uptime": 0, "ports": []}`), as live at startup; `FakeRunpod.runtime_gap(pod_id, gets,
+  keep=())` serves a gap for the next `gets` GETs by id, then the same ports. That models
+  57733138's gap as RUNNING with `runtime: null` (or partial ports); the bench tests also
+  cover a gap on a STARTING or PROVISIONING pod.
 
 **D5. Create body.** Field by field in §4.2. `entrypoint: ["bash", "-c"]` + `cmd: [script]`,
 never `args`: a bare `args` string is shell-split by RunPod, which would break a multi-line
@@ -403,7 +418,10 @@ so where Loom restricts placement it checks the result as defence in depth:
   checked the same way. A null `dataCenterId` in `endpoints()` returns None (not ready yet)
   rather than failing, because v1 sometimes answered without one (`runpod.py:236-239`):
   `_bootstrap` keeps polling `get` until its ready timeout, which then fails the pod as
-  today; in adoption None is `PodLost` as today. A datacenter outside the prefixes in
+  today. In adoption, since PR #61 (D4 "Runtime gaps"), a RUNNING pod whose read has no
+  endpoints, a null `dataCenterId` included, is adopted on its row's stored address
+  (placement was checked at bootstrap, and the re-key proves the address); without a
+  stored address, or for a pod that is not RUNNING, None is `PodLost` as before. A datacenter outside the prefixes in
   `endpoints()` raises `ProviderError`, which `_bootstrap`/`_adopt` turn into `_fail`
   (counted, terminate). At create, the provider neither terminates nor raises: it returns
   the `PodInfo` with a new field `refusal` (D10 gives the manager's handling), here
@@ -800,7 +818,7 @@ next run finishes.
 - After the merge (D4 "Runtime gaps", smoke 57733138): `bench/.../providers/runpod.py`
   (`_ssh_address`, the remembered address per pod, forgotten at teardown) and
   `services/poolmgr/src/loom_poolmgr/manager.py` (`_adoption_endpoints`, the row's stored
-  address while a RUNNING pod's runtime is null).
+  address while a RUNNING pod's read has no endpoints).
 
 ### 6.2 Fakes, fixtures and tests
 
@@ -1245,9 +1263,10 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    `http_status=200` was printed.)*
 6. **WSL bench setup**: `RUNPOD_API_KEY` (set without echo) and the results DB.
 7. *(Run 2026-12-04 as experiment 57733138 on 6b7128b, exit 8, $0.70: it found the
-   runtime gap, D4 "Runtime gaps", fixed in the follow-up PR. A re-run of the smoke on
-   the fix needs the user's yes; the fakes reproduce the gap, so the fix's tests do not
-   need one.)*
+   runtime gap, D4 "Runtime gaps", fixed in PR #61. The fakes model the gap, and the
+   bench falls back for any status that is not gone, so the fix does not depend on the
+   gap's unrecorded status. Only a re-run of the smoke on the fix (it needs the user's
+   yes) shows a gap is survived live; it may not hit one.)*
    **Paid smoke `runpod-smoke`** (approved, once, ≤ $2.25, clean `main` at the merge commit,
    `bench plan` first; stop and report on any failure, no retry without asking). While its
    pods run, one dry-run invoke of the bench reaper: expect success and `kept` equal to the

@@ -125,8 +125,11 @@ async def test_ready_pod_is_adopted_and_rekeyed(env: FakeServing) -> None:
 
 async def test_adoption_reads_each_ready_pod_by_id(env: FakeServing) -> None:
     """docs/runpod-v2-migration-spec.md D4: RunPod v2 lists pods without ports
-    (`runtime: null`), so adoption reads each ready pod by id before re-keying it; on the
-    listing record alone every adoption would fail and terminate a healthy pod."""
+    (`runtime: null`), so adoption reads each ready pod by id before re-keying it. On the
+    listing record alone the pod would now be adopted on its row's stored address (the
+    runtime-gap fallback), so a moved address would be missed
+    (`test_a_moved_address_at_adoption_is_used_and_logged`); the GET count below is what
+    guards the read."""
     model = unique_model_id()
     config = serving_config([model])
     first = env.manager(config)
@@ -153,11 +156,12 @@ async def test_adoption_reads_each_ready_pod_by_id(env: FakeServing) -> None:
 async def test_a_runtime_gap_at_adoption_uses_the_stored_address(
     env: FakeServing, caplog: pytest.LogCaptureFixture, keep: tuple[int, ...]
 ) -> None:
-    """docs/runpod-v2-migration-spec.md D4, "Runtime gaps": live (smoke 57733138), a
-    RUNNING pod that had served answered `runtime: null` for ~30 s. When adoption's one
-    GET lands in such a gap, the pod is adopted on the address its row was bootstrapped
-    with (proved by the re-key, the strict lease, health and the probe), not failed and
-    terminated as "has no endpoints"."""
+    """docs/runpod-v2-migration-spec.md D4, "Runtime gaps": live (smoke 57733138), a pod
+    that had served had no usable 22/tcp for about 30 s (modelled here as a RUNNING pod
+    whose runtime is null or lists only 22). When adoption's one GET lands in such a gap,
+    the pod is adopted on the address its row was bootstrapped with (proved by the
+    re-key, the strict lease, health and the probe), not failed and terminated as "has
+    no endpoints"."""
     model = unique_model_id()
     config = serving_config([model])
     first = env.manager(config)
@@ -184,6 +188,31 @@ async def test_a_runtime_gap_at_adoption_uses_the_stored_address(
     )
     (warning,) = [r for r in caplog.records if "stored address" in r.getMessage()]
     assert warning.levelno == logging.WARNING and pod.pod_id in warning.getMessage()
+
+
+async def test_a_null_datacenter_at_adoption_uses_the_stored_address(
+    env: FakeServing, caplog: pytest.LogCaptureFixture
+) -> None:
+    """D9: `endpoints()` is None for a RUNNING pod with a null `dataCenterId` ("not yet").
+    At adoption such a pod is adopted on its row's address like a runtime gap (placement
+    was checked at bootstrap), and the warning names the cause."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first = env.manager(config)
+    await first.start()
+    pod = await bring_up(env, first, model)
+    await first.stop()
+    env.runpod.pods[pod.pod_id]["dataCenterId"] = None
+
+    caplog.set_level(logging.WARNING, logger="loom_poolmgr.manager")
+    second = env.manager(config)
+    await second.start()
+    assert pod.bootstraps[-1] == "reloaded"
+    pool = await env.pool(model)
+    assert pool.state == "ready" and pool.replicas == (pod.replica(),)
+    assert env.runpod.terminate_requests(pod.pod_id) == 0
+    (warning,) = [r for r in caplog.records if "stored address" in r.getMessage()]
+    assert "no datacenter yet" in warning.getMessage()
 
 
 async def test_a_runtime_gap_at_adoption_without_a_stored_address_still_fails(
