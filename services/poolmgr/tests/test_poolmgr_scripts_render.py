@@ -30,7 +30,8 @@ T0 = 1_790_000_000
 
 # §11 table. serve_engine: the bench's start_engine requires line minus JOB_UID and
 # JOB_HOME, plus ENGINE_UID and PROXY_DIR; START_TIMEOUT_S and SMI_TIMEOUT_S are
-# serve_engine's own (PR #62 gives the bench's start_engine the same guards).
+# serve_engine's own (PR #62 gives the bench's start_engine the same guards), and the
+# WEIGHTS_* stall guard is in both.
 VALUES: dict[str, dict[str, Any]] = {
     "serve_start": {
         "LEASE_FILE": "/run/loom/lease",
@@ -63,6 +64,9 @@ VALUES: dict[str, dict[str, Any]] = {
         "SERVED_MODEL": "qwen3-8b",
         "READY_TIMEOUT_S": 1800,
         "ENGINE_STALL_S": 600,
+        "WEIGHTS_STALL_S": 120,
+        "WEIGHTS_MIN_PROGRESS_BYTES": 64 * 1024 * 1024,
+        "WEIGHTS_RESTARTS": 3,
         "START_TIMEOUT_S": 1100,
         "SMI_TIMEOUT_S": 120,
         "LOG_DIR": "/var/log/loom",

@@ -2,8 +2,9 @@
 (docs/phase1-m2-spec.md §5 "Bootstrap", §11 "Timing rules"; bench smoke bb8c6d53).
 
 serve_engine guards each step itself (nvidia-smi within SMI_TIMEOUT_S, the weights step
-against ENGINE_STALL_S without progress: test_poolmgr_scripts_serve_engine.py). Here the
-manager's side:
+against WEIGHTS_STALL_S without enough progress, restarted WEIGHTS_RESTARTS times, the
+engine against ENGINE_STALL_S: test_poolmgr_scripts_serve_engine.py). Here the manager's
+side:
 
 - the script's own deadline (START_TIMEOUT_S) is what is left of `bootstrap_timeout_s`
   when it starts, less `ENGINE_SCRIPT_MARGIN_S`, so it fails, with its log tail, before
@@ -90,9 +91,11 @@ async def test_serve_engine_ends_before_the_managers_deadline(
     assert start_s == left - bootstrap.ENGINE_SCRIPT_MARGIN_S
     assert scripts.script_var(script, "SMI_TIMEOUT_S") == str(bootstrap.SMI_TIMEOUT_S)
     assert scripts.script_var(script, "ENGINE_STALL_S") == str(values["bootstrap_stall_s"])
-    # A weights step that stalls from its first second (after the host facts' nvidia-smi
-    # calls) fails on its own stall guard, before the script's deadline.
-    assert bootstrap.SMI_TIMEOUT_S + values["bootstrap_stall_s"] < start_s
+    assert scripts.script_var(script, "WEIGHTS_STALL_S") == str(bootstrap.WEIGHTS_STALL_S)
+    assert scripts.script_var(script, "WEIGHTS_MIN_PROGRESS_BYTES") == str(
+        bootstrap.WEIGHTS_MIN_PROGRESS_BYTES
+    )
+    assert scripts.script_var(script, "WEIGHTS_RESTARTS") == str(bootstrap.WEIGHTS_RESTARTS)
     env.pods.release_engine(pod.pod_id, mode="ok")
     await settle(manager, env.clock)
     assert (await row_of(env, pod))["state"] == "ready"
@@ -279,9 +282,12 @@ def test_the_committed_settings_let_the_guards_fire_first(name: str) -> None:
     h = doc["health"]
     timeout, stall = h["bootstrap_timeout_s"], h["bootstrap_stall_s"]
     # A start that hangs at its first weights byte, on a pod that took PRE_ENGINE_S to
-    # reach SSH, fails on the stall guard (with weights.log's tail) inside the script's
-    # window, which ends ENGINE_SCRIPT_MARGIN_S before the manager's deadline.
+    # reach SSH, fails on the weights stall guard after its restarts (with weights.log's
+    # tail) inside the script's window, which ends ENGINE_SCRIPT_MARGIN_S before the
+    # manager's deadline. An engine that goes silent at once fails on ENGINE_STALL_S.
     window = timeout - PRE_ENGINE_S - bootstrap.ENGINE_SCRIPT_MARGIN_S
+    weights_give_up = (1 + bootstrap.WEIGHTS_RESTARTS) * bootstrap.WEIGHTS_STALL_S
+    assert bootstrap.SMI_TIMEOUT_S + weights_give_up < window, (name, window)
     assert bootstrap.SMI_TIMEOUT_S + stall < window, (name, window)
     # A hung nvidia-smi is a host fault: it fails in minutes, not at the stall window.
     assert stall >= bootstrap.SMI_TIMEOUT_S

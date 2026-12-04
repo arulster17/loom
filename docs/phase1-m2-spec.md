@@ -277,7 +277,8 @@ parallel across models.
    removed. The engine runs as `loomengine`, with `HF_HUB_OFFLINE=1` after the download,
    bound to `127.0.0.1:8000`, from `render_launch`/`engine_process_argv` on the registry
    row plus `--enable-prompt-tokens-details` (plan §9). Stall detection uses
-   `bootstrap_stall_s` (for the weights step and the engine), each `nvidia-smi` call must
+   `bootstrap_stall_s` for the engine; the weights step has the bench's own guard (under
+   64 MiB in 120 s is a stall, restarted up to 3 times), each `nvidia-smi` call must
    answer within 120 s, and the script ends by its own deadline, 120 s before the
    manager's (a failure carries its log tail; `services/poolmgr/README.md`, "A bootstrap
    that hangs"). Stage markers are recorded as the bench records them. It also
@@ -613,7 +614,7 @@ prepended. `required_vars(name)` lists them. Required variables:
 | `serve_start` (the start command) | `LEASE_FILE` (`/run/loom/lease`), `LEASE_POLL_S` (30), `STAGE_FILE`, `LOOM_ROOT`, `SSH_DIR`, `SSHD_CONFIG`, `GRAPHQL_URL` | `LOOM_LEASE_EPOCH`, `LOOM_SSH_PUBKEY`, and for the terminate call `RUNPOD_API_KEY`, `RUNPOD_POD_ID` |
 | `serve_lease` | `LEASE_FILE`, `LEASE_EPOCH` | |
 | `serve_bootstrap` | `PROXY_DIR` (`/etc/loom/proxy`), `PROXY_VENV` (`/opt/loom/proxy-venv`), `PROXY_PORT`, `UPSTREAM`, `BUNDLE_SHA256`, `PROXY_UID`, `ENGINE_UID` | secrets arrive on stdin after the script, never as variables |
-| `serve_engine` | as the bench's `start_engine` minus `JOB_UID`/`JOB_HOME`, plus `ENGINE_UID`, `PROXY_DIR`; `START_TIMEOUT_S` and `SMI_TIMEOUT_S` (120) are serve_engine's own (PR #62 gives the bench's `start_engine` the same guards) | |
+| `serve_engine` | as the bench's `start_engine` minus `JOB_UID`/`JOB_HOME`, plus `ENGINE_UID`, `PROXY_DIR`; `START_TIMEOUT_S` and `SMI_TIMEOUT_S` (120) are serve_engine's own (PR #62 gives the bench's `start_engine` the same guards); `WEIGHTS_STALL_S` (120), `WEIGHTS_MIN_PROGRESS_BYTES` (64 MiB) and `WEIGHTS_RESTARTS` (3) as the bench's | |
 
 The watchdog terminates the pod as the bench's does: `python3 -c <terminate code>
 "$GRAPHQL_URL"` with the pod-scoped key from the environment, retried every 30 s. The

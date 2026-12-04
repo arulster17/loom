@@ -149,10 +149,27 @@ slower poll) still keeps its reason and log. With 120 s or less left before
 - each `nvidia-smi` call (the host facts, first) must answer within 120 s
   (`SMI_TIMEOUT_S`): `nvidia-smi … did not answer within 120s: the GPU or its driver is
   hung`, or `nvidia-smi … failed` with its stderr;
-- the weight download fails when neither `weights.log` nor the bytes in the weights cache
-  (`du -sb`) have grown for `bootstrap_stall_s`: `weight download stalled: no progress for
-  600s …`. A slow download that keeps writing (a 70B shard) is not failed; only the
-  start's deadline ends it (`weight download not done within the start's Ns`);
+- the weight download is stalled when the weights cache grew by under 64 MiB in 120 s
+  (`WEIGHTS_MIN_PROGRESS_BYTES`, `WEIGHTS_STALL_S` in `bootstrap.py`, the bench's
+  numbers): bytes written (`du -sb`) or allocated (`du -sB1`), whichever grew more; log
+  lines do not count. A trickle is a stall: bench smoke run 3 (2026-12-04) sat on stuck
+  connections that delivered 656 B/s, which the old any-growth check took for progress.
+  A stalled download's process group is killed, its partial `*.incomplete` files are
+  removed (huggingface_hub resumes none after a kill), and it starts again on fresh
+  connections, up to 3 times (`WEIGHTS_RESTARTS`). An attempt that exits non-zero is
+  restarted too, after a 10 s pause (`loom: weight download failed (exit 1); restart 1
+  of 3`), unless its error is lasting (HTTP 401, 403 or 404, or no huggingface_hub: the
+  download exits 3 and the start fails at once). Attempts alternate the xet transport
+  and the plain HTTP path (`HF_HUB_DISABLE_XET=1`), and hf_xet reads with a 30 s timeout
+  (`HF_XET_CLIENT_READ_TIMEOUT=30s`; its default, 300 s, outlasts the stall window), so
+  each transport retries a dead connection itself first. `weights.log` gets a line per
+  stall (`loom: weight download stalled: <bytes> bytes in <s>s (<rate> B/s), <bytes>
+  bytes in the weights cache; restart 1 of 3`) and, from each attempt, the
+  huggingface_hub and hf_xet versions and hf_xet's read timeout. Still stalled after the
+  third restart: `weight download stalled: under 67108864 bytes in 120s after 3
+  restarts`. A download that keeps landing 64 MiB every 120 s (a 70B shard
+  at any healthy speed) is never restarted; only the start's deadline ends it (`weight
+  download not done within the start's Ns`);
 - the engine: no new `engine.log` output for `bootstrap_stall_s` (`engine stalled …`), not
   healthy by the deadline, or a first completion with no answer within
   `bootstrap_stall_s`.
@@ -162,10 +179,11 @@ log: <the log tail's end>` (500 characters, the reason first), and the manager l
 whole stderr tail at ERROR (`pod <id> (<model>) serve_engine stderr:`). It is a bootstrap
 failure like any other: the pod is terminated and counted toward
 `max_replacements_per_hour` (`crash_loop` past it), and a replacement needs demand and
-passes the spend guard. With M4's settings (1200 s, stall 600 s), a download that stops at
-its first byte, on a pod whose `serve_engine` starts 300 s after the create (SSH, the
-lease and `serve_bootstrap` together), fails about 900 s after the create instead of at
-1200 s with no log; time spent before `serve_engine` moves that later one for one. Steps
+passes the spend guard. With M4's settings (1200 s), a download that stops at its first
+byte, on a pod whose `serve_engine` starts 300 s after the create (SSH, the lease and
+`serve_bootstrap` together), fails after its 3 restarts, about 800 s after the create
+(4 stall windows of 120 s), instead of at 1200 s with no log; time spent before
+`serve_engine` moves that later one for one. Steps
 the script does not bound (the isolation checks after the first token), and a start still
 running at the manager's deadline (SSH slower than the margin: two hung launch calls),
 still end at `bootstrap_timeout_s` as `BootstrapTimeout`.

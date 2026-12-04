@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -57,6 +58,9 @@ START_VARS: dict[str, Any] = {
     "SERVED_MODEL": "qwen3-8b",
     "READY_TIMEOUT_S": 1800,
     "ENGINE_STALL_S": 600,
+    "WEIGHTS_STALL_S": 120,
+    "WEIGHTS_MIN_PROGRESS_BYTES": 64 * 1024 * 1024,
+    "WEIGHTS_RESTARTS": 3,
     "START_TIMEOUT_S": 5100,
     "SMI_TIMEOUT_S": 120,
     "LOG_DIR": "/var/log/loom",
@@ -557,11 +561,56 @@ def download_python(bin_dir: Path, body: str) -> None:
     stub(bin_dir, "python3", 'echo "Fetching 5 files for $3"\n' + body)
 
 
+BLOBS = 'blobs="$HF_HOME/hub/models--Qwen--Qwen3-8B/blobs"; mkdir -p "$blobs"\n'
+# The weights stall guard, shrunk for tests: under 256 KiB in 2 s is a stall.
+FAST_GUARD: dict[str, Any] = {
+    "WEIGHTS_STALL_S": 2,
+    "WEIGHTS_MIN_PROGRESS_BYTES": 256 * 1024,
+}
+
+
+def attempts_python(bin_dir: Path, logs: Path, bodies: dict[int, str], default: str) -> None:
+    """A python3 for the weights step that counts its attempts. Attempt n (from 1) appends
+    `attempt <n> HF_HUB_DISABLE_XET=<value|unset>` to logs/attempts, saves its environment
+    and argv as logs/env.<n> and logs/args.<n>, logs a line to weights.log (its stdout),
+    makes the blobs directory ($blobs), then runs bodies[n] (else `default`)."""
+    cases = "".join(f"  {n}) {body}\n  ;;\n" for n, body in bodies.items())
+    count, at = shlex.quote(str(logs / "count")), shlex.quote(str(logs))
+    stub(
+        bin_dir,
+        "python3",
+        f'n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo "$n" >{count}\n'
+        f'echo "attempt $n HF_HUB_DISABLE_XET=${{HF_HUB_DISABLE_XET:-unset}}" >>{at}/attempts\n'
+        f'env >{at}/env."$n"\n'
+        f'echo "$*" >{at}/args."$n"\n'
+        'echo "Fetching 5 files for $3"\n'
+        + BLOBS
+        + 'case "$n" in\n'
+        + cases
+        + f"  *) {default} ;;\n"
+        "esac\n",
+    )
+
+
+def attempts(logs: Path) -> list[str]:
+    path = logs / "attempts"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def alive(pid: int) -> bool:
+    """Whether `pid` runs (a zombie, killed and not yet reaped, does not)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
 def test_start_engine_fails_fast_when_the_weight_download_stalls(tmp_path: Path) -> None:
     w = engine_env_world(tmp_path)
     # A download that writes nothing more and never returns (a dead connection).
     download_python(tmp_path / "bin", "exec sleep 120\n")
-    values = {**w["values"], "ENGINE_STALL_S": 3}
+    values = {**w["values"], "WEIGHTS_STALL_S": 3, "WEIGHTS_RESTARTS": 0}
     t0 = time.monotonic()
     try:
         proc = run_bash(
@@ -570,8 +619,10 @@ def test_start_engine_fails_fast_when_the_weight_download_stalls(tmp_path: Path)
     finally:
         kill_engine(w["pidfile"])
     assert proc.returncode == 1
-    assert "loom-error weight download stalled: no progress for 3s" in proc.stderr
+    assert "loom-error weight download stalled: under 67108864 bytes in 3s" in proc.stderr
+    assert "after 0 restarts" not in proc.stderr
     assert "Fetching 5 files for Qwen/Qwen3-8B" in proc.stderr  # weights.log's tail
+    assert "no restart left" in proc.stderr
     assert time.monotonic() - t0 < 30
     assert not (w["logs"] / "engine_args").exists()
     # What the host reported before the stall is kept for engine_start_failed.
@@ -581,20 +632,22 @@ def test_start_engine_fails_fast_when_the_weight_download_stalls(tmp_path: Path)
 
 
 def test_start_engine_fails_fast_when_a_cached_weights_check_stalls(tmp_path: Path) -> None:
+    # The offline check downloads nothing: a hang there is never restarted.
     w = engine_env_world(tmp_path)
-    download_python(tmp_path / "bin", "exec sleep 120\n")
+    attempts_python(tmp_path / "bin", w["logs"], {}, "exec sleep 120")
     values = {
         **w["values"],
         "WARM": 1,
         "FETCH_WEIGHTS": [],
         "CACHED_WEIGHTS": BF16,
-        "ENGINE_STALL_S": 3,
+        "WEIGHTS_STALL_S": 3,
     }
     proc = run_bash(
         render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
     )
     assert proc.returncode == 1
-    assert "loom-error cached weights check stalled: no progress for 3s" in proc.stderr
+    assert "loom-error cached weights check stalled: under 67108864 bytes in 3s" in proc.stderr
+    assert len(attempts(w["logs"])) == 1
     assert not (w["logs"] / "engine_args").exists()
 
 
@@ -604,12 +657,11 @@ def test_a_slow_download_that_keeps_writing_blobs_is_not_stalled(tmp_path: Path)
     w = engine_env_world(tmp_path)
     download_python(
         tmp_path / "bin",
-        'blobs="$HF_HOME/hub/models--Qwen--Qwen3-8B/blobs"; mkdir -p "$blobs"\n'
-        "for i in 1 2 3 4 5 6 7 8; do\n"
+        BLOBS + "for i in 1 2 3 4 5 6 7 8; do\n"
         '  head -c 65536 /dev/urandom >>"$blobs/abc.incomplete"; sleep 1\n'
         "done\n",
     )
-    values = {**w["values"], "ENGINE_STALL_S": 3}
+    values = {**w["values"], "WEIGHTS_STALL_S": 3, "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024}
     try:
         proc = run_bash(
             render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
@@ -620,12 +672,72 @@ def test_a_slow_download_that_keeps_writing_blobs_is_not_stalled(tmp_path: Path)
     assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
 
 
-def test_a_slow_download_that_keeps_logging_is_not_stalled(tmp_path: Path) -> None:
+# Smoke run 3 (2026-12-04, pod 7q9xg8xwplf4gc, EU-NL-1): 45 min into the cold start the
+# download had written 3.85 GB of Qwen3-8B's ~16 GB, and its five *.incomplete blobs grew
+# at 656 B/s in total (stuck connections). Any growth counted as progress, so the stall
+# guard never fired: the start would have run to its deadline. Now under
+# WEIGHTS_MIN_PROGRESS_BYTES in WEIGHTS_STALL_S is a stall, and a stalled download is
+# killed and started again on fresh connections, WEIGHTS_RESTARTS times, before the start
+# fails.
+
+
+def test_a_trickling_download_is_a_stall(tmp_path: Path) -> None:
+    # Bytes and log lines keep coming, far too slowly: still a stall.
     w = engine_env_world(tmp_path)
     download_python(
-        tmp_path / "bin", 'for i in 1 2 3 4 5 6 7 8; do echo "file $i"; sleep 1; done\n'
+        tmp_path / "bin",
+        BLOBS + "while :; do\n"
+        '  head -c 100 /dev/urandom >>"$blobs/abc.incomplete"\n'
+        '  echo "Error while downloading: timed out. Trying to resume download..."\n'
+        "  sleep 0.2\n"
+        "done\n",
     )
-    values = {**w["values"], "ENGINE_STALL_S": 3}
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 0}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download stalled: under 262144 bytes in 2s" in proc.stderr
+    assert re.search(r"loom: weight download stalled: \d+ bytes in \ds \(\d+ B/s\)", proc.stderr)
+    assert time.monotonic() - t0 < 30
+    assert not (w["logs"] / "engine_args").exists()
+
+
+def test_a_download_that_only_logs_is_stalled(tmp_path: Path) -> None:
+    # Log lines are not progress: weights.log growing is not bytes landing.
+    w = engine_env_world(tmp_path)
+    download_python(tmp_path / "bin", 'while :; do echo "file $RANDOM"; sleep 0.5; done\n')
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 0}
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download stalled: under 262144 bytes in 2s" in proc.stderr
+
+
+def test_a_stalled_download_restarts_and_then_completes(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    logs = w["logs"]
+    # setsid's argv is what a process listing shows for the download's whole tree.
+    stub(
+        tmp_path / "bin",
+        "setsid",
+        f'echo "$*" >>{shlex.quote(str(logs / "setsid_args"))}\nexec "$@"\n',
+    )
+    attempts_python(
+        tmp_path / "bin",
+        logs,
+        {
+            # A partial blob, then a stuck connection.
+            1: 'head -c 1000 /dev/urandom >"$blobs/abc.1a2b3c4d.incomplete"; exec sleep 120',
+            # The restart finds the partial removed and downloads at speed.
+            2: '[ -e "$blobs/abc.1a2b3c4d.incomplete" ] && echo partial-kept >&2;'
+            ' head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
     try:
         proc = run_bash(
             render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
@@ -634,6 +746,373 @@ def test_a_slow_download_that_keeps_logging_is_not_stalled(tmp_path: Path) -> No
         kill_engine(w["pidfile"])
     assert proc.returncode == 0, proc.stderr
     assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+    # The first attempt takes the image's default path; the restart the plain HTTP one.
+    assert attempts(logs) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert "partial-kept" not in weights_log
+    assert re.search(
+        r"^loom: weight download stalled: \d+ bytes in \ds \(\d+ B/s\), \d+ bytes in the "
+        r"weights cache; restart 1 of 3$",
+        weights_log,
+        re.MULTILINE,
+    ), weights_log
+    # Each attempt gets the token in its environment, and nowhere else; and hf_xet's
+    # read timeout well under the stall window (its default is 300 s).
+    for n in (1, 2):
+        assert read_env(logs / f"env.{n}")["HF_TOKEN"] == TOKEN
+        assert read_env(logs / f"env.{n}")["HF_XET_CLIENT_READ_TIMEOUT"] == "30s"
+        assert TOKEN not in (logs / f"args.{n}").read_text()
+    assert TOKEN not in (logs / "setsid_args").read_text()
+    assert TOKEN not in weights_log + proc.stdout + proc.stderr
+    assert "HF_TOKEN" not in read_env(logs / "engine_env")
+
+
+def test_a_download_still_stalled_after_its_restarts_fails_with_its_log(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, "exec sleep 120")
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 2}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert (
+        "loom-error weight download stalled: under 262144 bytes in 2s after 2 restarts"
+        in proc.stderr
+    )
+    for line in ("restart 1 of 2", "restart 2 of 2", "no restart left", "Fetching 5 files"):
+        assert line in proc.stderr, line  # weights.log's tail
+    assert len(attempts(w["logs"])) == 3
+    assert time.monotonic() - t0 < 30
+    assert not (w["logs"] / "engine_args").exists()
+    assert TOKEN not in proc.stdout + proc.stderr
+
+
+# An attempt that exits non-zero is restarted too: hf_xet gives up after its own
+# retries, and on the HTTP path huggingface_hub gives up on a connection that delivers
+# nothing after about 66 s (six 10 s reads, 1 s apart), inside the stall window, so a
+# dead connection there exits instead of stalling. Attempts alternate the xet and HTTP
+# transports, so a fault in one is retried on the other.
+
+
+def test_a_failed_attempt_is_restarted_on_the_other_transport(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: 'head -c 1000 /dev/urandom >"$blobs/abc.1a2b3c4d.incomplete";'
+            ' echo "RuntimeError: Data processing error: CAS service error" >&2; exit 1',
+            2: '[ -e "$blobs/abc.1a2b3c4d.incomplete" ] && echo partial-kept >&2;'
+            ' head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+    assert attempts(w["logs"]) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert "partial-kept" not in weights_log
+    assert "loom: weight download failed (exit 1); restart 1 of 3\n" in weights_log
+    assert "CAS service error" in weights_log
+    assert TOKEN not in weights_log + proc.stdout + proc.stderr
+
+
+def test_restarts_alternate_the_two_transports(tmp_path: Path) -> None:
+    # Stalls and failures both count against WEIGHTS_RESTARTS; each restart takes the
+    # transport the one before did not.
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: "exit 1",
+            2: "exec sleep 120",
+            3: "exit 1",
+            4: 'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert attempts(w["logs"]) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+        "attempt 3 HF_HUB_DISABLE_XET=unset",
+        "attempt 4 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    for line in (
+        "failed (exit 1); restart 1 of 3",
+        "restart 2 of 3",
+        "failed (exit 1); restart 3 of 3",
+    ):
+        assert line in weights_log, line
+    for n in (1, 2, 3, 4):
+        assert read_env(w["logs"] / f"env.{n}")["HF_XET_CLIENT_READ_TIMEOUT"] == "30s"
+
+
+def test_a_download_that_keeps_failing_fails_after_its_restarts(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {},
+        'echo "httpx.ReadTimeout: The read operation timed out"; exit 1',
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 2}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download failed" in proc.stderr
+    for line in (
+        "failed (exit 1); restart 1 of 2",
+        "failed (exit 1); restart 2 of 2",
+        "failed (exit 1); no restart left",
+        "httpx.ReadTimeout",
+    ):
+        assert line in proc.stderr, line  # weights.log's tail
+    assert len(attempts(w["logs"])) == 3
+    assert time.monotonic() - t0 < 30
+    assert not (w["logs"] / "engine_args").exists()
+
+
+def test_a_download_failing_for_good_is_not_restarted(tmp_path: Path) -> None:
+    # DOWNLOAD_PY exits 3 on an error no restart fixes (HTTP 401, 403 or 404; no
+    # huggingface_hub): the start fails at once.
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {1: 'echo "RevisionNotFoundError: 404 Client Error"; exit 3'},
+        'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download failed" in proc.stderr
+    assert "RevisionNotFoundError: 404 Client Error" in proc.stderr
+    assert "loom: weight download failed (exit 3); not restarted" in proc.stderr
+    assert len(attempts(w["logs"])) == 1
+
+
+def test_a_restart_after_a_failure_pauses_first(tmp_path: Path) -> None:
+    # A twelfth of the stall window (10 s on a pod), so a short outage that fails each
+    # attempt at once does not use up every restart in a second.
+    w = engine_env_world(tmp_path)
+    stamps = w["logs"] / "stamps"
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: f"date +%s.%N >>{shlex.quote(str(stamps))}; exit 1",
+            2: f"date +%s.%N >>{shlex.quote(str(stamps))};"
+            ' head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_STALL_S": 24, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    first, second = (float(s) for s in stamps.read_text().split())
+    assert second - first >= 2
+
+
+def real_download_python(bin_dir: Path, fake_hub: Path, logs: Path, outcomes: list[str]) -> None:
+    """The image's python3 as this test's own Python running the real DOWNLOAD_PY, with a
+    fake huggingface_hub (in `fake_hub`) ahead of the real one: call n of its
+    snapshot_download raises an HfHubHTTPError with status outcomes[n - 1] ("ok":
+    returns; "noimport": the package has no snapshot_download at all). Each call
+    appends its outcome to logs/hub_calls."""
+    pkg = fake_hub / "huggingface_hub"
+    pkg.mkdir(parents=True)
+    calls, count = logs / "hub_calls", logs / "hub_count"
+    if outcomes == ["noimport"]:
+        (pkg / "__init__.py").write_text("")
+    else:
+        (pkg / "__init__.py").write_text(
+            "from pathlib import Path\n"
+            "class _Response:\n"
+            "    def __init__(self, status_code):\n"
+            "        self.status_code = status_code\n"
+            "class HfHubHTTPError(OSError):\n"
+            "    def __init__(self, message, status_code):\n"
+            "        super().__init__(message)\n"
+            "        self.response = _Response(status_code)\n"
+            "def snapshot_download(repo_id, revision, ignore_patterns):\n"
+            f"    count = Path({str(count)!r})\n"
+            "    n = int(count.read_text()) + 1 if count.exists() else 1\n"
+            "    count.write_text(str(n))\n"
+            f"    outcome = {outcomes!r}[n - 1]\n"
+            f"    with open({str(calls)!r}, 'a') as f:\n"
+            "        f.write(outcome + '\\n')\n"
+            "    if outcome != 'ok':\n"
+            "        raise HfHubHTTPError(f'{outcome} Client Error for {repo_id}', int(outcome))\n"
+        )
+    stub(
+        bin_dir,
+        "python3",
+        f"export PYTHONPATH={shlex.quote(str(fake_hub))}\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "rc", "calls", "says"),
+    [
+        (["503", "ok"], 0, ["503", "ok"], "503 Client Error"),
+        (["404"], 1, ["404"], "HTTP 404: not a transient error"),
+        (["401"], 1, ["401"], "HTTP 401: not a transient error"),
+        (["noimport"], 1, [], "no huggingface_hub: not a transient error"),
+    ],
+)
+def test_download_py_tells_a_lasting_error_from_a_passing_one(
+    tmp_path: Path, outcomes: list[str], rc: int, calls: list[str], says: str
+) -> None:
+    w = engine_env_world(tmp_path)
+    real_download_python(tmp_path / "bin", tmp_path / "fake_hub", w["logs"], outcomes)
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_STALL_S": 12, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == rc, proc.stderr
+    hub_calls = w["logs"] / "hub_calls"
+    assert (hub_calls.read_text().split() if hub_calls.exists() else []) == calls
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert says in weights_log, weights_log
+    if rc:
+        assert "loom: weight download failed (exit 3); not restarted" in weights_log
+    else:
+        assert "loom: weight download failed (exit 1); restart 1 of 3" in weights_log
+    assert TOKEN not in weights_log + proc.stdout + proc.stderr
+
+
+def test_download_py_logs_hf_xets_read_timeout(tmp_path: Path) -> None:
+    # The first weights.log line shows the read timeout hf_xet actually took from
+    # HF_XET_CLIENT_READ_TIMEOUT (it needs the unit: a bare "30" is ignored).
+    hf_xet = pytest.importorskip("hf_xet")
+    if not hasattr(hf_xet, "XetConfig"):
+        pytest.skip("this hf_xet has no XetConfig")
+    w = engine_env_world(tmp_path)
+    real_download_python(tmp_path / "bin", tmp_path / "fake_hub", w["logs"], ["ok"])
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **w["values"]), env=w["env"]
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert re.search(
+        r"^loom: huggingface_hub \S+, hf_xet \S+, HF_HUB_DISABLE_XET=unset, "
+        r"hf_xet read timeout 0:00:30$",
+        weights_log,
+        re.MULTILINE,
+    ), weights_log
+
+
+def test_a_steady_download_is_never_restarted(tmp_path: Path) -> None:
+    # A healthy download (a 70B's shards) must never be killed: 512 KiB/s against a
+    # guard of 256 KiB in 3 s, for longer than two stall windows.
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: "for i in $(seq 32); do head -c 131072 /dev/urandom >>"
+            '"$blobs/abc.incomplete"; sleep 0.25; done; exit 0'
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_STALL_S": 3, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w["logs"])) == 1
+    assert "stalled" not in (tmp_path / "log" / "weights.log").read_text()
+
+
+@pytest.mark.skipif(shutil.which("setsid") is None, reason="needs util-linux setsid")
+def test_a_restart_kills_the_whole_download(tmp_path: Path) -> None:
+    # The download runs in its own process group (setsid): a stall kills every process
+    # in it, so a stuck child cannot keep writing next to the restarted download.
+    w = engine_env_world(tmp_path)
+    real_setsid = shutil.which("setsid", path="/usr/bin:/bin")
+    assert real_setsid is not None
+    stub(tmp_path / "bin", "setsid", f'exec {real_setsid} "$@"\n')
+    child = w["logs"] / "child.pid"
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: '(while :; do head -c 100 /dev/urandom >>"$blobs/abc.incomplete"; sleep 0.2;'
+            f" done) & echo $! >{shlex.quote(str(child))}; wait",
+            2: 'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w["logs"])) == 2
+    assert not alive(int(child.read_text()))
+
+
+def test_the_starts_deadline_wins_over_restarts(tmp_path: Path) -> None:
+    # Restarts left, but the start's deadline (the runner sets it from the pod's TTL)
+    # comes first: it fails the start with the log tail, restarts and all.
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, "exec sleep 120")
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 10, "START_TIMEOUT_S": 7}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download not done within the start's 7s" in proc.stderr
+    assert "restart 1 of 10" in proc.stderr
+    assert "stalled: under" not in proc.stderr
+    assert time.monotonic() - t0 < 30
 
 
 def test_a_download_past_the_starts_deadline_fails_with_its_log(tmp_path: Path) -> None:
@@ -641,8 +1120,18 @@ def test_a_download_past_the_starts_deadline_fails_with_its_log(tmp_path: Path) 
     # runner sets it from the TTL) fails it with the log tail, before the runner's
     # timeout or the TTL watchdog ends it with nothing.
     w = engine_env_world(tmp_path)
-    download_python(tmp_path / "bin", "while :; do echo still going; sleep 1; done\n")
-    values = {**w["values"], "ENGINE_STALL_S": 3, "START_TIMEOUT_S": 8}
+    download_python(
+        tmp_path / "bin",
+        BLOBS + "while :; do\n"
+        '  echo still going; head -c 131072 /dev/urandom >>"$blobs/abc.incomplete"; sleep 1\n'
+        "done\n",
+    )
+    values = {
+        **w["values"],
+        "WEIGHTS_STALL_S": 3,
+        "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024,
+        "START_TIMEOUT_S": 8,
+    }
     t0 = time.monotonic()
     proc = run_bash(
         render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
@@ -650,6 +1139,7 @@ def test_a_download_past_the_starts_deadline_fails_with_its_log(tmp_path: Path) 
     assert proc.returncode == 1
     assert "loom-error weight download not done within the start's 8s" in proc.stderr
     assert "still going" in proc.stderr
+    assert "stalled" not in proc.stderr
     assert time.monotonic() - t0 < 30
 
 
@@ -816,19 +1306,46 @@ def keeps_size_preallocation(path: Path) -> bool:
 def test_a_download_into_preallocated_space_is_not_stalled(tmp_path: Path) -> None:
     # XFS reserves blocks well past a growing file's end (up to GiBs), so a blob's
     # allocated size (du -sk) can stay flat for minutes while bytes land in it: the
-    # bytes written are the progress, not the blocks allocated.
+    # bytes written count as progress, not only the blocks allocated.
     if not keeps_size_preallocation(tmp_path / "probe"):
         pytest.skip("this filesystem cannot preallocate past a file's end")
     w = engine_env_world(tmp_path)
     download_python(
         tmp_path / "bin",
-        'blobs="$HF_HOME/hub/models--Qwen--Qwen3-8B/blobs"; mkdir -p "$blobs"\n'
-        ': >"$blobs/abc.incomplete"; fallocate -n -l 8M "$blobs/abc.incomplete"\n'
+        BLOBS + ': >"$blobs/abc.incomplete"; fallocate -n -l 8M "$blobs/abc.incomplete"\n'
         "for i in 1 2 3 4 5 6 7 8; do\n"
         '  head -c 65536 /dev/urandom >>"$blobs/abc.incomplete"; sleep 1\n'
         "done\n",
     )
-    values = {**w["values"], "ENGINE_STALL_S": 3}
+    values = {**w["values"], "WEIGHTS_STALL_S": 3, "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+
+
+def test_a_download_into_a_file_sized_up_front_is_not_stalled(tmp_path: Path) -> None:
+    # The other way round: a downloader that sizes its file first and fills it in place
+    # leaves the bytes written (du -sb) flat while the blocks allocated grow.
+    w = engine_env_world(tmp_path)
+    download_python(
+        tmp_path / "bin",
+        BLOBS + 'truncate -s 8M "$blobs/abc.incomplete"\n'
+        "for i in 0 1 2 3 4 5 6 7; do\n"
+        '  dd if=/dev/urandom of="$blobs/abc.incomplete" bs=64K count=1 seek="$i" '
+        "conv=notrunc status=none; sleep 1\n"
+        "done\n",
+    )
+    values = {
+        **w["values"],
+        "ENGINE_STALL_S": 3,
+        "WEIGHTS_STALL_S": 3,
+        "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024,
+    }
     try:
         proc = run_bash(
             render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
