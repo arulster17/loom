@@ -53,8 +53,9 @@ Pieces
   Failure injection, per pod (`FakePod.behaviour`), per model for pods created from now
   on (`FakeServingExec.behaviour_for[model]`), or for every new pod
   (`FakeServingExec.behaviour`): `offline_probes`, `fail_bootstrap`, `engine` ("ok" |
-  "fail": serve_engine exits 1 as its stall detection does | "hang": it never finishes
-  until `release_engine`), `fail_lease`. On a running pod's `FakeEngine`: `set_healthy`,
+  "fail": serve_engine exits 1 as its stall detection does, with `engine_stderr` or an
+  engine stall's log tail and `loom-error` line | "hang": it never finishes until
+  `release_engine`), `fail_lease`. On a running pod's `FakeEngine`: `set_healthy`,
   `stall`/`resume` (the engine stops stepping while HTTP and /metrics still answer: a
   progress stall), `kill` (connections cut mid-stream, then gone).
 
@@ -414,6 +415,9 @@ class PodBehaviour:
     offline_probes: int = 0  # SSH probes answered 255 before sshd is "up"
     fail_bootstrap: bool = False  # serve_bootstrap exits 1
     engine: EngineMode = "ok"  # serve_engine: ok | fail (exit 1, a stall) | hang
+    # serve_engine's stderr when it fails (`fail`): a log tail, then its `loom-error` line;
+    # None: the engine stall serve_engine reports.
+    engine_stderr: str | None = None
     fail_lease: bool = False  # serve_lease: ssh fails (255)
 
 
@@ -820,8 +824,15 @@ class FakeServingExec:
             pod.released.clear()
         pod.engine_held = False
         if pod.behaviour.engine == "fail":
+            if pod.behaviour.engine_stderr is not None:
+                return 1, "", pod.behaviour.engine_stderr
             stall = _var(body, "ENGINE_STALL_S")
-            return 1, "", f"fail: the engine made no progress for {stall} s\n"
+            return (
+                1,
+                "",
+                "INFO loading weights\n"
+                f"loom-error engine stalled: no output for {stall}s before it was healthy\n",
+            )
         served = _var(body, "SERVED_MODEL")
         pod.served_model = served
         models = list(dict.fromkeys(m for m in (served, pod.model) if m))

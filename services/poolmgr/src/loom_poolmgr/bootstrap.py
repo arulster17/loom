@@ -42,6 +42,9 @@ The kinds of call (a fake must answer each; the order is at the end):
    secrets. Success: rc 0; stdout carries `loom-stage <name> <epoch>` lines
    (`weights_ready`, `engine_started`, `engine_healthy`, `first_token`, plus
    serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`.
+   Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
+   The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
+   bootstrap deadline.
 4. **serve_lease**, a direct `run`, `timeout_s=LEASE_CALL_TIMEOUT_S`, the rendered script
    only (no payload); `script_var(script, "LEASE_EPOCH")` is the new epoch. Success: rc 0
    and `loom-lease <epoch>` on stdout. Also run every `lease_renew_every_s` after
@@ -102,6 +105,17 @@ BOOTSTRAP_CALL_TIMEOUT_S = 600.0
 LEASE_CALL_TIMEOUT_S = 60.0
 PROBE_CALL_TIMEOUT_S = 30.0
 PROMPT_TOKENS_DETAILS = "--enable-prompt-tokens-details"
+# serve_engine's own deadline (START_TIMEOUT_S) comes this long before the manager's
+# bootstrap deadline, so a start that hangs fails on the pod, with its log tail, before
+# the manager's timeout ends it with none (bench smoke bb8c6d53). It covers the polls
+# (`ENGINE_POLL_S`) and the calls that read the result.
+ENGINE_SCRIPT_MARGIN_S = 60
+# How long one nvidia-smi call in serve_engine may take (it can hang on a broken GPU);
+# the bench's `SMI_TIMEOUT_S`.
+SMI_TIMEOUT_S = 120
+# The most of serve_engine's stderr tail the manager logs (its fail_log tails are 50 or
+# 100 lines).
+ENGINE_LOG_TAIL_CHARS = 20_000
 
 # Fixed pod paths and ids (the values rendered into the scripts).
 LEASE_FILE = "/run/loom/lease"
@@ -226,6 +240,33 @@ class BootstrapError(RuntimeError):
     """A bootstrap step failed (the message never holds a secret)."""
 
 
+_ERROR_RE = re.compile(r"^loom-error (.*)$", re.MULTILINE)
+# The end of the log tail kept in an EngineStartFailed message (the manager's failure
+# column holds 500 characters, the reason first).
+_TAIL_IN_MESSAGE = 300
+
+
+class EngineStartFailed(BootstrapError):
+    """serve_engine exited non-zero with a `loom-error` line: the message is the reason,
+    then the end of the log tail before it; `stderr` holds the whole tail (no secrets:
+    serve_engine carries none)."""
+
+    def __init__(self, returncode: int | None, stdout: str, stderr: str) -> None:
+        *_, last = _ERROR_RE.finditer(stderr)  # the caller checked there is one
+        reason = last.group(1).strip()
+        status = "timed out" if returncode is None else f"exited {returncode}"
+        before = stderr[: last.start()]
+        tail = " | ".join(line.strip() for line in before.splitlines() if line.strip())
+        if len(tail) > _TAIL_IN_MESSAGE:
+            tail = "..." + tail[-_TAIL_IN_MESSAGE:]
+        message = f"serve_engine {status}: {reason}"
+        super().__init__(f"{message}; log: {tail}" if tail else message)
+        self.returncode = returncode
+        self.reason = reason
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 def bootstrap_script(bundle: ProxyBundle, *, proxy_port: int) -> str:
     """The rendered serve_bootstrap (no secrets: they follow it on stdin)."""
     return scripts.render(
@@ -265,9 +306,12 @@ def engine_launch(model: Deployment) -> EngineLaunch:
     return launch.model_copy(update={"env": {**launch.env, **model.served.engine_env}})
 
 
-def engine_script(model: Deployment, *, stall_s: int, ready_timeout_s: int) -> str:
+def engine_script(
+    model: Deployment, *, stall_s: int, ready_timeout_s: int, start_timeout_s: int
+) -> str:
     """The rendered serve_engine for `model` (no secrets): the bench's launch, bound to
-    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9)."""
+    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9). The script ends by
+    `start_timeout_s` (the manager sets it before its own bootstrap deadline)."""
     launch = engine_launch(model)
     argv = engine_process_argv(launch, host="127.0.0.1")
     if launch.engine == "vllm" and PROMPT_TOKENS_DETAILS not in argv:
@@ -282,6 +326,8 @@ def engine_script(model: Deployment, *, stall_s: int, ready_timeout_s: int) -> s
         SERVED_MODEL=launch.served_model,
         READY_TIMEOUT_S=int(ready_timeout_s),
         ENGINE_STALL_S=int(stall_s),
+        START_TIMEOUT_S=int(start_timeout_s),
+        SMI_TIMEOUT_S=SMI_TIMEOUT_S,
         LOG_DIR=runpod_layout.LOG_DIR,
         STAGE_FILE=STAGE_FILE,
         ENGINE_ENV=[f"{k}={v}" for k, v in sorted(launch.env.items())],
@@ -359,18 +405,25 @@ async def start_engine(
     """Run the rendered serve_engine detached; returns the stage epochs it reported.
 
     `run_detached`'s own deadline is real time (`timeout_s`); callers on an injected clock
-    enforce theirs in `check_host`, which runs every poll."""
-    stdout = await run_detached(
-        pod_exec,
-        target,
-        script,
-        what="serve_engine",
-        timeout_s=timeout_s,
-        poll_s=poll_s,
-        check_host=check_host,
-        ctl_root=CTL_ROOT,
-        sleep=sleep,
-    )
+    enforce theirs in `check_host`, which runs every poll. A failure the script reports
+    (its `loom-error` line, after a log tail) raises `EngineStartFailed`; any other
+    `RemoteCommandError` passes through."""
+    try:
+        stdout = await run_detached(
+            pod_exec,
+            target,
+            script,
+            what="serve_engine",
+            timeout_s=timeout_s,
+            poll_s=poll_s,
+            check_host=check_host,
+            ctl_root=CTL_ROOT,
+            sleep=sleep,
+        )
+    except RemoteCommandError as e:
+        if _ERROR_RE.search(e.stderr) is None:
+            raise
+        raise EngineStartFailed(e.returncode, e.stdout, e.stderr) from e
     stages, system = parse_markers(stdout)
     if system.get("engine_isolation") != "ok":
         raise BootstrapError("serve_engine did not prove the engine's isolation")
