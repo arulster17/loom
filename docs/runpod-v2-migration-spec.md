@@ -245,11 +245,12 @@ None or a gone status takes the existing "went away while no manager ran" branch
 so `start()` fails (`manager.py:540-544`), no pod is failed or terminated, and the
 restarted manager tries again. `_adopt` then works on the fresh record unchanged.
 
-*Runtime gaps (live, after the merge; fixed on branch `fix-v2-runtime-null`).* `runtime`
+*Runtime gaps (live, after the merge; fixed by the follow-up PR "survive a RUNNING pod's transient runtime: null").* `runtime`
 can be null for a RUNNING pod that was already ready, not only during startup. In the paid
 smoke `runpod-smoke` (experiment 57733138, `main` 6b7128b, 2026-12-04), the vLLM pod had
 served many jobs when, from 05:17:11 to 05:17:39 UTC, every `GET /v2/pods/{id}` answered
-`status: RUNNING` with `runtime: null` (no 22/tcp): 9 load jobs in a row failed with "no
+`status: RUNNING` without a usable 22/tcp in `runtime.ports` (`runtime` null or the
+entry missing; the responses were not logged, only `public_ssh` returning None): 9 load jobs in a row failed with "no
 public SSH address yet", then jobs worked again on the same pod from 05:17:59 (about 30 s).
 The SGLang pod, read every 10 s, showed only the startup null and then the same ip:port at
 every read until its DELETE. So a reader that re-reads `runtime.ports` after readiness
@@ -1243,8 +1244,8 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    header file (`-H @file`), so it was never in argv or the command output; only
    `http_status=200` was printed.)*
 6. **WSL bench setup**: `RUNPOD_API_KEY` (set without echo) and the results DB.
-7. *(Run 2026-12-04 as experiment 57733138 on 6b7128b: it found the runtime gap, D4
-   "Runtime gaps"; the fix is on branch `fix-v2-runtime-null`. A re-run of the smoke on
+7. *(Run 2026-12-04 as experiment 57733138 on 6b7128b, exit 8, $0.70: it found the
+   runtime gap, D4 "Runtime gaps", fixed in the follow-up PR. A re-run of the smoke on
    the fix needs the user's yes; the fakes reproduce the gap, so the fix's tests do not
    need one.)*
    **Paid smoke `runpod-smoke`** (approved, once, ≤ $2.25, clean `main` at the merge commit,

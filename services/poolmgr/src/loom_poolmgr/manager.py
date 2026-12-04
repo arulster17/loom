@@ -1807,8 +1807,9 @@ class PoolManager:
         if stored is None or info.status != "RUNNING":
             raise PodLost(f"{info.pod_id} has no endpoints")
         log.warning(
-            "pod %s (%s): RUNNING but its runtime is null; adopting it on the stored "
-            "address %s (proxy %d, ssh %d)",
+            "pod %s (%s): RUNNING but this read has no usable endpoints (runtime null, a "
+            "port missing or split across IPs); adopting it on the stored address %s "
+            "(proxy %d, ssh %d)",
             info.pod_id,
             pod.model,
             stored.ip,
