@@ -6,6 +6,9 @@ data "archive_file" "reaper" {
   type        = "zip"
   source_file = "${path.module}/../../../bench/src/loom_bench/providers/aws_reaper.py"
   output_path = "${path.module}/.build/reaper.zip"
+  # 0644 whatever the OS builds the zip (Windows records 0666), so source_code_hash
+  # matches across machines; the source keeps LF by bench/src/loom_bench/providers/.gitattributes.
+  output_file_mode = "0644"
 }
 
 resource "aws_cloudwatch_log_group" "reaper" {
