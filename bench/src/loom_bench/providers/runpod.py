@@ -122,12 +122,16 @@ SMI_TIMEOUT_S = 120
 # The weight download's stall guard (start_engine's wait_weights): a download that adds
 # under WEIGHTS_MIN_PROGRESS_BYTES to the weights cache within WEIGHTS_STALL_S is stalled
 # (a trickle too: smoke run 3 on 2026-12-04 got 656 B/s on stuck connections), and is
-# killed and started again, at most WEIGHTS_RESTARTS times, before the start fails. 64 MiB
-# in 120 s is about 0.5 MiB/s, two orders of magnitude under a healthy pod's download
-# (16 GB in under 9 min on the first smoke). 120 s outlasts huggingface_hub's own
-# recovery of a dead HTTP connection (a 10 s read timeout, 5 retries). With the host
-# facts' nvidia-smi calls, (1 + WEIGHTS_RESTARTS) stall windows fit M4's serving window
-# (loom_poolmgr.bootstrap keeps the same numbers).
+# killed and started again, at most WEIGHTS_RESTARTS times, before the start fails; an
+# attempt that exits non-zero is restarted too (unless its error is lasting: HTTP 401,
+# 403 or 404). Attempts alternate the xet and plain HTTP transports. 64 MiB in 120 s is
+# about 0.5 MiB/s, two orders of magnitude under a healthy pod's download (16 GB in under
+# 9 min on the first smoke). Both transports notice a dead connection and retry it
+# in-process well inside 120 s: the HTTP path reads with a 10 s timeout (5 retries, then
+# it exits after about 66 s), and start_engine sets hf_xet's read timeout to 30 s
+# (HF_XET_CLIENT_READ_TIMEOUT; hf_xet's own default, 300 s, outlasts the window). With
+# the host facts' nvidia-smi calls, (1 + WEIGHTS_RESTARTS) stall windows fit M4's serving
+# window (loom_poolmgr.bootstrap keeps the same numbers).
 WEIGHTS_STALL_S = 120
 WEIGHTS_MIN_PROGRESS_BYTES = 64 * 1024 * 1024
 WEIGHTS_RESTARTS = 3
@@ -215,10 +219,11 @@ class RunpodSettings(BaseModel):
     # During that wait, how often to read RunPod's per-datacenter GPU availability; a
     # create goes out only when an allowed datacenter shows stock (`provision`).
     availability_poll_s: Annotated[float, Field(gt=0)] = 30.0
-    # Fail an engine start that makes no progress for this long before the engine is
-    # healthy: weights.log and the weights cache during the weights step, engine.log
-    # after launch (874110b6 hung silently after NCCL init until the 1800 s ready
-    # timeout; bb8c6d53 went silent before the engine until the pod's TTL).
+    # Fail an engine start whose engine makes no progress for this long before it is
+    # healthy (engine.log after launch), or whose first completion does not answer
+    # within it (874110b6 hung silently after NCCL init until the 1800 s ready timeout).
+    # The weights step has its own guard (WEIGHTS_STALL_S above): raising this gives a
+    # slow download no more time.
     engine_stall_s: Annotated[int, Field(gt=0)] = 600
 
     @field_validator("hf_secret_name")

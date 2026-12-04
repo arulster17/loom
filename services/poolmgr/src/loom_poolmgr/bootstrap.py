@@ -129,9 +129,14 @@ SMI_TIMEOUT_S = 120
 # (`loom_bench.providers.runpod`, same numbers and reasons): under
 # WEIGHTS_MIN_PROGRESS_BYTES added to the weights cache within WEIGHTS_STALL_S is a stall
 # (a trickle too); the download is killed and started again, at most WEIGHTS_RESTARTS
-# times, before the start fails. SMI_TIMEOUT_S plus (1 + WEIGHTS_RESTARTS) stall windows
-# (600 s) fit M4's serve_engine window, so a download stalled from its first byte fails
-# on this guard, with its log tail, before the script's deadline.
+# times, before the start fails. An attempt that exits non-zero is restarted too, unless
+# its error is lasting (HTTP 401, 403 or 404); attempts alternate the xet and HTTP
+# transports, and hf_xet's read timeout is 30 s (its default, 300 s, outlasts the stall
+# window), so each transport retries a dead connection itself first. SMI_TIMEOUT_S plus
+# (1 + WEIGHTS_RESTARTS) stall windows (600 s) fit M4's serve_engine window (the pause
+# before a restart after a failure counts against the next attempt's window), so a
+# download stalled from its first byte fails on this guard, with its log tail, before
+# the script's deadline.
 WEIGHTS_STALL_S = 120
 WEIGHTS_MIN_PROGRESS_BYTES = 64 * 1024 * 1024
 WEIGHTS_RESTARTS = 3

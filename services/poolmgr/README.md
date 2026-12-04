@@ -156,12 +156,18 @@ slower poll) still keeps its reason and log. With 120 s or less left before
   connections that delivered 656 B/s, which the old any-growth check took for progress.
   A stalled download's process group is killed, its partial `*.incomplete` files are
   removed (huggingface_hub resumes none after a kill), and it starts again on fresh
-  connections over huggingface_hub's plain HTTP path (`HF_HUB_DISABLE_XET=1`), up to 3
-  times (`WEIGHTS_RESTARTS`). `weights.log` gets a line per stall (`loom: weight download
-  stalled: <bytes> bytes in <s>s (<rate> B/s), <bytes> bytes in the weights cache;
-  restart 1 of 3`) and, from each attempt, the huggingface_hub and hf_xet versions. Still
-  stalled after the third restart: `weight download stalled: under 67108864 bytes in
-  120s after 3 restarts`. A download that keeps landing 64 MiB every 120 s (a 70B shard
+  connections, up to 3 times (`WEIGHTS_RESTARTS`). An attempt that exits non-zero is
+  restarted too, after a 10 s pause (`loom: weight download failed (exit 1); restart 1
+  of 3`), unless its error is lasting (HTTP 401, 403 or 404, or no huggingface_hub: the
+  download exits 3 and the start fails at once). Attempts alternate the xet transport
+  and the plain HTTP path (`HF_HUB_DISABLE_XET=1`), and hf_xet reads with a 30 s timeout
+  (`HF_XET_CLIENT_READ_TIMEOUT=30s`; its default, 300 s, outlasts the stall window), so
+  each transport retries a dead connection itself first. `weights.log` gets a line per
+  stall (`loom: weight download stalled: <bytes> bytes in <s>s (<rate> B/s), <bytes>
+  bytes in the weights cache; restart 1 of 3`) and, from each attempt, the
+  huggingface_hub and hf_xet versions and hf_xet's read timeout. Still stalled after the
+  third restart: `weight download stalled: under 67108864 bytes in 120s after 3
+  restarts`. A download that keeps landing 64 MiB every 120 s (a 70B shard
   at any healthy speed) is never restarted; only the start's deadline ends it (`weight
   download not done within the start's Ns`);
 - the engine: no new `engine.log` output for `bootstrap_stall_s` (`engine stalled …`), not

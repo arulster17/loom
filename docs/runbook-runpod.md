@@ -292,8 +292,8 @@ Since then no step before the first token can wait forever:
   blob in the cache grows. The check counts bytes written (`du -sb`) or bytes allocated
   (`du -sB1`), whichever grew more: XFS reserves blocks far past a growing file's end,
   so its block count can stay flat for minutes while data arrives, and a file sized up
-  front grows only in blocks. Log lines are not progress. A stalled download is
-  restarted up to 3 times (`WEIGHTS_RESTARTS`; "A weight download that trickles"
+  front grows only in blocks. Log lines are not progress. A stalled or failed download
+  is restarted up to 3 times (`WEIGHTS_RESTARTS`; "A weight download that trickles"
   below); still stalled after that, the error reads `weight download stalled: under
   67108864 bytes in 120s after 3 restarts`, after `weights.log`'s tail. The offline
   check is never restarted (`cached weights check stalled: under 67108864 bytes in
@@ -336,9 +336,13 @@ Now (`start_engine.sh`'s `wait_weights`, the same in the pool manager's
 `serve_engine.sh`):
 
 - under 64 MiB in 120 s is a stall: about 0.5 MiB/s, two orders of magnitude under a
-  healthy pod's download and well above a trickle. 120 s outlasts huggingface_hub's own
-  recovery of a dead HTTP connection (a 10 s read timeout, `HF_HUB_DOWNLOAD_TIMEOUT`,
-  and 5 resumed retries), which a trickle never trips;
+  healthy pod's download and well above a trickle. Each transport notices a dead
+  connection and retries it in-process (keeping its progress) well inside 120 s: the
+  HTTP path reads with a 10 s timeout (`HF_HUB_DOWNLOAD_TIMEOUT`) and resumes up to 5
+  times; hf_xet reads with 30 s, which `fetch_weights` sets
+  (`HF_XET_CLIENT_READ_TIMEOUT=30s`; hf_xet's default is 300 s, so the guard would kill
+  every xet attempt on a dead connection before hf_xet retried it; hf_xet ignores the
+  value without its unit). A trickle trips neither timeout;
 - a stall kills the download's process group (it runs under `setsid`), logs a line to
   `weights.log` (`loom: weight download stalled: <bytes> bytes in <s>s (<rate> B/s),
   <bytes> bytes in the weights cache; restart 1 of 3`), removes the partial
@@ -346,19 +350,31 @@ Now (`start_engine.sh`'s `wait_weights`, the same in the pool manager's
   already complete are kept; partial ones start over, since huggingface_hub resumes
   none after a kill (1.x writes each to a per-process temporary name, and the xet path
   rewrites a file from its start);
-- restarts take huggingface_hub's plain HTTP path (`HF_HUB_DISABLE_XET=1`): nothing a
-  restart could resume is lost by leaving the xet path, the HTTP path reads with a
-  timeout and resumes a dead connection itself, and a fault in one transport is not
-  retried on the same one. Each attempt logs its huggingface_hub and hf_xet versions
-  and `HF_HUB_DISABLE_XET` as its first `weights.log` line (`loom: huggingface_hub …`);
+- an attempt that exits non-zero is restarted the same way (`loom: weight download
+  failed (exit 1); restart 1 of 3`), after a pause of 10 s (a twelfth of
+  `WEIGHTS_STALL_S`, counted against the next attempt's window) so a short outage does
+  not use up every restart at once. hf_xet gives up after its own retries, and the HTTP
+  path gives up on a connection that delivers nothing after about 66 s (six 10 s reads,
+  1 s apart), inside the stall window: such a dead connection exits rather than stalls.
+  An error no restart fixes is not restarted: the download exits 3 on HTTP 401, 403 or
+  404 (a repo, revision or file missing or refused) or with no huggingface_hub to import
+  (`loom: HTTP 404: not a transient error, no restart`, then `weight download failed`);
+- attempts alternate huggingface_hub's two transports: the first, third, … take the
+  image's default (xet), the restarts in between the plain HTTP path
+  (`HF_HUB_DISABLE_XET=1`). A fault in one transport is retried on the other, and
+  neither is the only one left: in huggingface_hub 1.x the HTTP path refuses a file over
+  50 GB, and its speed on a pod is unmeasured (the only figure is 1.1 MB/s on one
+  connection from a home PC). Each attempt logs its huggingface_hub and hf_xet versions,
+  `HF_HUB_DISABLE_XET` and hf_xet's read timeout as its first `weights.log` line
+  (`loom: huggingface_hub …, hf_xet read timeout 0:00:30`); compare the attempts' rates
+  in the stall lines to see which transport moves on a given datacenter;
 - after 3 restarts (`WEIGHTS_RESTARTS`) still stalled, the start fails (`weight
   download stalled: under 67108864 bytes in 120s after 3 restarts`), about 8 min after
-  the first stall began. The start's deadline still bounds the whole step, restarts
-  included (`weight download not done within the start's Ns`).
+  the first stall began; still failing, `weight download failed` (`… no restart left` in
+  `weights.log`). The start's deadline still bounds the whole step, restarts included
+  (`weight download not done within the start's Ns`).
 
-A download that fails outright (an HTTP error after huggingface_hub's own retries) is not
-restarted: `weight download failed`, with its log. If restarts recur on one datacenter,
-leave it out of `provider.data_center_ids`.
+If restarts recur on one datacenter, leave it out of `provider.data_center_ids`.
 
 ### A multi-GPU engine hangs at start (NCCL peer-to-peer)
 

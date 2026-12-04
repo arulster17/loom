@@ -17,20 +17,39 @@
 # the step's log tail. bb8c6d53 sat silent for an hour instead, until the TTL watchdog
 # terminated the pod and took its logs with it.
 
-DOWNLOAD_PY='import os, sys
+DOWNLOAD_PY='import os, sys, traceback
 from importlib.metadata import PackageNotFoundError, version
-from huggingface_hub import snapshot_download
 def v(name):
     try:
         return version(name)
     except PackageNotFoundError:
         return "none"
+def xet_read_timeout():
+    try:
+        import hf_xet
+        return str(hf_xet.XetConfig().get("client.read_timeout"))
+    except Exception:
+        return "unknown"
+def give_up(why):
+    traceback.print_exc()
+    print("loom: %s: not a transient error, no restart" % why, flush=True)
+    sys.exit(3)
 xet = os.environ.get("HF_HUB_DISABLE_XET", "unset")
-print("loom: huggingface_hub %s, hf_xet %s, HF_HUB_DISABLE_XET=%s" % (v("huggingface_hub"), v("hf_xet"), xet), flush=True)
+print("loom: huggingface_hub %s, hf_xet %s, HF_HUB_DISABLE_XET=%s, hf_xet read timeout %s" % (v("huggingface_hub"), v("hf_xet"), xet, xet_read_timeout()), flush=True)
 a = sys.argv[1:]
 assert len(a) % 2 == 0, "repo/revision pairs"
-for repo, rev in zip(a[::2], a[1::2]):
-    snapshot_download(repo, revision=rev, ignore_patterns=["original/*", "*.pth", "*.gguf"])'
+try:
+    from huggingface_hub import snapshot_download
+except ImportError:
+    give_up("no huggingface_hub")
+try:
+    for repo, rev in zip(a[::2], a[1::2]):
+        snapshot_download(repo, revision=rev, ignore_patterns=["original/*", "*.pth", "*.gguf"])
+except Exception as e:
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status not in (401, 403, 404):
+        raise
+    give_up("HTTP %s" % status)'
 
 # Environment variable names that never reach the engine.
 SECRET_NAME_RE='TOKEN|SECRET|PASSWORD|CREDENTIAL|(^|_)KEY($|_)'
@@ -67,8 +86,11 @@ smi() {
 }
 
 # The running weights step: it runs in the background in its own session and process
-# group (setsid), so a stall can kill all of it.
+# group (setsid), so a stall can kill all of it. DOWNLOAD_PY exits DOWNLOAD_FATAL_RC on
+# an error no restart fixes: HTTP 401, 403 or 404 (a repo, revision or file missing or
+# refused), or no huggingface_hub to import.
 weights_pid=""
+DOWNLOAD_FATAL_RC=3
 
 # The bytes in the weights cache, written and allocated (`du -sb`, `du -sB1`), on stdout.
 weights_bytes() {
@@ -84,33 +106,64 @@ kill_weights() {
 }
 
 # Run the weights step $1 (its name in errors), started by the function $2 (given the
-# attempt: 0, then 1, 2, ... on restarts), restarting it up to $3 times when it stalls;
-# return its exit status. With progress bars off, huggingface_hub logs nothing while a
-# large file downloads, so progress is bytes landing in the weights cache, where blobs
-# grow as *.incomplete: bytes written or bytes allocated, whichever grew more. Written,
-# because XFS reserves blocks far past a growing file's end, so allocation can stay flat
-# for minutes while data lands; allocated, because a file sized up front grows only
-# there. Log lines are not progress: a trickling download can keep logging retries.
-# The step stalls when the cache has not grown by WEIGHTS_MIN_PROGRESS_BYTES within
-# WEIGHTS_STALL_S, so a trickle is a stall (smoke run 3, 2026-12-04: stuck connections
-# delivered 656 B/s, which counting any growth as progress let run until the deadline).
-# A stall kills the step's process group, logs the bytes and rate to weights.log,
-# removes the partial *.incomplete files (huggingface_hub resumes none after a kill:
-# 1.x names each one per process, and the xet path rewrites a file from its start), and
-# starts the step again on fresh connections. A stall after the last restart, or the
-# start's deadline passing, kills the step and fails the start with weights.log's tail.
+# attempt: 0, then 1, 2, ... on restarts), restarting it up to $3 times when it stalls
+# or fails; return its last attempt's exit status. With progress bars off,
+# huggingface_hub logs nothing while a large file downloads, so progress is bytes
+# landing in the weights cache, where blobs grow as *.incomplete: bytes written or bytes
+# allocated, whichever grew more. Written, because XFS reserves blocks far past a
+# growing file's end, so allocation can stay flat for minutes while data lands;
+# allocated, because a file sized up front grows only there. Log lines are not progress:
+# a trickling download can keep logging retries. The step stalls when the cache has not
+# grown by WEIGHTS_MIN_PROGRESS_BYTES within WEIGHTS_STALL_S, so a trickle is a stall
+# (smoke run 3, 2026-12-04: stuck connections delivered 656 B/s, which counting any
+# growth as progress let run until the deadline). A stall kills the step's process
+# group, logs the bytes and rate to weights.log, removes the partial *.incomplete files
+# (huggingface_hub resumes none after a kill: 1.x names each one per process, and the
+# xet path rewrites a file from its start), and starts the step again on fresh
+# connections. An attempt that exits non-zero is restarted the same way (hf_xet gives up
+# after its own retries, and huggingface_hub's HTTP path gives up on a connection that
+# delivers nothing after about 66 s, inside the stall window), after a pause of a
+# twelfth of WEIGHTS_STALL_S (10 s on a pod), so a short outage that fails each attempt
+# at once does not use up every restart; the pause counts against the next attempt's
+# stall window. An exit with DOWNLOAD_FATAL_RC is not restarted. A stall or failure
+# after the last restart, or the start's deadline passing, kills the step and fails the
+# start with weights.log's tail.
 wait_weights() {
-  local what="$1" launch="$2" restarts="$3" attempt=0 seen now el after=""
-  local base_w base_a cur_w cur_a grown stalled
+  local what="$1" launch="$2" restarts="$3" attempt=0 seen now el rc pause after=""
+  local base_w base_a cur_w cur_a grown stalled late
   [ "$restarts" -eq 0 ] || after=" after $restarts restarts"
+  late="$what not done within the start's ${START_TIMEOUT_S}s"
   "$launch" 0
   seen=$(date +%s)
   read -r base_w base_a <<<"$(weights_bytes)"
-  while kill -0 "$weights_pid" 2>/dev/null; do
+  while :; do
     now=$(date +%s)
+    if ! kill -0 "$weights_pid" 2>/dev/null; then
+      rc=0
+      wait "$weights_pid" || rc=$?
+      [ "$rc" -ne 0 ] || return 0
+      if [ "$rc" -eq "$DOWNLOAD_FATAL_RC" ]; then
+        echo "loom: $what failed (exit $rc); not restarted" >>"$LOG_DIR/weights.log"
+        return "$rc"
+      elif [ "$attempt" -ge "$restarts" ]; then
+        echo "loom: $what failed (exit $rc); no restart left" >>"$LOG_DIR/weights.log"
+        return "$rc"
+      fi
+      [ "$now" -lt "$start_deadline" ] || fail_log "$late" "$LOG_DIR/weights.log"
+      attempt=$((attempt + 1))
+      echo "loom: $what failed (exit $rc); restart $attempt of $restarts" >>"$LOG_DIR/weights.log"
+      find "$WEIGHTS_DIR" -name '*.incomplete' -type f -delete 2>/dev/null || true
+      pause=$((WEIGHTS_STALL_S / 12))
+      [ "$pause" -le $((start_deadline - now)) ] || pause=$((start_deadline - now))
+      [ "$pause" -le 0 ] || sleep "$pause"
+      "$launch" "$attempt"
+      seen=$now
+      read -r base_w base_a <<<"$(weights_bytes)"
+      continue
+    fi
     if [ "$now" -ge "$start_deadline" ]; then
       kill_weights
-      fail_log "$what not done within the start's ${START_TIMEOUT_S}s" "$LOG_DIR/weights.log"
+      fail_log "$late" "$LOG_DIR/weights.log"
     fi
     read -r cur_w cur_a <<<"$(weights_bytes)"
     # A cache that shrank is measured from its new size.
@@ -137,7 +190,6 @@ wait_weights() {
     fi
     sleep 1
   done
-  wait "$weights_pid"
 }
 # The value of NAME in PID 1's environment, on stdout (captured, never echoed).
 proc1_value() {
@@ -205,16 +257,23 @@ check_cached_weights() {
 
 # The download of FETCH_WEIGHTS, attempt $1. The token is read from PID 1 for each
 # attempt and lives only in this shell variable and the download's environment; it is
-# never exported, written to disk, logged, or given to the engine. A restart (attempt 1
-# on) takes huggingface_hub's plain HTTP path (HF_HUB_DISABLE_XET=1): the xet path
-# resumes nothing a restart could lose, and the HTTP path reads with a timeout
-# (HF_HUB_DOWNLOAD_TIMEOUT, 10 s by default) and resumes a dead connection itself, so a
-# restart also tries another transport.
+# never exported, written to disk, logged, or given to the engine. Attempts alternate
+# huggingface_hub's two transports: the first (and every even attempt) the image's
+# default, xet for xet-backed repos; each odd one the plain HTTP path
+# (HF_HUB_DISABLE_XET=1). A fault in one transport is retried on the other, and neither
+# is the only one left: the HTTP path refuses a file over 50 GB (huggingface_hub 1.x) and
+# its speed on a pod is unmeasured. Each transport notices a dead connection itself well
+# inside WEIGHTS_STALL_S and retries it in-process, keeping its progress: the HTTP path
+# reads with a 10 s timeout (HF_HUB_DOWNLOAD_TIMEOUT's default), and hf_xet with 30 s
+# (HF_XET_CLIENT_READ_TIMEOUT; its default, 300 s, would let the stall guard kill every
+# xet attempt on a dead connection before hf_xet retried it). hf_xet ignores the value
+# without its unit ("30"); weights.log's first line shows the timeout it took.
 fetch_weights() {
   local tok no_xet=()
-  [ "$1" -eq 0 ] || no_xet=(HF_HUB_DISABLE_XET=1)
+  [ $(($1 % 2)) -eq 0 ] || no_xet=(HF_HUB_DISABLE_XET=1)
   tok="$(proc1_value HF_TOKEN)"
   HF_TOKEN="$tok" HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    HF_XET_CLIENT_READ_TIMEOUT=30s \
     setsid env ${no_xet[@]+"${no_xet[@]}"} "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" \
     >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
   weights_pid=$!

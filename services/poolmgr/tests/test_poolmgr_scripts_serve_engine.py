@@ -235,7 +235,8 @@ def test_the_weights_guard_is_the_benchs() -> None:
 
     bench = (files("loom_bench.providers") / "runpod_scripts" / "start_engine.sh").read_text()
     ours = (files("loom_poolmgr.scripts") / "serve_engine.sh").read_text()
-    for start, end in [("DOWNLOAD_PY='", "])'\n"), ('weights_pid=""', 'wait "$weights_pid"\n}\n')]:
+    blocks = [("DOWNLOAD_PY='", "status)'\n"), ('weights_pid=""', "  done\n}\n")]
+    for start, end in blocks:
         assert _between(ours, start, end) == _between(bench, start, end), start
     for name in ("WEIGHTS_STALL_S", "WEIGHTS_MIN_PROGRESS_BYTES", "WEIGHTS_RESTARTS"):
         assert getattr(bootstrap, name) == getattr(bench_runpod, name), name
@@ -400,9 +401,11 @@ def test_a_stalled_download_restarts_and_then_completes(w: World) -> None:
         weights_log,
         re.MULTILINE,
     ), weights_log
-    # No secret reaches the download or its log (the served checkpoints are ungated).
+    # No secret reaches the download or its log (the served checkpoints are ungated);
+    # each attempt gets hf_xet's read timeout well under the stall window.
     for n in (1, 2):
         assert POD_KEY not in (w.logs / f"env.{n}").read_text()
+        assert "HF_XET_CLIENT_READ_TIMEOUT=30s" in (w.logs / f"env.{n}").read_text().split()
     assert POD_KEY not in weights_log + proc.stdout + proc.stderr
 
 
@@ -416,6 +419,55 @@ def test_a_download_still_stalled_after_its_restarts_fails_with_its_log(w: World
         in proc.stderr
     )
     for line in ("restart 1 of 2", "restart 2 of 2", "no restart left", "Fetching 5 files"):
+        assert line in proc.stderr, line  # weights.log's tail
+    assert len(attempts(w)) == 3
+    assert time.monotonic() - t0 < 30
+    assert not w.engine_started()
+
+
+# An attempt that exits non-zero is restarted too (hf_xet gives up after its own
+# retries; on the HTTP path huggingface_hub gives up on a connection that delivers
+# nothing after about 66 s, inside the stall window), and attempts alternate the xet and
+# HTTP transports, so a fault in one is retried on the other.
+
+
+def test_restarts_alternate_the_two_transports(w: World) -> None:
+    attempts_python(
+        w,
+        {
+            1: 'echo "RuntimeError: Data processing error: CAS service error" >&2; exit 1',
+            2: "exec sleep 120",
+            3: "exit 1",
+            4: 'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert stage(proc, "weights_ready")
+    assert attempts(w) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+        "attempt 3 HF_HUB_DISABLE_XET=unset",
+        "attempt 4 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (w.log_dir / "weights.log").read_text()
+    for line in (
+        "loom: weight download failed (exit 1); restart 1 of 3",
+        "restart 2 of 3",
+        "loom: weight download failed (exit 1); restart 3 of 3",
+        "CAS service error",
+    ):
+        assert line in weights_log, line
+
+
+def test_a_download_that_keeps_failing_fails_after_its_restarts(w: World) -> None:
+    attempts_python(w, {}, 'echo "httpx.ReadTimeout: The read operation timed out"; exit 1')
+    t0 = time.monotonic()
+    proc = w.run(timeout=40, **FAST_GUARD, WEIGHTS_RESTARTS=2)
+    assert proc.returncode == 1
+    assert "loom-error weight download failed" in proc.stderr
+    for line in ("restart 1 of 2", "restart 2 of 2", "(exit 1); no restart left", "ReadTimeout"):
         assert line in proc.stderr, line  # weights.log's tail
     assert len(attempts(w)) == 3
     assert time.monotonic() - t0 < 30
@@ -477,11 +529,15 @@ def test_the_starts_deadline_wins_over_restarts(w: World) -> None:
 
 
 def test_a_failing_download_fails_with_its_log(w: World) -> None:
-    w.python('echo "401 Client Error: Unauthorized" >&2\nexit 1\n')
+    # DOWNLOAD_PY exits 3 on an error no restart fixes (HTTP 401, 403 or 404; no
+    # huggingface_hub): the start fails at once.
+    w.python('echo "401 Client Error: Unauthorized" >&2\nexit 3\n')
     proc = w.run()
     assert proc.returncode == 1
     assert "loom-error weight download failed" in proc.stderr
     assert "401 Client Error" in proc.stderr
+    assert "loom: weight download failed (exit 3); not restarted" in proc.stderr
+    assert (w.logs / "weights_args").read_text().count(f"{REPO} {REV}") == 1  # one attempt
     assert not w.engine_started()
 
 

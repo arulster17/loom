@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -758,9 +759,11 @@ def test_a_stalled_download_restarts_and_then_completes(tmp_path: Path) -> None:
         weights_log,
         re.MULTILINE,
     ), weights_log
-    # Each attempt gets the token in its environment, and nowhere else.
+    # Each attempt gets the token in its environment, and nowhere else; and hf_xet's
+    # read timeout well under the stall window (its default is 300 s).
     for n in (1, 2):
         assert read_env(logs / f"env.{n}")["HF_TOKEN"] == TOKEN
+        assert read_env(logs / f"env.{n}")["HF_XET_CLIENT_READ_TIMEOUT"] == "30s"
         assert TOKEN not in (logs / f"args.{n}").read_text()
     assert TOKEN not in (logs / "setsid_args").read_text()
     assert TOKEN not in weights_log + proc.stdout + proc.stderr
@@ -786,6 +789,257 @@ def test_a_download_still_stalled_after_its_restarts_fails_with_its_log(tmp_path
     assert time.monotonic() - t0 < 30
     assert not (w["logs"] / "engine_args").exists()
     assert TOKEN not in proc.stdout + proc.stderr
+
+
+# An attempt that exits non-zero is restarted too: hf_xet gives up after its own
+# retries, and on the HTTP path huggingface_hub gives up on a connection that delivers
+# nothing after about 66 s (six 10 s reads, 1 s apart), inside the stall window, so a
+# dead connection there exits instead of stalling. Attempts alternate the xet and HTTP
+# transports, so a fault in one is retried on the other.
+
+
+def test_a_failed_attempt_is_restarted_on_the_other_transport(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: 'head -c 1000 /dev/urandom >"$blobs/abc.1a2b3c4d.incomplete";'
+            ' echo "RuntimeError: Data processing error: CAS service error" >&2; exit 1',
+            2: '[ -e "$blobs/abc.1a2b3c4d.incomplete" ] && echo partial-kept >&2;'
+            ' head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+    assert attempts(w["logs"]) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert "partial-kept" not in weights_log
+    assert "loom: weight download failed (exit 1); restart 1 of 3\n" in weights_log
+    assert "CAS service error" in weights_log
+    assert TOKEN not in weights_log + proc.stdout + proc.stderr
+
+
+def test_restarts_alternate_the_two_transports(tmp_path: Path) -> None:
+    # Stalls and failures both count against WEIGHTS_RESTARTS; each restart takes the
+    # transport the one before did not.
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: "exit 1",
+            2: "exec sleep 120",
+            3: "exit 1",
+            4: 'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert attempts(w["logs"]) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+        "attempt 3 HF_HUB_DISABLE_XET=unset",
+        "attempt 4 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    for line in (
+        "failed (exit 1); restart 1 of 3",
+        "restart 2 of 3",
+        "failed (exit 1); restart 3 of 3",
+    ):
+        assert line in weights_log, line
+    for n in (1, 2, 3, 4):
+        assert read_env(w["logs"] / f"env.{n}")["HF_XET_CLIENT_READ_TIMEOUT"] == "30s"
+
+
+def test_a_download_that_keeps_failing_fails_after_its_restarts(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {},
+        'echo "httpx.ReadTimeout: The read operation timed out"; exit 1',
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 2}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download failed" in proc.stderr
+    for line in (
+        "failed (exit 1); restart 1 of 2",
+        "failed (exit 1); restart 2 of 2",
+        "failed (exit 1); no restart left",
+        "httpx.ReadTimeout",
+    ):
+        assert line in proc.stderr, line  # weights.log's tail
+    assert len(attempts(w["logs"])) == 3
+    assert time.monotonic() - t0 < 30
+    assert not (w["logs"] / "engine_args").exists()
+
+
+def test_a_download_failing_for_good_is_not_restarted(tmp_path: Path) -> None:
+    # DOWNLOAD_PY exits 3 on an error no restart fixes (HTTP 401, 403 or 404; no
+    # huggingface_hub): the start fails at once.
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {1: 'echo "RevisionNotFoundError: 404 Client Error"; exit 3'},
+        'head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_RESTARTS": 3}
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download failed" in proc.stderr
+    assert "RevisionNotFoundError: 404 Client Error" in proc.stderr
+    assert "loom: weight download failed (exit 3); not restarted" in proc.stderr
+    assert len(attempts(w["logs"])) == 1
+
+
+def test_a_restart_after_a_failure_pauses_first(tmp_path: Path) -> None:
+    # A twelfth of the stall window (10 s on a pod), so a short outage that fails each
+    # attempt at once does not use up every restart in a second.
+    w = engine_env_world(tmp_path)
+    stamps = w["logs"] / "stamps"
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: f"date +%s.%N >>{shlex.quote(str(stamps))}; exit 1",
+            2: f"date +%s.%N >>{shlex.quote(str(stamps))};"
+            ' head -c 524288 /dev/urandom >"$blobs/abc"; exit 0',
+        },
+        "exit 3",
+    )
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_STALL_S": 24, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    first, second = (float(s) for s in stamps.read_text().split())
+    assert second - first >= 2
+
+
+def real_download_python(bin_dir: Path, fake_hub: Path, logs: Path, outcomes: list[str]) -> None:
+    """The image's python3 as this test's own Python running the real DOWNLOAD_PY, with a
+    fake huggingface_hub (in `fake_hub`) ahead of the real one: call n of its
+    snapshot_download raises an HfHubHTTPError with status outcomes[n - 1] ("ok":
+    returns; "noimport": the package has no snapshot_download at all). Each call
+    appends its outcome to logs/hub_calls."""
+    pkg = fake_hub / "huggingface_hub"
+    pkg.mkdir(parents=True)
+    calls, count = logs / "hub_calls", logs / "hub_count"
+    if outcomes == ["noimport"]:
+        (pkg / "__init__.py").write_text("")
+    else:
+        (pkg / "__init__.py").write_text(
+            "from pathlib import Path\n"
+            "class _Response:\n"
+            "    def __init__(self, status_code):\n"
+            "        self.status_code = status_code\n"
+            "class HfHubHTTPError(OSError):\n"
+            "    def __init__(self, message, status_code):\n"
+            "        super().__init__(message)\n"
+            "        self.response = _Response(status_code)\n"
+            "def snapshot_download(repo_id, revision, ignore_patterns):\n"
+            f"    count = Path({str(count)!r})\n"
+            "    n = int(count.read_text()) + 1 if count.exists() else 1\n"
+            "    count.write_text(str(n))\n"
+            f"    outcome = {outcomes!r}[n - 1]\n"
+            f"    with open({str(calls)!r}, 'a') as f:\n"
+            "        f.write(outcome + '\\n')\n"
+            "    if outcome != 'ok':\n"
+            "        raise HfHubHTTPError(f'{outcome} Client Error for {repo_id}', int(outcome))\n"
+        )
+    stub(
+        bin_dir,
+        "python3",
+        f"export PYTHONPATH={shlex.quote(str(fake_hub))}\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "rc", "calls", "says"),
+    [
+        (["503", "ok"], 0, ["503", "ok"], "503 Client Error"),
+        (["404"], 1, ["404"], "HTTP 404: not a transient error"),
+        (["401"], 1, ["401"], "HTTP 401: not a transient error"),
+        (["noimport"], 1, [], "no huggingface_hub: not a transient error"),
+    ],
+)
+def test_download_py_tells_a_lasting_error_from_a_passing_one(
+    tmp_path: Path, outcomes: list[str], rc: int, calls: list[str], says: str
+) -> None:
+    w = engine_env_world(tmp_path)
+    real_download_python(tmp_path / "bin", tmp_path / "fake_hub", w["logs"], outcomes)
+    values = {**w["values"], **FAST_GUARD, "WEIGHTS_STALL_S": 12, "WEIGHTS_RESTARTS": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == rc, proc.stderr
+    hub_calls = w["logs"] / "hub_calls"
+    assert (hub_calls.read_text().split() if hub_calls.exists() else []) == calls
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert says in weights_log, weights_log
+    if rc:
+        assert "loom: weight download failed (exit 3); not restarted" in weights_log
+    else:
+        assert "loom: weight download failed (exit 1); restart 1 of 3" in weights_log
+    assert TOKEN not in weights_log + proc.stdout + proc.stderr
+
+
+def test_download_py_logs_hf_xets_read_timeout(tmp_path: Path) -> None:
+    # The first weights.log line shows the read timeout hf_xet actually took from
+    # HF_XET_CLIENT_READ_TIMEOUT (it needs the unit: a bare "30" is ignored).
+    hf_xet = pytest.importorskip("hf_xet")
+    if not hasattr(hf_xet, "XetConfig"):
+        pytest.skip("this hf_xet has no XetConfig")
+    w = engine_env_world(tmp_path)
+    real_download_python(tmp_path / "bin", tmp_path / "fake_hub", w["logs"], ["ok"])
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **w["values"]), env=w["env"]
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert re.search(
+        r"^loom: huggingface_hub \S+, hf_xet \S+, HF_HUB_DISABLE_XET=unset, "
+        r"hf_xet read timeout 0:00:30$",
+        weights_log,
+        re.MULTILINE,
+    ), weights_log
 
 
 def test_a_steady_download_is_never_restarted(tmp_path: Path) -> None:
