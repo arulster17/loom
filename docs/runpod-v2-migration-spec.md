@@ -990,7 +990,7 @@ Living passages to change (line numbers as of f47b705):
 - `docs/phase1-m4-spec.md`: citations `:70` (`runpod_reaper_lambda.py:21-23,61-64`),
   `:237` (`runpod_api.py:303`), `:403` (`runpod_reaper_lambda.py:66-67`); a prerequisite
   line: the migration merged and both reapers' dry runs pass on `/v2`; after merge, the M4
-  release becomes the migration's merge commit (§9 step 10).
+  release is a `main` commit at or after the smoke's fixes (§9 step 10).
 - `docs/phase1-runpod-plan.md`: `:202` (`ERROR`), `:320` (`cost`), `:350` ("`costPerHr`
   in v1, `cost` in v2"); `:154-155` optional (`runtime.ports`, GET by id).
 - `docs/how-to/add-gpu-type.md`: `:152-153` (a floor, sent as `gpu.minCudaVersion`; check
@@ -1225,8 +1225,10 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    `loom-bench-alerts` topic and its subscription; the reaper errors, not-running and
    queued-pod alarms; the queued-pod log metric filter), 1 changed (the RunPod reaper's v2
    code). The bench state now lives only on this PC (`infra/aws/bench/terraform.tfstate`,
-   gitignored); the MacBook's copies are retired: never apply the bench stack from the Mac
-   again. The Phase 0 results DB (41 experiments, $142.40) was found on neither machine;
+   gitignored); the MacBook's copies are to be retired: the user renames them on the Mac
+   (`terraform.tfstate*` to `*.moved-to-pc`, in its `infra/aws/bench`; not confirmed done as
+   of 2026-12-04, so a stale state may still sit there). Never apply the bench stack from
+   the Mac again. The Phase 0 results DB (41 experiments, $142.40) was found on neither machine;
    the user chose a fresh results DB (2026-12-04), so `bench/budget.yaml`'s `overall_cap`
    counts against an empty history (the effective cap is still the least of the
    experiment's `max_spend`, the per-experiment and the overall remaining). The bench
@@ -1274,7 +1276,9 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    step 1's apply succeeded with 0 pods, 0 volumes and 0 queued pods. During smoke run 1
    (step 7, 05:21 UTC): status 200, no `FunctionError`, `kept` 1 (the live smoke pod), one
    page each of pods, volumes and queued pods; during run 2 (about 10:55 UTC): `kept` 1,
-   the live pod. The serving half is still open.)*
+   the live pod. Serving half done 2026-12-03, right after step 2's apply: the dry-run
+   invoke of the serving reaper passed on v2, which also proves
+   `loom/platform/serving-runpod-key`.)*
 5. **Manager's key** (`loom/platform/poolmgr-runpod-key`): `GET /v2/pods?limit=1` from the
    box by Run Command, printing the status code only; or leave it to M4's C0.
    *(Done 2026-12-03: HTTP 200. The Run Command read the secret with the instance role
@@ -1287,7 +1291,8 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    the RunPod secret `hf_token` present, the AWS identity the IAM user used for
    presigning, settings load with the v2 URLs, clean tree. Results DB: step 1.)*
 7. *(Done 2026-12-04 in four runs: $3.87 by the bench account's balance ($143.0008 before
-   run 1, $139.1334 after run 4; the DB figures below sum to $3.91). The user approved the
+   run 1, $139.1334 after run 4; the DB accrual is $3.90, 3,904,562 micros in `bench_spend`;
+   the per-run figures below, rounded to cents, sum to $3.91). The user approved the
    re-runs that day, then chose to stop paying for smokes: no run passed end to end, but
    together they ran every v2 path live at least once (create, including a capacity 400
    and stock steering; GET and list; a runtime gap tolerated; REST `DELETE`; the TTL
@@ -1360,8 +1365,10 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    *(Funded with $50 by 2026-12-04; the user raised the bound to $50 the same day, M4
    spec P5 and §9 Q8: the balance is a backstop, M4's cap stays $35 and the guard 32.5.
    Auto-pay and auto-reload off: confirmed by the user 2026-12-04.)*
-10. **M4**: the M4 release becomes the migration's merge commit (update the M4 spec and
-    handoff); the user runs the `images` dispatch; M4's apply with
+10. **M4**: the M4 release is a `main` commit with the smoke's fixes (#61-#64, eb73cb9
+    or later) and M4's reaper-tail rule, not the migration's merge commit 137a509: #63
+    (the stall guards and start deadline) and #64 (the download restart) change the pool
+    manager, which M4 runs (M4 spec P16; update the handoff); the user runs the `images` dispatch; M4's apply with
     `serving_reaper_enabled = true`, `serving_reaper_dry_run = false` (P1a/P1b actions on).
     Both have the user's yes (M4 spec §9 Q1); confirm the unpause first.
 

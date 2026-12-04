@@ -20,7 +20,8 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
 
 Exit codes: 0 every item passed (or was recorded as not run) and no stop rule fired; 1
 otherwise; 2 a usage error (an `--only` that leaves out a dependency, a missing
-argument); 3 `plan` refused (§6: shorter steps or fewer load points, never a higher cap).
+argument); 3 `plan` refused (§6, "Bounds": never a higher cap; the reaper's tail sets the
+estimate on both models, so fewer steps cannot lower it: stop and go to the user).
 
 `run` also needs `--elastic-ip` (`loom-deploy acceptance --driver m4` passes it) and waits
 at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
@@ -29,9 +30,10 @@ The cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-1
 plan stays about $25); M4's open cap is $35 − M4-to-date − $1.25 x the FP8 smoke runs still
 allowed (PR #37). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
-cap), every exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no
-live pod with a 630 s fallback terminate from the poolmgr container, a failed or
-terminated row while waiting for readiness stops the wake, a 30 min no-capacity wait, the
+cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h), every
+exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
+with a 630 s fallback terminate from the poolmgr container, a failed or terminated row
+while waiting for readiness stops the wake, a 30 min no-capacity wait, the
 time boxes from the first create (8B 120 min, 70B 100 min), MANUAL steps at most 300 s,
 and the one-a-minute canaried trickle between steps, paused in counter windows.
 
