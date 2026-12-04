@@ -1221,6 +1221,18 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    neither mail. The queued-pod alarm's metric has no datapoint until a queued find; with
    missing data `notBreaching` it settles in `OK` (it may show `INSUFFICIENT_DATA` for the
    first minutes). `describe-alarms` for all three after about 45 minutes: all `OK`.
+   *(Done 2026-12-04 04:35 UTC from the Windows PC, Terraform 1.16.7: 6 added (the
+   `loom-bench-alerts` topic and its subscription; the reaper errors, not-running and
+   queued-pod alarms; the queued-pod log metric filter), 1 changed (the RunPod reaper's v2
+   code). The bench state now lives only on this PC (`infra/aws/bench/terraform.tfstate`,
+   gitignored); the MacBook's copies are retired: never apply the bench stack from the Mac
+   again. The Phase 0 results DB (41 experiments, $142.40) was found on neither machine;
+   the user chose a fresh results DB (2026-12-04), so `bench/budget.yaml`'s `overall_cap`
+   counts against an empty history (the effective cap is still the least of the
+   experiment's `max_spend`, the per-experiment and the overall remaining). The bench
+   results DB on this PC is a standalone container, `loom-bench-postgres` (postgres:16,
+   127.0.0.1:5433, volume `loom-bench_pgdata`), not compose: the dev stack's network pins
+   subnet 10.213.0.0/24, so a second compose project cannot create its network.)*
 2. **Platform apply.** In the gitignored `infra/aws/platform/terraform.tfvars`, set
    `ops_email = "ops@jacamar.dev"` and `site_email` = the current `ops_email` value (e.g.
    `site_email = "you@example.com"`). `site_email` (default `ops_email`; decided
@@ -1251,10 +1263,18 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    `loom-platform-h1-gateway-down` (actions on, 60 s period, ALARM and OK actions) at
    20:28:22 UTC; the next evaluation set it back to `OK` at 20:30:00;
    `describe-alarm-history` shows both transitions and a successful SNS action for each;
-   the user received both the ALARM and the OK mail at jacamar.ops@gmail.com. The bench
-   half (its subscription, and optionally its own delivery test) waits on step 1.)*
+   the user received both the ALARM and the OK mail at jacamar.ops@gmail.com.
+   Bench half done 2026-12-04: the user confirmed the `loom-bench-alerts` subscription;
+   `describe-alarms` at about 21:50 UTC: `loom-bench-runpod-reaper-errors`,
+   `loom-bench-runpod-reaper-not-running` and `loom-bench-runpod-reaper-queued-pod` all
+   `OK`.)*
 4. **Dry-run invokes** of both reapers (`{"dry_run": true}`, free): expect success, 0 Loom
    resources, the new log line. The serving one proves `loom/platform/serving-runpod-key`.
+   *(Bench half done 2026-12-04: the dry-run invoke of `loom-bench-runpod-reaper` after
+   step 1's apply succeeded with 0 pods, 0 volumes and 0 queued pods. During smoke run 1
+   (step 7, 05:21 UTC): status 200, no `FunctionError`, `kept` 1 (the live smoke pod), one
+   page each of pods, volumes and queued pods; during run 2 (about 10:55 UTC): `kept` 1,
+   the live pod. The serving half is still open.)*
 5. **Manager's key** (`loom/platform/poolmgr-runpod-key`): `GET /v2/pods?limit=1` from the
    box by Run Command, printing the status code only; or leave it to M4's C0.
    *(Done 2026-12-03: HTTP 200. The Run Command read the secret with the instance role
@@ -1262,11 +1282,57 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    header file (`-H @file`), so it was never in argv or the command output; only
    `http_status=200` was printed.)*
 6. **WSL bench setup**: `RUNPOD_API_KEY` (set without echo) and the results DB.
-7. *(Run 2026-12-04 as experiment 57733138 on 6b7128b, exit 8, $0.70: it found the
-   runtime gap, D4 "Runtime gaps", fixed in PR #61. The fakes model the gap, and the
-   bench falls back for any status that is not gone, so the fix does not depend on the
-   gap's unrecorded status. Only a re-run of the smoke on the fix (it needs the user's
-   yes) shows a gap is survived live; it may not hit one.)*
+   *(Done 2026-12-04 on WSL Ubuntu-24.04: `~/.loom-bench.env` holds no secrets; the bench
+   key is passed per command through `WSLENV`. Preflight: key found, bench account empty,
+   the RunPod secret `hf_token` present, the AWS identity the IAM user used for
+   presigning, settings load with the v2 URLs, clean tree. Results DB: step 1.)*
+7. *(Done 2026-12-04 in four runs: $3.87 by the bench account's balance ($143.0008 before
+   run 1, $139.1334 after run 4; the DB figures below sum to $3.91). The user approved the
+   re-runs that day, then chose to stop paying for smokes: no run passed end to end, but
+   together they ran every v2 path live at least once (create, including a capacity 400
+   and stock steering; GET and list; a runtime gap tolerated; REST `DELETE`; the TTL
+   watchdog's `podTerminate`; reaper dry runs; engine start, load jobs, evals,
+   divergence, the gate; the stall guard), so the migration counts as verified (user,
+   2026-12-04).
+   - Run 1: experiment 57733138, `main` 6b7128b, exit 8, $0.70 (DB accrual $0.6998;
+     balance drop $0.6986 once billing settled). vLLM pod `eruw78gepmmlqr` and SGLang pod
+     `8nfbs6eqvt7afw`, Secure 1x L40S, US-NC-1. Create and GET fields: `id`, `status`
+     `RUNNING`, `cost` 1.09, `gpu` `{count: 1, id: "NVIDIA L40S"}`, `cloud` `SECURE`,
+     `dataCenterId` `US-NC-1`, `mounts` `{}` (no `persistent`), `ports` `["22/tcp"]`;
+     `runtime` null until ready, then `runtime.ports` with 22/tcp (e.g.
+     103.196.86.16:53393). Pod-side sysinfo: `data_center` US-NC-1, `runpod_pod_id_set` 1,
+     `runpod_api_key_set` 1, `job_isolation` ok. The runner terminated both pods (REST
+     `DELETE` succeeded, no GraphQL fallback logged). Billing: `GET
+     /v2/billing/pods?podId=eruw78gepmmlqr` gave `totalAmount` $0.2868 for 941 s against
+     a DB accrual of $0.2883 (0.5%). Evals 1.0 on both cells at n=4; divergence KL 0.0005
+     nats, top-1 98.44%; gate inconclusive (expected at n=4). 9 of 36 load reps failed on
+     the runtime gap (D4 "Runtime gaps"), fixed by PR #61 (8a97ff5).
+   - Run 2: experiment bb8c6d53, `main` 8a97ff5, exit 1, $1.11, 0 runs. vLLM pod
+     `9wuce7pczqzwo7` (`dataCenterId` null in v2 GETs while RUNNING with 22/tcp mapped)
+     hung in the engine start before the engine printed anything (CPU and GPU util 0)
+     until its 60-min TTL; the pod's own TTL watchdog terminated it (GraphQL
+     `podTerminate` with the pod-scoped key; `HostLost` not-found after 3616 s). Fixed by
+     PR #62 (899ab7b: stall guards, a start deadline under the TTL), ported to the pool
+     manager by PR #63 (ce67d7c); `docs/runbook-runpod.md`, "An engine start that hangs
+     before the engine prints anything".
+   - Run 3: experiment 4efc4d31, `main` 899ab7b, exit 1 (130: a SIGINT raced the
+     failure), $0.99, 0 runs. The L40S create was refused with HTTP 400
+     `no_capacity=True`, detail `There are no longer any instances available.` (the
+     capacity regex matches it); stock appeared in EU-NL-1 after 92 s. The HF download
+     (`snapshot_download`) trickled (3.85 GB in 38 min, then 656 B/s) while a fresh curl
+     from the same pod got 10.4 MB/s; #62 failed the start cleanly at its TTL-limited
+     deadline (`weight download not done within the start's 3208s`). Fixed by PR #64
+     (eb73cb9): a stalled or trickling download restarts (64 MiB per 120 s, 3 restarts,
+     alternating xet and HTTP); runbook "A weight download that trickles".
+   - Run 4: experiment 56630e3b, `main` eb73cb9, exit 1, $1.11. A capacity 400 again,
+     EU-NL-1 after 62 s; `weights_ready` at 2759 s (46 min, about 6 MB/s), engine healthy
+     at 2888 s, 18 load runs completed, then the pod's TTL watchdog terminated it at
+     3615 s (`HostLost`). A full v2 pod JSON with `runtime` filled was saved for the
+     fake's fixture.
+   Why no clean pass: L40S stock was in EU-NL-1 only, and HF downloads there (about
+   6 MB/s) do not fit the smoke's 60-min TTL; run 1, in US-NC-1, downloaded within its
+   9-min cold start. Open follow-ups: the fake's fixture from the saved v2 pod JSON (a
+   small PR, §6.2); the download-speed risk for M4's 70B.)*
    **Paid smoke `runpod-smoke`** (approved, once, ≤ $2.25, clean `main` at the merge commit,
    `bench plan` first; stop and report on any failure, no retry without asking). While its
    pods run, one dry-run invoke of the bench reaper: expect success and `kept` equal to the
