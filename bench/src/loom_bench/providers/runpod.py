@@ -109,6 +109,15 @@ ENGINE_HOST = "127.0.0.1"
 STOP_TIMEOUT_S = 60
 # Weight download allowance on top of the engine's ready timeout (Llama 70B is ~141 GB).
 DOWNLOAD_ALLOWANCE_S = 3600
+# An engine start ends this long before the pod's TTL, leaving time to read its logs and
+# tear the pod down: a start that hangs fails with its stderr tail, not as HostLost when
+# the TTL watchdog terminates the pod (bb8c6d53).
+START_TTL_MARGIN_S = 300
+# The start script's own deadline comes this long before the runner's timeout, so the
+# script fails first, with its log tail.
+START_SCRIPT_MARGIN_S = 60
+# How long one nvidia-smi call in the start may take (it can hang on a broken GPU).
+SMI_TIMEOUT_S = 120
 # Run-time allowance for a job on top of its own time budget (Python + wheel install, drain).
 JOB_ALLOWANCE_S = 900
 LOAD_JOB_CMD = ("job", "run")
@@ -193,8 +202,10 @@ class RunpodSettings(BaseModel):
     # During that wait, how often to read RunPod's per-datacenter GPU availability; a
     # create goes out only when an allowed datacenter shows stock (`provision`).
     availability_poll_s: Annotated[float, Field(gt=0)] = 30.0
-    # Fail an engine start whose log has not grown for this long before it is healthy
-    # (874110b6 hung silently after NCCL init until the 1800 s ready timeout).
+    # Fail an engine start that makes no progress for this long before the engine is
+    # healthy: weights.log and the weights cache during the weights step, engine.log
+    # after launch (874110b6 hung silently after NCCL init until the 1800 s ready
+    # timeout; bb8c6d53 went silent before the engine until the pod's TTL).
     engine_stall_s: Annotated[int, Field(gt=0)] = 600
 
     @field_validator("hf_secret_name")
@@ -833,11 +844,30 @@ class RunpodProvider:
             check_host=check,
             ctl_root=runpod_layout.CTL_ROOT,
             sleep=self.sleep,
+            # A timed-out script keeps the markers it printed (a start's host facts).
+            stdout_on_timeout=True,
         )
 
     # -- engine -------------------------------------------------------------------
 
-    def engine_script(self, launch: EngineLaunch, *, warm: bool, weights: WeightsPlan) -> str:
+    @staticmethod
+    def start_allowance_s(launch: EngineLaunch, weights: WeightsPlan) -> int:
+        """How long an engine start may take, TTL aside: the ready timeout, plus the
+        download allowance when it fetches weights."""
+        return math.ceil(launch.ready_timeout_s) + (DOWNLOAD_ALLOWANCE_S if weights.fetch else 0)
+
+    def engine_script(
+        self,
+        launch: EngineLaunch,
+        *,
+        warm: bool,
+        weights: WeightsPlan,
+        start_timeout_s: int | None = None,
+    ) -> str:
+        """The rendered start_engine; `start_timeout_s` is the script's own deadline
+        (default: the full allowance less `START_SCRIPT_MARGIN_S`)."""
+        if start_timeout_s is None:
+            start_timeout_s = self.start_allowance_s(launch, weights) - START_SCRIPT_MARGIN_S
         return render_script(
             "start_engine",
             template_dir=TEMPLATE_DIR,
@@ -849,6 +879,8 @@ class RunpodProvider:
             SERVED_MODEL=launch.served_model,
             READY_TIMEOUT_S=math.ceil(launch.ready_timeout_s),
             ENGINE_STALL_S=self.settings.engine_stall_s,
+            START_TIMEOUT_S=start_timeout_s,
+            SMI_TIMEOUT_S=SMI_TIMEOUT_S,
             LOG_DIR=runpod_layout.LOG_DIR,
             STAGE_FILE=runpod_layout.STAGE_FILE,
             ENGINE_ENV=[f"{k}={v}" for k, v in sorted(launch.env.items())],
@@ -878,11 +910,36 @@ class RunpodProvider:
         # Every checkpoint the engine loads must be on the pod before it starts offline:
         # a warm restart onto a checkpoint no earlier start downloaded fetches it too.
         weights = self.weights.plan(host.host_id, launch, warm=warm)
-        timeout = math.ceil(launch.ready_timeout_s) + (DOWNLOAD_ALLOWANCE_S if weights.fetch else 0)
+        # End before the pod's TTL (with time to read the logs and tear down), so a start
+        # that hangs fails with its stderr tail rather than as HostLost with nothing.
+        allowance = self.start_allowance_s(launch, weights)
+        to_ttl = math.floor((host.ttl_at - self.clock()).total_seconds())
+        timeout = min(allowance, to_ttl - START_TTL_MARGIN_S)
+        if timeout <= START_SCRIPT_MARGIN_S:
+            stages = {k: round(v, 3) for k, v in controller.items()}
+            raise EngineStartFailed(
+                f"{host.host_id}: {to_ttl}s left to the pod's TTL: no time to start "
+                f"{launch.engine} {launch.served_model} (it keeps {START_TTL_MARGIN_S}s "
+                "for logs and teardown)",
+                stages=stages,
+                system={"pod_id": host.host_id},
+            )
+        if timeout < allowance:
+            log.info(
+                "%s: engine start limited to %ds (of %ds) by the pod's TTL",
+                host.host_id,
+                timeout,
+                allowance,
+            )
         try:
             stdout = await self._run(
                 host,
-                self.engine_script(launch, warm=warm, weights=weights),
+                self.engine_script(
+                    launch,
+                    warm=warm,
+                    weights=weights,
+                    start_timeout_s=timeout - START_SCRIPT_MARGIN_S,
+                ),
                 timeout_s=timeout,
                 what=f"start {launch.engine} {launch.served_model} ({launch.model_repo})",
             )

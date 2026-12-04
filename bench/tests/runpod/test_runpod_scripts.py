@@ -57,6 +57,8 @@ START_VARS: dict[str, Any] = {
     "SERVED_MODEL": "qwen3-8b",
     "READY_TIMEOUT_S": 1800,
     "ENGINE_STALL_S": 600,
+    "START_TIMEOUT_S": 5100,
+    "SMI_TIMEOUT_S": 120,
     "LOG_DIR": "/var/log/loom",
     "STAGE_FILE": "/var/lib/loom/stages",
     "ENGINE_ENV": ["VLLM_LOGGING_LEVEL=INFO"],
@@ -541,6 +543,167 @@ def test_start_engine_output_resets_the_stall_clock(tmp_path: Path) -> None:
     assert proc.returncode == 1
     assert "loom-error engine not healthy after 8s" in proc.stderr
     assert "stalled" not in proc.stderr
+
+
+# bb8c6d53 (2026-12-04): a cold start went silent before the engine printed anything
+# and polled for an hour until the pod's TTL watchdog terminated the pod (HostLost, no
+# pod-side log kept). ENGINE_STALL_S guarded only the engine's own output; now every
+# step of the start before health fails fast, with its log tail.
+
+
+def download_python(bin_dir: Path, body: str) -> None:
+    """A python3 for the weight steps (`python3 -c DOWNLOAD_PY repo rev ...`): logs a
+    line to weights.log (its stdout), then runs `body` with $HF_HOME set."""
+    stub(bin_dir, "python3", 'echo "Fetching 5 files for $3"\n' + body)
+
+
+def test_start_engine_fails_fast_when_the_weight_download_stalls(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    # A download that writes nothing more and never returns (a dead connection).
+    download_python(tmp_path / "bin", "exec sleep 120\n")
+    values = {**w["values"], "ENGINE_STALL_S": 3}
+    t0 = time.monotonic()
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 1
+    assert "loom-error weight download stalled: no progress for 3s" in proc.stderr
+    assert "Fetching 5 files for Qwen/Qwen3-8B" in proc.stderr  # weights.log's tail
+    assert time.monotonic() - t0 < 30
+    assert not (w["logs"] / "engine_args").exists()
+    # What the host reported before the stall is kept for engine_start_failed.
+    assert "loom-sys gpu_topology GPU0:X" in proc.stdout.splitlines()
+    assert "weights_ready" not in proc.stdout
+    assert TOKEN not in proc.stdout + proc.stderr
+
+
+def test_start_engine_fails_fast_when_a_cached_weights_check_stalls(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    download_python(tmp_path / "bin", "exec sleep 120\n")
+    values = {
+        **w["values"],
+        "WARM": 1,
+        "FETCH_WEIGHTS": [],
+        "CACHED_WEIGHTS": BF16,
+        "ENGINE_STALL_S": 3,
+    }
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error cached weights check stalled: no progress for 3s" in proc.stderr
+    assert not (w["logs"] / "engine_args").exists()
+
+
+def test_a_slow_download_that_keeps_writing_blobs_is_not_stalled(tmp_path: Path) -> None:
+    # With progress bars off, huggingface_hub logs nothing while a large file downloads:
+    # the growing *.incomplete blob in the cache is the only sign of progress.
+    w = engine_env_world(tmp_path)
+    download_python(
+        tmp_path / "bin",
+        'blobs="$HF_HOME/hub/models--Qwen--Qwen3-8B/blobs"; mkdir -p "$blobs"\n'
+        "for i in 1 2 3 4 5 6 7 8; do\n"
+        '  head -c 65536 /dev/urandom >>"$blobs/abc.incomplete"; sleep 1\n'
+        "done\n",
+    )
+    values = {**w["values"], "ENGINE_STALL_S": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+
+
+def test_a_slow_download_that_keeps_logging_is_not_stalled(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    download_python(
+        tmp_path / "bin", 'for i in 1 2 3 4 5 6 7 8; do echo "file $i"; sleep 1; done\n'
+    )
+    values = {**w["values"], "ENGINE_STALL_S": 3}
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+
+
+def test_a_download_past_the_starts_deadline_fails_with_its_log(tmp_path: Path) -> None:
+    # Progressing, but not done before the pod's TTL: the start's own deadline (the
+    # runner sets it from the TTL) fails it with the log tail, before the runner's
+    # timeout or the TTL watchdog ends it with nothing.
+    w = engine_env_world(tmp_path)
+    download_python(tmp_path / "bin", "while :; do echo still going; sleep 1; done\n")
+    values = {**w["values"], "ENGINE_STALL_S": 3, "START_TIMEOUT_S": 8}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error weight download not done within the start's 8s" in proc.stderr
+    assert "still going" in proc.stderr
+    assert time.monotonic() - t0 < 30
+
+
+def test_the_starts_deadline_also_bounds_the_health_wait(tmp_path: Path) -> None:
+    w = stalled_world(
+        tmp_path,
+        "while :; do echo loading; sleep 1; done\n",
+        ENGINE_STALL_S=3,
+        READY_TIMEOUT_S=600,
+        START_TIMEOUT_S=10,
+    )
+    t0 = time.monotonic()
+    try:
+        proc = run_bash(
+            render_script("start_engine", template_dir=DIR, **w["values"]),
+            env=w["env"],
+            timeout=40,
+        )
+    finally:
+        kill_engine(w["pidfile"])
+    assert proc.returncode == 1
+    assert "loom-error engine not healthy within the start's 10s" in proc.stderr
+    assert "loading" in proc.stderr
+    assert time.monotonic() - t0 < 30
+
+
+def test_start_engine_fails_fast_when_nvidia_smi_hangs(tmp_path: Path) -> None:
+    # A GPU or driver in a bad state can leave nvidia-smi blocked in the kernel, where
+    # not even SIGKILL ends it: the start must not wait on it.
+    w = engine_env_world(tmp_path)
+    stub(tmp_path / "bin", "nvidia-smi", "exec sleep 120\n")
+    values = {**w["values"], "SMI_TIMEOUT_S": 2}
+    t0 = time.monotonic()
+    proc = run_bash(
+        render_script("start_engine", template_dir=DIR, **values), env=w["env"], timeout=40
+    )
+    assert proc.returncode == 1
+    assert "loom-error nvidia-smi --query-gpu=name" in proc.stderr
+    assert "did not answer within 2s" in proc.stderr
+    assert time.monotonic() - t0 < 30
+    assert not (w["logs"] / "download_env").exists()
+
+
+def test_start_engine_reports_a_failing_nvidia_smi(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    stub(
+        tmp_path / "bin",
+        "nvidia-smi",
+        'echo "Unable to determine the device handle for GPU0: Unknown Error" >&2\nexit 15\n',
+    )
+    proc = run_bash(render_script("start_engine", template_dir=DIR, **w["values"]), env=w["env"])
+    assert proc.returncode == 1
+    assert "loom-error nvidia-smi --query-gpu=name --format=csv,noheader failed" in proc.stderr
+    assert "Unable to determine the device handle" in proc.stderr
 
 
 def test_start_engine_fails_when_the_job_user_can_read_proc1(tmp_path: Path) -> None:

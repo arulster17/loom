@@ -1,4 +1,4 @@
-# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON JOB_UID JOB_HOME SCAN_DIRS
+# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON JOB_UID JOB_HOME SCAN_DIRS
 # Download the weights this pod does not hold yet at their pinned revisions, start the
 # engine as a process in this container (RunPod has no Docker in the pod) bound to
 # loopback, wait until it serves one token, and prove the job user is isolated from
@@ -9,6 +9,11 @@
 # the HF token (every one on a cold start; on a warm restart those no earlier start on this
 # pod downloaded, e.g. the FP8 checkpoint after its BF16 baseline). CACHED_WEIGHTS: already
 # downloaded by an earlier start on this pod, checked offline (loom_bench.providers.weights).
+# Nothing before health may wait forever: a weights step with no progress for
+# ENGINE_STALL_S, an nvidia-smi call that does not answer within SMI_TIMEOUT_S, or the
+# whole start passing START_TIMEOUT_S (the runner sets it to end before the pod's TTL)
+# fails the start with the step's log tail. bb8c6d53 sat silent for an hour instead,
+# until the TTL watchdog terminated the pod and took its logs with it.
 
 DOWNLOAD_PY='import sys
 from huggingface_hub import snapshot_download
@@ -20,7 +25,56 @@ for repo, rev in zip(a[::2], a[1::2]):
 # Environment variable names that never reach the engine.
 SECRET_NAME_RE='TOKEN|SECRET|PASSWORD|CREDENTIAL|(^|_)KEY($|_)'
 
+start_deadline=$(($(date +%s) + START_TIMEOUT_S))
 mkdir -p "$LOG_DIR" "$WEIGHTS_DIR"
+: >>"$LOG_DIR/weights.log"
+
+# nvidia-smi "$@" on stdout, or fail the start. On a broken GPU or driver nvidia-smi can
+# block in the kernel, where neither timeout(1) nor SIGKILL ends it (and a command
+# substitution reading its output would wait as long): it runs in the background into a
+# file and is abandoned if it has not answered within SMI_TIMEOUT_S.
+smi() {
+  local out="$LOG_DIR/nvidia-smi.out" pid i
+  nvidia-smi "$@" >"$out" 2>"$LOG_DIR/nvidia-smi.log" </dev/null &
+  pid=$!
+  for ((i = 0; i < SMI_TIMEOUT_S * 10; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    fail "nvidia-smi $* did not answer within ${SMI_TIMEOUT_S}s: the GPU or its driver is hung"
+  fi
+  wait "$pid" || fail_log "nvidia-smi $* failed" "$LOG_DIR/nvidia-smi.log"
+  cat "$out"
+}
+
+# Wait for the background weights step $1 (logging to weights.log) and return its exit
+# status. With progress bars off, huggingface_hub logs nothing while a large file
+# downloads, so progress is growth of weights.log or of the weights cache (a download
+# writes its blobs there as *.incomplete). No progress for ENGINE_STALL_S, or the start's
+# deadline passing, kills the step and fails the start with weights.log's tail.
+wait_weights() {
+  local pid="$1" what="$2" seen now size last=""
+  seen=$(date +%s)
+  while kill -0 "$pid" 2>/dev/null; do
+    now=$(date +%s)
+    size="$(wc -c <"$LOG_DIR/weights.log") $(du -sk "$WEIGHTS_DIR" 2>/dev/null | cut -f1 || true)"
+    if [ "$size" != "$last" ]; then
+      last="$size"
+      seen=$now
+    elif [ $((now - seen)) -ge "$ENGINE_STALL_S" ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+      fail_log "$what stalled: no progress for ${ENGINE_STALL_S}s (weights.log and the weights cache did not grow)" "$LOG_DIR/weights.log"
+    fi
+    if [ "$now" -ge "$start_deadline" ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+      fail_log "$what not done within the start's ${START_TIMEOUT_S}s" "$LOG_DIR/weights.log"
+    fi
+    sleep 1
+  done
+  wait "$pid"
+}
 
 # The value of NAME in PID 1's environment, on stdout (captured, never echoed).
 proc1_value() {
@@ -41,18 +95,21 @@ image_python="$(PATH="$(proc1_value PATH)" && command -v python3)" || true
 [ -n "$image_python" ] || fail "python3 is not on the image's PATH"
 
 # The host's facts come first, so a start that fails or hangs still reports them
-# (the provider records them in engine_start_failed).
-gpus="$(nvidia-smi --query-gpu=name --format=csv,noheader | paste -sd, -)"
+# (the provider records them in engine_start_failed). Each smi call is an assignment,
+# so the first one that fails or hangs ends the start.
+gpus="$(smi --query-gpu=name --format=csv,noheader | paste -sd, -)"
 sysinfo gpus "$gpus"
-gpu_count="$(nvidia-smi --query-gpu=name --format=csv,noheader | grep -c .)"
+gpu_count="$(smi --query-gpu=name --format=csv,noheader | grep -c .)"
 sysinfo gpu_count "$gpu_count"
-sysinfo driver_version "$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1)"
-sysinfo cuda_version "$(nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+driver="$(smi --query-gpu=driver_version --format=csv,noheader | sed -n 1p)"
+sysinfo driver_version "$driver"
+cuda="$(smi | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+sysinfo cuda_version "$cuda"
 sysinfo kernel "$(uname -r)"
 # GPU-to-GPU links from `nvidia-smi topo -m`, one row per GPU: GPU0:X,SYS;GPU1:SYS,X.
 # SYS between GPUs means they sit on different CPU sockets (see the NCCL P2P note in
 # docs/runbook-runpod.md).
-topo="$(nvidia-smi topo -m 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk -v n="$gpu_count" '
+topo="$(smi topo -m | sed 's/\x1b\[[0-9;]*m//g' | awk -v n="$gpu_count" '
   $1 ~ /^GPU[0-9]+$/ {
     row = $1 ":"; self = 0
     for (i = 2; i <= n + 1; i++) { row = row (i > 2 ? "," : "") $i; if ($i == "X") self = 1 }
@@ -76,7 +133,8 @@ fi
 [ $((${#FETCH_WEIGHTS[@]} + ${#CACHED_WEIGHTS[@]})) -gt 0 ] || fail "the launch names no weights"
 if [ "${#CACHED_WEIGHTS[@]}" -gt 0 ]; then
   HF_HOME="$WEIGHTS_DIR" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 \
-    "$image_python" -c "$DOWNLOAD_PY" "${CACHED_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 \
+    "$image_python" -c "$DOWNLOAD_PY" "${CACHED_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
+  wait_weights $! "cached weights check" \
     || fail_log "weights for ${CACHED_WEIGHTS[*]} are not cached" "$LOG_DIR/weights.log"
 fi
 if [ "${#FETCH_WEIGHTS[@]}" -gt 0 ]; then
@@ -86,12 +144,10 @@ if [ "${#FETCH_WEIGHTS[@]}" -gt 0 ]; then
   case "$tok" in
     *'{{'*) fail "the RunPod secret for HF_TOKEN was not substituted" ;;
   esac
-  if ! HF_TOKEN="$tok" HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 \
-    "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1; then
-    tok=""
-    fail_log "weight download failed" "$LOG_DIR/weights.log"
-  fi
+  HF_TOKEN="$tok" HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
   tok=""
+  wait_weights $! "weight download" || fail_log "weight download failed" "$LOG_DIR/weights.log"
 fi
 stage weights_ready
 
@@ -127,14 +183,19 @@ engine_fail() {
 
 # Not healthy by the deadline, or no new engine output for ENGINE_STALL_S, fails the
 # start: a hang (874110b6 sat silent after NCCL init) fails fast instead of billing
-# until the ready timeout.
+# until the ready timeout. The start's own deadline bounds the wait too.
 deadline=$(($(date +%s) + READY_TIMEOUT_S))
+late="engine not healthy after ${READY_TIMEOUT_S}s"
+if [ "$deadline" -gt "$start_deadline" ]; then
+  deadline=$start_deadline
+  late="engine not healthy within the start's ${START_TIMEOUT_S}s"
+fi
 log_size=-1
 last_output=$(date +%s)
-until curl -fs -o /dev/null "http://127.0.0.1:$PORT/health"; do
+until curl -fs --max-time 10 -o /dev/null "http://127.0.0.1:$PORT/health"; do
   kill -0 "$engine_pid" 2>/dev/null || engine_fail "engine process exited"
   now=$(date +%s)
-  [ "$now" -lt "$deadline" ] || engine_fail "engine not healthy after ${READY_TIMEOUT_S}s"
+  [ "$now" -lt "$deadline" ] || engine_fail "$late"
   size=$(wc -c <"$LOG_DIR/engine.log" 2>/dev/null | tr -d ' ')
   if [ "${size:-0}" != "$log_size" ]; then
     log_size="${size:-0}"
@@ -146,7 +207,7 @@ until curl -fs -o /dev/null "http://127.0.0.1:$PORT/health"; do
 done
 stage engine_healthy
 
-curl -fsS -o /dev/null -H 'Content-Type: application/json' \
+curl -fsS --max-time "$ENGINE_STALL_S" -o /dev/null -H 'Content-Type: application/json' \
   -d "{\"model\":\"$SERVED_MODEL\",\"prompt\":\"Hello\",\"max_tokens\":1}" \
   "http://127.0.0.1:$PORT/v1/completions" || engine_fail "first completion failed"
 stage first_token

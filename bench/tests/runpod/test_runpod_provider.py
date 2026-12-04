@@ -28,6 +28,7 @@ from loom_bench.jobs import (
     TokenizerSpec,
 )
 from loom_bench.prices import load_prices
+from loom_bench.providers import runpod as runpod_mod
 from loom_bench.providers.base import EngineStartFailed, HostLost, HostRequest
 from loom_bench.providers.runpod import (
     GONE_STATES,
@@ -939,6 +940,68 @@ async def test_engine_stall_window_reaches_the_start_script(fake, s3, tmp_path) 
     await p.start_engine(host, vllm_launch(), warm=False)
     (script,) = ssh.scripts("start_engine")
     assert script_var(script, "ENGINE_STALL_S") == "600"
+    assert script_var(script, "SMI_TIMEOUT_S") == str(runpod_mod.SMI_TIMEOUT_S)
+
+
+def record_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The `timeout_s` of every `run_detached` the provider makes."""
+    seen: list[float] = []
+    real = runpod_mod.run_detached
+
+    async def recording(*a: Any, timeout_s: float, **kw: Any) -> str:
+        seen.append(timeout_s)
+        return await real(*a, timeout_s=timeout_s, **kw)
+
+    monkeypatch.setattr(runpod_mod, "run_detached", recording)
+    return seen
+
+
+async def test_the_engine_start_ends_before_the_pods_ttl(fake, s3, tmp_path, monkeypatch) -> None:
+    # bb8c6d53: a 60 min TTL, and a cold start allowed 1800 s ready + 3600 s download.
+    # It hung, polled until the TTL watchdog terminated the pod and failed as HostLost
+    # with no pod-side log. The start now times out (with its stderr tail) before the TTL,
+    # leaving time to collect logs and tear down; the script's own deadline comes first.
+    seen = record_timeouts(monkeypatch)
+    ssh = FakePodExec()
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, ssh=ssh, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request(ttl_s=3600))
+    t.now += timedelta(seconds=400)  # pod running and sshd up
+    await p.start_engine(host, vllm_launch(), warm=False)
+    (script,) = ssh.scripts("start_engine")
+    budget = 3600 - 400 - runpod_mod.START_TTL_MARGIN_S
+    assert seen == [budget]
+    assert budget < 1800 + runpod_mod.DOWNLOAD_ALLOWANCE_S
+    assert script_var(script, "START_TIMEOUT_S") == str(budget - runpod_mod.START_SCRIPT_MARGIN_S)
+
+
+async def test_a_start_far_from_its_ttl_keeps_its_full_allowance(
+    fake, s3, tmp_path, monkeypatch
+) -> None:
+    seen = record_timeouts(monkeypatch)
+    ssh = FakePodExec()
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, ssh=ssh, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request(ttl_s=8 * 3600))
+    await p.start_engine(host, vllm_launch(), warm=False)
+    full = 1800 + runpod_mod.DOWNLOAD_ALLOWANCE_S
+    assert seen == [full]
+    (script,) = ssh.scripts("start_engine")
+    assert script_var(script, "START_TIMEOUT_S") == str(full - runpod_mod.START_SCRIPT_MARGIN_S)
+
+
+async def test_an_engine_start_too_close_to_its_ttl_fails_before_it_runs(
+    fake, s3, tmp_path
+) -> None:
+    ssh = FakePodExec()
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, ssh=ssh, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request(ttl_s=3600))
+    t.now = host.ttl_at - timedelta(seconds=runpod_mod.START_TTL_MARGIN_S + 30)
+    with pytest.raises(EngineStartFailed, match="TTL") as e:
+        await p.start_engine(host, vllm_launch(), warm=False)
+    assert ssh.scripts("start_engine") == []
+    assert e.value.system["pod_id"] == host.host_id
 
 
 async def test_a_pod_serves_only_its_own_image(fake, s3, tmp_path) -> None:
