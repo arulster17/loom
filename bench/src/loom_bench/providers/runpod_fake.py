@@ -22,6 +22,12 @@ It models RunPod's REST API v2 (`https://api.runpod.io/v2`, docs/runpod-v2-migra
   smoke 57733138 (spec D4 "Runtime gaps"), where a pod that had served had no usable
   22/tcp for about 30 s; that run did not log the responses, so whether `runtime` was
   null, the status RUNNING, or the ports the same afterwards is not known.
+- Pods are built from a real, redacted v2 pod (`real_pod()`, `runpod_v2_pods/`), and a GET
+  by id of a mapped pod answers `runtime` as live: `uptime`, `cpu`, `gpus[]` (one per
+  GPU), `memory` and `ports[]`, the latter with RunPod's own `http` entry (private
+  19123, on an internal address) that live pods list although Loom asks for 22/tcp only.
+  Its place in `ports[]` varies live (runs 2 and 4 of 2026-12-04 listed it first, run 3
+  after 22/tcp): the fake lists it first, or last with `http_entry_last`.
 - `POST /v2/pods` checks the body against the vendored `CreatePodRequest` (422 with
   `errors`, as v2; `validate_creates=False` turns that off) and answers 201 with a
   `PROVISIONING` pod built from the body; the stored pod is RUNNING from then on.
@@ -84,6 +90,10 @@ VOLUME_TOO_YOUNG = "The volume was created less than five minutes ago; retry lat
 RUNNING_ACTIONS = ["stop", "restart", "terminate"]
 PROVISIONING_ACTIONS = ["start", "terminate"]
 _ACTION_RE = re.compile(rf"^{REST_PATH}/pods/[^/]+/action$")
+# RunPod's own port: every mapped pod of the 2026-12-04 smokes listed it in
+# `runtime.ports`, on an internal address (`runpod_v2_pods/`), but not always in the same
+# place (runs 2 and 4 first, run 3 after 22/tcp). Not a port Loom reads.
+RUNPOD_HTTP_ENTRY = {"private": 19123, "public": 60341, "type": "http", "ip": "198.51.100.1"}
 
 
 def rest_path(path: str) -> str:
@@ -102,13 +112,32 @@ def _check_path(path: str) -> None:
     )
 
 
-def create_response_fixture() -> dict[str, Any]:
-    """A v2 `POST /v2/pods` 201 answer (`Pod`): the spec's example with Loom's values,
-    `mounts: {}`. To be replaced by a real, redacted v2 answer after the first smoke
-    (docs/runpod-v2-migration-spec.md §9 step 7)."""
-    text = resources.files("loom_bench.providers").joinpath("runpod_fake_pod.json").read_text()
-    data: dict[str, Any] = json.loads(text)
+REAL_PODS = ("running", "running_no_datacenter")
+
+
+def real_pod(name: str = "running") -> dict[str, Any]:
+    """A real `GET /v2/pods/{id}` answer of a RUNNING pod with mapped ports, saved during
+    the 2026-12-04 smokes and redacted (`runpod_v2_pods/README.md`): `running` (run 4,
+    EU-NL-1) or `running_no_datacenter` (run 2, `dataCenterId` null). A fresh copy."""
+    if name not in REAL_PODS:
+        raise KeyError(f"no real pod {name!r}: one of {', '.join(REAL_PODS)}")
+    path = resources.files("loom_bench.providers").joinpath("runpod_v2_pods", f"{name}.json")
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     return data
+
+
+def create_response_fixture() -> dict[str, Any]:
+    """A v2 `POST /v2/pods` 201 answer (`Pod`): the real pod `real_pod()` as a create
+    answers it. No real create answer was saved, so the fields a create answer differs in
+    follow RunPod's 201 example: `status` PROVISIONING, `actions` start and terminate, and
+    `startedAt`, `runtime` and `ssh.direct` null. Everything else (keys, types, `mounts:
+    {}`) is the real pod's."""
+    pod = real_pod()
+    pod.update(
+        status="PROVISIONING", actions=list(PROVISIONING_ACTIONS), startedAt=None, runtime=None
+    )
+    pod["ssh"]["direct"] = None
+    return pod
 
 
 @dataclass(frozen=True)
@@ -205,8 +234,9 @@ class FakeRunpod:
     `volume_delete_status` (volume DELETE answers this, e.g. 409), `stock`/`stock_gpu`
     (GraphQL availability), `data_center_id` (a created pod's datacenter when the body
     names none), `validate_creates`, `queue_creates`, `edit_create_answer` (edits each 201
-    answer, not the stored pod), `check_responses`; and `runtime_gap` (GETs by id of a
-    ready pod that answer `runtime: null`).
+    answer, not the stored pod), `check_responses`, `http_entry_last` (a read lists
+    RunPod's `http` entry after the pod's own ports, as run 3 of 2026-12-04 did, instead of
+    first); and `runtime_gap` (GETs by id of a ready pod that answer `runtime: null`).
     """
 
     def __init__(
@@ -239,6 +269,7 @@ class FakeRunpod:
         self.queue_creates = False
         self.edit_create_answer: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
         self.check_responses = True
+        self.http_entry_last = False
         self.contract_errors: list[str] = []
         self._gets: dict[str, int] = {}
         self._ports: dict[str, tuple[str, dict[int, int]]] = {}
@@ -515,6 +546,8 @@ class FakeRunpod:
             {"private": p, "public": pub, "type": "tcp", "ip": ip}
             for p, pub in sorted(mapping.items())
         ]
+        if gap is None:
+            ports.insert(len(ports) if self.http_entry_last else 0, dict(RUNPOD_HTTP_ENTRY))
         if 22 in mapping:
             direct = {
                 "host": ip,
@@ -522,7 +555,15 @@ class FakeRunpod:
                 "username": "root",
                 "command": f"ssh root@{ip} -p {mapping[22]}",
             }
-        out["runtime"] = {"uptime": 0, "ports": ports}
+        gpu = out.get("gpu")
+        count = gpu.get("count", 1) if isinstance(gpu, dict) else 0
+        out["runtime"] = {
+            "uptime": 0,
+            "cpu": {"util": 0},
+            "gpus": [{"util": 0, "memoryUtil": 0} for _ in range(count)],
+            "memory": {"util": 0},
+            "ports": ports,
+        }
         if isinstance(out.get("ssh"), dict):
             out["ssh"]["direct"] = direct
         return out

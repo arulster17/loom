@@ -66,7 +66,7 @@ def test_create_get_list_and_delete() -> None:
 def test_fixture_pins_the_fields_the_provider_reads() -> None:
     pod = create_response_fixture()
     assert {"id", "name", "cost", "status", "env", "createdAt", "dataCenterId", "gpu"} <= set(pod)
-    assert pod["dataCenterId"] == "EUR-IS-2"
+    assert pod["dataCenterId"] == "EU-NL-1"  # the real pod's (run 4 of 2026-12-04)
     assert pod["mounts"] == {}
     assert pod["gpu"]["id"] == "NVIDIA L40S" and pod["gpu"]["count"] == 1
     assert pod["cloud"] == "SECURE"

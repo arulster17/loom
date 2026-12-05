@@ -9,7 +9,7 @@
       "pytest.ini",
       "services/platform_common/src/loom_platform/testing.py",
       "bench/src/loom_bench/providers/runpod_fake.py",
-      "bench/src/loom_bench/providers/runpod_fake_pod.json",
+      "bench/src/loom_bench/providers/runpod_v2_pods/**",
       "bench/tests/**",
       "services/platform_common/tests/**",
       "services/gateway/tests/**",

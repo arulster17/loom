@@ -10,6 +10,8 @@ the top level of each response object and, for a pod, in its nested `runtime` (w
 `ports[]`, `gpus[]`, `cpu`, `memory`), `gpu`, `cpu`, `ssh` (with its endpoints) and
 `globalNetworking`, so an older port shape (GraphQL's `privatePort`/`publicPort`) is
 refused too; `assert_no_v1_keys` refuses the v1 field names anywhere in a body.
+`shape_diff` compares an answer with a real one (`runpod_fake.real_pod`) where the schema
+allows more than RunPod sends: key sets at every level and JSON types.
 
 Used by the fake RunPod (every response it sends, and every create body it receives) and
 by the contract tests. Never used outside tests.
@@ -145,3 +147,54 @@ def check(instance: Any, name: str, *, what: str | None = None) -> None:
     if problems:
         raise ContractError(f"{label} does not match {name}: " + "; ".join(problems[:20]))
     assert_no_v1_keys(instance, what=label)
+
+
+# Objects keyed by free names (a pod's `env`): only the types of their values count.
+MAP_PATHS = frozenset({"$.env"})
+
+
+def json_type(value: Any) -> str:
+    """The JSON type of a parsed value (`integer` and `number` apart, as the schema has them)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def shape_diff(got: Any, real: Any, _path: str = "$") -> list[str]:
+    """Where `got` is not shaped like `real` (empty when it is): the same JSON type at
+    every path, the same keys in every object, and every array item shaped like `real`'s
+    first item (an empty array on either side matches any array). Values are not compared;
+    objects in `MAP_PATHS` are compared by the types of their values only."""
+    got_type, real_type = json_type(got), json_type(real)
+    if got_type != real_type:
+        return [f"{_path}: {got_type}, real {real_type}"]
+    out: list[str] = []
+    if isinstance(got, dict):
+        if _path in MAP_PATHS:
+            if got and real:
+                ref = next(iter(real.values()))
+                for key, value in got.items():
+                    out += shape_diff(value, ref, f"{_path}.{key}")
+            return out
+        out += [
+            f"{_path}.{k}: missing (the real answer has it)" for k in sorted(set(real) - set(got))
+        ]
+        out += [f"{_path}.{k}: not in the real answer" for k in sorted(set(got) - set(real))]
+        for key in sorted(set(got) & set(real)):
+            out += shape_diff(got[key], real[key], f"{_path}.{key}")
+    elif isinstance(got, list) and got and real:
+        for i, item in enumerate(got):
+            out += shape_diff(item, real[0], f"{_path}[{i}]")
+    return out

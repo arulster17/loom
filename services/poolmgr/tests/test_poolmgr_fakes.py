@@ -31,7 +31,7 @@ from poolmgr_faults import RunpodFaults
 
 from loom_bench.providers import runpod_contract as contract
 from loom_bench.providers.runpod_contract import ContractError
-from loom_bench.providers.runpod_fake import REST, rest_path
+from loom_bench.providers.runpod_fake import REST, real_pod, rest_path
 from loom_bench.providers.runpod_ssh import RemoteCommandError, SshTarget, run_detached
 from loom_poolmgr import scripts
 from loom_poolmgr.bootstrap import (
@@ -341,6 +341,23 @@ def test_serving_create_list_and_get_are_v2(serving: FakeServingRunpod) -> None:
     assert serving.creates() == [serving_body(model)]  # the positive sibling of `== []`
     assert serving.of(model) == [created["id"]]
     assert serving.contract_errors == []
+
+
+def test_serving_answers_are_shaped_like_a_real_v2_pod(serving: FakeServingRunpod) -> None:
+    """The real, redacted GET answer of the 2026-12-04 smoke (`real_pod()`): the serving
+    pod's read has its keys and JSON types at every level (its `runtime` with cpu, gpus,
+    memory and RunPod's http entry, first by default); the listing and the create answer are it
+    without `runtime` and `ssh.direct` (and the create answer without `startedAt`)."""
+    real = real_pod()
+    unmapped = {**real, "runtime": None, "ssh": {**real["ssh"], "direct": None}}
+    with http(serving) as c:
+        created = c.post("/pods", json=serving_body(unique_model_id())).json()
+        (listed,) = c.get("/pods").json()["pods"]
+        got = c.get(f"/pods/{created['id']}").json()
+    assert contract.shape_diff(got, real) == []
+    assert got["runtime"]["ports"][0]["type"] == "http" and set(mapped(got)) == {22, 8443}
+    assert contract.shape_diff(listed, unmapped) == []
+    assert contract.shape_diff(created, {**unmapped, "startedAt": None}) == []
 
 
 def test_a_v1_serving_body_is_refused_and_creates_no_pod(serving: FakeServingRunpod) -> None:
