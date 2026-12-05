@@ -94,6 +94,7 @@ from loom_bench.providers.runpod_ssh import (
     SshTarget,
     run_detached,
 )
+from loom_bench.providers.weights import checkpoint_sizes, fetch_bytes
 from loom_poolmgr import scripts
 from loom_poolmgr.provider import Deployment
 
@@ -140,6 +141,19 @@ SMI_TIMEOUT_S = 120
 WEIGHTS_STALL_S = 120
 WEIGHTS_MIN_PROGRESS_BYTES = 64 * 1024 * 1024
 WEIGHTS_RESTARTS = 3
+# serve_engine's too-slow check, as the bench's (`loom_bench.providers.runpod`, same
+# number and reasons): from its second WEIGHTS_STALL_S window on, a download whose bytes
+# left (WEIGHTS_EXPECTED_BYTES: the registry row's `hf.size_bytes`) cannot finish at its
+# measured rate within 5/4 of the time to START_TIMEOUT_S less this allowance (kept for
+# the engine) is restarted once on the other transport, then fails the start with the
+# measured and needed rates (at once, with no restart, when under WEIGHTS_STALL_S is left
+# to the deadline less the allowance). M4's bootstrap_timeout_s (1200 s) needs ~84-145
+# MB/s for the 70B FP8's 72.7 GB; a 6 MB/s host (EU-NL-1, 2026-12-04) now fails about
+# 8 min into serve_engine (two windows, the restart, two more) instead of at its
+# deadline. 60 s is under every measured engine start (8B 80-150 s, 70B 133-139 s), so
+# the check errs toward letting a download run. serve_engine gets no rate floor
+# (WEIGHTS_MIN_BYTES_PER_S 0): its deadline is the bootstrap's, which the check sees.
+WEIGHTS_ENGINE_ALLOWANCE_S = 60
 # The most of serve_engine's stderr tail the manager logs (its fail_log tails are 50 or
 # 100 lines).
 ENGINE_LOG_TAIL_CHARS = 20_000
@@ -355,10 +369,11 @@ def engine_script(
     argv = engine_process_argv(launch, host="127.0.0.1")
     if launch.engine == "vllm" and PROMPT_TOKENS_DETAILS not in argv:
         argv.append(PROMPT_TOKENS_DETAILS)
+    fetch = launch_weights(launch)
     return scripts.render(
         "serve_engine",
         WARM=0,
-        FETCH_WEIGHTS=[x for pair in launch_weights(launch) for x in pair],
+        FETCH_WEIGHTS=[x for pair in fetch for x in pair],
         CACHED_WEIGHTS=[],
         WEIGHTS_DIR=runpod_layout.WEIGHTS_DIR,
         PORT=ENGINE_PORT,
@@ -368,6 +383,11 @@ def engine_script(
         WEIGHTS_STALL_S=WEIGHTS_STALL_S,
         WEIGHTS_MIN_PROGRESS_BYTES=WEIGHTS_MIN_PROGRESS_BYTES,
         WEIGHTS_RESTARTS=WEIGHTS_RESTARTS,
+        # The registry row's checkpoint only: a speculative draft's size is unknown, which
+        # turns the check off (`fetch_bytes`).
+        WEIGHTS_EXPECTED_BYTES=fetch_bytes(fetch, checkpoint_sizes([model.spec])),
+        WEIGHTS_ENGINE_ALLOWANCE_S=WEIGHTS_ENGINE_ALLOWANCE_S,
+        WEIGHTS_MIN_BYTES_PER_S=0,
         START_TIMEOUT_S=int(start_timeout_s),
         SMI_TIMEOUT_S=SMI_TIMEOUT_S,
         LOG_DIR=runpod_layout.LOG_DIR,

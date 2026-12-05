@@ -376,6 +376,54 @@ Now (`start_engine.sh`'s `wait_weights`, the same in the pool manager's
 
 If restarts recur on one datacenter, leave it out of `provider.data_center_ids`.
 
+### A weight download too slow to finish
+
+On 2026-12-04 the fourth `runpod-smoke` run (`56630e3b`, EU-NL-1) downloaded at a steady
+~6 MB/s: far above the stall guard's floor, so nothing fired, and Qwen3-8B's 16 GB took
+46 min; the run then hit its TTL. M4's 70B FP8 (72.7 GB) needs ~84-145 MB/s to fit its
+1200 s bootstrap, so a host like that would only fail at the start's deadline, with
+neither bytes nor rate in the error. Now `wait_weights` (the same in both scripts) also
+checks the download's speed when the start knows the size of what it fetches
+(`WEIGHTS_EXPECTED_BYTES`: the registry's `hf.size_bytes` of the checkpoints this start
+downloads; 0, the check off, when any is unknown, such as a speculative draft):
+
+- at the end of each 120 s window (`WEIGHTS_STALL_S`) of an attempt from its second on,
+  so the first verdict comes 240 s in and a slow start (hf_xet's ramp-up) is never
+  judged alone, the rate is the larger of that window's and the attempt's average, so a
+  lull after a burst does not read as slow either. A window in which the cache shrank
+  (XFS frees a finished file's preallocation; a file removed) gives no verdict, and the
+  attempt's average keeps the bytes that landed before it. Bytes done are those in the
+  fetched repos' cache folders, so complete files kept from an earlier attempt, or
+  already on the pod, count;
+- the download is too slow when, at that rate, the bytes left need more than 5/4 of the
+  time to the start's deadline less 60 s (`WEIGHTS_ENGINE_ALLOWANCE_S`, kept for the
+  engine: under every engine start measured, 80-150 s, so the check errs toward letting
+  a download run), or when the rate is under the run's floor (`WEIGHTS_MIN_BYTES_PER_S`,
+  the provider spec's `weights_min_bytes_per_s`; none by default, and none in the pool
+  manager). A download somewhat short of the needed rate (within the 5/4) is left to
+  run, and fails at the deadline if it does not make it;
+- the first time, it is restarted like a stall (`loom: weight download too slow: <rate>
+  B/s, needs <rate> B/s to finish 60s before the start's deadline; <bytes> of <bytes>
+  bytes done; restart 1 of 3`): on the other transport and fresh connections, its
+  partial files removed. That restart is one of the 3 (`WEIGHTS_RESTARTS`). Too slow
+  again, the start fails at once (`weight download too slow: …; after a too-slow
+  restart`); so it does with no restart left (`…; no restart left`) or with under 120 s
+  to the deadline less 60 s (`…; too late for a restart`: a restart could neither fetch
+  its removed partial files again in time nor be judged). A ~6 MB/s host fails a 70B
+  start about 8 min in (two windows, the restart, two more);
+- the start's deadline error now says how far the download got (`weight download not
+  done within the start's Ns: <bytes> of <bytes> bytes done, <rate> B/s over the last
+  <s>s`, or the cache's size when the weights' size is unknown).
+
+The deadline check is per start: it knows the start's deadline, not the work the run
+still has after it (the FP8 smoke's warm restart onto its second checkpoint, its jobs).
+On a cold start whose deadline the pod's TTL sets, a download slow enough to leave no
+time for the rest passes it. A run like that sets a floor instead: `runpod-smoke-fp8`'s
+`weights_min_bytes_per_s` is 30 MB/s, a little over the ~25 MB/s its plan needs to
+fit its TTL (its yaml has the arithmetic), so a slow host fails it about 8 min into
+the download rather than at the TTL. If one datacenter fails this way, leave it out of
+`provider.data_center_ids`.
+
 ### A multi-GPU engine hangs at start (NCCL peer-to-peer)
 
 RunPod can place a multi-GPU pod's GPUs on both CPU sockets. On 2026-10-08 the first 70B
@@ -557,6 +605,17 @@ both cells' `engine_started` events, `quality` events for both, a `gate` event f
 `vllm-fp8` with a measured divergence, and no `quality_failed` or `divergence_failed`.
 What it cannot run (TP=4, the stored-baseline gate) is covered by the BF16 70B runs and
 offline tests (`bench/tests/runner/test_stored_baseline.py`, `test_fp8_70b.py`).
+It runs in US datacenters only (`provider.data_center_ids`, the user's decision of
+2026-12-04, M4 spec §9 Q9): on 2026-12-04 two runs of the 8B `runpod-smoke` (4efc4d31
+and 56630e3b, not runs of this smoke) landed in EU-NL-1, where downloads ran at ~6 MB/s,
+and this smoke's 25.8 GB (both checkpoints) would take about 72 min there, past its
+65 min TTL. Its `weights_min_bytes_per_s` (30 MB/s) fails a slow host in the US too,
+about 8 min into the download ("A weight download too slow to finish"). The list holds exact ids (the bench has no prefixes): US-MO-1
+and US-NC-1, where Secure L40S pods ran, and US-TX-3, US-TX-4 and US-KS-2, which the
+RunPod fakes use; add another US id after reading RunPod's per-datacenter stock (the
+free GraphQL `dataCenters` availability the provider polls, "No capacity, or a pod that
+never comes up"). A run that only waited for stock and got no pod costs about $0 and, in
+M4, is not one of the smoke's two runs.
 
 The 70B run is 2x H100 SXM (`llama-3.3-70b-h100-tp2-runpod.yaml`, BF16 reference and FP8
 on one pod, TP=2, FP8 gated in-run; approved 2026-10-08 with a $45 cap). It replaces the

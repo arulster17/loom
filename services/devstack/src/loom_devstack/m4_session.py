@@ -350,7 +350,8 @@ class SmokeRun:
 class M4Start:
     """`/var/lib/loom/acceptance/m4-start.json` (§3): when M4 started (written by the
     first session's C0, before its first create) and, from the 70B's C0, every FP8 smoke
-    run (the failed one too, at most two) with its reported cost, and that one passed."""
+    run that got a pod (the failed one too, at most two) with its reported cost, and that
+    one passed."""
 
     started_at: dt.datetime | None = None
     fp8_smoke_runs: list[SmokeRun] = field(default_factory=list)

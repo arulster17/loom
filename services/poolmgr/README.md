@@ -168,8 +168,19 @@ slower poll) still keeps its reason and log. With 120 s or less left before
   huggingface_hub and hf_xet versions and hf_xet's read timeout. Still stalled after the
   third restart: `weight download stalled: under 67108864 bytes in 120s after 3
   restarts`. A download that keeps landing 64 MiB every 120 s (a 70B shard
-  at any healthy speed) is never restarted; only the start's deadline ends it (`weight
-  download not done within the start's Ns`);
+  at any healthy speed) is never stalled. It can still be too slow: at the end of each
+  120 s window of an attempt from its second on (so a slow start is never judged alone),
+  when the bytes left of the row's `hf.size_bytes` (`WEIGHTS_EXPECTED_BYTES`) need more
+  than 5/4 of the time to the start's deadline less 60 s (`WEIGHTS_ENGINE_ALLOWANCE_S`,
+  kept for the engine) at the larger of the last window's and the attempt's rate, the
+  download is restarted once on the other transport (one of the 3), then fails the start
+  (`weight download too slow: <rate> B/s, needs <rate> B/s …; <bytes> of <bytes> bytes
+  done; after a too-slow restart`). With under 120 s to the deadline less 60 s it fails
+  at once (`…; too late for a restart`). A window in which the cache shrank gives no
+  verdict. A ~6 MB/s host (EU-NL-1, 2026-12-04) fails M4's 70B about 8 min into
+  `serve_engine` instead of at its deadline. The deadline's error gives the bytes and the
+  rate too (`weight download not done within the start's Ns: <bytes> of <bytes> bytes
+  done, <rate> B/s over the last <s>s`);
 - the engine: no new `engine.log` output for `bootstrap_stall_s` (`engine stalled …`), not
   healthy by the deadline, or a first completion with no answer within
   `bootstrap_stall_s`.

@@ -150,6 +150,15 @@ class RunpodProviderSpec(_Strict):
         default_factory=lambda: list[RunpodCudaVersion](["13.0"])
     )
     data_center_ids: Annotated[list[str], Field(min_length=1)] | None = None  # None: any
+    # A floor in bytes per second for the weight download of every engine start that
+    # fetches weights of known size (start_engine's too-slow check): slower, at the
+    # larger of its last window's and its attempt's rate, and the download is restarted
+    # once on the other transport, then fails the start. None: no floor; the check then
+    # judges only against the start's own deadline, which on a cold start the pod's TTL
+    # sets and which knows nothing of the run's later fetches and jobs. For a run whose
+    # downloads must leave time for the rest (runpod-smoke-fp8). Not part of the config
+    # hash (`_runpod_hardware`).
+    weights_min_bytes_per_s: PositiveInt | None = None
     # Set in the engine's environment (validated: no secret names). It is part of the
     # cell's launch, so its config hash. A multi-GPU pod must decide NCCL peer-to-peer
     # explicitly (see RUNPOD_NCCL_P2P_VARS): RunPod can place a pod's GPUs on both CPU

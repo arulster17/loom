@@ -1,4 +1,4 @@
-# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON JOB_UID JOB_HOME SCAN_DIRS
+# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON JOB_UID JOB_HOME SCAN_DIRS
 # Download the weights this pod does not hold yet at their pinned revisions, start the
 # engine as a process in this container (RunPod has no Docker in the pod) bound to
 # loopback, wait until it serves one token, and prove the job user is isolated from
@@ -15,7 +15,10 @@
 # or a first completion with no answer for ENGINE_STALL_S, or the whole start passing
 # START_TIMEOUT_S (the runner sets it to end before the pod's TTL) fails the start with
 # the step's log tail. bb8c6d53 sat silent for an hour instead, until the TTL watchdog
-# terminated the pod and took its logs with it.
+# terminated the pod and took its logs with it. A download too slow to finish
+# WEIGHTS_ENGINE_ALLOWANCE_S before START_TIMEOUT_S, or slower than the run's floor
+# WEIGHTS_MIN_BYTES_PER_S (0: none), fails early, after one restart on the other
+# transport, when WEIGHTS_EXPECTED_BYTES, its size, is known (wait_weights).
 
 DOWNLOAD_PY='import os, sys, traceback
 from importlib.metadata import PackageNotFoundError, version
@@ -105,9 +108,53 @@ kill_weights() {
   kill -KILL -- "-$weights_pid" 2>/dev/null || kill -KILL "$weights_pid" 2>/dev/null || true
 }
 
+# The bytes of the FETCH_WEIGHTS repos in the weights cache, on stdout: their hub folders
+# (complete blobs, which a restart keeps, and growing *.incomplete ones), written or
+# allocated, whichever is more. Another repo's files (CACHED_WEIGHTS, a warm restart's
+# earlier checkpoint) are not counted.
+fetched_bytes() {
+  local dirs=() d i written allocated
+  for ((i = 0; i < ${#FETCH_WEIGHTS[@]}; i += 2)); do
+    d="$WEIGHTS_DIR/hub/models--${FETCH_WEIGHTS[i]//\//--}"
+    [ -d "$d" ] || continue
+    case " ${dirs[*]-} " in *" $d "*) continue ;; esac
+    dirs+=("$d")
+  done
+  if [ "${#dirs[@]}" -eq 0 ]; then
+    echo 0
+    return 0
+  fi
+  written="$(du -scb "${dirs[@]}" 2>/dev/null | tail -n 1 | cut -f1)" || true
+  allocated="$(du -scB1 "${dirs[@]}" 2>/dev/null | tail -n 1 | cut -f1)" || true
+  written=${written:-0} allocated=${allocated:-0}
+  [ "$allocated" -le "$written" ] || written=$allocated
+  echo "$written"
+}
+
+# How far the weights step is, for an error line: with $1 (the expected bytes) set, the
+# fetched bytes against it, else the weights cache's size; and the rate since the epoch
+# $2, from the cache's size then, written $3 and allocated $4.
+weights_progress() {
+  local expected="$1" t0="$2" w0="$3" a0="$4" w a grown el
+  read -r w a <<<"$(weights_bytes)"
+  grown=$((w - w0))
+  [ $((a - a0)) -le "$grown" ] || grown=$((a - a0))
+  [ "$grown" -ge 0 ] || grown=0
+  el=$(($(date +%s) - t0))
+  [ "$el" -ge 1 ] || el=1
+  if [ "$expected" -gt 0 ]; then
+    echo "$(fetched_bytes) of $expected bytes done, $((grown / el)) B/s over the last ${el}s"
+  else
+    echo "$w bytes in the weights cache, $((grown / el)) B/s over the last ${el}s"
+  fi
+}
+
 # Run the weights step $1 (its name in errors), started by the function $2 (given the
-# attempt: 0, then 1, 2, ... on restarts), restarting it up to $3 times when it stalls
-# or fails; return its last attempt's exit status. With progress bars off,
+# attempt: 0, then 1, 2, ... on restarts), restarting it up to $3 times when it stalls,
+# fails or is too slow; return its last attempt's exit status. $4 is the size of the
+# weights it fetches in bytes (the FETCH_WEIGHTS repos', from the registry), or 0 when
+# unknown, which turns the too-slow check off; $5 is a floor rate in bytes per second
+# for that check, or 0 for none. With progress bars off,
 # huggingface_hub logs nothing while a large file downloads, so progress is bytes
 # landing in the weights cache, where blobs grow as *.incomplete: bytes written or bytes
 # allocated, whichever grew more. Written, because XFS reserves blocks far past a
@@ -125,17 +172,42 @@ kill_weights() {
 # delivers nothing after about 66 s, inside the stall window), after a pause of a
 # twelfth of WEIGHTS_STALL_S (10 s on a pod), so a short outage that fails each attempt
 # at once does not use up every restart; the pause counts against the next attempt's
-# stall window. An exit with DOWNLOAD_FATAL_RC is not restarted. A stall or failure
-# after the last restart, or the start's deadline passing, kills the step and fails the
-# start with weights.log's tail.
+# stall window. An exit with DOWNLOAD_FATAL_RC is not restarted.
+#
+# Too slow (smoke run 4, 2026-12-04: a steady 6 MB/s in EU-NL-1, well above the stall
+# guard, took 46 min for Qwen3-8B; M4's 70B needs ~84-145 MB/s to fit its bootstrap):
+# at the end of each WEIGHTS_STALL_S window of an attempt from its second on (so the
+# first verdict comes two windows in, and a slow start, such as hf_xet's ramp-up, is
+# never judged alone), the rate is the larger of the window's and the attempt's average,
+# so a lull after a burst (xet) does not read as slow either. A window in which the cache
+# shrank (XFS frees a finished file's preallocation; a file removed) gives no verdict,
+# and the attempt's base moves down by the drop, so the bytes that landed before still
+# count in its average. Bytes done are the fetched repos' (fetched_bytes: complete files
+# from an earlier attempt, or already in the cache, count). The download is too slow
+# when, at that rate, the bytes left need more than 5/4 of the time to the start's
+# deadline less WEIGHTS_ENGINE_ALLOWANCE_S (kept for the engine's start after the
+# weights), or when the rate is under the floor $5 (a run that has more to fetch and do
+# after this start than its deadline shows sets one). The first time, it is killed and
+# restarted as a stall is, so on the other transport (attempt parity) and fresh
+# connections; that restart is one of the $3. Too slow again on any later attempt, with
+# no restart left, or with under WEIGHTS_STALL_S to the deadline less the allowance (a
+# restart, its partial files removed, could neither fetch them again in time nor be
+# judged), the start fails at once with the measured and the needed rate and the bytes
+# done and expected, instead of at the deadline.
+#
+# A stall, failure or too-slow verdict after the last restart, or the start's deadline
+# passing (its error has the bytes and the rate), kills the step and fails the start
+# with weights.log's tail.
 wait_weights() {
-  local what="$1" launch="$2" restarts="$3" attempt=0 seen now el rc pause after=""
-  local base_w base_a cur_w cur_a grown stalled late
+  local what="$1" launch="$2" restarts="$3" expected="$4" floor="$5" attempt=0 seen now
+  local el rc pause base_w base_a cur_w cur_a grown stalled late after="" slow_restarted=0
+  local att_t att_w att_a win_t win_w win_a shrank rate win_rate done_b left avail slow why
   [ "$restarts" -eq 0 ] || after=" after $restarts restarts"
   late="$what not done within the start's ${START_TIMEOUT_S}s"
   "$launch" 0
   seen=$(date +%s)
   read -r base_w base_a <<<"$(weights_bytes)"
+  att_t=$seen att_w=$base_w att_a=$base_a win_t=$seen win_w=$base_w win_a=$base_a
   while :; do
     now=$(date +%s)
     if ! kill -0 "$weights_pid" 2>/dev/null; then
@@ -149,7 +221,8 @@ wait_weights() {
         echo "loom: $what failed (exit $rc); no restart left" >>"$LOG_DIR/weights.log"
         return "$rc"
       fi
-      [ "$now" -lt "$start_deadline" ] || fail_log "$late" "$LOG_DIR/weights.log"
+      [ "$now" -lt "$start_deadline" ] \
+        || fail_log "$late: $(weights_progress "$expected" "$att_t" "$att_w" "$att_a")" "$LOG_DIR/weights.log"
       attempt=$((attempt + 1))
       echo "loom: $what failed (exit $rc); restart $attempt of $restarts" >>"$LOG_DIR/weights.log"
       find "$WEIGHTS_DIR" -name '*.incomplete' -type f -delete 2>/dev/null || true
@@ -159,11 +232,13 @@ wait_weights() {
       "$launch" "$attempt"
       seen=$now
       read -r base_w base_a <<<"$(weights_bytes)"
+      att_t=$(date +%s) att_w=$base_w att_a=$base_a
+      win_t=$att_t win_w=$base_w win_a=$base_a
       continue
     fi
     if [ "$now" -ge "$start_deadline" ]; then
       kill_weights
-      fail_log "$late" "$LOG_DIR/weights.log"
+      fail_log "$late: $(weights_progress "$expected" "$att_t" "$att_w" "$att_a")" "$LOG_DIR/weights.log"
     fi
     read -r cur_w cur_a <<<"$(weights_bytes)"
     # A cache that shrank is measured from its new size.
@@ -187,6 +262,67 @@ wait_weights() {
       "$launch" "$attempt"
       seen=$(date +%s)
       read -r base_w base_a <<<"$(weights_bytes)"
+      att_t=$seen att_w=$base_w att_a=$base_a win_t=$seen win_w=$base_w win_a=$base_a
+      sleep 1
+      continue
+    fi
+    if [ "$expected" -gt 0 ] && [ $((now - win_t)) -ge "$WEIGHTS_STALL_S" ]; then
+      shrank=0
+      if [ "$cur_w" -lt "$win_w" ]; then
+        att_w=$((att_w - (win_w - cur_w))) shrank=1
+      fi
+      if [ "$cur_a" -lt "$win_a" ]; then
+        att_a=$((att_a - (win_a - cur_a))) shrank=1
+      fi
+      if [ "$shrank" -eq 0 ] && [ $((now - att_t)) -ge $((2 * WEIGHTS_STALL_S)) ]; then
+        win_rate=$((cur_w - win_w))
+        [ $((cur_a - win_a)) -le "$win_rate" ] || win_rate=$((cur_a - win_a))
+        win_rate=$((win_rate / (now - win_t)))
+        rate=$((cur_w - att_w))
+        [ $((cur_a - att_a)) -le "$rate" ] || rate=$((cur_a - att_a))
+        rate=$((rate / (now - att_t)))
+        [ "$win_rate" -le "$rate" ] || rate=$win_rate
+        done_b=$(fetched_bytes)
+        left=$((expected - done_b))
+        avail=$((start_deadline - now - WEIGHTS_ENGINE_ALLOWANCE_S))
+        slow=""
+        if [ "$left" -le 0 ]; then
+          :
+        elif [ "$avail" -le 0 ]; then
+          slow="$rate B/s, with under ${WEIGHTS_ENGINE_ALLOWANCE_S}s left before the start's deadline"
+        elif [ $((rate * avail * 5)) -lt $((left * 4)) ]; then
+          slow="$rate B/s, needs $(((left + avail - 1) / avail)) B/s to finish ${WEIGHTS_ENGINE_ALLOWANCE_S}s before the start's deadline"
+        elif [ "$rate" -lt "$floor" ]; then
+          slow="$rate B/s, under the run's floor of $floor B/s"
+        fi
+        if [ -n "$slow" ]; then
+          kill_weights
+          slow="$slow; $done_b of $expected bytes done"
+          why=""
+          if [ "$slow_restarted" -eq 1 ]; then
+            why="after a too-slow restart"
+          elif [ "$attempt" -ge "$restarts" ]; then
+            why="no restart left"
+          elif [ "$avail" -lt "$WEIGHTS_STALL_S" ]; then
+            why="too late for a restart"
+          fi
+          if [ -n "$why" ]; then
+            echo "loom: $what too slow: $slow; $why" >>"$LOG_DIR/weights.log"
+            fail_log "$what too slow: $slow; $why" "$LOG_DIR/weights.log"
+          fi
+          attempt=$((attempt + 1))
+          slow_restarted=1
+          echo "loom: $what too slow: $slow; restart $attempt of $restarts" >>"$LOG_DIR/weights.log"
+          find "$WEIGHTS_DIR" -name '*.incomplete' -type f -delete 2>/dev/null || true
+          "$launch" "$attempt"
+          seen=$(date +%s)
+          read -r base_w base_a <<<"$(weights_bytes)"
+          att_t=$seen att_w=$base_w att_a=$base_a win_t=$seen win_w=$base_w win_a=$base_a
+          sleep 1
+          continue
+        fi
+      fi
+      win_t=$now win_w=$cur_w win_a=$cur_a
     fi
     sleep 1
   done
@@ -281,7 +417,7 @@ fetch_weights() {
 }
 
 if [ "${#CACHED_WEIGHTS[@]}" -gt 0 ]; then
-  wait_weights "cached weights check" check_cached_weights 0 \
+  wait_weights "cached weights check" check_cached_weights 0 0 0 \
     || fail_log "weights for ${CACHED_WEIGHTS[*]} are not cached" "$LOG_DIR/weights.log"
 fi
 if [ "${#FETCH_WEIGHTS[@]}" -gt 0 ]; then
@@ -291,6 +427,7 @@ if [ "${#FETCH_WEIGHTS[@]}" -gt 0 ]; then
   esac
   tok=""
   wait_weights "weight download" fetch_weights "$WEIGHTS_RESTARTS" \
+    "$WEIGHTS_EXPECTED_BYTES" "$WEIGHTS_MIN_BYTES_PER_S" \
     || fail_log "weight download failed" "$LOG_DIR/weights.log"
 fi
 stage weights_ready

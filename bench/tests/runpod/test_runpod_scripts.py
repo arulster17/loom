@@ -61,6 +61,10 @@ START_VARS: dict[str, Any] = {
     "WEIGHTS_STALL_S": 120,
     "WEIGHTS_MIN_PROGRESS_BYTES": 64 * 1024 * 1024,
     "WEIGHTS_RESTARTS": 3,
+    # 0: the too-slow check off, so the stall and deadline tests see only their own guard.
+    "WEIGHTS_EXPECTED_BYTES": 0,
+    "WEIGHTS_ENGINE_ALLOWANCE_S": 60,
+    "WEIGHTS_MIN_BYTES_PER_S": 0,
     "START_TIMEOUT_S": 5100,
     "SMI_TIMEOUT_S": 120,
     "LOG_DIR": "/var/log/loom",
@@ -1141,6 +1145,217 @@ def test_a_download_past_the_starts_deadline_fails_with_its_log(tmp_path: Path) 
     assert "still going" in proc.stderr
     assert "stalled" not in proc.stderr
     assert time.monotonic() - t0 < 30
+
+
+# Smoke run 4 (2026-12-04, 56630e3b, EU-NL-1): a steady ~6 MB/s, far above the stall
+# guard's floor, took 46 min for Qwen3-8B's 16 GB and the run hit its TTL. With the
+# weights' size known (WEIGHTS_EXPECTED_BYTES, from the registry), a download that cannot
+# finish WEIGHTS_ENGINE_ALLOWANCE_S before the start's deadline at its measured rate, or
+# that is slower than the run's floor (WEIGHTS_MIN_BYTES_PER_S), judged from its second
+# window on, is restarted once on the other transport, then fails the start at once with
+# the rates and the bytes. The pool manager's serve_engine has the same wait_weights; its
+# tests cover more cases (services/poolmgr/tests/test_poolmgr_scripts_serve_engine.py).
+
+MiB = 1024 * 1024
+# The check shrunk for tests: windows of 2 s (FAST_GUARD's stall window), 128 MiB of
+# weights, a 40 s start, 2 s kept for the engine. 128 MiB in 38 s needs ~3.4 MiB/s.
+SLOW_CHECK: dict[str, Any] = {
+    **FAST_GUARD,
+    "WEIGHTS_EXPECTED_BYTES": 128 * MiB,
+    "WEIGHTS_ENGINE_ALLOWANCE_S": 2,
+    "START_TIMEOUT_S": 40,
+}
+# 512 KiB/s, forever: twice the stall guard's floor, and under a sixth of what is needed.
+SLOW = 'while :; do head -c 131072 /dev/zero >>"$blobs/abc.incomplete"; sleep 0.25; done'
+# 32 MiB/s (a sparse file grown 8 MiB at a time) to the whole 128 MiB in about 4 s.
+FAST = (
+    'for i in $(seq 16); do truncate -s +8M "$blobs/abc.incomplete"; sleep 0.25; done;'
+    ' mv "$blobs/abc.incomplete" "$blobs/abc"; exit 0'
+)
+
+
+def run_start(
+    w: dict[str, Any], timeout: float = 60, **over: Any
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return run_bash(
+            render_script("start_engine", template_dir=DIR, **{**w["values"], **over}),
+            env=w["env"],
+            timeout=timeout,
+        )
+    finally:
+        kill_engine(w["pidfile"])
+
+
+def test_a_download_too_slow_for_the_start_restarts_once_then_fails(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, SLOW)
+    t0 = time.monotonic()
+    proc = run_start(w, **SLOW_CHECK, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 1
+    m = re.search(
+        r"^loom-error weight download too slow: (\d+) B/s, needs (\d+) B/s to finish 2s "
+        r"before the start's deadline; (\d+) of 134217728 bytes done; after a too-slow "
+        r"restart$",
+        proc.stderr,
+        re.MULTILINE,
+    )
+    assert m, proc.stderr
+    rate, needed, done = (int(x) for x in m.groups())
+    assert 0 < rate < needed and 0 < done < 128 * MiB
+    assert attempts(w["logs"]) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+    ]
+    weights_log = (tmp_path / "log" / "weights.log").read_text()
+    assert re.search(r"too slow: .* bytes done; restart 1 of 3$", weights_log, re.MULTILINE)
+    assert "bytes done; after a too-slow restart" in weights_log
+    assert time.monotonic() - t0 < 25  # two windows on each attempt, not the start's 40 s
+    assert not (w["logs"] / "engine_args").exists()
+    assert TOKEN not in weights_log + proc.stdout + proc.stderr
+
+
+def test_a_too_slow_download_fast_enough_after_its_restart_completes(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {1: SLOW, 2: FAST}, "exit 3")
+    proc = run_start(w, **SLOW_CHECK, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-stage weights_ready ", proc.stdout, re.MULTILINE)
+    assert len(attempts(w["logs"])) == 2
+    assert (tmp_path / "log" / "weights.log").read_text().count("too slow") == 1
+
+
+def test_a_download_fast_enough_is_never_restarted(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {1: FAST}, "exit 3")
+    proc = run_start(w, **SLOW_CHECK, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w["logs"])) == 1
+    assert "too slow" not in (tmp_path / "log" / "weights.log").read_text()
+
+
+def test_a_download_under_the_runs_floor_restarts_once_then_fails(tmp_path: Path) -> None:
+    # 512 KiB/s would fetch these 12 MiB in time for the start's deadline, but the run
+    # (the FP8 smoke: a warm fetch and its jobs come after this start) sets a 1 MiB/s
+    # floor: one restart on the other transport, then the start fails with both rates.
+    # The 90 s start keeps the deadline's need (~200 KiB/s at the second verdict) far
+    # under the fake's rate, so a slowed fake under CI's load still fails on the floor
+    # alone (with a 40 s start the need was ~512 KiB/s, and a loaded run failed on it).
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, SLOW)
+    proc = run_start(
+        w,
+        timeout=100,
+        **{
+            **SLOW_CHECK,
+            "WEIGHTS_EXPECTED_BYTES": 12 * MiB,
+            "WEIGHTS_MIN_BYTES_PER_S": MiB,
+            "START_TIMEOUT_S": 90,
+        },
+    )
+    assert proc.returncode == 1
+    m = re.search(
+        r"^loom-error weight download too slow: (\d+) B/s, under the run's floor of 1048576 "
+        r"B/s; (\d+) of 12582912 bytes done; after a too-slow restart$",
+        proc.stderr,
+        re.MULTILINE,
+    )
+    assert m, proc.stderr
+    assert 0 < int(m.group(1)) < MiB
+    assert attempts(w["logs"]) == [
+        "attempt 1 HF_HUB_DISABLE_XET=unset",
+        "attempt 2 HF_HUB_DISABLE_XET=1",
+    ]
+
+
+def test_a_download_over_the_runs_floor_is_not_restarted(tmp_path: Path) -> None:
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {1: FAST}, "exit 3")
+    proc = run_start(w, **SLOW_CHECK, WEIGHTS_MIN_BYTES_PER_S=MiB)
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w["logs"])) == 1
+
+
+def test_too_slow_with_no_time_for_a_restart_fails_at_once(tmp_path: Path) -> None:
+    # The first verdict comes with under a window to the deadline less the 8 s kept for
+    # the engine: no restart, which could neither fetch the partial files again in time
+    # nor be judged; the start fails at once with the rate, not later at the deadline.
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, SLOW)
+    proc = run_start(w, **{**SLOW_CHECK, "WEIGHTS_ENGINE_ALLOWANCE_S": 8, "START_TIMEOUT_S": 13})
+    assert proc.returncode == 1
+    assert re.search(
+        r"^loom-error weight download too slow: \d+ B/s, .*; \d+ of 134217728 bytes done; "
+        r"too late for a restart$",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert len(attempts(w["logs"])) == 1
+    assert "not done within" not in proc.stderr
+
+
+def test_a_cache_that_shrank_keeps_the_attempts_average(tmp_path: Path) -> None:
+    # A burst, a side file removed in the second window (no verdict), then a lull that
+    # alone reads too slow: the attempt's average, its base moved down by the drop, says
+    # the download finishes in time, and it does.
+    w = engine_env_world(tmp_path)
+    attempts_python(
+        tmp_path / "bin",
+        w["logs"],
+        {
+            1: 'sleep 1; truncate -s 64M "$blobs/abc.incomplete";'
+            ' head -c 16777216 /dev/zero >"$blobs/side";'
+            ' for i in $(seq 16); do head -c 131072 /dev/zero >>"$blobs/abc.incomplete";'
+            ' sleep 0.25; done; rm -f "$blobs/side";'
+            ' for i in $(seq 28); do head -c 32768 /dev/zero >>"$blobs/abc.incomplete";'
+            ' sleep 0.25; done; truncate -s 128M "$blobs/abc.incomplete";'
+            ' mv "$blobs/abc.incomplete" "$blobs/abc"; exit 0'
+        },
+        "exit 3",
+    )
+    proc = run_start(
+        w, **{**SLOW_CHECK, "WEIGHTS_STALL_S": 3, "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024}
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w["logs"])) == 1
+    assert "too slow" not in (tmp_path / "log" / "weights.log").read_text()
+
+
+def test_with_the_weights_size_unknown_the_check_is_off(tmp_path: Path) -> None:
+    # WEIGHTS_EXPECTED_BYTES 0: the slow download runs to the start's deadline, whose
+    # error now says how far it got.
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, SLOW)
+    proc = run_start(w, **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 0, "START_TIMEOUT_S": 8})
+    assert proc.returncode == 1
+    assert re.search(
+        r"^loom-error weight download not done within the start's 8s: \d+ bytes in the "
+        r"weights cache, \d+ B/s over the last \d+s$",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert len(attempts(w["logs"])) == 1
+    assert "too slow" not in proc.stderr
+
+
+def test_the_deadline_error_says_the_bytes_done_and_the_rate(tmp_path: Path) -> None:
+    # A download already past its expected size is never too slow (nothing left): only
+    # the deadline ends this one, and its error names the bytes done against the size.
+    w = engine_env_world(tmp_path)
+    attempts_python(tmp_path / "bin", w["logs"], {}, SLOW)
+    proc = run_start(
+        w, **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 256 * 1024, "START_TIMEOUT_S": 8}
+    )
+    assert proc.returncode == 1
+    m = re.search(
+        r"^loom-error weight download not done within the start's 8s: (\d+) of 262144 "
+        r"bytes done, (\d+) B/s over the last \d+s$",
+        proc.stderr,
+        re.MULTILINE,
+    )
+    assert m, proc.stderr
+    assert int(m.group(1)) > MiB and int(m.group(2)) > 128 * 1024
+    assert "too slow" not in proc.stderr
 
 
 def test_the_starts_deadline_also_bounds_the_health_wait(tmp_path: Path) -> None:

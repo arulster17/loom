@@ -40,6 +40,7 @@ from loom_bench.providers.runpod import (
 )
 from loom_bench.providers.runpod_api import REST_URL, RunpodApiError
 from loom_bench.providers.runpod_ssh import RemoteCommandError, SshTarget
+from loom_bench.providers.weights import checkpoint_sizes, fetch_bytes
 from loom_bench.quality.sanity import SanityResult
 from loom_bench.quality.suite import Suite
 from loom_bench.quality.tasks.base import ItemResult
@@ -950,6 +951,67 @@ async def test_engine_stall_window_reaches_the_start_script(fake, s3, tmp_path) 
         runpod_mod.WEIGHTS_MIN_PROGRESS_BYTES
     )
     assert script_var(script, "WEIGHTS_RESTARTS") == str(runpod_mod.WEIGHTS_RESTARTS)
+
+
+async def test_the_weights_size_reaches_the_start_script(fake, s3, tmp_path) -> None:
+    # The too-slow check's WEIGHTS_EXPECTED_BYTES: the registry's size of what this start
+    # fetches (the cold start's BF16, a warm restart's FP8), 0 when it fetches nothing.
+    ssh = FakePodExec()
+    p = provider(fake, s3, tmp_path, ssh=ssh)
+    host = await p.provision(request())
+    await p.start_engine(host, vllm_launch(), warm=False)
+    await p.stop_engine(host)
+    await p.start_engine(host, fp8_launch(), warm=True)
+    await p.stop_engine(host)
+    await p.start_engine(host, vllm_launch(), warm=True)
+    cold, fp8, back = ssh.scripts("start_engine")
+    fp8_size = load_registry().get("qwen3-8b-fp8").hf.size_bytes
+    assert script_var(cold, "WEIGHTS_EXPECTED_BYTES") == str(QWEN.hf.size_bytes)
+    assert script_var(fp8, "WEIGHTS_EXPECTED_BYTES") == str(fp8_size)
+    assert script_var(back, "WEIGHTS_EXPECTED_BYTES") == "0"
+    assert script_var(cold, "WEIGHTS_ENGINE_ALLOWANCE_S") == str(
+        runpod_mod.WEIGHTS_ENGINE_ALLOWANCE_S
+    )
+    assert script_var(cold, "WEIGHTS_MIN_BYTES_PER_S") == "0"  # no floor by default
+
+
+async def test_the_specs_weights_floor_reaches_every_start(fake, s3, tmp_path) -> None:
+    # `weights_min_bytes_per_s` (the FP8 smoke's): the cold start's and the warm FP8
+    # fetch's too-slow check both get it.
+    ssh = FakePodExec()
+    spec = RunpodProviderSpec(kind="runpod", weights_min_bytes_per_s=30_000_000)
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=spec)
+    host = await p.provision(request())
+    await p.start_engine(host, vllm_launch(), warm=False)
+    await p.stop_engine(host)
+    await p.start_engine(host, fp8_launch(), warm=True)
+    cold, fp8 = ssh.scripts("start_engine")
+    assert script_var(cold, "WEIGHTS_MIN_BYTES_PER_S") == "30000000"
+    assert script_var(fp8, "WEIGHTS_MIN_BYTES_PER_S") == "30000000"
+    with pytest.raises(ValidationError):
+        RunpodProviderSpec(kind="runpod", weights_min_bytes_per_s=0)
+
+
+async def test_a_checkpoint_of_unknown_size_turns_the_check_off(fake, s3, tmp_path) -> None:
+    ssh = FakePodExec()
+    p = provider(fake, s3, tmp_path, ssh=ssh, weight_sizes={})
+    host = await p.provision(request())
+    await p.start_engine(host, vllm_launch(), warm=False)
+    (script,) = ssh.scripts("start_engine")
+    assert script_pairs(script, "FETCH_WEIGHTS") == [(QWEN.hf.repo, QWEN.hf.revision)]
+    assert script_var(script, "WEIGHTS_EXPECTED_BYTES") == "0"
+
+
+def test_fetch_bytes_sums_known_sizes_and_is_0_when_one_is_unknown() -> None:
+    a, b = ("o/a", "1" * 40), ("o/b", "2" * 40)
+    sizes = {a: 10, b: 32}
+    assert fetch_bytes([a, b], sizes) == 42
+    assert fetch_bytes([a, ("o/draft", "3" * 40)], sizes) == 0
+    assert fetch_bytes([], sizes) == 0
+    with pytest.raises(ValueError, match="not a positive number of bytes"):
+        fetch_bytes([a], {a: 0})
+    sizes = checkpoint_sizes(load_registry().models)
+    assert sizes[(QWEN.hf.repo, QWEN.hf.revision)] == QWEN.hf.size_bytes
 
 
 def record_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[float]:

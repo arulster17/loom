@@ -16,10 +16,12 @@ same downloads (`plan.Estimator.download_bytes`).
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from loom_bench.engines import launch_weights
 from loom_bench.providers.base import EngineLaunch
+from loom_bench.registry import ModelSpec
 
 Checkpoint = tuple[str, str]  # (HF repo, pinned revision)
 
@@ -27,6 +29,27 @@ Checkpoint = tuple[str, str]  # (HF repo, pinned revision)
 def flat(checkpoints: tuple[Checkpoint, ...]) -> list[str]:
     """`repo revision repo revision ...`, as the start scripts take them."""
     return [x for pair in checkpoints for x in pair]
+
+
+def checkpoint_sizes(specs: Iterable[ModelSpec]) -> dict[Checkpoint, int]:
+    """Each pinned checkpoint's size in bytes (`hf.size_bytes`), from registry rows."""
+    return {(s.hf.repo, s.hf.revision): s.hf.size_bytes for s in specs}
+
+
+def fetch_bytes(checkpoints: Iterable[Checkpoint], sizes: Mapping[Checkpoint, int]) -> int:
+    """The bytes a start downloads for `checkpoints`, for the start scripts' too-slow check
+    (`WEIGHTS_EXPECTED_BYTES`): the sum of their sizes, or 0 (the check off) when any
+    size is unknown (a checkpoint no registry row pins, such as a speculative draft) or
+    there is nothing to fetch. A size that is not a positive integer is an error."""
+    total = 0
+    for c in checkpoints:
+        size = sizes.get(c)
+        if size is None:
+            return 0
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"{c[0]}@{c[1]}: size {size!r} is not a positive number of bytes")
+        total += size
+    return total
 
 
 @dataclass(frozen=True)

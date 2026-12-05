@@ -20,7 +20,31 @@
 # stored-baseline gate, which is laptop-side code (no pod involved): tested end to end on
 # the mock provider (bench/tests/runner/test_stored_baseline.py), and `bench plan` of the
 # 70B spec loads and checks cf4d1614's real samples and reference before any spend.
-# bench/tests/runner/test_plan.py fails if this smoke and the 70B FP8 spec drift apart.
+# bench/tests/runner/test_fp8_70b.py fails if this smoke and the 70B FP8 spec drift apart.
+#
+# US datacenters only (the user's decision of 2026-12-04, docs/phase1-m4-spec.md §9 Q9):
+# M4 runs this smoke before its 70B session, and on 2026-12-04 two runs of the 8B
+# `runpod-smoke` (4efc4d31, 56630e3b; not runs of this smoke) landed in EU-NL-1, where
+# Hugging Face downloads ran at ~6 MB/s (one trickled at 656 B/s): this smoke's 25.8 GB
+# (Qwen3-8B 16.4 GB, then the FP8 checkpoint's 9.4 GB) would take about 72 min there,
+# past its 65 min TTL. US-NC-1 fetched Qwen3-8B within a 9 min cold start.
+# `data_center_ids` takes exact ids, not prefixes (the serving manager's
+# `data_center_prefixes` is its own), so this lists the US ids the repository knows:
+# US-MO-1 and US-NC-1 ran Secure 1x L40S pods (2026-10-06, 2026-12-03/04); US-TX-3,
+# US-TX-4 and US-KS-2 appear only in the RunPod fakes and tests, with no L40S run on
+# record. The stock wait creates only where an allowed datacenter lists L40S stock, so an
+# id with none costs nothing. A run that only waited for stock and never got a pod (~$0)
+# is not one of the smoke's two allowed runs in M4.
+#
+# A slow US host is possible too, and each start's own too-slow check would not catch it:
+# the cold start's deadline is the pod's TTL, and it knows nothing of the FP8 fetch and
+# the jobs after it. So the run sets a floor, `weights_min_bytes_per_s`: 30 MB/s. `bench
+# plan` puts the run at 3,041 s of its 3,900 s TTL with downloads at 150 MB/s, so the
+# 25.8 GB must come at about 25 MB/s or more for the rest to fit; the US hosts measured
+# so far ran at 149 MB/s or more. A download under the floor is restarted once on the
+# other transport, then fails the start: a ~6 MB/s host ends the run about 8 min into its
+# weight download instead of at its TTL (test_fp8_70b.py checks the floor against the
+# plan).
 name: runpod-smoke-fp8
 description: The 70B FP8 run's FP8 path at smoke scale on one L40S (Qwen3-8B BF16 vs its FP8-dynamic checkpoint).
 model: qwen3-8b
@@ -28,6 +52,8 @@ smoke: true
 provider:
   kind: runpod
   container_disk_gb: 80
+  data_center_ids: [US-MO-1, US-NC-1, US-TX-3, US-TX-4, US-KS-2]
+  weights_min_bytes_per_s: 30000000
 variants:
   # The BF16 registry checkpoint: the baseline, capturing the divergence reference.
   - name: vllm
