@@ -1346,8 +1346,10 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
      fake's fixture.
    Why no clean pass: L40S stock was in EU-NL-1 only, and HF downloads there (about
    6 MB/s) do not fit the smoke's 60-min TTL; run 1, in US-NC-1, downloaded within its
-   9-min cold start. Open follow-ups: the fake's fixture from the saved v2 pod JSON (a
-   small PR, §6.2); the download-speed risk for M4's 70B.)*
+   9-min cold start. Follow-ups: the fake's fixture from the saved v2 pod JSON, done by
+   PR #66 (9339357; two real `GET` answers, no create answer, §6.2); the download-speed
+   risk for M4's 70B, answered by the user in M4 spec §9 Q9 and built in PR #67
+   (076e3db).)*
    **Paid smoke `runpod-smoke`** (approved, once, ≤ $2.25, clean `main` at the merge commit,
    `bench plan` first; stop and report on any failure, no retry without asking). While its
    pods run, one dry-run invoke of the bench reaper: expect success and `kept` equal to the
@@ -1361,7 +1363,7 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    compare its DB accrual with RunPod's billing records for the two pods (`GET
    /v2/billing/pods`, a free read with the bench key), as the earlier smoke compared the
    balance drop (`docs/runbook-runpod.md:508`). Save one redacted v2 pod JSON to replace the fake's fixture in a
-   small follow-up PR. If `mounts.persistent` appears, stop and decide (D5).
+   small follow-up PR (done: PR #66). If `mounts.persistent` appears, stop and decide (D5).
 8. **Lease writer key** into `loom/platform/poolmgr-lease-writer`
    (`infra/aws/platform/README.md` "M4", operator step 2; a Windows-safe variant). Free,
    any time. *(Done 2026-12-03. Before: no access key on `loom-poolmgr-lease-writer`, no
@@ -1375,12 +1377,14 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    *(Funded with $50 by 2026-12-04; the user raised the bound to $50 the same day, M4
    spec P5 and §9 Q8: the balance is a backstop, M4's cap stays $35 and the guard 32.5.
    Auto-pay and auto-reload off: confirmed by the user 2026-12-04.)*
-10. **M4**: the M4 release is a `main` commit with the smoke's fixes (#61-#64, eb73cb9
-    or later), M4's reaper-tail rule, and the weight download's too-slow check with the
-    FP8 smoke's US pin and download floor (branch `fix-weights-too-slow`, M4 spec P16 and
-    §9 Q9), not the migration's merge commit 137a509: #63
+10. **M4**: the M4 release is `main` 076e3db (the merge of PR #67), with the smoke's
+    fixes (#61-#64), M4's serving balance and reaper-tail rules (#65), the fakes checked
+    against real v2 pods (#66), and the weight download's too-slow check with the FP8
+    smoke's US pin and download floor (#67; M4 spec P16 and §9 Q9), not the migration's
+    merge commit 137a509: #63
     (the stall guards and start deadline) and #64 (the download restart) change the pool
-    manager, which M4 runs (M4 spec P16; update the handoff); the user runs the `images` dispatch; M4's apply with
+    manager, which M4 runs (M4 spec P16; update the handoff); the user runs the `images`
+    dispatch on `main` while it is still 076e3db (not run as of 2026-12-04); M4's apply with
     `serving_reaper_enabled = true`, `serving_reaper_dry_run = false` (P1a/P1b actions on).
     Both have the user's yes (M4 spec §9 Q1); confirm the unpause first.
 
@@ -1469,10 +1473,14 @@ live queued-pod 404 text and the user's alarm choice; each says what changed and
 
 Open questions:
 
-21. The capacity `detail` text (no example in the spec; unknown until a refusal).
-22. Whether an omitted `mounts` creates a persistent volume (smoke step 7).
-23. Whether `podTerminate` accepts the pod-scoped key (it exists: §9 step 0, done 2026-12-03)
-    (M4 C15).
+21. *(Answered 2026-12-04, §9 step 7.)* The capacity `detail` text (no example in the
+    spec; unknown until a refusal): run 3's refusal was `There are no longer any instances
+    available.`, and the capacity regex matches it.
+22. *(Answered 2026-12-04, §9 step 7.)* Whether an omitted `mounts` creates a persistent
+    volume (smoke step 7): no; run 1's pods had `mounts` `{}`, with no `persistent`.
+23. *(Answered 2026-12-04, §9 step 7.)* Whether `podTerminate` accepts the pod-scoped key
+    (it exists: §9 step 0, done 2026-12-03) (M4 C15): yes; run 2's TTL watchdog terminated
+    its pod with GraphQL `podTerminate` and the pod-scoped key.
 24. Where the bench Terraform state and tfvars are (§9 step 1): probably the user's
     MacBook (user, 2026-12-03); copy them into this checkout's `infra/aws/bench`
     (gitignored) or apply there. Blocks the bench apply until confirmed.
