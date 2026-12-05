@@ -116,6 +116,10 @@ def test_flake_sessions_run_one_session_per_job() -> None:
     assert "for i in" not in cmd, "a session job runs one pytest session, not a loop"
     assert '--count 2 --repeat-scope session"' in cmd
     assert "-n auto $repeat" in cmd and "$FLAKE_FILES" in cmd
+    # Changed `podroot` files are repeated too (pytest.ini deselects them by default), and
+    # a missing Docker fails them instead of skipping them.
+    assert "-m 'not network and not acceptance'" in cmd
+    assert session["env"]["LOOM_TEST_REQUIRE_DOCKER"] == "1"
     assert '--junitxml="flake-$SESSION.xml"' in cmd
     assert "timeout -k 60 -s INT 420 " in cmd
     assert "nproc" in cmd, "no deliberate CPU load"
@@ -123,6 +127,13 @@ def test_flake_sessions_run_one_session_per_job() -> None:
     assert upload["if"] == "${{ !cancelled() }}"
     assert upload["with"]["name"] == "flake-session-${{ matrix.session }}"
     assert upload["with"]["path"] == "flake-${{ matrix.session }}.xml"
+
+
+def test_pod_scripts_job_runs_the_podroot_test_and_requires_docker() -> None:
+    job = load("ci.yml")["jobs"]["pod-scripts"]
+    assert job["env"]["LOOM_TEST_REQUIRE_DOCKER"] == "1"
+    cmd = runs(job)
+    assert "-m podroot services/poolmgr/tests/test_poolmgr_scripts_pod_root.py" in cmd
 
 
 def test_flake_check_reports_over_all_sessions() -> None:

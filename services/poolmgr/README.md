@@ -257,10 +257,18 @@ serving:
    finds, that the bootstrap one has `venv` and `pip`, and that they agree or the
    difference is harmless.
 2. **Users and isolation.** `useradd` exists and uids for `loomproxy` / `loomengine` are
-   free; `/etc/loom/proxy/*` is 0600 `loomproxy`; `serve_engine`'s check that
+   free; `/etc/loom/proxy/*` is 0600 `loomproxy` in `/etc/loom/proxy` (0700
+   `loomproxy`); the parents `/etc/loom` (0711) and `/opt/loom` (0755, the venv and the
+   weights) are root's and passable by both uids (`serve_bootstrap` sets them on every
+   run: under its `umask 077` a plain `mkdir` left them 0700 and failed the M4 8B
+   bootstrap on 2026-12-05; `test_poolmgr_scripts_pod_root.py`, CI job `pod-scripts`,
+   now runs both scripts as root with the real uids); `serve_engine`'s check that
    `loomengine` cannot read `/etc/loom/proxy/*` or `/proc/1/environ` passes (it prints
    `loom-sys engine_isolation ok`); the engine runs as `loomengine` bound to
-   `127.0.0.1:8000` with `HF_HUB_OFFLINE=1` after the download.
+   `127.0.0.1:8000` with `HF_HUB_OFFLINE=1` after the download. Its cwd is its home,
+   `/var/lib/loom/engine-home` (0700 `loomengine`), entered with `env -C` (coreutils
+   8.28+) after `setpriv` has dropped root; root's own steps, the weights step's Python
+   included, run from `/`, never from a directory `loomengine` can write.
 3. **Ports.** RunPod maps `8443/tcp` publicly (`public_port(pod, 8443)`, read from the
    pod's `runtime.ports` on `GET /v2/pods/{id}`, since listings carry no ports) next to
    `22/tcp`, on the same IP (a ready pod's read can lack a usable 22/tcp for a while, as
