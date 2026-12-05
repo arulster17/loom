@@ -64,10 +64,13 @@ mkdir -p "$LOG_DIR" "$WEIGHTS_DIR"
 # The engine's own writable home (compile and kernel caches), next to its pid file.
 ENGINE_HOME="$(dirname "$ENGINE_PIDFILE")/engine-home"
 install -d -m 0700 -o "$ENGINE_UID" -g "$ENGINE_UID" "$ENGINE_HOME"
-# The engine's cwd, which it inherits: the SSH session's (/root, 0700) is closed to it,
-# and vLLM resolves the relative repo id (pathlib raises on EACCES) and its spawned
-# workers chdir to it. Every path here is absolute.
-cd "$ENGINE_HOME"
+# Root's own cwd stays root-owned: never ENGINE_HOME, which the engine uid can write (the
+# weights step's `python3 -c` puts its cwd first on sys.path, so a module planted there
+# would run as root). The engine gets ENGINE_HOME as its cwd from `env -C`, after setpriv
+# has dropped root: the SSH session's (/root, 0700) is closed to it, and vLLM resolves
+# the relative repo id (pathlib raises on EACCES) and its spawned workers chdir to it.
+# Every path here is absolute.
+cd /
 # What the engine uid needs, checked as that uid before the download, so a directory
 # mode problem fails the start in seconds, not after the paid download.
 as_engine() {
@@ -76,7 +79,8 @@ as_engine() {
 }
 as_engine test -x "$WEIGHTS_DIR" \
   || fail "the engine uid cannot reach $WEIGHTS_DIR (check its parents' modes)"
-as_engine test -w "$ENGINE_HOME" || fail "the engine uid cannot write $ENGINE_HOME"
+as_engine env -C "$ENGINE_HOME" test -w . \
+  || fail "the engine uid cannot enter and write $ENGINE_HOME (env -C needs coreutils 8.28+)"
 
 # The value of NAME in PID 1's environment, on stdout (captured, never echoed).
 proc1_value() {
@@ -387,11 +391,22 @@ if [ "$WARM" = 0 ]; then
   sed 's/^/loom-stage /' "$STAGE_FILE"
 fi
 [ $((${#FETCH_WEIGHTS[@]} + ${#CACHED_WEIGHTS[@]})) -gt 0 ] || fail "the launch names no weights"
+# The engine's command, found on PID 1's PATH and runnable as the engine uid, with its
+# `#!` interpreter when it is a script: checked before the paid download too.
+engine_cmd_check='b="$(command -v "$1")" && [ -x "$b" ] || exit 1
+l=""; IFS= read -r l <"$b" || [ -n "$l" ] || exit 0
+case "$l" in "#!"*) set -- ${l#"#!"}; [ -x "$1" ] ;; esac'
+setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups --no-new-privs \
+  env -i PATH="$(proc1_value PATH)" /bin/sh -c "$engine_cmd_check" sh "${ENGINE_CMD[0]}" \
+  </dev/null >/dev/null 2>&1 \
+  || fail "the engine uid cannot run ${ENGINE_CMD[0]} or its interpreter (on PID 1's PATH)"
 
 # The weights step's launchers (wait_weights). The offline check of CACHED_WEIGHTS
-# ignores the attempt: it is never restarted.
+# ignores the attempt: it is never restarted. Root runs the image's Python here with its
+# cwd at / (set above) and PYTHONSAFEPATH=1 (Python 3.11+; older ones ignore it), so
+# nothing is imported from a directory another uid can write.
 check_cached_weights() {
-  HF_HOME="$WEIGHTS_DIR" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 \
+  PYTHONSAFEPATH=1 HF_HOME="$WEIGHTS_DIR" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 \
     setsid "$image_python" -c "$DOWNLOAD_PY" "${CACHED_WEIGHTS[@]}" >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
   weights_pid=$!
 }
@@ -405,8 +420,8 @@ check_cached_weights() {
 fetch_weights() {
   local no_xet=()
   [ $(($1 % 2)) -eq 0 ] || no_xet=(HF_HUB_DISABLE_XET=1)
-  HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 HF_XET_CLIENT_READ_TIMEOUT=30s \
-    setsid env ${no_xet[@]+"${no_xet[@]}"} "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" \
+  PYTHONSAFEPATH=1 HF_HOME="$WEIGHTS_DIR" HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    HF_XET_CLIENT_READ_TIMEOUT=30s setsid env ${no_xet[@]+"${no_xet[@]}"} "$image_python" -c "$DOWNLOAD_PY" "${FETCH_WEIGHTS[@]}" \
     >>"$LOG_DIR/weights.log" 2>&1 </dev/null &
   weights_pid=$!
 }
@@ -443,9 +458,11 @@ engine_env+=(${ENGINE_ENV[@]+"${ENGINE_ENV[@]}"})
 if [ -f "$ENGINE_PIDFILE" ] && kill -0 "$(cat "$ENGINE_PIDFILE")" 2>/dev/null; then
   fail "an engine is already running (pid $(cat "$ENGINE_PIDFILE"))"
 fi
-# Its own session and process group, so the whole tree can be signalled.
+# Its own session and process group, so the whole tree can be signalled; its cwd is
+# ENGINE_HOME, entered as the engine uid (`env -C`), root's stays /.
 setsid setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups --no-new-privs \
-  env -i "${engine_env[@]}" "${ENGINE_CMD[@]}" >>"$LOG_DIR/engine.log" 2>&1 </dev/null &
+  env -i -C "$ENGINE_HOME" "${engine_env[@]}" "${ENGINE_CMD[@]}" \
+  >>"$LOG_DIR/engine.log" 2>&1 </dev/null &
 engine_pid=$!
 echo "$engine_pid" >"$ENGINE_PIDFILE"
 stage engine_started

@@ -92,6 +92,9 @@ jobs:
     env:
       LOOM_TEST_DATABASE_URL: postgresql+psycopg://loom:loom@localhost:5432/loom_test
       LOOM_TEST_REDIS_URL: redis://localhost:6379/15
+      # A changed `podroot` file runs here too (Docker is on the runner): a missing Docker
+      # fails it instead of skipping it.
+      LOOM_TEST_REQUIRE_DOCKER: "1"
       FLAKE_FILES: ${{ needs.flake-files.outputs.files }}
       SESSION: ${{ matrix.session }}
     steps:
@@ -104,15 +107,17 @@ jobs:
       # per CPU next to `-n auto`'s workers gives each test about half the CPU it would
       # get alone. A session stops at the 7-minute limit (SIGINT; what its JUnit file
       # holds still counts, and the report warns about tests short of 20 runs). A failing
-      # test does not fail this job: flake-check judges. Exit 5: every changed test is
-      # network/acceptance, nothing to repeat.
+      # test does not fail this job: flake-check judges. `-m` selects `podroot` tests too
+      # (pytest.ini deselects them by default), so a changed pod-scripts container test is
+      # repeated like any other. Exit 5: every changed test is network/acceptance, nothing
+      # to repeat.
       - name: Changed tests x2 under CPU load
         run: |
           for _ in $(seq "$(nproc)"); do sh -c 'while :; do :; done' & done
           hogs=$(jobs -p)
           set +e
           repeat="--count 2 --repeat-scope session"
-          timeout -k 60 -s INT 420 .venv/bin/python -m pytest -q -n auto $repeat --junitxml="flake-$SESSION.xml" $FLAKE_FILES
+          timeout -k 60 -s INT 420 .venv/bin/python -m pytest -q -n auto -m 'not network and not acceptance' $repeat --junitxml="flake-$SESSION.xml" $FLAKE_FILES
           status=$?
           kill $hogs
           case $status in
@@ -314,12 +319,15 @@ jobs:
 
   # The serving pod's scripts run for real: serve_bootstrap and serve_engine as root with
   # the pod's two service uids (loomproxy, loomengine) in a throwaway container, with a
-  # stand-in proxy, engine and GPU (marker `podroot`, deselected elsewhere). The other
+  # stand-in proxy, engine and GPU (marker `podroot`, deselected by default). The other
   # script tests stub setpriv and run as one user, which hid the 0700 /opt/loom and
   # /etc/loom that failed the M4 8B session's bootstrap (2026-12-05). Free: no cloud.
+  # LOOM_TEST_REQUIRE_DOCKER turns a missing Docker into a failure, not a green skip.
   pod-scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      LOOM_TEST_REQUIRE_DOCKER: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0

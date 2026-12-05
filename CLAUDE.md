@@ -7,7 +7,7 @@
 ## Python (uv workspace; members in root `pyproject.toml`)
 - Always go through uv: `uv sync`, `uv run <tool>`. Add a dependency only to the member package that needs it.
 - Tests: `uv run pytest -q` (`-n auto` for parallel, as CI does). Pytest settings (testpaths, markers, default `-m`, 120 s timeout) live in `pytest.ini`.
-- `network` and `acceptance` are deselected by default; opt in with `-m network` / `-m acceptance` (a later `-m` replaces the default one). Both take minutes; `network` downloads wheels and datasets.
+- `network`, `acceptance` and `podroot` are deselected by default; opt in with `-m network` / `-m acceptance` / `-m podroot` (a later `-m` replaces the default one). The first two take minutes; `network` downloads wheels and datasets. `podroot` needs Linux Docker (CI only, job `pod-scripts`); it skips without Docker unless `LOOM_TEST_REQUIRE_DOCKER=1`.
 - Postgres/Redis tests skip silently when no server is reachable, so a green run can hide them (check the `s` count). Platform tests use `LOOM_TEST_DATABASE_URL` / `LOOM_TEST_REDIS_URL`, else the compose servers: `docker compose up -d postgres redis`. Bench `-m postgres` tests run only when `LOOM_TEST_DATABASE_URL` is set (e.g. `postgresql+psycopg://loom:loom@localhost:5432/loom`). Setting the variable turns an unreachable server into a failure.
 - Test files are named `test_<svc>_*.py` with no `__init__.py`: pytest imports them by base name, so names must be unique across the repo. Reuse `loom_platform.testing` fixtures (`pg`, `pg_url`, `redis_client`).
 - `uv sync --all-packages --extra lmeval` adds the lm-eval extra; a later plain `uv sync` removes it.
@@ -41,11 +41,15 @@ Job `m3-prod-stack` (free; needs Linux, Docker with compose 2.24+ and the networ
 ```
 uv run pytest -q -m acceptance --timeout 3000 services/devstack/tests/test_devstack_m3_prodstack.py
 ```
+Job `pod-scripts` (free; needs Linux and Docker) runs the serving pod's `serve_bootstrap` and `serve_engine` as root with the pod's real uids (loomproxy, loomengine) in a throwaway container, with stand-ins for the proxy, engine and GPU. It sets `LOOM_TEST_REQUIRE_DOCKER=1`, so a missing Docker fails it:
+```
+uv run pytest -q -m podroot services/poolmgr/tests/test_poolmgr_scripts_pod_root.py
+```
 
 Workflow `images` (`.github/workflows/images.yml`, not part of `ci`, manual dispatch only) builds the arm64 images, pushes them to ECR and uploads the release to the releases bucket, using AWS credentials from OIDC (environment `platform-images`, `main` only). It is Stage B (item B5): never dispatch it without the user's yes.
 
 Flaky tests (plan R15). Don't re-run CI to look for flakes:
-- On PRs, the test files the PR adds or changes run 20 times under CPU load. That is 10 parallel jobs `flake-session (1..10)`, each one pytest session with `-n auto --count 2` (pytest-repeat) and a 7-minute limit. Separate sessions are needed because pytest-repeat's copies share module-scoped fixtures. Job `flake-check` then reads all their JUnit files. It fails if a test both passed and failed (`scripts/flaky_report.py`), if a session job failed, or if no session wrote a JUnit file. A session that hits its limit only warns: the report lists the tests that ran fewer than 20 times. Both are skipped when no test file changed.
+- On PRs, the test files the PR adds or changes run 20 times under CPU load. That is 10 parallel jobs `flake-session (1..10)`, each one pytest session with `-n auto --count 2` (pytest-repeat; `podroot` tests included, `network` and `acceptance` not) and a 7-minute limit. Separate sessions are needed because pytest-repeat's copies share module-scoped fixtures. Job `flake-check` then reads all their JUnit files. It fails if a test both passed and failed (`scripts/flaky_report.py`), if a session job failed, or if no session wrote a JUnit file. A session that hits its limit only warns: the report lists the tests that ran fewer than 20 times. Both are skipped when no test file changed.
 - Workflow `flake-hunt` (`.github/workflows/flake-hunt.yml`, Mondays, or run it by hand) runs the full suite 3 times in shuffled order and opens or updates the issue labelled `flaky-tests`. It adds pytest-randomly with `uv run --with`. Never make pytest-randomly a dependency: once installed, it shuffles every run.
 Web app, from `apps/web`: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run test:integration` (real Postgres, migrated with `uv run loom-migrate`), `npm run build`.
 

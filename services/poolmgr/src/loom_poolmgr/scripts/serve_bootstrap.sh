@@ -88,7 +88,7 @@ install_bundle() {
 # Run "$@" as the proxy uid, as the proxy is started (for the checks before its start).
 as_proxy() {
   setpriv --reuid="$PROXY_UID" --regid="$PROXY_UID" --clear-groups --no-new-privs \
-    env -i PATH=/usr/bin:/bin "$@"
+    env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/nonexistent "$@" </dev/null
 }
 
 incoming=""
@@ -131,7 +131,9 @@ loom_bootstrap() {
   install_bundle "$incoming/proxy-bundle"
   # What the proxy uid needs, checked as that uid (a parent directory's mode included):
   # otherwise the proxy dies at its start, or at a reload, with only its log to say why.
-  as_proxy test -x "$PROXY_VENV/bin/loom-podproxy" \
+  # `--help` runs the console script, its venv's python and the interpreter that links
+  # to, as C13 does.
+  as_proxy "$PROXY_VENV/bin/loom-podproxy" --help >/dev/null 2>&1 \
     || fail "the proxy uid cannot run $PROXY_VENV/bin/loom-podproxy"
   for f in "${PROXY_FILES[@]}"; do
     as_proxy test -r "$PROXY_DIR/$f" || fail "the proxy uid cannot read $PROXY_DIR/$f"

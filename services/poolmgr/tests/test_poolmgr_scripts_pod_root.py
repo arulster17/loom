@@ -17,15 +17,20 @@ with a stand-in pod-scoped key in its environment, then, as a pod sees them:
    (an SSH session's cwd), with a stand-in proxy bundle: a `loom-podproxy` wheel that
    opens every file the real proxy opens, binds 0.0.0.0:8443 and re-reads them on SIGHUP;
 3. serve_bootstrap again (a re-key: `loom-proxy reloaded`);
-4. serve_engine with the production paths: stubs for the image's python3 (the weights
-   step, writing under umask 077), nvidia-smi and curl, and a stand-in engine that reads
-   its weights, writes its home, resolves a relative repo id against its cwd and serves
-   127.0.0.1:8000;
+4. serve_engine with the production paths, /opt/loom set back to 0700 first (it repairs
+   it itself): stubs for the image's python3 (the weights step, run as root, writing
+   under umask 077 and recording its cwd), nvidia-smi and curl, and a stand-in engine
+   that reads its weights, writes its home, resolves a relative repo id against its cwd
+   and serves 127.0.0.1:8000;
 5. the modes, owners and listeners, and what each uid can and cannot reach;
-6. a pod an earlier bootstrap left with 0700 parents, re-keyed: the bootstrap repairs them.
+6. a pod an earlier bootstrap left with 0700 parents, re-keyed: the bootstrap repairs them;
+7. the checks as each uid before a start: a venv the proxy uid cannot run fails the
+   bootstrap, weights the engine uid cannot reach fail serve_engine, each naming the path.
 
-Marker `podroot` (deselected by default; CI job `pod-scripts`): needs Docker and, the
-first time, the image pull. About a minute.
+Marker `podroot` (deselected by default; CI job `pod-scripts`, and the PR flake check
+when this file changes): needs Docker and, the first time, the image pull. About a
+minute. It skips without Docker unless LOOM_TEST_REQUIRE_DOCKER=1 (both CI jobs set it),
+which turns a missing Docker into a failure.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -62,6 +68,10 @@ SSH_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 POD_PATH = f"/stubs:{SSH_PATH}"
 
 
+# Set by the CI jobs that run this file: no working Docker is then a failure, not a skip.
+REQUIRE_DOCKER = os.environ.get("LOOM_TEST_REQUIRE_DOCKER") == "1"
+
+
 def _docker_ok() -> bool:
     if DOCKER is None:
         return False
@@ -71,7 +81,9 @@ def _docker_ok() -> bool:
         return False
 
 
-pytestmark = [pytest.mark.podroot, pytest.mark.timeout(900)]
+# One worker builds the container (`--dist loadgroup`), so a `-n` run starts one, not one
+# per worker. The limit leaves the CI job's own (15 min) room to report the hung step.
+pytestmark = [pytest.mark.podroot, pytest.mark.xdist_group("podroot"), pytest.mark.timeout(600)]
 
 # ---------------------------------------------------------------------------- stand-ins
 
@@ -116,8 +128,11 @@ def main():
 
 # The image's python3 as serve_engine's weights step (`python3 -c DOWNLOAD_PY repo rev
 # ...`, as root): a snapshot per pair, written under umask 077 (serve_engine opens it).
+# It records its cwd and PYTHONSAFEPATH: root's Python never runs with its cwd (first on
+# sys.path) in a directory the engine uid can write.
 PYTHON3_STUB = """#!/bin/bash
 umask 077
+echo "python3-stub cwd=$(pwd) safepath=${PYTHONSAFEPATH:-unset}"
 shift 2
 while [ $# -ge 2 ]; do
   d="$HF_HOME/hub/models--${1//\\//--}/snapshots/$2"
@@ -238,6 +253,7 @@ as proxy 10002 write_venv touch /opt/loom/proxy-venv/written
 awk 'NR > 1 && $4 == "0A" { print "listen", $2, $8 }' /proc/net/tcp
 sed 's/^/proxylog /' /opt/loom/proxy-venv.log
 sed 's/^/enginelog /' /var/log/loom/engine.log
+sed 's/^/weightslog /' /var/log/loom/weights.log
 """
 
 
@@ -348,6 +364,8 @@ class Pod:
     check: dict[str, list[str]]
     boot3: Run
     after_repair: dict[str, list[str]]
+    boot_denied: Run
+    engine_denied: Run
     outputs: list[str] = field(default_factory=list)
 
     def one(self, tag: str) -> str:
@@ -444,7 +462,9 @@ def _wait_for_reloads(c: Container, n: int) -> None:
 @pytest.fixture(scope="module")
 def pod() -> Iterator[Pod]:
     if not _docker_ok():
-        pytest.skip("needs a working docker")
+        if REQUIRE_DOCKER:
+            pytest.fail("LOOM_TEST_REQUIRE_DOCKER=1, but `docker info` fails")
+        pytest.skip("needs a working docker (LOOM_TEST_REQUIRE_DOCKER=1 makes this a failure)")
     c = Container()
     try:
         c.put(
@@ -465,6 +485,8 @@ def pod() -> Iterator[Pod]:
         boot1 = c.sh(stdin)
         boot2 = c.sh(stdin)
         _wait_for_reloads(c, 1)
+        # serve_engine repairs WEIGHTS_DIR's parent itself, bootstrap or not.
+        c.sh(b"chmod 700 /opt/loom\n")
         engine = c.sh(engine_script(), path=POD_PATH)
         check = c.sh(CHECK_SCRIPT.encode(), cwd="/")
         # A pod an earlier (unfixed) bootstrap left with 0700 parents, re-keyed.
@@ -477,7 +499,13 @@ def pod() -> Iterator[Pod]:
             b"grep 'reload failed' /opt/loom/proxy-venv.log | sed 's/^/reload_failed /' || true\n",
             cwd="/",
         )
-        runs = [boot1, boot2, engine, check, boot3, repaired]
+        # The checks as each uid, failing: a venv the proxy uid cannot pass (a re-key with
+        # the same bundle does not reinstall it), weights the engine uid cannot reach.
+        c.sh(b"chmod 700 /opt/loom/proxy-venv\n")
+        boot_denied = c.sh(stdin)
+        c.sh(b"chmod 700 /opt/loom/hf\n")
+        engine_denied = c.sh(engine_script(), path=POD_PATH)
+        runs = [boot1, boot2, engine, check, boot3, repaired, boot_denied, engine_denied]
         yield Pod(
             boot1=boot1,
             boot2=boot2,
@@ -485,6 +513,8 @@ def pod() -> Iterator[Pod]:
             check=_tagged(check.out),
             boot3=boot3,
             after_repair=_tagged(repaired.out),
+            boot_denied=boot_denied,
+            engine_denied=engine_denied,
             outputs=[r.out + r.err for r in runs],
         )
     finally:
@@ -516,6 +546,9 @@ def test_engine_starts_as_loomengine_and_reaches_its_weights(pod: Pod) -> None:
     assert "engine-standin ok uid=10003 cwd=/var/lib/loom/engine-home" in pod.check.get(
         "enginelog", []
     )
+    # Root's weights step ran from /, with PYTHONSAFEPATH, not from the engine's home.
+    stub_lines = [x for x in pod.check.get("weightslog", []) if x.startswith("python3-stub")]
+    assert stub_lines == ["python3-stub cwd=/ safepath=1"], pod.check.get("weightslog")
     listen = pod.check.get("listen", [])
     port = f"{bootstrap.ENGINE_PORT:04X}"
     assert f"0100007F:{port} 10003" in listen  # 127.0.0.1:8000, loomengine
@@ -568,3 +601,15 @@ def test_a_rekey_repairs_parents_an_earlier_bootstrap_left_0700(pod: Pod) -> Non
 def test_the_pod_key_is_never_printed(pod: Pod) -> None:
     for text in pod.outputs:
         assert POD_KEY not in text
+
+
+def test_the_checks_as_each_uid_fail_the_start_and_name_the_path(pod: Pod) -> None:
+    assert pod.boot_denied.rc == 1, pod.boot_denied.out
+    venv_bin = "/opt/loom/proxy-venv/bin/loom-podproxy"
+    assert f"loom-error the proxy uid cannot run {venv_bin}" in pod.boot_denied.err
+    assert "loom-proxy" not in pod.boot_denied.out
+    assert pod.engine_denied.rc == 1, pod.engine_denied.out
+    expected = "loom-error the engine uid cannot reach /opt/loom/hf (check its parents' modes)"
+    assert expected in pod.engine_denied.err.splitlines()
+    # Before the download: no weights step ran.
+    assert "loom-stage weights_ready" not in pod.engine_denied.out
