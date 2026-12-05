@@ -117,7 +117,7 @@ jobs:
           hogs=$(jobs -p)
           set +e
           repeat="--count 2 --repeat-scope session"
-          timeout -k 60 -s INT 420 .venv/bin/python -m pytest -q -n auto -m 'not network and not acceptance' $repeat --junitxml="flake-$SESSION.xml" $FLAKE_FILES
+          timeout -k 60 -s INT 420 .venv/bin/python -m pytest -q -n auto $repeat -m 'not network and not acceptance' --junitxml="flake-$SESSION.xml" $FLAKE_FILES
           status=$?
           kill $hogs
           case $status in
