@@ -656,13 +656,19 @@ echo "pid1_python ${q:-none}"
 if [ -n "$q" ]; then echo "pid1_python_version $(pyv "$q")"; fi
 v=/opt/loom/proxy-venv
 echo "venv_python_version $(pyv "$v/bin/python")"
-"$v/bin/loom-podproxy" --help </dev/null >/dev/null 2>&1
+# As the proxy uid, as serve_bootstrap starts it (root would pass a directory it cannot).
+(cd / && setpriv --reuid=@PROXY_UID@ --regid=@PROXY_UID@ --clear-groups --no-new-privs \
+  env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/nonexistent "$v/bin/loom-podproxy" --help \
+  </dev/null >/dev/null 2>&1)
 echo "podproxy_help_rc $?"
 for u in loomproxy loomengine; do
   echo "uid $u $(id -u "$u" 2>/dev/null || echo none) $(id -g "$u" 2>/dev/null || echo none)"
 done
 for f in /etc/loom/proxy/*; do
   if [ -e "$f" ]; then stat -c 'file %n %a %U' "$f"; fi
+done
+for d in /opt/loom /etc/loom /etc/loom/proxy; do
+  if [ -e "$d" ]; then stat -c 'dir %n %a %U' "$d"; fi
 done
 echo "listen_tool proc"
 "${p:-python3}" - <<'M4LISTENPY'
@@ -700,7 +706,31 @@ echo "engine_log_bytes $(stat -c %s /var/log/loom/engine.log 2>/dev/null || echo
 
 
 def setup_script() -> str:
-    return SETUP_SCRIPT.replace("@LISTEN_PY@", LISTEN_PY.strip())
+    return SETUP_SCRIPT.replace("@LISTEN_PY@", LISTEN_PY.strip()).replace(
+        "@PROXY_UID@", str(PROXY_UID)
+    )
+
+
+def dir_problems(dirs: dict[str, dict[str, str]]) -> list[str]:
+    """The proxy's and the engine's directories (serve_bootstrap): /opt/loom and /etc/loom
+    root's, passable by every uid (o+x) and writable by root only; /etc/loom/proxy 700
+    loomproxy."""
+    out = []
+    for path in ("/opt/loom", "/etc/loom"):
+        d = dirs.get(path)
+        if d is None:
+            out.append(f"no {path}")
+            continue
+        try:
+            mode = int(d["mode"], 8)
+        except ValueError:
+            mode = 0o7777
+        if d["owner"] != "root" or not mode & 0o001 or mode & 0o022:
+            out.append(f"{path} is {d['mode']} {d['owner']}, not root's with o+x and no g/o write")
+    d = dirs.get("/etc/loom/proxy")
+    if d != {"mode": "700", "owner": "loomproxy"}:
+        out.append(f"/etc/loom/proxy is {d}, not 700 loomproxy")
+    return out
 
 
 def python_of(text: str) -> tuple[str, str] | None:
@@ -745,6 +775,10 @@ def c13(ctx: SessionCtx, res: ItemResult) -> None:
     for v in f.get("file", []):
         path, mode, owner = [*v.rsplit(" ", 2), "", ""][:3]
         files[path] = {"mode": mode, "owner": owner}
+    dirs = {}
+    for v in f.get("dir", []):
+        path, mode, owner = [*v.rsplit(" ", 2), "", ""][:3]
+        dirs[path] = {"mode": mode, "owner": owner}
     socks = listeners(f.get("listen", []))
     engine_socks = [s for s in socks if s["port"] == ENGINE_PORT]
     proxy_socks = [s for s in socks if s["port"] == proxy_port]
@@ -765,6 +799,7 @@ def c13(ctx: SessionCtx, res: ItemResult) -> None:
         podproxy_help_rc=first(f, "podproxy_help_rc"),
         uids=uids,
         proxy_files=files,
+        proxy_dirs=dirs,
         listen_tool=first(f, "listen_tool"),
         listeners=socks,
         engine_user=first(f, "engine_user"),
@@ -796,6 +831,7 @@ def c13(ctx: SessionCtx, res: ItemResult) -> None:
     for name, uid in (("loomproxy", PROXY_UID), ("loomengine", ENGINE_UID)):
         if uids.get(name, ["none"])[0] != str(uid):
             problems.append(f"{name} uid {uids.get(name)}, not {uid}")
+    problems += dir_problems(dirs)
     missing = [n for n in PROXY_FILES if f"/etc/loom/proxy/{n}" not in files]
     if missing:
         problems.append(f"/etc/loom/proxy lacks {missing}")

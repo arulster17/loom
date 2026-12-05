@@ -312,6 +312,20 @@ jobs:
       - run: uv sync --frozen
       - run: uv run pytest -m network -q -s bench/tests/deps
 
+  # The serving pod's scripts run for real: serve_bootstrap and serve_engine as root with
+  # the pod's two service uids (loomproxy, loomengine) in a throwaway container, with a
+  # stand-in proxy, engine and GPU (marker `podroot`, deselected elsewhere). The other
+  # script tests stub setpriv and run as one user, which hid the 0700 /opt/loom and
+  # /etc/loom that failed the M4 8B session's bootstrap (2026-12-05). Free: no cloud.
+  pod-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv sync --frozen
+      - run: uv run pytest -q -m podroot services/poolmgr/tests/test_poolmgr_scripts_pod_root.py
+
   # The M3 Terraform stacks (docs/phase1-m3-spec.md §5.5, A1, A11), checked with no AWS
   # credentials: fmt, init without a backend against the committed .terraform.lock.hcl
   # (read-only), validate, `terraform test` (mock providers), tflint (AWS ruleset, shallow

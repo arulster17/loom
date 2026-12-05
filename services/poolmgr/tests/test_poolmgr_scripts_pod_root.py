@@ -1,0 +1,570 @@
+"""serve_bootstrap and serve_engine run for real, as root, with the pod's two service users
+(loomproxy 10002, loomengine 10003), in a throwaway Linux container: what no other test
+does. The other script tests stub `setpriv`, `install` and `useradd` and run everything
+as the current user, and the fakes and the local backend start the proxy as that user,
+so a directory mode a non-root uid cannot pass went unseen until the M4 8B session
+(2026-12-05): under serve_bootstrap's `umask 077` a plain `mkdir -p` made /opt/loom and
+/etc/loom 0700 root, and the proxy uid could not exec its venv (`env:
+'/opt/loom/proxy-venv/bin/loom-podproxy': Permission denied`), nor would it have read its
+files in /etc/loom/proxy, nor the engine uid its weights in /opt/loom/hf.
+
+One container (`python:3.12-slim-bookworm`, pinned; Debian like the vLLM image's Ubuntu:
+`useradd`, `setpriv`, `install`, `python3 -m venv` and pip), no network, PID 1 as root
+with a stand-in pod-scoped key in its environment, then, as a pod sees them:
+
+1. serve_start's part (LOOM_ROOT 0755, the stage file; its sshd needs apt, so not run);
+2. serve_bootstrap with the production paths and uids, piped to `bash -s` from /root
+   (an SSH session's cwd), with a stand-in proxy bundle: a `loom-podproxy` wheel that
+   opens every file the real proxy opens, binds 0.0.0.0:8443 and re-reads them on SIGHUP;
+3. serve_bootstrap again (a re-key: `loom-proxy reloaded`);
+4. serve_engine with the production paths: stubs for the image's python3 (the weights
+   step, writing under umask 077), nvidia-smi and curl, and a stand-in engine that reads
+   its weights, writes its home, resolves a relative repo id against its cwd and serves
+   127.0.0.1:8000;
+5. the modes, owners and listeners, and what each uid can and cannot reach;
+6. a pod an earlier bootstrap left with 0700 parents, re-keyed: the bootstrap repairs them.
+
+Marker `podroot` (deselected by default; CI job `pod-scripts`): needs Docker and, the
+first time, the image pull. About a minute.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import re
+import shutil
+import subprocess
+import tarfile
+import time
+import uuid
+import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import pytest
+
+from loom_bench.providers import runpod_layout
+from loom_poolmgr import bootstrap, scripts
+
+IMAGE = (
+    "python:3.12-slim-bookworm"
+    "@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df"
+)
+DOCKER = shutil.which("docker")
+POD_KEY = "rpa_PODROOTFAKEKEYFAKEKEYFAKE"
+REPO, REV = "Qwen/Qwen3-8B", "c" * 40
+PROXY_PORT = 8443
+# sshd's default PATH for root; PID 1's puts the stubs first (serve_engine finds the
+# image's python3 there).
+SSH_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+POD_PATH = f"/stubs:{SSH_PATH}"
+
+
+def _docker_ok() -> bool:
+    if DOCKER is None:
+        return False
+    try:
+        return subprocess.run([DOCKER, "info"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+pytestmark = [pytest.mark.podroot, pytest.mark.timeout(900)]
+
+# ---------------------------------------------------------------------------- stand-ins
+
+PROXY_STANDIN = '''\
+"""Stand-in loom-podproxy: opens what the real one opens, as the uid it runs as."""
+import argparse, os, signal, socket
+
+FILES = ("cert", "key", "client_ca", "token_file", "allow_ip_file")
+
+
+def read_all(a):
+    for name in FILES:
+        with open(getattr(a, name), "rb") as f:
+            f.read()
+
+
+def main():
+    p = argparse.ArgumentParser(prog="loom-podproxy")
+    for opt in ("--host", "--port", "--upstream", "--cert", "--key", "--client-ca",
+                "--token-file", "--allow-ip-file"):
+        p.add_argument(opt, required=True)
+    a = p.parse_args()
+    os.stat(".")
+    read_all(a)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((a.host, int(a.port)))
+    s.listen()
+
+    def hup(*_):
+        try:
+            read_all(a)
+            print("standin reloaded uid=%d" % os.getuid(), flush=True)
+        except OSError as e:
+            print("standin reload failed: %r" % e, flush=True)
+
+    signal.signal(signal.SIGHUP, hup)
+    print("standin listening on %s:%s uid=%d" % (a.host, a.port, os.getuid()), flush=True)
+    while True:
+        signal.pause()
+'''
+
+# The image's python3 as serve_engine's weights step (`python3 -c DOWNLOAD_PY repo rev
+# ...`, as root): a snapshot per pair, written under umask 077 (serve_engine opens it).
+PYTHON3_STUB = """#!/bin/bash
+umask 077
+shift 2
+while [ $# -ge 2 ]; do
+  d="$HF_HOME/hub/models--${1//\\//--}/snapshots/$2"
+  mkdir -p "$d" && echo '{"model_type": "standin"}' >"$d/config.json"
+  shift 2
+done
+"""
+
+NVIDIA_SMI_STUB = """#!/bin/bash
+case "$*" in
+  *--query-gpu=name*) echo "Stand-in GPU" ;;
+  *--query-gpu=driver_version*) echo "580.0" ;;
+  "") echo "| NVIDIA-SMI 580.0  Driver Version: 580.0  CUDA Version: 13.0" ;;
+esac
+"""
+
+# serve_engine's two curl calls (the image has no curl): GET /health, POST a completion.
+CURL_STUB = """#!/usr/local/bin/python3
+import socket, sys, urllib.error, urllib.request
+args, url, data, headers, timeout, i = sys.argv[1:], None, None, {}, 10.0, 0
+while i < len(args):
+    a = args[i]
+    if a in ("--max-time", "-o", "-H", "-d"):
+        v = args[i + 1]
+        if a == "--max-time":
+            timeout = float(v)
+        elif a == "-H":
+            k, _, val = v.partition(":")
+            headers[k.strip()] = val.strip()
+        elif a == "-d":
+            data = v.encode()
+        i += 2
+        continue
+    if a.startswith("http"):
+        url = a
+    i += 1
+try:
+    with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=timeout) as r:
+        r.read()
+except urllib.error.HTTPError:
+    sys.exit(22)
+except (TimeoutError, socket.timeout):
+    sys.exit(28)
+except OSError:
+    sys.exit(7)
+"""
+
+# The engine as loomengine: what vLLM does with the paths it is given (argv: serve REPO
+# --host H --port P). pathlib raises PermissionError on a relative path under a cwd the
+# uid cannot search.
+ENGINE_STANDIN = """#!/usr/local/bin/python3
+import http.server, json, os, pathlib, sys
+repo, host, port = sys.argv[2], sys.argv[4], int(sys.argv[6])
+os.stat(".")
+pathlib.Path(repo).exists()
+hub = pathlib.Path(os.environ["HF_HOME"]) / "hub" / ("models--" + repo.replace("/", "--"))
+next(hub.glob("snapshots/*/config.json")).read_bytes()
+cache = pathlib.Path(os.environ["HOME"]) / ".cache"
+cache.mkdir(exist_ok=True)
+(cache / "probe").write_text("x")
+print("engine-standin ok uid=%d cwd=%s" % (os.getuid(), os.getcwd()), flush=True)
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def _ok(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._ok(b"{}")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self._ok(json.dumps({"choices": [{"text": "hi"}]}).encode())
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.HTTPServer((host, port), H).serve_forever()
+"""
+
+# Run as root after the engine started: modes, owners, listeners, and what each uid can
+# reach (`yes`/`no`), one tagged line each.
+CHECK_SCRIPT = r"""set -u
+for p in /etc/loom /etc/loom/proxy /etc/loom/proxy/* /opt/loom /opt/loom/proxy-venv \
+  /opt/loom/proxy-venv.log /opt/loom/proxy-venv.pid /opt/loom/hf; do
+  stat -c 'mode %n %a %U' "$p"
+done
+echo "etc_loom_entries $(ls -A /etc/loom | tr '\n' ' ')"
+echo "proxy_uid $(stat -c %u "/proc/$(cat /opt/loom/proxy-venv.pid)")"
+echo "engine_uid $(stat -c %u "/proc/$(cat /var/lib/loom/engine.pid)")"
+as() {
+  local who=$1 uid=$2 what=$3
+  shift 3
+  if setpriv --reuid="$uid" --regid="$uid" --clear-groups --no-new-privs \
+    env -i PATH=/usr/bin:/bin "$@" >/dev/null 2>&1; then
+    echo "access $who $what yes"
+  else
+    echo "access $who $what no"
+  fi
+}
+for f in server.crt server.key ca.crt token allow; do
+  as proxy 10002 "read_$f" test -r "/etc/loom/proxy/$f"
+  as engine 10003 "read_$f" cat "/etc/loom/proxy/$f"
+done
+as engine 10003 list_proxy_dir ls /etc/loom/proxy
+as engine 10003 list_etc_loom ls /etc/loom
+as engine 10003 proc1_environ cat /proc/1/environ
+as proxy 10002 proc1_environ cat /proc/1/environ
+as engine 10003 proxy_log cat /opt/loom/proxy-venv.log
+as engine 10003 read_weights sh -c 'cat /opt/loom/hf/hub/models--*/snapshots/*/config.json'
+as proxy 10002 exec_venv /opt/loom/proxy-venv/bin/loom-podproxy --help
+as proxy 10002 write_venv touch /opt/loom/proxy-venv/written
+awk 'NR > 1 && $4 == "0A" { print "listen", $2, $8 }' /proc/net/tcp
+sed 's/^/proxylog /' /opt/loom/proxy-venv.log
+sed 's/^/enginelog /' /var/log/loom/engine.log
+"""
+
+
+def _wheel() -> tuple[str, bytes]:
+    """A `loom-podproxy` wheel holding the stand-in, with its console script."""
+    name = "loom_podproxy-0.0.0-py3-none-any.whl"
+    info = "loom_podproxy-0.0.0.dist-info"
+    members = {
+        "loom_podproxy_standin.py": PROXY_STANDIN.encode(),
+        f"{info}/METADATA": b"Metadata-Version: 2.1\nName: loom-podproxy\nVersion: 0.0.0\n",
+        f"{info}/WHEEL": (
+            b"Wheel-Version: 1.0\nGenerator: loom-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ),
+        f"{info}/entry_points.txt": (
+            b"[console_scripts]\nloom-podproxy = loom_podproxy_standin:main\n"
+        ),
+    }
+    record = []
+    for path, data in members.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        record.append(f"{path},sha256={digest},{len(data)}")
+    record.append(f"{info}/RECORD,,")
+    members[f"{info}/RECORD"] = ("\n".join(record) + "\n").encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for path, data in members.items():
+            z.writestr(path, data)
+    return name, buf.getvalue()
+
+
+def _tar(files: dict[str, tuple[bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for path, (data, mode) in files.items():
+            info = tarfile.TarInfo(path)
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def bootstrap_stdin() -> bytes:
+    """serve_bootstrap's stdin, rendered as the manager renders it, with the stand-in
+    bundle and stand-in secrets."""
+    wheel_name, wheel = _wheel()
+    data = _tar({wheel_name: (wheel, 0o644)})
+    bundle = bootstrap.ProxyBundle(data, hashlib.sha256(data).hexdigest())
+    secrets = bootstrap.PodSecrets(
+        server_cert=b"-----BEGIN CERTIFICATE-----\nstand-in\n-----END CERTIFICATE-----\n",
+        server_key=b"-----BEGIN PRIVATE KEY-----\nstand-in\n-----END PRIVATE KEY-----\n",
+        ca_cert=b"-----BEGIN CERTIFICATE-----\nstand-in ca\n-----END CERTIFICATE-----\n",
+        token="podroot-token-standin",
+        allow=("127.0.0.0/8",),
+    )
+    script = bootstrap.bootstrap_script(bundle, proxy_port=PROXY_PORT)
+    return bootstrap.bootstrap_stdin(script, bootstrap.payload_files(secrets, bundle)).encode()
+
+
+def engine_script() -> bytes:
+    """serve_engine with the production paths and uid, the stand-in engine as ENGINE_CMD."""
+    port = bootstrap.ENGINE_PORT
+    return scripts.render(
+        "serve_engine",
+        WARM=0,
+        FETCH_WEIGHTS=[REPO, REV],
+        CACHED_WEIGHTS=[],
+        WEIGHTS_DIR=runpod_layout.WEIGHTS_DIR,
+        PORT=port,
+        SERVED_MODEL="qwen3-8b",
+        READY_TIMEOUT_S=120,
+        ENGINE_STALL_S=60,
+        WEIGHTS_STALL_S=60,
+        WEIGHTS_MIN_PROGRESS_BYTES=1,
+        WEIGHTS_RESTARTS=0,
+        WEIGHTS_EXPECTED_BYTES=0,
+        WEIGHTS_ENGINE_ALLOWANCE_S=0,
+        WEIGHTS_MIN_BYTES_PER_S=0,
+        START_TIMEOUT_S=180,
+        SMI_TIMEOUT_S=30,
+        LOG_DIR=runpod_layout.LOG_DIR,
+        STAGE_FILE=bootstrap.STAGE_FILE,
+        ENGINE_ENV=[],
+        ENGINE_CMD=["engine-standin", "serve", REPO, "--host", "127.0.0.1", "--port", str(port)],
+        ENGINE_PIDFILE=runpod_layout.ENGINE_PIDFILE,
+        PROC1_ENVIRON=runpod_layout.PROC1_ENVIRON,
+        SCAN_DIRS=list(runpod_layout.SECRET_SCAN_DIRS),
+        ENGINE_UID=bootstrap.ENGINE_UID,
+        PROXY_DIR=bootstrap.PROXY_DIR,
+    ).encode()
+
+
+# ---------------------------------------------------------------------------- the pod
+
+
+@dataclass
+class Run:
+    rc: int
+    out: str
+    err: str
+
+
+@dataclass
+class Pod:
+    """What the container's run produced (every step runs; the tests judge)."""
+
+    boot1: Run
+    boot2: Run
+    engine: Run
+    check: dict[str, list[str]]
+    boot3: Run
+    after_repair: dict[str, list[str]]
+    outputs: list[str] = field(default_factory=list)
+
+    def one(self, tag: str) -> str:
+        (v,) = self.check.get(tag, ["<missing>"])
+        return v
+
+    def modes(self, check: dict[str, list[str]] | None = None) -> dict[str, str]:
+        out = {}
+        for v in (check or self.check).get("mode", []):
+            path, mode, owner = v.rsplit(" ", 2)
+            out[path] = f"{mode} {owner}"
+        return out
+
+    def access(self) -> dict[str, str]:
+        out = {}
+        for v in self.check.get("access", []):
+            who, what, answer = v.split()
+            out[f"{who} {what}"] = answer
+        return out
+
+
+def _tagged(text: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        tag, _, rest = line.partition(" ")
+        out.setdefault(tag, []).append(rest)
+    return out
+
+
+class Container:
+    def __init__(self) -> None:
+        assert DOCKER is not None
+        self.name = f"loom-podroot-{uuid.uuid4().hex[:12]}"
+        subprocess.run(
+            [
+                DOCKER,
+                "run",
+                "-d",
+                "--rm",
+                "--network",
+                "none",
+                "--name",
+                self.name,
+                "-e",
+                f"PATH={POD_PATH}",
+                "-e",
+                f"RUNPOD_API_KEY={POD_KEY}",
+                "-e",
+                "RUNPOD_POD_ID=podrootpod0001",
+                IMAGE,
+                "sleep",
+                "infinity",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=600,
+        )
+
+    def sh(self, stdin: bytes, *, path: str = SSH_PATH, cwd: str = "/root") -> Run:
+        """`bash -s` as root, reading `stdin`, like an SSH session."""
+        assert DOCKER is not None
+        proc = subprocess.run(
+            [DOCKER, "exec", "-i", "-w", cwd, "-e", f"PATH={path}", self.name, "bash", "-s"],
+            input=stdin,
+            capture_output=True,
+            timeout=300,
+        )
+        return Run(proc.returncode, proc.stdout.decode(), proc.stderr.decode())
+
+    def put(self, files: dict[str, tuple[bytes, int]]) -> None:
+        assert DOCKER is not None
+        subprocess.run(
+            [DOCKER, "exec", "-i", self.name, "tar", "-x", "-C", "/", "--no-same-owner"],
+            input=_tar(files),
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+
+    def remove(self) -> None:
+        assert DOCKER is not None
+        subprocess.run([DOCKER, "rm", "-f", self.name], capture_output=True, timeout=60)
+
+
+def _wait_for_reloads(c: Container, n: int) -> None:
+    """Until the stand-in proxy logged `n` reloads (SIGHUP is asynchronous), or 10 s."""
+    for _ in range(40):
+        r = c.sh(b"grep -c 'standin reloaded' /opt/loom/proxy-venv.log || true\n", cwd="/")
+        if r.out.strip().isdigit() and int(r.out.strip()) >= n:
+            return
+        time.sleep(0.25)
+
+
+@pytest.fixture(scope="module")
+def pod() -> Iterator[Pod]:
+    if not _docker_ok():
+        pytest.skip("needs a working docker")
+    c = Container()
+    try:
+        c.put(
+            {
+                "stubs/python3": (PYTHON3_STUB.encode(), 0o755),
+                "stubs/nvidia-smi": (NVIDIA_SMI_STUB.encode(), 0o755),
+                "stubs/curl": (CURL_STUB.encode(), 0o755),
+                "stubs/engine-standin": (ENGINE_STANDIN.encode(), 0o755),
+            }
+        )
+        # serve_start's part the others rely on.
+        start = c.sh(
+            f"set -e\nmkdir -p {bootstrap.LOOM_ROOT}\nchmod 755 {bootstrap.LOOM_ROOT}\n"
+            f"echo 'sshd_ready 1.0' >{bootstrap.STAGE_FILE}\n".encode()
+        )
+        assert start.rc == 0, start.err
+        stdin = bootstrap_stdin()
+        boot1 = c.sh(stdin)
+        boot2 = c.sh(stdin)
+        _wait_for_reloads(c, 1)
+        engine = c.sh(engine_script(), path=POD_PATH)
+        check = c.sh(CHECK_SCRIPT.encode(), cwd="/")
+        # A pod an earlier (unfixed) bootstrap left with 0700 parents, re-keyed.
+        c.sh(b"chmod 700 /opt/loom /etc/loom\n")
+        boot3 = c.sh(stdin)
+        _wait_for_reloads(c, 2)
+        repaired = c.sh(
+            b"stat -c 'mode %n %a %U' /opt/loom /etc/loom\n"
+            b"echo reloads $(grep -c 'standin reloaded uid=10002' /opt/loom/proxy-venv.log)\n"
+            b"grep 'reload failed' /opt/loom/proxy-venv.log | sed 's/^/reload_failed /' || true\n",
+            cwd="/",
+        )
+        runs = [boot1, boot2, engine, check, boot3, repaired]
+        yield Pod(
+            boot1=boot1,
+            boot2=boot2,
+            engine=engine,
+            check=_tagged(check.out),
+            boot3=boot3,
+            after_repair=_tagged(repaired.out),
+            outputs=[r.out + r.err for r in runs],
+        )
+    finally:
+        c.remove()
+
+
+# ---------------------------------------------------------------------------- the tests
+
+
+def test_bootstrap_starts_the_proxy_as_loomproxy_then_reloads_it(pod: Pod) -> None:
+    assert pod.boot1.rc == 0, pod.boot1.err
+    assert re.search(r"^loom-proxy started \d+$", pod.boot1.out, re.M), pod.boot1.out
+    assert pod.boot2.rc == 0, pod.boot2.err
+    assert re.search(r"^loom-proxy reloaded \d+$", pod.boot2.out, re.M), pod.boot2.out
+    assert pod.one("proxy_uid") == str(bootstrap.PROXY_UID)
+    log = pod.check.get("proxylog", [])
+    assert f"standin listening on 0.0.0.0:{PROXY_PORT} uid=10002" in log, log
+    assert "standin reloaded uid=10002" in log, log
+    # 0.0.0.0:8443, held by loomproxy.
+    assert f"00000000:{PROXY_PORT:04X} 10002" in pod.check.get("listen", [])
+
+
+def test_engine_starts_as_loomengine_and_reaches_its_weights(pod: Pod) -> None:
+    assert pod.engine.rc == 0, pod.engine.out + pod.engine.err
+    for name in ("weights_ready", "engine_started", "engine_healthy", "first_token"):
+        assert re.search(rf"^loom-stage {name} ", pod.engine.out, re.M), name
+    assert "loom-sys engine_isolation ok" in pod.engine.out.splitlines()
+    assert pod.one("engine_uid") == str(bootstrap.ENGINE_UID)
+    assert "engine-standin ok uid=10003 cwd=/var/lib/loom/engine-home" in pod.check.get(
+        "enginelog", []
+    )
+    listen = pod.check.get("listen", [])
+    port = f"{bootstrap.ENGINE_PORT:04X}"
+    assert f"0100007F:{port} 10003" in listen  # 127.0.0.1:8000, loomengine
+    assert not [x for x in listen if x.startswith(f"00000000:{port}")]
+
+
+def test_modes_and_owners(pod: Pod) -> None:
+    modes = pod.modes()
+    expected = {
+        "/etc/loom": "711 root",
+        "/etc/loom/proxy": "700 loomproxy",
+        "/opt/loom": "755 root",
+        "/opt/loom/proxy-venv": "755 root",
+        "/opt/loom/proxy-venv.log": "600 root",
+        "/opt/loom/proxy-venv.pid": "600 root",
+        "/opt/loom/hf": "755 root",
+    }
+    for f in ("server.crt", "server.key", "ca.crt", "token", "allow"):
+        expected[f"/etc/loom/proxy/{f}"] = "600 loomproxy"  # C13
+    assert modes == expected
+    # The staging dir is gone: /etc/loom holds the proxy's directory only.
+    assert pod.one("etc_loom_entries").split() == ["proxy"]
+
+
+def test_each_uid_reaches_what_it_needs_and_nothing_else(pod: Pod) -> None:
+    access = pod.access()
+    expected = {f"proxy read_{f}": "yes" for f in bootstrap.PAYLOAD_FILES[:5]}
+    expected |= {f"engine read_{f}": "no" for f in bootstrap.PAYLOAD_FILES[:5]}
+    expected |= {
+        "engine list_proxy_dir": "no",
+        "engine list_etc_loom": "no",
+        "engine proc1_environ": "no",
+        "proxy proc1_environ": "no",
+        "engine proxy_log": "no",
+        "engine read_weights": "yes",
+        "proxy exec_venv": "yes",
+        "proxy write_venv": "no",
+    }
+    assert access == expected
+
+
+def test_a_rekey_repairs_parents_an_earlier_bootstrap_left_0700(pod: Pod) -> None:
+    assert pod.boot3.rc == 0, pod.boot3.err
+    assert re.search(r"^loom-proxy reloaded \d+$", pod.boot3.out, re.M), pod.boot3.out
+    assert pod.modes(pod.after_repair) == {"/opt/loom": "755 root", "/etc/loom": "711 root"}
+    assert pod.after_repair.get("reloads") == ["2"], pod.after_repair
+    assert "reload_failed" not in pod.after_repair
+
+
+def test_the_pod_key_is_never_printed(pod: Pod) -> None:
+    for text in pod.outputs:
+        assert POD_KEY not in text

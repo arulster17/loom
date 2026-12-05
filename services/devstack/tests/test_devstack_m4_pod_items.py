@@ -390,6 +390,9 @@ file /etc/loom/proxy/ca.crt 600 loomproxy
 file /etc/loom/proxy/server.crt 600 loomproxy
 file /etc/loom/proxy/server.key 600 loomproxy
 file /etc/loom/proxy/token 600 loomproxy
+dir /opt/loom 755 root
+dir /etc/loom 711 root
+dir /etc/loom/proxy 700 loomproxy
 listen_tool proc
 listen 0.0.0.0:8443 none loomproxy
 listen 127.0.0.1:8000 none loomengine
@@ -423,6 +426,10 @@ def test_c13_passes_a_set_up_pod_and_remembers_engine_log_size(tmp_path: Path) -
     script = box.ssh_data[0]["script"]
     # PID 1's environment is read through a filter that keeps only PATH=.
     assert "grep '^PATH='" in script and "grep -cxz 'HF_HUB_OFFLINE=1'" in script
+    # The venv's --help runs as the proxy uid: root passes a 0700 parent (M4, 2026-12-05).
+    assert "setpriv --reuid=10002 --regid=10002 --clear-groups" in script
+    assert "@PROXY_UID@" not in script
+    assert n["proxy_dirs"]["/etc/loom"] == {"mode": "711", "owner": "root"}
 
 
 def test_c13_lists_every_setup_problem(tmp_path: Path) -> None:
@@ -434,6 +441,8 @@ def test_c13_lists_every_setup_problem(tmp_path: Path) -> None:
         .replace("allow 44.212.10.20/32", "allow 0.0.0.0/0")
         .replace("engine_hf_offline 1", "engine_hf_offline 0")
         .replace("uid loomproxy 10002", "uid loomproxy 1001")
+        .replace("dir /opt/loom 755 root", "dir /opt/loom 700 root")
+        .replace("dir /etc/loom/proxy 700 loomproxy", "dir /etc/loom/proxy 755 loomproxy")
     )
     box.ssh.append(("podproxy_help_rc", lambda s: bad))
     res = ItemResult("c13", "t")
@@ -447,6 +456,8 @@ def test_c13_lists_every_setup_problem(tmp_path: Path) -> None:
         "port 8000 is not held by loomengine",
         "HF_HUB_OFFLINE=1 not in the engine's environment (0)",
         "the allow file holds ['0.0.0.0/0'], not exactly ['44.212.10.20/32']",
+        "/opt/loom is 700 root, not root's with o+x and no g/o write",
+        "/etc/loom/proxy is {'mode': '755', 'owner': 'loomproxy'}, not 700 loomproxy",
     ):
         assert part in msg
 

@@ -56,11 +56,27 @@ except Exception as e:
 SECRET_NAME_RE='TOKEN|SECRET|PASSWORD|CREDENTIAL|(^|_)KEY($|_)'
 
 start_deadline=$(($(date +%s) + START_TIMEOUT_S))
+# WEIGHTS_DIR's parent (/opt/loom) open to the engine uid, whatever made it first and
+# with what umask (serve_bootstrap also sets it; `install -d` re-modes one that exists).
+install -d -m 0755 -o root -g root "$(dirname "$WEIGHTS_DIR")"
 mkdir -p "$LOG_DIR" "$WEIGHTS_DIR"
 : >>"$LOG_DIR/weights.log"
 # The engine's own writable home (compile and kernel caches), next to its pid file.
 ENGINE_HOME="$(dirname "$ENGINE_PIDFILE")/engine-home"
 install -d -m 0700 -o "$ENGINE_UID" -g "$ENGINE_UID" "$ENGINE_HOME"
+# The engine's cwd, which it inherits: the SSH session's (/root, 0700) is closed to it,
+# and vLLM resolves the relative repo id (pathlib raises on EACCES) and its spawned
+# workers chdir to it. Every path here is absolute.
+cd "$ENGINE_HOME"
+# What the engine uid needs, checked as that uid before the download, so a directory
+# mode problem fails the start in seconds, not after the paid download.
+as_engine() {
+  setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups --no-new-privs \
+    env -i PATH=/usr/bin:/bin "$@"
+}
+as_engine test -x "$WEIGHTS_DIR" \
+  || fail "the engine uid cannot reach $WEIGHTS_DIR (check its parents' modes)"
+as_engine test -w "$ENGINE_HOME" || fail "the engine uid cannot write $ENGINE_HOME"
 
 # The value of NAME in PID 1's environment, on stdout (captured, never echoed).
 proc1_value() {

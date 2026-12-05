@@ -75,7 +75,6 @@ install_bundle() {
   wheel="$(find "$wheels" -name 'loom_podproxy-*.whl' | head -n 1)"
   [ -n "$wheel" ] || fail "the proxy bundle holds no loom_podproxy wheel"
   rm -rf "$PROXY_VENV"
-  mkdir -p "$(dirname "$PROXY_VENV")"
   python3 -m venv --without-pip "$PROXY_VENV" || fail "cannot create $PROXY_VENV"
   python3 -m pip --python "$PROXY_VENV/bin/python" install --quiet --no-index \
     --find-links "$(dirname "$wheel")" loom-podproxy </dev/null >&2 \
@@ -86,6 +85,12 @@ install_bundle() {
   installed=1
 }
 
+# Run "$@" as the proxy uid, as the proxy is started (for the checks before its start).
+as_proxy() {
+  setpriv --reuid="$PROXY_UID" --regid="$PROXY_UID" --clear-groups --no-new-privs \
+    env -i PATH=/usr/bin:/bin "$@"
+}
+
 incoming=""
 loom_bootstrap() {
   local f pid
@@ -94,8 +99,20 @@ loom_bootstrap() {
   [[ "$PROXY_UID" =~ ^[0-9]+$ && "$ENGINE_UID" =~ ^[0-9]+$ ]] || fail "bad uid"
   [ "$PROXY_UID" != "$ENGINE_UID" ] || fail "PROXY_UID and ENGINE_UID must differ"
 
+  # The SSH session's cwd (/root, 0700) is closed to the proxy uid, which inherits it.
+  cd /
+  # The parents of PROXY_DIR and PROXY_VENV get explicit modes: a mkdir under this umask
+  # made them 0700 root (M4, 2026-12-05: the proxy uid could not exec its venv). The
+  # proxy uid passes through both, the engine uid through PROXY_VENV's (/opt/loom, which
+  # holds its weights, WEIGHTS_DIR, too). Set on every run: `install -d` re-modes a
+  # directory that exists, so a pod an earlier bootstrap left at 0700 is repaired on
+  # re-key. PROXY_DIR's parent is search-only, so no other uid can list the staging dir's
+  # name; the staging dir (mktemp -d) stays 0700 root, PROXY_DIR 0700 loomproxy, its
+  # files 0600 loomproxy.
+  install -d -m 0711 -o root -g root "$(dirname "$PROXY_DIR")"
+  install -d -m 0755 -o root -g root "$(dirname "$PROXY_VENV")"
+
   # Root-only staging next to PROXY_DIR (not /tmp), removed on exit.
-  mkdir -p "$(dirname "$PROXY_DIR")"
   incoming="$(mktemp -d "$(dirname "$PROXY_DIR")/.incoming.XXXXXX")"
   trap '[ -z "$incoming" ] || rm -rf -- "$incoming"' EXIT
   receive_payload "$incoming"
@@ -112,6 +129,13 @@ loom_bootstrap() {
   done
 
   install_bundle "$incoming/proxy-bundle"
+  # What the proxy uid needs, checked as that uid (a parent directory's mode included):
+  # otherwise the proxy dies at its start, or at a reload, with only its log to say why.
+  as_proxy test -x "$PROXY_VENV/bin/loom-podproxy" \
+    || fail "the proxy uid cannot run $PROXY_VENV/bin/loom-podproxy"
+  for f in "${PROXY_FILES[@]}"; do
+    as_proxy test -r "$PROXY_DIR/$f" || fail "the proxy uid cannot read $PROXY_DIR/$f"
+  done
   if [ "$installed" = 0 ] && pid="$(proxy_pid)"; then
     kill -HUP "$pid" || fail "cannot signal the proxy ($pid)"
     echo "loom-proxy reloaded $pid"

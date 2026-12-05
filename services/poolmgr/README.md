@@ -257,7 +257,12 @@ serving:
    finds, that the bootstrap one has `venv` and `pip`, and that they agree or the
    difference is harmless.
 2. **Users and isolation.** `useradd` exists and uids for `loomproxy` / `loomengine` are
-   free; `/etc/loom/proxy/*` is 0600 `loomproxy`; `serve_engine`'s check that
+   free; `/etc/loom/proxy/*` is 0600 `loomproxy` in `/etc/loom/proxy` (0700
+   `loomproxy`); the parents `/etc/loom` (0711) and `/opt/loom` (0755, the venv and the
+   weights) are root's and passable by both uids (`serve_bootstrap` sets them on every
+   run: under its `umask 077` a plain `mkdir` left them 0700 and failed the M4 8B
+   bootstrap on 2026-12-05; `test_poolmgr_scripts_pod_root.py`, CI job `pod-scripts`,
+   now runs both scripts as root with the real uids); `serve_engine`'s check that
    `loomengine` cannot read `/etc/loom/proxy/*` or `/proc/1/environ` passes (it prints
    `loom-sys engine_isolation ok`); the engine runs as `loomengine` bound to
    `127.0.0.1:8000` with `HF_HUB_OFFLINE=1` after the download.
