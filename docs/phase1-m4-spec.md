@@ -73,7 +73,7 @@ all of them hold (C0 checks the ones it can see).
 | P13 | The prepared request sets: built off the box (the `images` workflow, which has the network) from the `chat-sharegpt` dataset (673 MB, pinned sha256) and `fixed-1k-1k` with both tokenizers at their registry revisions, each set a few MB with its own sha256, uploaded with the release and placed by `loom-deploy apply` under `/var/lib/loom/acceptance/requests/` (already mounted into `acceptance`, `compose.prod.yml:269`). The bench's ShareGPT reader `json.load`s the whole file (`sharegpt.py:36`), several GB of RAM on a 4 GiB box shared with every service, so the dataset never goes on the box | Branch `m4-acceptance-plumbing`: `loom-m4-requests` (`loom_devstack/m4_requests.py`; the Lab's seeds, arrivals and bodies; refuses a seed or workload profile hash other than the Lab's), the `images` step "Acceptance request sets", the manifest's `acceptance_requests`, placed by a full apply. Files: `chat-sharegpt-8b.jsonl`, `fixed-1k-1k-70b.jsonl`, `sets.json` (provenance) and `manifest.json` (`{file name: sha256}` of the others) |
 | P14 | The user's yes for the Terraform apply (P6, P7, P9's IAM user and `poolmgr-lease-writer`, P10's site keys, P11) and the `images` dispatch that builds the M4 release (CLAUDE.md: never without a yes). **Given 2026-12-01** (§9 Q1): one yes covers that apply and that dispatch; the reaper and P1 alarms stay live after M4. Any further apply or dispatch (a fix found in a session) asks again | §9 Q1 |
 | P15 | Abort billing by what the gateway received (§9 Q4): the gateway reads a stream's upstream independently of the client into a per-stream backlog of at most `LOOM_STREAM_BACKLOG_BYTES` (256 KiB); a stream whose backlog would overflow while the upstream is open is cut (`client_too_slow`); every end other than the client receiving `[DONE]` settles `aborted` for the prompt plus, per choice, the highest running count received (the engine's final usage when it was received), and closes the upstream at once. Metrics `loom_gateway_stream_aborts_total{reason}` and `loom_gateway_unforwarded_completion_tokens_total`. Contracts §9's "Per-chunk usage" sentence (`phase1-contracts.md:1059-1064`), `loom_platform`, the gateway, their tests and M1's abort checks (`acceptance.py:1076-1091`, and the slow reader, part 1b, `acceptance.py:1175-1328`) change together | Branch `m4-abort-billing` |
-| P16 | The RunPod REST v2 migration merged (`rest.runpod.io` is gone, so every v1 REST call fails; spec [runpod-v2-migration-spec.md](runpod-v2-migration-spec.md)), and dry-run invokes of both reapers pass on `/v2` (its §9 step 4). The M4 release is a `main` commit with the v2 smoke's fixes (#61-#64, eb73cb9 or later; migration spec §9 step 7) and the driver's reaper-tail rule (`REAPER_TAIL_S`, §3), not the migration's merge commit 137a509: #63 (the pool manager's stall guards and start deadline) and #64 (the download restart) change the pool manager M4 runs (its §9 step 10); the `images` dispatch builds that commit | Branch `runpod-api-v2`; migration spec §9 |
+| P16 | The RunPod REST v2 migration merged (`rest.runpod.io` is gone, so every v1 REST call fails; spec [runpod-v2-migration-spec.md](runpod-v2-migration-spec.md)), and dry-run invokes of both reapers pass on `/v2` (its §9 step 4). The M4 release is a `main` commit with the v2 smoke's fixes (#61-#64, eb73cb9 or later; migration spec §9 step 7) and the driver's reaper-tail rule (`REAPER_TAIL_S`, §3), not the migration's merge commit 137a509: #63 (the pool manager's stall guards and start deadline) and #64 (the download restart) change the pool manager M4 runs (its §9 step 10). It must also contain the weight download's too-slow check (branch `fix-weights-too-slow`, §9 Q9): `serve_engine.sh` fails a download whose bytes left, at its measured rate, need more than 5/4 of the time to its deadline less 60 s, after one restart on the other transport, with the measured and needed rates, instead of at the deadline (a ~6 MB/s host about 8 min in), and the FP8 smoke is pinned to US datacenters with a 30 MB/s download floor; the `images` dispatch builds that commit | Branch `runpod-api-v2`; migration spec §9; branch `fix-weights-too-slow` |
 
 ## 3. Run sequence
 
@@ -130,7 +130,19 @@ shows no live pod.
    (one Secure 1x L40S pod; estimate $0.93, worst case $1.19, cap $1.25,
    `runbook-runpod.md:111`) from the operator's machine with the
    bench's RunPod account, as that runbook's "Smoke test" says: `bench plan` first, then
-   `bench run` on the M4 release's commit with a clean git tree. It runs the FP8 path the
+   `bench run` on the M4 release's commit with a clean git tree. It runs in US
+   datacenters only (`provider.data_center_ids`; the user's answer of 2026-12-04, §9 Q9):
+   two runs of the 8B `runpod-smoke` on 2026-12-04 (4efc4d31 and 56630e3b, not FP8 smoke
+   runs) landed in EU-NL-1, where Hugging Face downloads ran at ~6 MB/s, and this smoke's
+   25.8 GB (Qwen3-8B, then the FP8 checkpoint) would take about 72 min there, past its
+   65 min TTL. A slow US host is still possible, and the cold start's own deadline (the
+   pod's TTL) does not see the FP8 fetch and the jobs after it, so the smoke also sets a
+   download floor (`weights_min_bytes_per_s`, 30 MB/s; its plan needs about 25 MB/s to fit
+   the TTL): under it the download is restarted once on the other transport, then the run
+   fails about 8 min into its download instead of at its TTL, and that run is one of the
+   two. A run that never got a pod (it only waited for L40S stock, `capacity_wait_s`,
+   about $0) is not one of the smoke's two runs: it is not given to the 70B's C0 as
+   `--fp8-smoke` and adds nothing to M4-to-date. It runs the FP8 path the
    70B serves: RedHatAI's FP8-dynamic compressed-tensors checkpoint (made like the 70B's)
    loaded by vLLM v0.30.0 with no `--quantization` flag, and a warm restart onto it
    (`bench/experiments/runpod-smoke-fp8.yaml:1-22`). Pass: the runbook's checks (both
@@ -138,9 +150,11 @@ shows no live pod.
    a measured divergence, no `quality_failed` or `divergence_failed`). A failed smoke
    stops M4 before the 70B for a re-plan, after which one retry may run (two runs at
    most; §3, stop rules). Each run's cost counts in M4-to-date (§6) though the bench
-   account pays it; the 70B's C0 takes every run's id and cost. Still not smoked through
-   the manager before the 70B: TP=2 and NCCL (`NCCL_P2P_LEVEL`), sm_90 FP8 GEMMs, about
-   70 GB of weights on a 120 GB disk against the 1200 s bootstrap timeout, and H100 SXM
+   account pays it; the 70B's C0 takes the id and cost of every run that got a pod.
+   Still not smoked through the manager before the 70B: TP=2 and NCCL (`NCCL_P2P_LEVEL`),
+   sm_90 FP8 GEMMs, about
+   70 GB of weights on a 120 GB disk against the 1200 s bootstrap timeout (~84-145 MB/s
+   needed; a host too slow for it now fails early, §3 stop rules and §9 Q9), and H100 SXM
    stock. Lab run 9f0853d7 ran the first two on 2x H100 SXM through the bench, not the
    manager; the 70B's failed-bootstrap worst case is priced in §6.
 4. **70B session** in mode `m4-70b`, only if every 8B gate and the FP8 smoke passed, on the
@@ -184,7 +198,8 @@ playground.
   have run. M4-to-date is every `serving_pods` row's cost since M4's start (the first
   session's first create, recorded in `/var/lib/loom/acceptance/m4-start.json`), not
   month to date (`spend.py:33-36` resets on the 1st), plus the reported cost of every
-  FP8 smoke run, the failed one too (recorded in the same file by the 70B's C0). Holding
+  FP8 smoke run that got a pod, the failed one too (recorded in the same file by the
+  70B's C0; a run that only waited for stock is not one, step 3). Holding
   out the caps of the runs still to come keeps the creates the driver starts, and the
   smoke runs, within $35 (with the per-step rule below, which counts a new pod's reaper
   tail): the bench account pays the smoke, so neither the serving guard nor the serving
@@ -201,7 +216,8 @@ playground.
   with runs costing c1 and c2 (each ≤ $1.25), the open cap before the 70B is
   $35 − s8 − c1 − c2 ≥ $32.50 − s8. Had only one cap been held out ($33.75), the 8B could
   have spent up to $33.75, and a failed run and its retry would then take M4 past $35. A third run is not allowed:
-  two failed smoke runs stop M4 before the 70B and go to the user.
+  two failed smoke runs stop M4 before the 70B and go to the user. A run that never got a
+  pod (it only waited for stock) is not counted (step 3).
 - Before each step: each live pod's `cost_per_hr_micros` × (the step's planned length,
   MANUAL waits included, + `lease_ttl_s`) must fit in M4's open cap (M4-to-date + it ≤
   $35 − $1.25 × r: ≤ $32.50 in the 8B session, ≤ $35 in the 70B session, where r is 0).
@@ -223,9 +239,26 @@ playground.
   `failed` or `terminated` row for the model it stops warming (`ensure_ready` re-warms
   every 15 s, `acceptance.py:506`), deletes `loom:pool:<model>:wake`
   (`loom_platform/pool.py:35`) and issues `loom-poolmgr stop`. Its timeout is
-  `bootstrap_timeout_s`. One failed 70B bootstrap (timeout, `price_too_high`, `crash_loop`)
-  ends the session for a re-plan; a second create that started anyway is reported and
-  counted against the cap.
+  `bootstrap_timeout_s`. A failed bootstrap ends the session. **Slow download** (the
+  user's answer of 2026-12-04, §9 Q9): when the pod failed because its weights downloaded
+  too slowly, too slow or not in time (the row's failure is serve_engine's `weight
+  download too slow` or `weight download not done within the start's Ns`), the session
+  may be re-run at once under the standing approval, on a new pod that usually lands on
+  another host. A `weight download stalled` (under 64 MiB in 120 s through every restart,
+  as in a Hugging Face or xet outage) or any other weights failure is not covered: it
+  ends the session for a re-plan or goes to the user, as other failed bootstraps do. The
+  re-run's C0 and the budget rule ("Before each step") still hold: the
+  failed pod's cost is in M4-to-date, and the worst case (§6) already prices two failed
+  70B bootstraps. After the second such failed bootstrap in M4 (both sessions counted),
+  stop and ask the user; the manager's `max_replacements_per_hour: 1` also holds the model
+  at `crash_loop` after a second failure within the hour, and only `loom-poolmgr reset`
+  clears it. Any other failed 70B bootstrap (a timeout of another kind, `price_too_high`,
+  `crash_loop`, any other reason) ends the session for a re-plan, as before. A second
+  create that started anyway is reported and counted against the cap. Nothing in the
+  driver blocks the re-run: `m4-start.json` keeps M4's start and the smoke runs (the 70B's
+  re-run gives the same `--fp8-smoke` pairs, which replace themselves by run id),
+  `loom-deploy acceptance --driver m4` moves the failed session's report aside, and C0
+  refuses only a live row, a hold or a pod RunPod still lists.
 - MANUAL steps in paid sessions wait at most 300 s (`--manual-timeout-s`, 900 in M3,
   `m3_acceptance.py:689`). On timeout the item is recorded as not run and the session goes
   on.
@@ -241,7 +274,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 
 | ID | Check | How | Pass | Recorded |
 |---|---|---|---|---|
-| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item passed except a C5b whose measured cut did not come under 6 MB, and C5b is switched off for the session unless its C5b gate passed (§3 step 1; before the 70B, the 8B's C5b too); the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run, the failed one too (refused without; at most two, §3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms that CLAUDE.md's standing approval on `main` (`CLAUDE.md:62`) gives M4 a $35 cap (the user's change of 2026-12-01, §6; refused otherwise), and the RunPod serving balance ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7) with auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
+| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item passed except a C5b whose measured cut did not come under 6 MB, and C5b is switched off for the session unless its C5b gate passed (§3 step 1; before the 70B, the 8B's C5b too); the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run that got a pod, the failed one too (refused without; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms that CLAUDE.md's standing approval on `main` (`CLAUDE.md:62`) gives M4 a $35 cap (the user's change of 2026-12-01, §6; refused otherwise), and the RunPod serving balance ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7) with auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
 | C1 | mTLS path through the real gateway, per model | Wake with one request (503 `model_unavailable` + `Retry-After`), wait until ready, then the SDK's four calls (chat and completions, streamed and not) through `https://api.<domain>/v1` | All 200. Pool hash URL is `https://<public_ip>:<mapped 8443>` and `server_name` = pod id, equal to the `serving_pods` row. A TLS connection from the poolmgr container with SNI = pod id sees a certificate whose SAN is the pod id; one expecting another name fails. The proxy logs no peer for accepted connections (`proxy.py:240,262,266` are its only peer lines), so the source address is proven by C2's log lines (the proxy sees the EIP), C13's `allow` file (exactly `<EIP>/32`) and these calls passing that allowlist | Pod id, data center, URL |
 | C2 | Refused without our client certificate, per model | From the poolmgr container (the EIP passes the allowlist): TLS with no client certificate; with a certificate from a throwaway CA; with a valid client certificate but no `X-Loom-Pod-Token`. The first two send an HTTP request after the handshake and read until EOF or the alert (TLS 1.3 checks the client certificate after the client's Finished) | No HTTP response in the first two, and the proxy log has `TLS handshake with <EIP> failed` (WARNING, `proxy.py:266`) for each, not the DEBUG close (`:262`); the third gets 403 (`proxy.py:374`) | Log lines (counts only) |
 | C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the box run polls the proxy log | Laptop: TCP connects, zero bytes back, no ServerHello. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
@@ -385,9 +418,10 @@ the lost-manager case below are unchanged by it.
 cap $1.25 (`runbook-runpod.md:111`), enforced by `bench plan` and the bench's budget guard.
 It runs in the bench account, outside the serving account and its guard, so the serving
 files' `monthly_cap_usd` leaves out the caps of two runs, the smoke and at most one retry
-(32.5, §3). Each run is part of M4's reported spend and of M4-to-date (§3), the failed one
-too, so it counts against the $35. Until a run has happened, its $1.25 cap is held out of
-M4's open cap (§3: $2.50 before the first run).
+(32.5, §3). Each run that got a pod is part of M4's reported spend and of M4-to-date
+(§3), the failed one too, so it counts against the $35; a run that only waited for stock
+and never got a pod (about $0) is not counted (§3 step 3). Until a run has happened, its
+$1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
 
 **Worst case**, at the ratio's prices: the 8B for its whole box ($2.32, one re-run
 included), the 70B for its whole box ($14.03, two re-runs included), two failed 70B
@@ -397,6 +431,20 @@ $1.78 under the $25 plan. A retried smoke adds up to $1.25 more ($24.47). Before
 2026-12-01 decisions it was $19.17 under $20. C19 on the 70B and C5b moved the 70B's box
 by 20 min (+$2.81), and the smoke adds $1.25. The $5 was approved for C19; the smoke and
 C5b fit in the same $25, and the raise to $35 is retry headroom, not planned spend.
+
+**A slow-download failure** (§3 stop rules, §9 Q9). `serve_engine.sh` measures the
+download's rate at the end of every 120 s window from the second on (the larger of the
+window's and the attempt's average); when, at that rate, the bytes left (of the
+registry's `hf.size_bytes`, 72.7 GB for the 70B FP8) need more than 5/4 of the time to
+its deadline less 60 s, it restarts the download once on the other transport and then
+fails the start with the measured and needed rates. A 70B pod on a ~6 MB/s host then
+fails about 8 min into `serve_engine` (two windows, the restart, two more), about 9-17
+min after its create with the image pull: about $1.15-2.40 at the ratio's price instead
+of $2.55-2.81 for the full 1200 s. The worst case above still prices each of the two
+failed bootstraps at 1200 s ($5.62), and it stays the upper bound: a failure of another
+kind costs that, and so does a download somewhat short of the needed rate, which the
+5/4 deliberately leaves to run and which then fails at the deadline. A re-run after
+such a failure (§3) spends from the same $35 under the same rules.
 
 **Bounds.** The guard refuses a create when month-to-date + listed $/h × `lease_ttl_s` > cap
 (`spend.py:56-61`, `manager.py:1099-1110`); at 1200 s it reserves $0.36 (8B) and $2.66
@@ -498,7 +546,8 @@ loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <po
 
 Each session needs its own `--c3-prepare` (a fresh key and CSR): the laptop deletes the key
 after the probe. `--fp8-smoke` and `--fp8-smoke-usd` come in pairs, one pair per FP8
-smoke run, the failed one too (at most two, §3).
+smoke run that got a pod, the failed one too (at most two; a run that only waited for
+stock is not given, §3 step 3).
 
 Run through `loom-deploy acceptance --driver m4 -- run --phase 8b ...` (P12). It starts the
 container detached and follows its log, so a dropped SSM session ends only the follow, not
@@ -539,7 +588,8 @@ stdin-piped scripts, data in the program text, never in argv), `Trickle`, the bu
 arithmetic, and the cap: `M4_CAP_USD` is $35, CLAUDE.md's standing approval as the user
 raised it on 2026-12-01 (the plan stays about $25), and the open cap is the rule of PR
 #37: $35 − M4-to-date − $1.25 × r, r the FP8 smoke runs still allowed (2 before the
-first, so $32.50; `MAX_SMOKE_RUNS`), with every run's cost in M4-to-date and the serving
+first, so $32.50; `MAX_SMOKE_RUNS`), with the cost of every run that got a pod in
+M4-to-date and the serving
 files' `monthly_cap_usd` at most 32.5 less earlier months (the committed files hold 32.5).
 `SERVING_BALANCE_MAX_USD` is $50, the most C0's MANUAL half accepts for the serving
 balance (P5, §9 Q8); the least is the session's `plan` estimate. `REAPER_TAIL_S` (2.5 h:
@@ -656,7 +706,8 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   any pod not yet at `ssh_online` if the box is lost (§6, "Lost manager").
 - The FP8 smoke (§3 step 3): `bench plan`, then `bench run` of `runpod-smoke-fp8` on the
   release's commit with a clean tree, from the operator's machine with the bench account,
-  and its checks per [runbook-runpod.md](runbook-runpod.md), "Smoke test".
+  and its checks per [runbook-runpod.md](runbook-runpod.md), "Smoke test". It runs in US
+  datacenters only; a run that got no pod is not one of its two runs (§9 Q9).
 - C18's volume check, reaper dry-run invoke, P1a/P1b, the RunPod balance and billing
   (operator's credentials and console). The lease prefix is listed by the driver from the
   poolmgr container with the lease writer's `ListBucket` (P9).
@@ -672,9 +723,9 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 
 ## 9. Open questions for the user
 
-**Answered by the user, 2026-12-01** (1-7), with a decision of 2026-12-04 added (8),
-and applied to §1-§8 above. The answers are the record; the questions as first asked
-follow them (8 was the user's own decision, not a question).
+**Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
+2026-12-04 added, and applied to §1-§8 above. The answers are the record; the questions
+as first asked follow them (8 was the user's own decision, not a question).
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
    alarms stay live after M4.
@@ -739,6 +790,30 @@ follow them (8 was the user's own decision, not a question).
    overrun from these manager-started creates, up to the $50 balance, is accepted and is
    not a reason to stop M4. The operator still watches the console during the 70B session
    and terminates a stranded pod by hand.
+9. **Answered 2026-12-04: weight download speed.** After the 2026-12-04 smokes (EU-NL-1
+   downloaded at ~6 MB/s; the 70B FP8's 72.7 GB needs ~84-145 MB/s inside the 1200 s
+   bootstrap), the user answered the four questions below:
+   - (a) The 70B keeps `bootstrap_timeout_s` = `lease_ttl_s` = 1200 (not 1800); both M4
+     serving files stay as they are.
+   - (b) A session that fails because its pod landed on a slow-downloading host (the
+     weights failed too slow or not in time) may be re-run at once under the standing
+     $35 approval; after the second such failed bootstrap in M4, stop and ask the user.
+     Each re-run still passes C0 and the budget rule (§3); the worst case already prices
+     two failed 70B bootstraps (§6).
+   - (c) The FP8 smoke (`bench/experiments/runpod-smoke-fp8.yaml`) is pinned to US
+     datacenters. A run that never got a pod (it only waited for GPU stock, about $0) is
+     not one of the smoke's two allowed runs.
+   - (d) M4 stays US-only ([phase1-runpod-plan.md](phase1-runpod-plan.md), decision 7),
+     although RunPod listed no US L40S stock on 2026-12-04.
+
+   Built with these answers (branch `fix-weights-too-slow`, part of the M4 release, P16):
+   both `serve_engine.sh` and the bench's `start_engine.sh` fail a download early when,
+   at its measured rate, its bytes left need more than 5/4 of the time to the start's
+   deadline less 60 s, after one restart on the other transport, and their deadline error
+   now gives the bytes and the rate (§6, "A slow-download failure"); the FP8 smoke's
+   `data_center_ids` and its 30 MB/s download floor, `weights_min_bytes_per_s`, since its
+   cold start's deadline does not see the rest of the run (§3 step 3); the slow-download
+   re-run rule (§3 stop rules) and CLAUDE.md's clause for it.
 
 The questions as first asked:
 
@@ -781,3 +856,13 @@ The questions as first asked:
    through the bench. The runbook's `runpod-smoke-fp8` (about $0.93, bench account) would
    cover the FP8 checkpoint load, not the manager. *Recommendation:* accept rehearsal plus
    8B-first as M4's smoke, with the 70B's failed-bootstrap worst case ($5.62) priced in §6.
+8. (No question: the user's own decision of 2026-12-04, recorded above as 8.)
+9. **Weight download speed** (2026-12-04, after the download analysis). (a) Raise the
+   70B's `bootstrap_timeout_s` and `lease_ttl_s` to 1800 (worst case ~$26.02 instead of
+   $23.22), only together with an early failure of a download too slow to finish? (b) May
+   a session that failed on a slow datacenter be re-run at once under the $35 approval,
+   and how many failed bootstraps before asking? (c) Pin the FP8 smoke to US datacenters,
+   and does a run that only waited for stock (no pod) count as one of its two runs?
+   (d) Keep M4 US-only although US L40S stock was empty on 2026-12-04?
+   *Recommendation:* the early failure and the US pin before the release, both M4 files
+   at 1200 s with `["US-"]`.

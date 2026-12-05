@@ -87,9 +87,16 @@ from loom_bench.providers.runpod_ssh import (
     generate_keypair,
     run_detached,
 )
-from loom_bench.providers.weights import HostWeights, WeightsPlan, flat
+from loom_bench.providers.weights import (
+    Checkpoint,
+    HostWeights,
+    WeightsPlan,
+    checkpoint_sizes,
+    fetch_bytes,
+    flat,
+)
 from loom_bench.records import Market
-from loom_bench.registry import read_yaml
+from loom_bench.registry import load_registry, read_yaml
 from loom_bench.tokenize import hf_cache_folder
 from loom_bench.workloads.profiles import DatasetDownload
 
@@ -135,6 +142,24 @@ SMI_TIMEOUT_S = 120
 WEIGHTS_STALL_S = 120
 WEIGHTS_MIN_PROGRESS_BYTES = 64 * 1024 * 1024
 WEIGHTS_RESTARTS = 3
+# The weight download's too-slow check (start_engine's wait_weights): from its second
+# WEIGHTS_STALL_S window on, a download whose bytes left (WEIGHTS_EXPECTED_BYTES, the
+# registry's `hf.size_bytes` of the checkpoints it fetches, less those done) need more
+# than 5/4 of the time to the start's deadline less this allowance, at the larger of the
+# last window's rate and the attempt's, is restarted once on the other transport, then
+# fails the start (smoke run 4, 2026-12-04: a steady 6 MB/s in EU-NL-1 passed the stall
+# guard and took 46 min for Qwen3-8B). The allowance is what the start keeps after the
+# weights for the engine. It errs toward not killing: it is under every engine start
+# measured from weights_ready to first token (Qwen3-8B 80-150 s, Llama 3.3 70B FP8 on
+# 2x H100 133-139 s), so a download the check fails could not have been followed by a
+# working engine before the deadline even with the fastest start seen. A too-slow
+# verdict with under WEIGHTS_STALL_S to the deadline less the allowance fails the start
+# at once, with no restart. The deadline check is per start: it does not know the work
+# the run still has after it (a smoke's warm restart onto its FP8 checkpoint, its jobs),
+# so a run whose downloads must leave time for the rest sets a floor, the provider
+# spec's `weights_min_bytes_per_s` (WEIGHTS_MIN_BYTES_PER_S; 0, none, by default).
+# loom_poolmgr.bootstrap keeps the same allowance.
+WEIGHTS_ENGINE_ALLOWANCE_S = 60
 # Run-time allowance for a job on top of its own time budget (Python + wheel install, drain).
 JOB_ALLOWANCE_S = 900
 LOAD_JOB_CMD = ("job", "run")
@@ -335,6 +360,7 @@ class RunpodProvider:
         clock: Callable[[], datetime] = utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         ssh_dir: Path | None = None,
+        weight_sizes: Mapping[Checkpoint, int] | None = None,
     ) -> None:
         self.settings = settings
         self.spec = spec
@@ -350,6 +376,11 @@ class RunpodProvider:
         self._ssh_dir = ssh_dir
         self._key: tuple[Path, str] | None = None
         self.weights = HostWeights()  # what each pod's HF cache holds
+        # Each pinned checkpoint's size (the registry's `hf.size_bytes`), for the start
+        # script's too-slow check; a checkpoint missing here turns the check off.
+        self.weight_sizes: Mapping[Checkpoint, int] = (
+            weight_sizes if weight_sizes is not None else checkpoint_sizes(load_registry().models)
+        )
         # Each pod's last public SSH address (ip, port), and the pods in a gap now: a
         # ready pod's GET can lack a public 22/tcp for a while (D4, "Runtime gaps").
         self._ssh_addr: dict[str, tuple[str, int]] = {}
@@ -900,6 +931,9 @@ class RunpodProvider:
             WEIGHTS_STALL_S=WEIGHTS_STALL_S,
             WEIGHTS_MIN_PROGRESS_BYTES=WEIGHTS_MIN_PROGRESS_BYTES,
             WEIGHTS_RESTARTS=WEIGHTS_RESTARTS,
+            WEIGHTS_EXPECTED_BYTES=fetch_bytes(weights.fetch, self.weight_sizes),
+            WEIGHTS_ENGINE_ALLOWANCE_S=WEIGHTS_ENGINE_ALLOWANCE_S,
+            WEIGHTS_MIN_BYTES_PER_S=self.spec.weights_min_bytes_per_s or 0,
             START_TIMEOUT_S=start_timeout_s,
             SMI_TIMEOUT_S=SMI_TIMEOUT_S,
             LOG_DIR=runpod_layout.LOG_DIR,

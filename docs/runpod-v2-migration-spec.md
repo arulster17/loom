@@ -1366,7 +1366,9 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    spec P5 and §9 Q8: the balance is a backstop, M4's cap stays $35 and the guard 32.5.
    Auto-pay and auto-reload off: confirmed by the user 2026-12-04.)*
 10. **M4**: the M4 release is a `main` commit with the smoke's fixes (#61-#64, eb73cb9
-    or later) and M4's reaper-tail rule, not the migration's merge commit 137a509: #63
+    or later), M4's reaper-tail rule, and the weight download's too-slow check with the
+    FP8 smoke's US pin and download floor (branch `fix-weights-too-slow`, M4 spec P16 and
+    §9 Q9), not the migration's merge commit 137a509: #63
     (the stall guards and start deadline) and #64 (the download restart) change the pool
     manager, which M4 runs (M4 spec P16; update the handoff); the user runs the `images` dispatch; M4's apply with
     `serving_reaper_enabled = true`, `serving_reaper_dry_run = false` (P1a/P1b actions on).

@@ -13,7 +13,7 @@ from loom_bench.experiment import (
     load_experiment,
 )
 from loom_bench.money import parse_usd
-from loom_bench.plan import build_plan
+from loom_bench.plan import RUNPOD_TIMING, build_plan
 from loom_bench.prices import load_prices
 from loom_bench.quality.suite import Suite, load_suite
 from loom_bench.registry import load_registry
@@ -236,6 +236,37 @@ def test_the_fp8_smoke_fits_its_cap_to_ttl():
     (host,) = plan.hosts
     assert [s.kind for s in host.steps].count("eval") == 2 == plan.n_cells
     assert host.seconds < 0.8 * host.ttl_s
+
+
+def test_the_fp8_smoke_runs_in_us_datacenters_only():
+    # The user's decision of 2026-12-04 (docs/phase1-m4-spec.md §9 Q9): EU-NL-1's ~6 MB/s
+    # downloads do not fit the smoke's TTL. `data_center_ids` takes exact ids.
+    smoke = load_experiment(RUNPOD_SMOKE_FP8)
+    assert smoke.provider.kind == "runpod"
+    dcs = smoke.provider.data_center_ids
+    assert dcs and all(dc.startswith("US-") for dc in dcs)
+    assert {"US-MO-1", "US-NC-1"} <= set(dcs)  # where Secure L40S pods ran before
+
+
+def test_the_fp8_smokes_weights_floor_leaves_time_for_the_run():
+    # The floor fails a host too slow for the whole run, which no start's deadline sees:
+    # at the floor, both checkpoints' extra download time over the plan's still fits the
+    # TTL; well under it (EU-NL-1's ~6 MB/s) it would not.
+    smoke = load_experiment(RUNPOD_SMOKE_FP8)
+    assert smoke.provider.kind == "runpod"
+    floor = smoke.provider.weights_min_bytes_per_s
+    assert floor is not None
+    (host,) = _plan(smoke).hosts
+    fetch = QWEN.hf.size_bytes + QWEN_FP8.hf.size_bytes
+    planned = RUNPOD_TIMING.download_bytes_per_s
+
+    def seconds_at(rate: float) -> float:
+        return host.seconds + fetch / rate - fetch / planned
+
+    assert seconds_at(floor) < host.ttl_s
+    assert seconds_at(6e6) > host.ttl_s
+    # Far under what the US hosts measured (149 MB/s and up): no false fail there.
+    assert floor <= 149e6 / 4
 
 
 # --- Qwen3 8B FP8: the smokes' FP8 row ----------------------------------------------

@@ -27,6 +27,7 @@ step; `nvidia-smi`, `curl` and the engine are stubs per test.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import os
 import re
@@ -118,6 +119,11 @@ class World:
             "WEIGHTS_STALL_S": 120,
             "WEIGHTS_MIN_PROGRESS_BYTES": 64 * 1024 * 1024,
             "WEIGHTS_RESTARTS": 3,
+            # 0: the too-slow check off, so the stall and deadline tests see only their
+            # own guard.
+            "WEIGHTS_EXPECTED_BYTES": 0,
+            "WEIGHTS_ENGINE_ALLOWANCE_S": 60,
+            "WEIGHTS_MIN_BYTES_PER_S": 0,
             "START_TIMEOUT_S": 1100,
             "SMI_TIMEOUT_S": 120,
             "LOG_DIR": str(self.log_dir),
@@ -226,8 +232,9 @@ def _between(text: str, start: str, end: str) -> str:
 
 
 def test_the_weights_guard_is_the_benchs() -> None:
-    # serve_engine keeps the bench's weights step (PR #62's guard and its restarts): the
-    # same download code, the same wait_weights, the same numbers.
+    # serve_engine keeps the bench's weights step (PR #62's guard and its restarts, the
+    # too-slow check): the same download code, the same wait_weights and its helpers, the
+    # same numbers.
     from importlib.resources import files
 
     from loom_bench.providers import runpod as bench_runpod
@@ -238,7 +245,12 @@ def test_the_weights_guard_is_the_benchs() -> None:
     blocks = [("DOWNLOAD_PY='", "status)'\n"), ('weights_pid=""', "  done\n}\n")]
     for start, end in blocks:
         assert _between(ours, start, end) == _between(bench, start, end), start
-    for name in ("WEIGHTS_STALL_S", "WEIGHTS_MIN_PROGRESS_BYTES", "WEIGHTS_RESTARTS"):
+    for name in (
+        "WEIGHTS_STALL_S",
+        "WEIGHTS_MIN_PROGRESS_BYTES",
+        "WEIGHTS_RESTARTS",
+        "WEIGHTS_ENGINE_ALLOWANCE_S",
+    ):
         assert getattr(bootstrap, name) == getattr(bench_runpod, name), name
 
 
@@ -560,6 +572,304 @@ def test_a_download_past_the_starts_deadline_fails_with_its_log(w: World) -> Non
     assert "stalled" not in proc.stderr
     assert time.monotonic() - t0 < 30
     assert not w.engine_started()
+
+
+# ---------------------------------------------------------------------------- too slow
+
+# Bench smoke run 4 (2026-12-04, EU-NL-1): a steady ~6 MB/s, far above the stall guard's
+# floor, took 46 min for Qwen3-8B's 16 GB. M4's 70B needs ~84-145 MB/s to fetch its
+# 72.7 GB inside the 1200 s bootstrap, so such a host only fails at the start's deadline,
+# 20 min in, with neither bytes nor rate. With the weights' size known
+# (WEIGHTS_EXPECTED_BYTES), a download that cannot finish WEIGHTS_ENGINE_ALLOWANCE_S
+# before the deadline at its measured rate, judged from its second window on, is
+# restarted once on the other transport, then fails the start at once with the rates and
+# the bytes.
+
+MiB = 1024 * 1024
+# The check shrunk for tests: windows of 2 s (FAST_GUARD's stall window), 128 MiB of
+# weights, a 40 s start, 2 s kept for the engine. 128 MiB in 38 s needs ~3.4 MiB/s.
+SLOW_CHECK: dict[str, Any] = {
+    **FAST_GUARD,
+    "WEIGHTS_EXPECTED_BYTES": 128 * MiB,
+    "WEIGHTS_ENGINE_ALLOWANCE_S": 2,
+    "START_TIMEOUT_S": 40,
+}
+# 512 KiB/s, forever: twice the stall guard's floor (256 KiB in 2 s), so never a stall,
+# and under a sixth of what the weights need.
+SLOW = 'while :; do head -c 131072 /dev/zero >>"$blobs/abc.incomplete"; sleep 0.25; done'
+# 32 MiB/s (a sparse file grown 8 MiB at a time: nothing is written) to the whole
+# 128 MiB in about 4 s, two windows, then the finished blob.
+FAST = (
+    'for i in $(seq 16); do truncate -s +8M "$blobs/abc.incomplete"; sleep 0.25; done;'
+    ' mv "$blobs/abc.incomplete" "$blobs/abc"; exit 0'
+)
+TOO_SLOW_RE = (
+    r"^loom-error weight download too slow: (\d+) B/s, needs (\d+) B/s to finish 2s before "
+    r"the start's deadline; (\d+) of 134217728 bytes done"
+)
+
+
+def test_a_download_too_slow_for_the_start_restarts_once_then_fails(w: World) -> None:
+    attempts_python(w, {}, SLOW)
+    t0 = time.monotonic()
+    proc = w.run(timeout=60, **SLOW_CHECK, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 1
+    m = re.search(TOO_SLOW_RE + "; after a too-slow restart$", proc.stderr, re.M)
+    assert m, proc.stderr
+    rate, needed, done = (int(x) for x in m.groups())
+    assert 0 < rate < needed and 0 < done < 128 * MiB
+    # One restart, on the other transport, then the start fails: restarts were left.
+    assert attempts(w) == ["attempt 1 HF_HUB_DISABLE_XET=unset", "attempt 2 HF_HUB_DISABLE_XET=1"]
+    weights_log = (w.log_dir / "weights.log").read_text()
+    assert re.search(
+        r"^loom: weight download too slow: \d+ B/s, needs \d+ B/s to finish 2s before the "
+        r"start's deadline; \d+ of 134217728 bytes done; restart 1 of 3$",
+        weights_log,
+        re.M,
+    ), weights_log
+    assert "bytes done; after a too-slow restart" in weights_log
+    assert "stalled" not in weights_log
+    # Two windows on each attempt (the first verdict comes two windows in), not 40 s.
+    assert time.monotonic() - t0 < 25
+    assert not w.engine_started() and not stage(proc, "weights_ready")
+
+
+def test_a_too_slow_download_fast_enough_after_its_restart_completes(w: World) -> None:
+    attempts_python(w, {1: SLOW, 2: FAST}, "exit 3")
+    proc = w.run(timeout=60, **SLOW_CHECK, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert stage(proc, "weights_ready") and stage(proc, "first_token")
+    assert attempts(w) == ["attempt 1 HF_HUB_DISABLE_XET=unset", "attempt 2 HF_HUB_DISABLE_XET=1"]
+    weights_log = (w.log_dir / "weights.log").read_text()
+    assert weights_log.count("too slow") == 1 and "restart 1 of 3" in weights_log
+
+
+def test_a_download_fast_enough_is_never_restarted(w: World) -> None:
+    attempts_python(w, {1: FAST}, "exit 3")
+    proc = w.run(timeout=60, **SLOW_CHECK, WEIGHTS_RESTARTS=3)
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 1
+    assert "too slow" not in (w.log_dir / "weights.log").read_text()
+
+
+def test_the_too_slow_restart_is_one_of_the_restarts(w: World) -> None:
+    # A stall used the only restart: too slow then fails at once, with no restart.
+    attempts_python(w, {1: "exec sleep 120"}, SLOW)
+    proc = w.run(timeout=60, **SLOW_CHECK, WEIGHTS_RESTARTS=1)
+    assert proc.returncode == 1
+    m = re.search(TOO_SLOW_RE + "; no restart left$", proc.stderr, re.M)
+    assert m, proc.stderr
+    assert len(attempts(w)) == 2
+    weights_log = (w.log_dir / "weights.log").read_text()
+    assert "stalled" in weights_log and "restart 1 of 1" in weights_log
+    assert "bytes done; no restart left" in weights_log
+
+
+def test_too_slow_with_no_time_for_a_restart_fails_at_once(w: World) -> None:
+    # The first verdict (4 s in) comes with under a window (2 s) to the deadline less the
+    # 8 s kept for the engine: a restart, its partial files removed, could neither fetch
+    # them again in time nor be judged, so the start fails at once, saying why, and not
+    # later at the deadline with the restart's bytes.
+    attempts_python(w, {}, SLOW)
+    proc = w.run(
+        timeout=60,
+        **{**SLOW_CHECK, "WEIGHTS_ENGINE_ALLOWANCE_S": 8, "START_TIMEOUT_S": 13},
+        WEIGHTS_RESTARTS=3,
+    )
+    assert proc.returncode == 1
+    assert re.search(
+        r"^loom-error weight download too slow: \d+ B/s, (needs \d+ B/s to finish|with under) "
+        r"8s (before|left before) the start's deadline; \d+ of 134217728 bytes done; too late "
+        r"for a restart$",
+        proc.stderr,
+        re.M,
+    ), proc.stderr
+    assert len(attempts(w)) == 1
+    assert "not done within" not in proc.stderr
+
+
+def test_a_slow_first_window_is_not_judged_alone(w: World) -> None:
+    # A download that starts slowly (hf_xet's ramp-up: 256 KiB/s for most of the first
+    # window, enough for the stall guard) and then runs at 8 MiB/s. Its first window alone
+    # reads too slow for 64 MiB in 36 s; the first verdict comes at the end of the second,
+    # on that window's rate, and the download finishes in time.
+    attempts_python(
+        w,
+        {
+            1: 'for i in $(seq 7); do head -c 65536 /dev/zero >>"$blobs/abc.incomplete";'
+            " sleep 0.25; done;"
+            ' for i in $(seq 32); do truncate -s +2M "$blobs/abc.incomplete"; sleep 0.25; done;'
+            ' mv "$blobs/abc.incomplete" "$blobs/abc"; exit 0'
+        },
+        "exit 3",
+    )
+    proc = w.run(timeout=60, **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 64 * MiB})
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 1
+    assert "too slow" not in (w.log_dir / "weights.log").read_text()
+
+
+def test_a_cache_that_shrank_keeps_the_attempts_average(w: World) -> None:
+    # 64 MiB land at once with a 16 MiB side file, then 512 KiB/s; the side file is
+    # removed in the second window (as XFS frees a finished file's preallocation, or a
+    # temporary file goes), which gives no verdict; then a 7 s lull at 128 KiB/s. Judged
+    # on the lull alone, the 64 MiB left read ~15 times too slow; the attempt's average,
+    # its base moved down by the drop, says it finishes in time, and it does.
+    attempts_python(
+        w,
+        {
+            1: 'sleep 1; truncate -s 64M "$blobs/abc.incomplete";'
+            ' head -c 16777216 /dev/zero >"$blobs/side";'
+            ' for i in $(seq 16); do head -c 131072 /dev/zero >>"$blobs/abc.incomplete";'
+            ' sleep 0.25; done; rm -f "$blobs/side";'
+            ' for i in $(seq 28); do head -c 32768 /dev/zero >>"$blobs/abc.incomplete";'
+            ' sleep 0.25; done; truncate -s 128M "$blobs/abc.incomplete";'
+            ' mv "$blobs/abc.incomplete" "$blobs/abc"; exit 0'
+        },
+        "exit 3",
+    )
+    proc = w.run(
+        timeout=60,
+        **{**SLOW_CHECK, "WEIGHTS_STALL_S": 3, "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 1
+    assert "too slow" not in (w.log_dir / "weights.log").read_text()
+
+
+def test_with_the_weights_size_unknown_the_check_is_off(w: World) -> None:
+    # WEIGHTS_EXPECTED_BYTES 0 (a speculative draft's size is not in the registry): the
+    # slow download runs to the start's deadline, whose error now says how far it got.
+    attempts_python(w, {}, SLOW)
+    proc = w.run(timeout=60, **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 0, "START_TIMEOUT_S": 8})
+    assert proc.returncode == 1
+    m = re.search(
+        r"^loom-error weight download not done within the start's 8s: (\d+) bytes in the "
+        r"weights cache, (\d+) B/s over the last (\d+)s$",
+        proc.stderr,
+        re.M,
+    )
+    assert m, proc.stderr
+    cached, rate, _ = (int(x) for x in m.groups())
+    assert cached > MiB and 128 * 1024 < rate < 2 * MiB  # about 512 KiB/s
+    assert len(attempts(w)) == 1
+    assert "too slow" not in proc.stderr
+
+
+def test_the_deadline_error_says_the_bytes_done_and_the_rate(w: World) -> None:
+    # A download already past its expected size is never too slow (nothing left), so
+    # only the deadline ends this one; its error names the bytes done against the size.
+    attempts_python(w, {}, SLOW)
+    proc = w.run(
+        timeout=60, **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 256 * 1024, "START_TIMEOUT_S": 8}
+    )
+    assert proc.returncode == 1
+    m = re.search(
+        r"^loom-error weight download not done within the start's 8s: (\d+) of 262144 bytes "
+        r"done, (\d+) B/s over the last \d+s$",
+        proc.stderr,
+        re.M,
+    )
+    assert m, proc.stderr
+    done, rate = (int(x) for x in m.groups())
+    assert done > MiB and rate > 128 * 1024
+    assert len(attempts(w)) == 1 and "too slow" not in proc.stderr
+
+
+def test_weights_already_in_the_cache_count_as_done(w: World) -> None:
+    # Two repos to fetch (a draft, or a model whose files an earlier start on this pod
+    # downloaded): the first one's 120 MiB are complete in the cache, so the 3 MiB left of
+    # the second need ~0.1 MiB/s and the 512 KiB/s download is fast enough. Counted from
+    # zero, 123 MiB would need ~3.5 MiB/s: too slow.
+    fp8 = "RedHatAI/Qwen3-8B-FP8-dynamic"
+    held = w.weights / "hub" / "models--Qwen--Qwen3-8B" / "blobs"
+    held.mkdir(parents=True)
+    with (held / "complete").open("wb") as f:
+        f.truncate(120 * MiB)
+    attempts_python(
+        w,
+        {
+            1: 'b2="$HF_HOME/hub/models--RedHatAI--Qwen3-8B-FP8-dynamic/blobs"; mkdir -p "$b2";'
+            ' for i in $(seq 24); do head -c 131072 /dev/zero >>"$b2/f.incomplete"; sleep 0.25;'
+            ' done; mv "$b2/f.incomplete" "$b2/f"; exit 0'
+        },
+        "exit 3",
+    )
+    proc = w.run(
+        timeout=60,
+        **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 123 * MiB},
+        FETCH_WEIGHTS=[REPO, REV, fp8, "c" * 40],
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 1
+    assert "too slow" not in (w.log_dir / "weights.log").read_text()
+
+
+def test_a_burst_then_a_slow_stretch_is_not_too_slow(w: World) -> None:
+    # xet lands bytes in bursts: half the weights at once, then a 6 s stretch at 128 KiB/s
+    # (one window alone reads ~30 times too slow), then the rest. The attempt's average
+    # says it finishes in time, and it does.
+    attempts_python(
+        w,
+        {
+            1: 'truncate -s 64M "$blobs/abc.incomplete";'
+            ' for i in $(seq 24); do head -c 32768 /dev/zero >>"$blobs/abc.incomplete";'
+            ' sleep 0.25; done; truncate -s 128M "$blobs/abc.incomplete";'
+            ' mv "$blobs/abc.incomplete" "$blobs/abc"; exit 0'
+        },
+        "exit 3",
+    )
+    proc = w.run(
+        timeout=60,
+        **{**SLOW_CHECK, "WEIGHTS_STALL_S": 3, "WEIGHTS_MIN_PROGRESS_BYTES": 128 * 1024},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(attempts(w)) == 1
+    assert "too slow" not in (w.log_dir / "weights.log").read_text()
+
+
+@pytest.mark.parametrize("base", ["qwen3-8b", "llama-3.3-70b-instruct-fp8"])
+def test_serve_engine_gets_the_weights_size(base: str) -> None:
+    # The registry row's `hf.size_bytes` (M4's two models).
+    from poolmgr_fakes import deployment, registry, serving_config, unique_model_id
+
+    from loom_poolmgr import bootstrap, scripts
+
+    model = unique_model_id(base)
+    dep = deployment(serving_config([model]), model, base=base)
+    script = bootstrap.engine_script(dep, stall_s=600, ready_timeout_s=1200, start_timeout_s=900)
+    size = registry().get(base).hf.size_bytes
+    assert scripts.script_var(script, "WEIGHTS_EXPECTED_BYTES") == str(size)
+    assert scripts.script_var(script, "WEIGHTS_ENGINE_ALLOWANCE_S") == str(
+        bootstrap.WEIGHTS_ENGINE_ALLOWANCE_S
+    )
+    # No floor: serve_engine's deadline is the bootstrap's, which the check sees.
+    assert scripts.script_var(script, "WEIGHTS_MIN_BYTES_PER_S") == "0"
+
+
+def test_a_speculative_draft_turns_the_check_off() -> None:
+    # A draft checkpoint has no size in the registry row: the start fetches it with the
+    # model, and the too-slow check is off (0) rather than wrong.
+    from poolmgr_fakes import deployment, serving_config, unique_model_id
+
+    from loom_poolmgr import bootstrap, scripts
+
+    model = unique_model_id("llama-3.3-70b-instruct")
+    dep = deployment(serving_config([model]), model, base="llama-3.3-70b-instruct")
+    draft = {
+        "method": "eagle3",
+        "model": "RedHatAI/Llama-3.3-70B-Instruct-speculator.eagle3",
+        "revision": "42864f78d503693ae5fd317419f099ab3b7c13e4",
+        "num_speculative_tokens": 3,
+    }
+    engine = dep.spec.engine.model_copy(
+        update={"args": {**dep.spec.engine.args, "speculative_config": draft}}
+    )
+    dep = dataclasses.replace(dep, spec=dep.spec.model_copy(update={"engine": engine}))
+    script = bootstrap.engine_script(dep, stall_s=600, ready_timeout_s=1200, start_timeout_s=900)
+    fetch = scripts.script_var(script, "FETCH_WEIGHTS")
+    assert isinstance(fetch, list) and draft["model"] in fetch
+    assert scripts.script_var(script, "WEIGHTS_EXPECTED_BYTES") == "0"
 
 
 # ---------------------------------------------------------------------------- nvidia-smi

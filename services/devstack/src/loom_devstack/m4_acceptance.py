@@ -12,7 +12,8 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
         [--only c1,c4] [--json <path>]
     loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \\
         --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
-        # one --fp8-smoke/--fp8-smoke-usd pair per smoke run, the failed one too (at most 2)
+        # one --fp8-smoke/--fp8-smoke-usd pair per smoke run that got a pod, the failed
+        # one too (at most 2); a run that only waited for stock is not given
     loom-m4-acceptance teardown                  # C18's automated half
     loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
     loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> \\
@@ -884,7 +885,8 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         except AcceptanceError as e:
             problems.append(str(e))
 
-    # The FP8 smoke runs (70B): one pair per run, the failed one too, at most two;
+    # The FP8 smoke runs (70B): one pair per run that got a pod, the failed one too, at
+    # most two (a run that only waited for stock is not one, M4 spec §3 step 3);
     # recorded in m4-start.json and added to M4-to-date.
     smoke: list[SmokeRun] = []
     if phase == "70b":
@@ -1712,7 +1714,10 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--fp8-smoke",
         action="append",
-        help="70B: an FP8 smoke run's id; one pair per run, the failed one too (at most two)",
+        help=(
+            "70B: an FP8 smoke run's id; one pair per run that got a pod, the failed one "
+            "too (at most two; not a run that only waited for stock)"
+        ),
     )
     run.add_argument(
         "--fp8-smoke-usd",
