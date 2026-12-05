@@ -1174,12 +1174,14 @@ FAST = (
 )
 
 
-def run_start(w: dict[str, Any], **over: Any) -> subprocess.CompletedProcess[str]:
+def run_start(
+    w: dict[str, Any], timeout: float = 60, **over: Any
+) -> subprocess.CompletedProcess[str]:
     try:
         return run_bash(
             render_script("start_engine", template_dir=DIR, **{**w["values"], **over}),
             env=w["env"],
-            timeout=60,
+            timeout=timeout,
         )
     finally:
         kill_engine(w["pidfile"])
@@ -1233,19 +1235,28 @@ def test_a_download_fast_enough_is_never_restarted(tmp_path: Path) -> None:
 
 
 def test_a_download_under_the_runs_floor_restarts_once_then_fails(tmp_path: Path) -> None:
-    # 512 KiB/s would fetch these 16 MiB in time for the start's deadline, but the run
+    # 512 KiB/s would fetch these 12 MiB in time for the start's deadline, but the run
     # (the FP8 smoke: a warm fetch and its jobs come after this start) sets a 1 MiB/s
     # floor: one restart on the other transport, then the start fails with both rates.
+    # The 90 s start keeps the deadline's need (~200 KiB/s at the second verdict) far
+    # under the fake's rate, so a slowed fake under CI's load still fails on the floor
+    # alone (with a 40 s start the need was ~512 KiB/s, and a loaded run failed on it).
     w = engine_env_world(tmp_path)
     attempts_python(tmp_path / "bin", w["logs"], {}, SLOW)
     proc = run_start(
         w,
-        **{**SLOW_CHECK, "WEIGHTS_EXPECTED_BYTES": 16 * MiB, "WEIGHTS_MIN_BYTES_PER_S": MiB},
+        timeout=100,
+        **{
+            **SLOW_CHECK,
+            "WEIGHTS_EXPECTED_BYTES": 12 * MiB,
+            "WEIGHTS_MIN_BYTES_PER_S": MiB,
+            "START_TIMEOUT_S": 90,
+        },
     )
     assert proc.returncode == 1
     m = re.search(
         r"^loom-error weight download too slow: (\d+) B/s, under the run's floor of 1048576 "
-        r"B/s; (\d+) of 16777216 bytes done; after a too-slow restart$",
+        r"B/s; (\d+) of 12582912 bytes done; after a too-slow restart$",
         proc.stderr,
         re.MULTILINE,
     )
