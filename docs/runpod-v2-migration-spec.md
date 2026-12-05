@@ -876,7 +876,17 @@ next run finishes.
     `{"error": ...}`).
 - `bench/src/loom_bench/providers/runpod_fake_pod.json`: replaced by a v2 `Pod` built from
   the spec's 201 example with Loom's values (and `mounts: {}`), valid against `Pod`; a real
-  redacted v2 create answer replaces it after the smoke (§9 step 7).
+  redacted v2 create answer replaces it after the smoke (§9 step 7). *(After the smokes:
+  no create answer was saved, but two real `GET /v2/pods/{id}` answers were. They replace
+  the file, redacted, as `runpod_v2_pods/running.json` and `running_no_datacenter.json`
+  (README there: source and what was redacted). The fake builds its pods from the first
+  (`real_pod()`; `create_response_fixture()` is it with the create's own fields from the
+  201 example), a read's `runtime` has the real keys (`cpu`, `gpus[]`, `memory`, and
+  RunPod's `http` entry for private 19123 in `ports[]`: first in runs 2 and 4, after
+  22/tcp in run 3, so the fake lists it first, or last with `http_entry_last`), and
+  `test_runpod_real_pods.py` compares the fake's reads, listings and create answers with
+  the real pods key by key and type by type (`runpod_contract.shape_diff`), checks Loom's
+  readers on them, and guards the redaction.)*
 - `bench/tests/runpod/fakes.py`: docstrings; re-export `rest_path`.
 - New `bench/tests/runpod/test_runpod_fake_contract.py`: the fixture vs `Pod`; every fake
   list response (one page and several) vs its `List*Response`; every fake error body vs

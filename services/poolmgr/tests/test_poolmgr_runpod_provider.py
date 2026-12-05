@@ -15,10 +15,12 @@ from loom_bench.providers import runpod_contract as contract
 from loom_bench.providers.runpod_fake import (
     GRAPHQL_PATH,
     POD_NOT_FOUND,
+    REAL_PODS,
     ROUTE_MISS,
     FakeRunpod,
     Problem,
     create_response_fixture,
+    real_pod,
     rest_path,
 )
 from loom_platform.serving import ServingConfig
@@ -301,6 +303,46 @@ def test_endpoints_refuse_a_hostname() -> None:
     pod = v2_pod(runtime=ports("pod.runpod.example", {22: 40022, 8443: 40443}))
     with pytest.raises(ProviderError, match="not an IP"):
         provider.endpoints(pod_info(pod))
+
+
+# ------------------------------------------------------------------- real v2 pods
+
+
+@pytest.mark.parametrize("name", REAL_PODS)
+def test_pod_info_reads_the_real_v2_pods(name: str) -> None:
+    """The real, redacted GET answers of the 2026-12-04 smokes (`runpod_v2_pods/`)."""
+    pod = real_pod(name)
+    info = pod_info(pod)
+    assert (info.pod_id, info.name, info.status) == (pod["id"], pod["name"], "RUNNING")
+    assert info.cost_per_hr_micros == 1_090_000
+    assert (info.gpu_type_id, info.gpu_count) == ("NVIDIA L40S", 1)
+    assert info.data_center == {"running": "EU-NL-1", "running_no_datacenter": None}[name]
+    assert set(info.env) == set(pod["env"])
+    assert info.refusal is None and not info.gone
+
+
+@pytest.mark.parametrize("http_last", [False, True])
+def test_endpoints_of_the_real_v2_pods(http_last: bool) -> None:
+    """Run 4's pod ran in EU-NL-1 (outside the US prefixes: an error); run 2's had a null
+    `dataCenterId` (not placed: None). Placed in the US with the proxy port mapped next to
+    the real entries, the endpoints come from the tcp ones, whether RunPod's http entry is
+    listed first (runs 2 and 4 of 2026-12-04) or after the pod's own ports (run 3)."""
+    _, provider, _, _ = make()
+    with pytest.raises(ProviderError, match="EU-NL-1"):
+        provider.endpoints(pod_info(real_pod()))
+    assert provider.endpoints(pod_info(real_pod("running_no_datacenter"))) is None
+    pod = real_pod()
+    ip = pod["ssh"]["direct"]["host"]
+    pod["dataCenterId"] = "US-TX-3"
+    assert provider.endpoints(pod_info(pod)) is None  # 22 only: the proxy port not mapped
+    ports = pod["runtime"]["ports"]
+    ports.append({"private": 8443, "public": 40443, "type": "tcp", "ip": ip})
+    if http_last:
+        ports.sort(key=lambda p: p["type"] == "http")
+        assert ports[-1]["type"] == "http" and ports[0]["private"] == 22
+    assert provider.endpoints(pod_info(pod)) == Endpoints(
+        ip=ip, proxy_port=40443, ssh_port=pod["ssh"]["direct"]["port"]
+    )
 
 
 # ------------------------------------------------------------------------ create

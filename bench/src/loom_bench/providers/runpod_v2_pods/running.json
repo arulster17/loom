@@ -1,0 +1,95 @@
+{
+  "actions": [
+    "stop",
+    "restart",
+    "terminate"
+  ],
+  "args": "{\"cmd\":[\"#!/bin/bash\\nset -euo pipefail\\numask 022\\nAUTHORIZE_ACCOUNT_KEY=1\\nCTL_ROOT=/var/lib/loom/ctl\\nGRAPHQL_URL=https://api.runpod.io/graphql\\nJOB_HOME=/var/lib/loom/home\\nJOB_UID=10001\\nJOB_USER=loom\\nLOOM_ROOT=/var/lib/loom\\nSSHD_CONFIG=/var/lib/loom/sshd_config\\nSSH_DIR=/root/.ssh\\nSTAGE_FILE=/var/lib/loom/stages\\nTTL_EPOCH=1796420558\\n\\n# Helpers shared by every Loom RunPod pod script. Never enable `set -x`: these\\n# scripts run as root in a container whose PID 1 environment holds HF_TOKEN and\\n# the pod-scoped RUNPOD_API_KEY.\\n\\nstage() {\\n  local t\\n  t=\\\"$(date +%s.%N)\\\"\\n  echo \\\"$1 $t\\\" \\u003e\\u003e\\\"$STAGE_FILE\\\"\\n  echo \\\"loom-stage $1 $t\\\"\\n}\\n\\nsysinfo() {\\n  echo \\\"loom-sys $1 $2\\\"\\n}\\n\\nfail() {\\n  echo \\\"loom-error $1\\\" \\u003e\\u00262\\n  exit 1\\n}\\n\\nfail_log() {\\n  tail -n 50 \\\"$2\\\" \\u003e\\u00262 || true\\n  fail \\\"$1\\\"\\n}\\n\\n# Run \\\"$@\\\" as the unprivileged job user with a clean, allowlisted environment: no\\n# HF_TOKEN, RUNPOD_*, PUBLIC_KEY or AWS_* ever reaches a job or eval process.\\n# --no-new-privs stops setuid escalation; the job uid cannot read PID 1's\\n# /proc/\\u003cpid\\u003e/environ (only its owner, root, may).\\njob_exec() {\\n  setpriv --reuid=\\\"$JOB_UID\\\" --regid=\\\"$JOB_UID\\\" --clear-groups --no-new-privs \\\\\\n    env -i HOME=\\\"$JOB_HOME\\\" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \\\"$@\\\"\\n}\\n\\n# Fail unless the job user is denied PID 1's environment (where the secrets live).\\nassert_job_isolated() {\\n  if job_exec cat \\\"$PROC1_ENVIRON\\\" \\u003e/dev/null 2\\u003e\\u00261; then\\n    fail \\\"job user can read $PROC1_ENVIRON\\\"\\n  fi\\n}\\n\\n# Presigned URLs go to curl in a config on stdin, never in argv: /proc/\\u003cpid\\u003e/cmdline\\n# is world-readable, and the job user must not see them. Follow redirects (HTTPS only):\\n# GitHub release downloads (the client Python) answer 302, which -f does not treat as\\n# an error, so without -L the download is the empty redirect body.\\nfetch() {\\n  printf 'url = \\\"%s\\\"\\\\n' \\\"$1\\\" | curl -fsS -L --proto =https --proto-redir =https --retry 3 -K - -o \\\"$2\\\"\\n}\\n\\nupload() {\\n  printf 'url = \\\"%s\\\"\\\\nupload-file = \\\"%s\\\"\\\\n' \\\"$2\\\" \\\"$1\\\" | curl -fsS --retry 3 -K - -o /dev/null\\n}\\n\\n# requires: TTL_EPOCH STAGE_FILE LOOM_ROOT SSH_DIR SSHD_CONFIG CTL_ROOT JOB_UID JOB_USER JOB_HOME AUTHORIZE_ACCOUNT_KEY GRAPHQL_URL\\n# The pod's start command (`bash -c`; RunPod's PID 1 runs it). Anyone holding the\\n# account key can read it through the API, so it carries no secrets and no URLs\\n# beyond RunPod's own. Order matters:\\n#   1. the TTL watchdog, before anything that can fail or hang;\\n#   2. sshd (key-only, root only) and the unprivileged job user;\\n#   3. sleep forever: if this exits, RunPod restarts the container.\\n# The TTL is an absolute epoch, so a container restart does not extend it, and the\\n# watchdog terminates (never stops) the pod with the pod-scoped key RunPod injects.\\nset +euo pipefail\\n\\nmkdir -p \\\"$LOOM_ROOT\\\" \\\"$(dirname \\\"$STAGE_FILE\\\")\\\"\\nchmod 755 \\\"$LOOM_ROOT\\\"\\nstage image_pulled \\u003e/dev/null\\n\\n# Reads RUNPOD_API_KEY and RUNPOD_POD_ID from its own environment: neither reaches argv.\\nTERMINATE_PY='import json, os, sys, urllib.request\\nkey, pod = os.environ.get(\\\"RUNPOD_API_KEY\\\", \\\"\\\"), os.environ.get(\\\"RUNPOD_POD_ID\\\", \\\"\\\")\\nif not key or not pod:\\n    sys.exit(\\\"terminate: RUNPOD_API_KEY or RUNPOD_POD_ID is missing\\\")\\nbody = {\\\"query\\\": \\\"mutation T($podId: String!) { podTerminate(input: {podId: $podId}) }\\\",\\n        \\\"variables\\\": {\\\"podId\\\": pod}}\\nreq = urllib.request.Request(sys.argv[1], data=json.dumps(body).encode(), method=\\\"POST\\\",\\n    headers={\\\"Authorization\\\": \\\"Bearer \\\" + key, \\\"Content-Type\\\": \\\"application/json\\\",\\n             \\\"User-Agent\\\": \\\"loom-pod\\\"})\\nwith urllib.request.urlopen(req, timeout=30) as resp:\\n    out = resp.read().decode()\\nif \\\"\\\\\\\"errors\\\\\\\"\\\" in out:\\n    sys.exit(\\\"terminate: \\\" + out[:300])\\nprint(\\\"terminate requested\\\")'\\n\\nloom_terminate() {\\n  while :; do\\n    echo \\\"loom-terminate $1 $(date +%s)\\\"\\n    python3 -c \\\"$TERMINATE_PY\\\" \\\"$GRAPHQL_URL\\\"\\n    sleep 30\\n  done \\u003e\\u003e\\\"$LOOM_ROOT/terminate.log\\\" 2\\u003e\\u00261\\n}\\n\\n(\\n  remaining=$((TTL_EPOCH - $(date +%s)))\\n  [ \\\"$remaining\\\" -gt 0 ] \\u0026\\u0026 sleep \\\"$remaining\\\"\\n  loom_terminate ttl\\n) \\u0026\\n\\nloom_setup() {\\n  export DEBIAN_FRONTEND=noninteractive\\n  apt-get update -qq \\u003e\\\"$LOOM_ROOT/apt.log\\\" 2\\u003e\\u00261 \\\\\\n    \\u0026\\u0026 apt-get install -y -qq --no-install-recommends openssh-server curl ca-certificates \\\\\\n      \\u003e\\u003e\\\"$LOOM_ROOT/apt.log\\\" 2\\u003e\\u00261 || return 1\\n  mkdir -p /run/sshd \\\"$SSH_DIR\\\" \\\"$CTL_ROOT\\\" || return 1\\n  chmod 700 \\\"$SSH_DIR\\\" \\\"$CTL_ROOT\\\" || return 1\\n  {\\n    printf '%s\\\\n' \\\"${LOOM_SSH_PUBKEY:-}\\\"\\n    [ \\\"$AUTHORIZE_ACCOUNT_KEY\\\" = 1 ] \\u0026\\u0026 printf '%s\\\\n' \\\"${PUBLIC_KEY:-}\\\"\\n  } | grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+' \\\\\\n    \\u003e\\\"$SSH_DIR/authorized_keys\\\" || return 1\\n  chmod 600 \\\"$SSH_DIR/authorized_keys\\\" || return 1\\n  ssh-keygen -A \\u003e/dev/null 2\\u003e\\u00261 || return 1\\n  cat \\u003e\\\"$SSHD_CONFIG\\\" \\u003c\\u003cEOF || return 1\\nPort 22\\nPermitRootLogin prohibit-password\\nAllowUsers root\\nAuthorizedKeysFile $SSH_DIR/authorized_keys\\nPubkeyAuthentication yes\\nPasswordAuthentication no\\nKbdInteractiveAuthentication no\\nUsePAM no\\nPermitUserEnvironment no\\nAllowAgentForwarding no\\nAllowTcpForwarding no\\nAllowStreamLocalForwarding no\\nX11Forwarding no\\nPermitTunnel no\\nEOF\\n  id -u \\\"$JOB_USER\\\" \\u003e/dev/null 2\\u003e\\u00261 \\\\\\n    || useradd --uid \\\"$JOB_UID\\\" --user-group --home-dir \\\"$JOB_HOME\\\" --no-create-home \\\\\\n      --shell /usr/sbin/nologin \\\"$JOB_USER\\\" || return 1\\n  install -d -o \\\"$JOB_UID\\\" -g \\\"$JOB_UID\\\" -m 700 \\\"$JOB_HOME\\\" || return 1\\n  # sshd starts with an empty environment, so neither it nor any session inherits\\n  # the secrets in this one.\\n  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/sbin/sshd -f \\\"$SSHD_CONFIG\\\" \\\\\\n    -E \\\"$LOOM_ROOT/sshd.log\\\" || return 1\\n  stage sshd_ready \\u003e/dev/null\\n}\\n\\nif ! loom_setup; then\\n  echo \\\"loom-error pod setup failed; terminating\\\" \\u003e\\u003e\\\"$LOOM_ROOT/setup.log\\\"\\n  loom_terminate setup_failed \\u0026\\nfi\\n\\nwhile :; do\\n  sleep infinity\\ndone\\n\"],\"entrypoint\":[\"bash\",\"-c\"]}",
+  "cloud": "SECURE",
+  "cmd": [
+    "#!/bin/bash\nset -euo pipefail\numask 022\nAUTHORIZE_ACCOUNT_KEY=1\nCTL_ROOT=/var/lib/loom/ctl\nGRAPHQL_URL=https://api.runpod.io/graphql\nJOB_HOME=/var/lib/loom/home\nJOB_UID=10001\nJOB_USER=loom\nLOOM_ROOT=/var/lib/loom\nSSHD_CONFIG=/var/lib/loom/sshd_config\nSSH_DIR=/root/.ssh\nSTAGE_FILE=/var/lib/loom/stages\nTTL_EPOCH=1796420558\n\n# Helpers shared by every Loom RunPod pod script. Never enable `set -x`: these\n# scripts run as root in a container whose PID 1 environment holds HF_TOKEN and\n# the pod-scoped RUNPOD_API_KEY.\n\nstage() {\n  local t\n  t=\"$(date +%s.%N)\"\n  echo \"$1 $t\" >>\"$STAGE_FILE\"\n  echo \"loom-stage $1 $t\"\n}\n\nsysinfo() {\n  echo \"loom-sys $1 $2\"\n}\n\nfail() {\n  echo \"loom-error $1\" >&2\n  exit 1\n}\n\nfail_log() {\n  tail -n 50 \"$2\" >&2 || true\n  fail \"$1\"\n}\n\n# Run \"$@\" as the unprivileged job user with a clean, allowlisted environment: no\n# HF_TOKEN, RUNPOD_*, PUBLIC_KEY or AWS_* ever reaches a job or eval process.\n# --no-new-privs stops setuid escalation; the job uid cannot read PID 1's\n# /proc/<pid>/environ (only its owner, root, may).\njob_exec() {\n  setpriv --reuid=\"$JOB_UID\" --regid=\"$JOB_UID\" --clear-groups --no-new-privs \\\n    env -i HOME=\"$JOB_HOME\" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \"$@\"\n}\n\n# Fail unless the job user is denied PID 1's environment (where the secrets live).\nassert_job_isolated() {\n  if job_exec cat \"$PROC1_ENVIRON\" >/dev/null 2>&1; then\n    fail \"job user can read $PROC1_ENVIRON\"\n  fi\n}\n\n# Presigned URLs go to curl in a config on stdin, never in argv: /proc/<pid>/cmdline\n# is world-readable, and the job user must not see them. Follow redirects (HTTPS only):\n# GitHub release downloads (the client Python) answer 302, which -f does not treat as\n# an error, so without -L the download is the empty redirect body.\nfetch() {\n  printf 'url = \"%s\"\\n' \"$1\" | curl -fsS -L --proto =https --proto-redir =https --retry 3 -K - -o \"$2\"\n}\n\nupload() {\n  printf 'url = \"%s\"\\nupload-file = \"%s\"\\n' \"$2\" \"$1\" | curl -fsS --retry 3 -K - -o /dev/null\n}\n\n# requires: TTL_EPOCH STAGE_FILE LOOM_ROOT SSH_DIR SSHD_CONFIG CTL_ROOT JOB_UID JOB_USER JOB_HOME AUTHORIZE_ACCOUNT_KEY GRAPHQL_URL\n# The pod's start command (`bash -c`; RunPod's PID 1 runs it). Anyone holding the\n# account key can read it through the API, so it carries no secrets and no URLs\n# beyond RunPod's own. Order matters:\n#   1. the TTL watchdog, before anything that can fail or hang;\n#   2. sshd (key-only, root only) and the unprivileged job user;\n#   3. sleep forever: if this exits, RunPod restarts the container.\n# The TTL is an absolute epoch, so a container restart does not extend it, and the\n# watchdog terminates (never stops) the pod with the pod-scoped key RunPod injects.\nset +euo pipefail\n\nmkdir -p \"$LOOM_ROOT\" \"$(dirname \"$STAGE_FILE\")\"\nchmod 755 \"$LOOM_ROOT\"\nstage image_pulled >/dev/null\n\n# Reads RUNPOD_API_KEY and RUNPOD_POD_ID from its own environment: neither reaches argv.\nTERMINATE_PY='import json, os, sys, urllib.request\nkey, pod = os.environ.get(\"RUNPOD_API_KEY\", \"\"), os.environ.get(\"RUNPOD_POD_ID\", \"\")\nif not key or not pod:\n    sys.exit(\"terminate: RUNPOD_API_KEY or RUNPOD_POD_ID is missing\")\nbody = {\"query\": \"mutation T($podId: String!) { podTerminate(input: {podId: $podId}) }\",\n        \"variables\": {\"podId\": pod}}\nreq = urllib.request.Request(sys.argv[1], data=json.dumps(body).encode(), method=\"POST\",\n    headers={\"Authorization\": \"Bearer \" + key, \"Content-Type\": \"application/json\",\n             \"User-Agent\": \"loom-pod\"})\nwith urllib.request.urlopen(req, timeout=30) as resp:\n    out = resp.read().decode()\nif \"\\\"errors\\\"\" in out:\n    sys.exit(\"terminate: \" + out[:300])\nprint(\"terminate requested\")'\n\nloom_terminate() {\n  while :; do\n    echo \"loom-terminate $1 $(date +%s)\"\n    python3 -c \"$TERMINATE_PY\" \"$GRAPHQL_URL\"\n    sleep 30\n  done >>\"$LOOM_ROOT/terminate.log\" 2>&1\n}\n\n(\n  remaining=$((TTL_EPOCH - $(date +%s)))\n  [ \"$remaining\" -gt 0 ] && sleep \"$remaining\"\n  loom_terminate ttl\n) &\n\nloom_setup() {\n  export DEBIAN_FRONTEND=noninteractive\n  apt-get update -qq >\"$LOOM_ROOT/apt.log\" 2>&1 \\\n    && apt-get install -y -qq --no-install-recommends openssh-server curl ca-certificates \\\n      >>\"$LOOM_ROOT/apt.log\" 2>&1 || return 1\n  mkdir -p /run/sshd \"$SSH_DIR\" \"$CTL_ROOT\" || return 1\n  chmod 700 \"$SSH_DIR\" \"$CTL_ROOT\" || return 1\n  {\n    printf '%s\\n' \"${LOOM_SSH_PUBKEY:-}\"\n    [ \"$AUTHORIZE_ACCOUNT_KEY\" = 1 ] && printf '%s\\n' \"${PUBLIC_KEY:-}\"\n  } | grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+' \\\n    >\"$SSH_DIR/authorized_keys\" || return 1\n  chmod 600 \"$SSH_DIR/authorized_keys\" || return 1\n  ssh-keygen -A >/dev/null 2>&1 || return 1\n  cat >\"$SSHD_CONFIG\" <<EOF || return 1\nPort 22\nPermitRootLogin prohibit-password\nAllowUsers root\nAuthorizedKeysFile $SSH_DIR/authorized_keys\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitUserEnvironment no\nAllowAgentForwarding no\nAllowTcpForwarding no\nAllowStreamLocalForwarding no\nX11Forwarding no\nPermitTunnel no\nEOF\n  id -u \"$JOB_USER\" >/dev/null 2>&1 \\\n    || useradd --uid \"$JOB_UID\" --user-group --home-dir \"$JOB_HOME\" --no-create-home \\\n      --shell /usr/sbin/nologin \"$JOB_USER\" || return 1\n  install -d -o \"$JOB_UID\" -g \"$JOB_UID\" -m 700 \"$JOB_HOME\" || return 1\n  # sshd starts with an empty environment, so neither it nor any session inherits\n  # the secrets in this one.\n  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/sbin/sshd -f \"$SSHD_CONFIG\" \\\n    -E \"$LOOM_ROOT/sshd.log\" || return 1\n  stage sshd_ready >/dev/null\n}\n\nif ! loom_setup; then\n  echo \"loom-error pod setup failed; terminating\" >>\"$LOOM_ROOT/setup.log\"\n  loom_terminate setup_failed &\nfi\n\nwhile :; do\n  sleep infinity\ndone\n"
+  ],
+  "cost": 1.09,
+  "createdAt": "2026-12-04T20:42:38.751Z",
+  "cudaVersion": "13.2",
+  "dataCenterId": "EU-NL-1",
+  "disk": 80,
+  "entrypoint": [
+    "bash",
+    "-c"
+  ],
+  "env": {
+    "HF_TOKEN": "<redacted>",
+    "LOOM_EXPERIMENT": "<redacted>",
+    "LOOM_MANAGED": "<redacted>",
+    "LOOM_OWNER": "<redacted>",
+    "LOOM_SSH_PUBKEY": "<redacted>",
+    "LOOM_TTL": "<redacted>",
+    "PUBLIC_KEY": "<redacted>"
+  },
+  "globalNetworking": {
+    "enabled": false
+  },
+  "gpu": {
+    "count": 1,
+    "id": "NVIDIA L40S",
+    "memory": 125,
+    "vcpuCount": 32
+  },
+  "id": "podredacted004",
+  "image": "vllm/vllm-openai@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90",
+  "locked": false,
+  "mounts": {},
+  "name": "loom-bench-56630e3b-1796420558-fc156f",
+  "ports": [
+    "22/tcp"
+  ],
+  "registry": null,
+  "runtime": {
+    "cpu": {
+      "util": 3
+    },
+    "gpus": [
+      {
+        "memoryUtil": 0,
+        "util": 0
+      }
+    ],
+    "memory": {
+      "util": 0
+    },
+    "ports": [
+      {
+        "ip": "198.51.100.4",
+        "private": 19123,
+        "public": 60358,
+        "type": "http"
+      },
+      {
+        "ip": "203.0.113.4",
+        "private": 22,
+        "public": 31551,
+        "type": "tcp"
+      }
+    ],
+    "uptime": 3
+  },
+  "ssh": {
+    "direct": {
+      "command": "ssh root@203.0.113.4 -p 31551",
+      "host": "203.0.113.4",
+      "port": 31551,
+      "username": "root"
+    },
+    "proxy": {
+      "command": "ssh podredacted004-64411eb2@ssh.runpod.io",
+      "host": "ssh.runpod.io",
+      "port": 22,
+      "username": "podredacted004-64411eb2"
+    }
+  },
+  "startedAt": "2026-12-04T20:42:38.745Z",
+  "status": "RUNNING",
+  "tags": [],
+  "template": null
+}
