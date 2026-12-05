@@ -50,7 +50,13 @@ Flaky tests (plan R15). Don't re-run CI to look for flakes:
 Web app, from `apps/web`: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run test:integration` (real Postgres, migrated with `uv run loom-migrate`), `npm run build`.
 
 ## Native Windows
-- Code is POSIX-first (`fcntl`, `os.killpg`, signals). A bare `uv run pytest` fails at collection: the gateway's conftest imports `fcntl`. Run gateway tests in Linux (WSL, Docker or CI); elsewhere pass the other test dirs explicitly, e.g. `uv run pytest -q bench/tests services/billing/tests`.
+- Code is POSIX-first (`fcntl`, `os.killpg`, signals). A bare `uv run pytest` fails at collection: the gateway's conftest imports `fcntl`. Run gateway tests on CI; elsewhere pass the other test dirs explicitly, e.g. `uv run pytest -q bench/tests services/billing/tests`.
+
+## No WSL or Docker on the user's PC (user, 2026-12-05)
+This binds every agent and subagent, workflow agents included; put it in every workflow brief.
+- Never use WSL or Docker on the user's Windows PC: no `wsl.exe`, no local `docker` or `docker compose`, never start Docker Desktop (it restarts WSL).
+- Linux-only or heavy test runs go to GitHub CI on a pushed branch (CI runs on pull requests), and the result is read there. On the PC only light, Windows-safe commands: git, gh, ruff, `mypy --platform linux`, and single-file pytest runs that work on native Windows.
+- Live operator work that needs Linux (the bench's `runpod-smoke*` runs, M4's C3 probe from another IP) runs in the cloud: the operator EC2 instance `loom-m4-operator` (us-east-1, t4g.small, reached only through SSM Run Command; created 2026-12-05 with the user's yes, to delete after M4). Its role reads only the bench bucket and `/loom/m4-operator/*` parameters.
 - mypy reports false `fcntl`/`signal` errors on Windows. Use `uv run mypy --platform linux ...` to match CI.
 
 ## Web app (`apps/web`)
