@@ -241,12 +241,14 @@ playground.
   (`loom_platform/pool.py:35`) and issues `loom-poolmgr stop`. Its timeout is
   `bootstrap_timeout_s`. A failed bootstrap ends the session. **Slow download** (the
   user's answer of 2026-12-04, §9 Q9): when the pod failed because its weights downloaded
-  too slowly, too slow or not in time (the row's failure is serve_engine's `weight
-  download too slow` or `weight download not done within the start's Ns`), the session
-  may be re-run at once under the standing approval, on a new pod that usually lands on
-  another host. A `weight download stalled` (under 64 MiB in 120 s through every restart,
-  as in a Hugging Face or xet outage) or any other weights failure is not covered: it
-  ends the session for a re-plan or goes to the user, as other failed bootstraps do. The
+  too slowly, too slow, not in time or stalled (the row's failure is serve_engine's
+  `weight download too slow`, `weight download not done within the start's Ns` or
+  `weight download stalled`, under 64 MiB in 120 s through every restart, as in smoke
+  run 3's xet trickle), the session may be re-run at once under the standing approval,
+  on a new pod that usually lands on another host. Any other weights failure (a missing
+  or refused repo, `not cached`) is not covered: it ends the session for a re-plan or
+  goes to the user, as other failed bootstraps do. A stall from a Hugging Face or xet
+  outage looks the same on the pod; the limit of two below bounds it. The
   re-run's C0 and the budget rule ("Before each step") still hold: the
   failed pod's cost is in M4-to-date, and the worst case (§6) already prices two failed
   70B bootstraps. After the second such failed bootstrap in M4 (both sessions counted),
@@ -798,6 +800,8 @@ as first asked follow them (8 was the user's own decision, not a question).
    - (b) A session that fails because its pod landed on a slow-downloading host (the
      weights failed too slow or not in time) may be re-run at once under the standing
      $35 approval; after the second such failed bootstrap in M4, stop and ask the user.
+     Asked again the same day, the user added a download that stalled through every
+     restart (`weight download stalled`) to the same rule and the same limit of two.
      Each re-run still passes C0 and the budget rule (§3); the worst case already prices
      two failed 70B bootstraps (§6).
    - (c) The FP8 smoke (`bench/experiments/runpod-smoke-fp8.yaml`) is pinned to US
