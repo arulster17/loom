@@ -488,7 +488,7 @@ items.
 | `prices.load_prices().instance_price` | Listed price for the ratio check |
 | `aws_ssm.render_script`, `parse_markers`, `stage_offsets`, `common.sh` (`stage`, `sysinfo`, `fail`) | Imported for the serving scripts |
 | `pod_start.sh`, `start_engine.sh` | Copied to `loom_poolmgr/scripts/serve_*.sh` and changed as §5 says. The bench scripts are not touched |
-| `FakeRunpod` (`bench/tests/runpod/fakes.py`) | Moved to `loom_bench.providers.runpod_fake` (with its pod fixture, `runpod_fake_pod.json`) so other packages can import it. `fakes.py` keeps a thin subclass whose pod template goes through its own `create_response_fixture`, because `test_runpod_provider.py` monkeypatches that name; the bench tests are unchanged. `FakePodExec` stays; the manager has its own `FakeServingExec` (it knows the serve scripts) in `services/poolmgr/tests/poolmgr_fakes.py` (protected as a test file; `loom_poolmgr/testing.py` was not on the protected list, so the fakes live with the tests) |
+| `FakeRunpod` (`bench/tests/runpod/fakes.py`) | Moved to `loom_bench.providers.runpod_fake` (with its pod fixture, `runpod_fake_pod.json`; replaced in PR #66 by real, redacted v2 pods under `runpod_v2_pods/`) so other packages can import it. `fakes.py` keeps a thin subclass whose pod template goes through its own `create_response_fixture`, because `test_runpod_provider.py` monkeypatches that name; the bench tests are unchanged. `FakePodExec` stays; the manager has its own `FakeServingExec` (it knows the serve scripts) in `services/poolmgr/tests/poolmgr_fakes.py` (protected as a test file; `loom_poolmgr/testing.py` was not on the protected list, so the fakes live with the tests) |
 
 ## 11. Package layout and interfaces
 
