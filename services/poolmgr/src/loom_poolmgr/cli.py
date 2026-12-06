@@ -252,6 +252,9 @@ async def _run(settings: PoolmgrSettings) -> int:
         except CaExpiring as e:
             print(f"loom-poolmgr: {e}", file=sys.stderr)
             return 2
+        if local is not None:
+            # Under the lock: the logs of pods a killed manager left (B20's proxy half).
+            local.archive_leftovers()
         # Served only once the lock is held and adoption is done: the image's
         # HEALTHCHECK reads it, so `docker compose up --wait` means a running manager.
         if settings.poolmgr_metrics_port:

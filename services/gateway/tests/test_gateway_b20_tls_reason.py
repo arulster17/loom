@@ -25,10 +25,12 @@ The stack tests need Postgres and Redis; the handshake-only ones need neither.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import socket
 import ssl
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -64,10 +66,14 @@ def lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [fmt.format(r) for r in caplog.records if r.getMessage() == MSG]
 
 
-def free_port() -> int:
+@contextlib.contextmanager
+def refused_port() -> Iterator[int]:
+    """A loopback port that refuses every connection while the block runs: bound, never
+    listening, and held, so no other test (flake-check runs this file under `-n auto`)
+    can take it in between, as it could a port freed after binding."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+        yield int(s.getsockname()[1])
 
 
 def untrusted_files(directory: Path) -> tuple[Path, Path]:
@@ -137,7 +143,8 @@ async def test_an_untrusted_pod_certificate_reads_as_a_trust_failure(
 async def test_a_refused_connection_reads_differently_and_is_not_a_trust_failure(
     certs: Certs,
 ) -> None:
-    e = await handshake_error(certs, free_port())
+    with refused_port() as port:
+        e = await handshake_error(certs, port)
     assert type(e).__name__ == "ConnectError"
     f = describe(e, secrets=(POD_TOKEN,))
     assert f.error == "ConnectError"
@@ -255,9 +262,10 @@ async def test_the_gateway_logs_a_refused_pod_without_a_trust_reason(
 ) -> None:
     stack = await make_stack()
     tenant = await stack.tenant()
-    await route_to(stack, free_port(), "gone")
     caplog.set_level(logging.WARNING, logger="loom_gateway.request")
-    assert await chat(stack, tenant.key, stack.small) == 502
+    with refused_port() as port:
+        await route_to(stack, port, "gone")
+        assert await chat(stack, tenant.key, stack.small) == 502
 
     [line] = lines(caplog)
     doc = json.loads(line)

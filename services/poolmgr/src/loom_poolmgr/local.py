@@ -22,8 +22,12 @@ A pod's `proxy.log` outlives the pod (acceptance B20, docs/runbook-pod-ca.md "Wi
 mock backend"): `terminate` (the manager's drain or replacement, and `aclose` on the
 manager's shutdown) stops the proxy, appends the manager's own last line
 (`ARCHIVED_MARK`) and moves the file to `log_archive` as
-`<UTC time>-<pod id>-proxy.log`, before it deletes the pod's directory. A file that cannot
-be archived keeps its directory. The archive keeps the newest `ARCHIVE_KEEP_FILES` files
+`<UTC time>-<pod id>-proxy.log`, before it deletes the pod's directory. `aclose` stops all
+pods at once, so the shutdown fits compose's `stop_grace_period` (60 s on the box). A
+manager killed before that (SIGKILL) leaves pod directories behind: the next manager,
+once it holds its lock, archives their logs ended by `LEFTOVER_MARK` instead
+(`archive_leftovers`), kept but not known to be complete. A file that cannot be archived
+keeps its directory. The archive keeps the newest `ARCHIVE_KEEP_FILES` files
 within `ARCHIVE_KEEP_BYTES` (the newest file always). In compose the archive is
 `$LOOM_POOLMGR_STATE_DIR/pod-logs`, on the box `/var/lib/loom/poolmgr/pod-logs` (a host
 directory: it survives the manager container's recreate).
@@ -70,6 +74,9 @@ _PROXY_FILES = ("server.crt", "server.key", "ca.crt", "token", "allow")
 # The proxy log archive (module docstring). The mark ends every archived file: written by
 # the manager after the proxy exited, so every line the proxy wrote comes before it.
 ARCHIVED_MARK = "proxy stopped; log archived by the manager"
+# A pod directory left by a killed manager (`LocalServing.archive_leftovers`): kept, but
+# its proxy was never stopped by the manager, so the file is not known to be complete.
+LEFTOVER_MARK = "found at the manager's start; the manager did not stop this proxy"
 ARCHIVE_SUFFIX = "-proxy.log"
 ARCHIVE_KEEP_FILES = 200
 ARCHIVE_KEEP_BYTES = 256 * 1024 * 1024
@@ -185,9 +192,9 @@ class LocalServing:
         pod = self.pods.pop(pod_id, None)
         if pod is None:
             return
-        for proc in (pod.proxy, pod.engine):
-            if proc is not None:
-                await asyncio.to_thread(_stop, proc)
+        # The proxy and the engine stop together: shutdown time stays one stop's.
+        procs = [p for p in (pod.proxy, pod.engine) if p is not None]
+        await asyncio.to_thread(_stop_all, procs)
         archived = await asyncio.to_thread(self._archive_proxy_log, pod)
         if archived:
             shutil.rmtree(pod.dir, ignore_errors=True)
@@ -196,10 +203,37 @@ class LocalServing:
     def _archive_proxy_log(self, pod: _LocalPod) -> bool:
         """Move the stopped pod's `proxy.log` into the archive, ended by the manager's
         mark. False (the directory is kept) when it could not be."""
-        src = pod.dir / "proxy.log"
+        rc = None if pod.proxy is None else pod.proxy.returncode
+        last = f"pod {pod.pod_id} ({pod.name}): proxy exit code {rc}; {ARCHIVED_MARK}"
+        return self._archive(pod.dir, pod.pod_id, last)
+
+    def archive_leftovers(self) -> int:
+        """Archive the `proxy.log` of every pod directory this instance does not know:
+        pods of a manager killed before its shutdown archived them (compose's SIGKILL
+        after `stop_grace_period`). Their proxies died with that manager's container,
+        never stopped by it, so the file ends with `LEFTOVER_MARK`, never
+        `ARCHIVED_MARK`: kept, not known to be complete. Call it once the manager holds
+        its lock (another manager's live pods are never touched); synchronous on purpose,
+        so no `create` runs in between. Returns the number archived."""
+        try:
+            dirs = sorted(d for d in self.root.iterdir() if d.is_dir())
+        except OSError:
+            return 0  # no pods directory yet
+        done = 0
+        for d in dirs:
+            if d.name in self.pods or not (d / "proxy.log").exists():
+                continue
+            if self._archive(d, d.name, f"pod {d.name}: {LEFTOVER_MARK}"):
+                shutil.rmtree(d, ignore_errors=True)
+                done += 1
+        return done
+
+    def _archive(self, pod_dir: Path, pod_id: str, last: str) -> bool:
+        """Append `last` (the manager's line) to `pod_dir`'s `proxy.log` and move it into
+        the archive. False (the directory is kept) when it could not be."""
+        src = pod_dir / "proxy.log"
         if not src.exists():
             return True  # never bootstrapped: no proxy ran
-        rc = None if pod.proxy is None else pod.proxy.returncode
         now = dt.datetime.now(dt.UTC)
         try:
             self.log_archive.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -210,25 +244,22 @@ class LocalServing:
                     if f.read(1) != b"\n":
                         f.write(b"\n")  # a line the proxy did not finish
                 stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
-                f.write(
-                    f"{stamp} INFO {__name__} pod {pod.pod_id} ({pod.name}): proxy exit code "
-                    f"{rc}; {ARCHIVED_MARK}\n".encode()
-                )
+                f.write(f"{stamp} INFO {__name__} {last}\n".encode())
                 f.flush()
                 os.fsync(f.fileno())
-            dest = self.log_archive / f"{now:%Y%m%dT%H%M%S}Z-{pod.pod_id}{ARCHIVE_SUFFIX}"
+            dest = self.log_archive / f"{now:%Y%m%dT%H%M%S}Z-{pod_id}{ARCHIVE_SUFFIX}"
             shutil.move(src, dest)  # a rename on one file system
             dest.chmod(0o600)
         except OSError as e:
             log.warning(
                 "local pod %s: proxy.log not archived (%s); its directory %s is kept",
-                pod.pod_id,
+                pod_id,
                 e,
-                pod.dir,
+                pod_dir,
             )
             return False
         prune_archive(self.log_archive, keep=dest)
-        log.info("local pod %s: proxy log archived to %s", pod.pod_id, dest)
+        log.info("local pod %s: proxy log archived to %s", pod_id, dest)
         return True
 
     def endpoints(self, pod: PodInfo) -> Endpoints | None:
@@ -239,9 +270,14 @@ class LocalServing:
 
     async def aclose(self) -> None:
         """Terminate every pod (the manager's own shutdown leaves them; compose does
-        not keep them across a restart anyway)."""
-        for pod_id in list(self.pods):
-            await self.terminate(pod_id)
+        not keep them across a restart anyway). All at once: the manager's shutdown must
+        archive every pod's log within compose's `stop_grace_period`, however many pods
+        there are."""
+        ids = list(self.pods)
+        results = await asyncio.gather(*(self.terminate(i) for i in ids), return_exceptions=True)
+        for pod_id, res in zip(ids, results, strict=True):
+            if isinstance(res, BaseException):
+                log.warning("local pod %s: not terminated cleanly: %r", pod_id, res)
 
 
 def prune_archive(
@@ -283,14 +319,23 @@ def prune_archive(
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(5)
+    _stop_all([proc])
+
+
+def _stop_all(procs: list[subprocess.Popen[bytes]], grace_s: float = 5.0) -> None:
+    """SIGTERM every process, give them `grace_s` together, then SIGKILL the rest."""
+    running = [p for p in procs if p.poll() is None]
+    for p in running:
+        with contextlib.suppress(ProcessLookupError):
+            p.terminate()
+    deadline = time.monotonic() + grace_s
+    for p in running:
+        try:
+            p.wait(max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            p.wait(5)
 
 
 def _var(script: str, name: str) -> str:

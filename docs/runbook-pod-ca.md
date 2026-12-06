@@ -219,24 +219,35 @@ which is why both halves are read.
 
 The scan:
 
-- **Gateway half.** After each step's gate, and once after step 3 (after the probe
-  below): `aws logs filter-log-events --log-group-name /loom/platform
+- **Gateway half, two searches.** After each step's gate, and once after step 3 (after
+  the probe below), both of these over the gateway container's stream
+  (`aws logs filter-log-events --log-group-name /loom/platform
   --log-stream-name-prefix <the gateway container's name> --start-time <the window's
-  start, in ms>` with this filter pattern, the run's one trust filter:
+  start, in ms>`):
+  1. The trust filter, this filter pattern:
 
-  ```
-  { $.msg = "upstream attempt failed" && $.trust IS TRUE }
-  ```
+     ```
+     { $.msg = "upstream attempt failed" && $.trust IS TRUE }
+     ```
 
-  Every event it finds must have `"probe":true`; one with `"probe":false` is a trust
-  failure. Also list, with their step and cause, the events of
+     Every event it finds must have `"probe":true`; one with `"probe":false` is a trust
+     failure.
+  2. The raw markers: each of `CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`,
+     `PEER_DID_NOT_RETURN_A_CERTIFICATE` and `"certificate required"` as the filter
+     pattern, over the whole stream (any line: a traceback in `exc`, a cut stream, the
+     gateway's `client certificate or pod CA bundle failed to load` line). Every event
+     must be the probe's own line (`"probe":true`, the probe's `request_id`); any other
+     event is a trust failure.
+
+  Also list, with their step and cause, the events of
   `{ $.msg = "upstream attempt failed" && ($.tls = "peer_alert" || $.tls = "tls_error") }`
   (TLS failures that are not trust failures, e.g. a pod dying mid-handshake in a
-  recreate window). A release without the change logs no `trust` field: the filter finds
-  nothing and the probe below leaves no line, so the scan is invalid, never 0.
-- **Manager half.** Each of `CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`,
-  `PEER_DID_NOT_RETURN_A_CERTIFICATE` and `"certificate required"` as the filter pattern
-  on the manager's stream over the window: 0 events.
+  recreate window). A release without the change logs no `trust` field: the trust filter
+  finds nothing and the probe below leaves no line, so the scan is invalid, never 0.
+- **Manager half.** Each of the four markers as the filter pattern on the manager's
+  stream over the window: 0 events. Then each of them once more over the whole log group
+  (no stream prefix): every event must be one already counted above (the probe's line,
+  or a counted failure).
 - **Positive control, delivery**: the same window holds the step's gateway line
   `reloaded the client certificate and pod CA bundle` and lines from the recreated
   manager after its `poolmgr started at` time. Without both the scan is invalid (logs
@@ -262,9 +273,17 @@ The scan:
   upstream TLS context accepted the server's certificate` instead, the gateway trusts a
   CA it must not: stop and fail the rollover. A probe line with `trust` false (Caddy
   unreachable, a wrong name) or no line at all makes the scan invalid: fix the cause and
-  probe again inside the window. Record the probe's `request_id` and time. M4's driver
-  (C19) counts the four markers anywhere in the gateway's log and does not yet tell a
-  probe line apart: do not probe during an M4 session.
+  probe again inside the window. Record the probe's `request_id` and time.
+
+  **Inside an M4 session (C19).** M4's driver reads the gateway's log itself and counts
+  the four markers anywhere in it (`m4_items_load.trust_counts`); it cannot tell a probe
+  line apart, so a probe during the session would fail C19. Do not probe during the
+  session. The driver runs no probe either, so its gateway marker count has no visibility
+  control of its own: a 0 there is "not measured", never "0 trust failures", until this
+  probe has passed on the same release and the same gateway container, run once after
+  the session's driver has finished (after its last gateway log read), with its line
+  found by both gateway searches above. Record that probe with the session's C19 (its
+  `request_id`, time and release); without it, C19's gateway trust half is not measured.
 - **Proxy half, real pods**: read every pod proxy's `TLS handshake with ... failed` lines
   (`/opt/loom/proxy-venv.log` on the pod, over SSH) over the whole window, before any
   termination, teardown included. A pod terminated before its log was read over the
@@ -390,6 +409,16 @@ its pod directory, and the manager logs `proxy.log not archived`. Both directori
 mode 0700: read them as root (a Run Command will do). The proxies' line times are the
 container's clock, UTC.
 
+The shutdown has to finish before Docker kills the manager. The poolmgr service has
+`stop_grace_period: 60s` (`deploy/compose.prod.yml`; Docker's default is 10 s): on
+SIGTERM, `manager.stop()` waits up to 10 s, then `aclose` stops every pod at once (SIGTERM
+to each proxy and engine, 5 s, then SIGKILL) and archives each log. If the manager is
+still killed first, the pods it had not archived keep their directories; the next manager,
+once it holds its lock, archives each such `proxy.log` with a different last line,
+`<time> INFO loom_poolmgr.local pod <id>: found at the manager's start; the manager did
+not stop this proxy`. That file is kept, but not known to be complete (the proxy died with
+the container; nothing shows its last line was written).
+
 On a release before that change the logs are deleted with their pods: the proxy half of
 a rollover there is partly (the lines written between the last read and each recreate
 are lost; B20 of 2026-12-02 is partly for this reason, `docs/phase1-m3-acceptance.md`).
@@ -402,14 +431,17 @@ above:
 1. At the baseline gate, note the window's start (UTC, in ms for CloudWatch) and the pod
    ids alive then (`ls /var/lib/loom/poolmgr/pods`), and that
    `/var/lib/loom/poolmgr/pod-logs` exists or is empty of files from the window.
-2. After each step's gate: the gateway half's trust filter (`{ $.msg = "upstream attempt
-   failed" && $.trust IS TRUE }`) and the manager's markers over the window, as in "Trust
-   scan, every rollover". Nothing needs to be copied from the pods before the next
-   apply: the archive keeps what a recreate removes.
+2. After each step's gate: the gateway half's two searches over the gateway's stream,
+   the trust filter (`{ $.msg = "upstream attempt failed" && $.trust IS TRUE }`) and each
+   of the four raw markers, then the manager's markers and the whole log group's, over
+   the window, as in "Trust scan, every rollover". Nothing needs to be copied from the
+   pods before the next apply: the archive keeps what a recreate removes.
 3. After step 3's gate:
    - **Gateway control**: the trust probe ("Trust scan, every rollover"). The trust
      filter must then find exactly the probe's line(s) (`"probe":true`), with
-     `"tls":"verify_failed"`; any line with `"probe":false` is a trust failure.
+     `"tls":"verify_failed"`, and the raw marker `CERTIFICATE_VERIFY_FAILED` must find
+     that same line (same `request_id`); any other event of either search is a trust
+     failure.
    - **Proxy visibility control**: one handshake without a client certificate against
      each running proxy, from inside the manager's container (loopback, which every
      proxy admits):
@@ -456,8 +488,12 @@ above:
      after the window's end.
    - No `proxy.log not archived` line in the manager's stream (a pod directory left by
      one is read as a live file).
-   A pod without its log, a file without its start line or the manager's last line, or a
-   missing control makes the proxy half not measured: B20 is then partly, never pass.
+   - No file ends with `found at the manager's start; the manager did not stop this
+     proxy`: such a file (a manager killed before its shutdown finished) is kept and its
+     lines are counted in step 4, but it is not complete.
+   A pod without its log, a file without its start line or the manager's last line
+   (`proxy stopped; log archived by the manager`), or a missing control makes the proxy
+   half not measured: B20 is then partly, never pass.
 6. Record per step and in all: the gateway's trust-filter counts (probe lines apart),
    the other TLS failures with step and cause, the manager's marker counts, each pod's
    log (file name, start line time, last line time) and its counts, and both controls.

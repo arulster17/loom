@@ -15,6 +15,12 @@ before it deletes the directory.
 - Without processes: the archive's name and mode, a line the proxy did not finish, a
   pod that never ran a proxy, a log that cannot be archived (its directory is kept).
 - Retention: the newest files within the count and byte bounds, the newest always.
+- In time: `aclose` (the manager's shutdown) stops every pod at once, so two real pods
+  with open idle mTLS connections are both archived well inside compose's
+  `stop_grace_period` (60 s, less `manager.stop()`'s 10 s), and three pods whose
+  processes ignore SIGTERM take one stop's 5 s, not three times two.
+- Leftovers: pod directories a killed manager left are archived by the next one with
+  `LEFTOVER_MARK`, never `ARCHIVED_MARK`; its own pods' directories are not touched.
 """
 
 from __future__ import annotations
@@ -23,6 +29,8 @@ import asyncio
 import contextlib
 import os
 import ssl
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -36,10 +44,12 @@ from poolmgr_fakes import (
     unique_model_id,
 )
 
+from loom_platform.pool import Replica
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr.local import (
     ARCHIVE_SUFFIX,
     ARCHIVED_MARK,
+    LEFTOVER_MARK,
     LocalServing,
     _LocalPod,
     prune_archive,
@@ -49,6 +59,10 @@ from loom_poolmgr.manager import PoolManager
 REAL_TIMEOUT_S = 90.0
 START_LINE = "listening on"
 HANDSHAKE_LINE = "TLS handshake with"
+NO_CERT_MARKER = "PEER_DID_NOT_RETURN_A_CERTIFICATE"
+# deploy/compose.prod.yml's poolmgr `stop_grace_period`, less `manager.stop()`'s 10 s
+# wait that runs before `aclose` (cli.py): the time `aclose` has before SIGKILL.
+ACLOSE_BUDGET_S = 60.0 - 10.0
 
 
 def fake_pod(local: LocalServing, log: bytes | None) -> _LocalPod:
@@ -172,11 +186,18 @@ def test_retention_never_deletes_the_newest_or_the_kept_file(tmp_path: Path) -> 
 # ------------------------------------------------------------------ the real proxy
 
 
-def local_manager(env: FakeServing, model: str, local: LocalServing) -> PoolManager:
-    config = serving_config([model], provider="local")
+def no_cert_line(text: str) -> bool:
+    """A proxy line refusing a client without a certificate, as the runbook's marker
+    search reads it: `TLS handshake with ... failed` naming the marker."""
+    return any(HANDSHAKE_LINE in line and NO_CERT_MARKER in line for line in text.splitlines())
+
+
+def local_manager(env: FakeServing, model: str | list[str], local: LocalServing) -> PoolManager:
+    models = [model] if isinstance(model, str) else model
+    config = serving_config(models, provider="local")
     manager = PoolManager(
         config,
-        deployments={model: deployment(config, model)},
+        deployments={m: deployment(config, m) for m in models},
         provider=local,
         pod_exec=local.exec,
         redis=env.redis,
@@ -191,6 +212,19 @@ def local_manager(env: FakeServing, model: str, local: LocalServing) -> PoolMana
     )
     env.managers.append(manager)
     return manager
+
+
+async def ready_replica(env: FakeServing, manager: PoolManager, model: str) -> Replica:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + REAL_TIMEOUT_S
+    while not (pool := await env.pool(model)).routable:
+        assert loop.time() < deadline, f"{model} never became ready: {pool}"
+        await env.wake(model)
+        await manager.reconcile_once()
+        await asyncio.wait_for(manager.wait_idle(), REAL_TIMEOUT_S)
+        await asyncio.sleep(0.5)
+    [replica] = pool.replicas
+    return replica
 
 
 async def wait_for(cond: object, what: str, timeout_s: float = REAL_TIMEOUT_S) -> None:
@@ -233,7 +267,7 @@ async def test_the_archived_copy_holds_the_start_line_and_the_last_line(
                     headers={"X-Loom-Pod-Token": replica.token},
                     extensions={"sni_hostname": replica.server_name},
                 )
-        await wait_for(lambda: HANDSHAKE_LINE in log.read_text(), "handshake line")
+        await wait_for(lambda: no_cert_line(log.read_text()), "no-certificate line")
         before = log.read_bytes()  # every line up to the termination
     finally:
         await local.aclose()  # the manager's shutdown path (cli.py): every pod terminated
@@ -245,9 +279,142 @@ async def test_the_archived_copy_holds_the_start_line_and_the_last_line(
     assert text.startswith(before), "lines the proxy wrote before the termination are missing"
     lines = text.decode().splitlines()
     starts = [i for i, line in enumerate(lines) if START_LINE in line]
-    shakes = [i for i, line in enumerate(lines) if HANDSHAKE_LINE in line]
+    shakes = [i for i, line in enumerate(lines) if no_cert_line(line)]
     assert starts and shakes, lines
     assert starts[0] < shakes[-1] < len(lines) - 1, lines
+    # The runbook's marker search finds the proxy's refusal in the archived copy.
+    assert any(NO_CERT_MARKER in lines[i] for i in shakes), lines
     # The manager's mark is the copy's last line, written after the proxy exited.
     assert ARCHIVED_MARK in lines[-1] and pod.pod_id in lines[-1], lines[-1]
     assert sum(ARCHIVED_MARK in line for line in lines) == 1
+
+
+@pytest.mark.postgres
+@pytest.mark.redis
+async def test_the_shutdown_archives_every_pod_with_open_connections_in_time(
+    env: FakeServing, tmp_path: Path
+) -> None:
+    """Two pods (the 8B and the 70B on the box), each proxy holding an open idle mTLS
+    connection (the gateway's keep-alive, 60 s since PR #72) that delays its exit: the
+    shutdown path archives both, inside the budget compose's grace period leaves."""
+    models = [unique_model_id(), unique_model_id()]
+    local = LocalServing(cold_start_s=0, root=tmp_path / "pods", log_archive=tmp_path / "logs")
+    writers: list[asyncio.StreamWriter] = []
+    try:
+        manager = local_manager(env, models, local)
+        await manager.start()
+        replicas = [await ready_replica(env, manager, m) for m in models]
+        pods = list(local.pods.values())
+        assert len(pods) == 2, pods
+        for pod in pods:
+            log = pod.dir / "proxy.log"
+            await wait_for(lambda log=log: START_LINE in log.read_text(), "start line")
+        for replica in replicas:
+            host, port = replica.url.removeprefix("https://").rsplit(":", 1)
+            _, writer = await asyncio.open_connection(
+                host,
+                int(port),
+                ssl=env.pki.client_ssl_context(),
+                server_hostname=replica.server_name,
+            )
+            writers.append(writer)  # handshake done, no request: idle, as keep-alive is
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(local.aclose(), ACLOSE_BUDGET_S)
+        took = loop.time() - started
+    finally:
+        await local.aclose()
+        for writer in writers:
+            writer.transport.abort()
+
+    assert took < ACLOSE_BUDGET_S, took
+    copies = archived(local)
+    assert sorted(c.name.split("-")[1] for c in copies) == sorted(p.pod_id for p in pods)
+    for copy in copies:
+        lines = copy.read_text().splitlines()
+        assert any(START_LINE in line for line in lines), lines
+        assert ARCHIVED_MARK in lines[-1], lines[-1]
+    assert not any(p.dir.exists() for p in pods)
+
+
+def sigterm_ignoring_process() -> subprocess.Popen[bytes]:
+    """A child that ignores SIGTERM (a proxy stuck in its close): only SIGKILL ends it."""
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(120)\n",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    assert proc.stdout.readline() == b"ready\n"  # the handler is in place
+    proc.stdout.close()
+    return proc
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is TerminateProcess on Windows")
+async def test_aclose_stops_every_pod_at_once(tmp_path: Path) -> None:
+    """Three pods whose proxy and engine both ignore SIGTERM: one at a time that is six
+    5 s waits (30 s, past the grace period's budget); at once it is one."""
+    local = LocalServing(cold_start_s=0, root=tmp_path / "pods", log_archive=tmp_path / "logs")
+    pods = [fake_pod(local, b"t0 INFO listening on\n") for _ in range(3)]
+    procs = []
+    try:
+        for pod in pods:
+            pod.proxy, pod.engine = sigterm_ignoring_process(), sigterm_ignoring_process()
+            procs += [pod.proxy, pod.engine]
+        started = time.monotonic()
+        await local.aclose()
+        took = time.monotonic() - started
+    finally:
+        for proc in procs:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            proc.wait(5)
+
+    assert 4.5 < took < 15, f"aclose took {took:.1f} s"  # one 5 s grace, then SIGKILL
+    assert all(proc.returncode is not None for proc in procs)
+    copies = archived(local)
+    assert len(copies) == 3
+    for copy in copies:
+        last = copy.read_text().splitlines()[-1]
+        assert ARCHIVED_MARK in last and "proxy exit code -9" in last, last
+
+
+# ------------------------------------------------------------------ leftovers
+
+
+def test_leftover_pod_directories_are_archived_as_not_stopped(tmp_path: Path) -> None:
+    """A manager SIGKILLed before its shutdown archived its pods: the next one keeps their
+    logs, marked so they are never read as complete."""
+    local = LocalServing(cold_start_s=0, root=tmp_path / "pods", log_archive=tmp_path / "logs")
+    own = fake_pod(local, b"t0 INFO listening on\n")  # this manager's live pod
+    left = tmp_path / "pods" / "local0123456789ab"
+    left.mkdir()
+    lines = b"t0 INFO listening on\nt1 WARNING TLS handshake with 1.2.3.4 failed\n"
+    (left / "proxy.log").write_bytes(lines)
+    no_log = tmp_path / "pods" / "localba9876543210"
+    no_log.mkdir()
+
+    assert local.archive_leftovers() == 1
+
+    assert not left.exists()
+    assert (own.dir / "proxy.log").exists(), "a live pod's log was moved"
+    assert no_log.exists()
+    [copy] = archived(local)
+    assert copy.name.endswith(f"Z-{left.name}{ARCHIVE_SUFFIX}"), copy.name
+    text = copy.read_bytes()
+    assert text.startswith(lines)
+    last = text[len(lines) :].decode()
+    assert LEFTOVER_MARK in last and left.name in last, last
+    assert ARCHIVED_MARK not in text.decode()
+
+
+def test_leftovers_without_a_pods_directory(tmp_path: Path) -> None:
+    local = LocalServing(cold_start_s=0, root=tmp_path / "none", log_archive=tmp_path / "logs")
+    assert local.archive_leftovers() == 0 and archived(local) == []

@@ -69,7 +69,11 @@ log archived by the manager`) and moves `proxy.log` to
 `$LOOM_POOLMGR_STATE_DIR/pod-logs/<UTC time>Z-<pod id>-proxy.log` (mode 0600). On the box
 that is `/var/lib/loom/poolmgr/pod-logs`, a host directory that outlives the container.
 The newest 200 files within 256 MiB are kept. A log that cannot be moved keeps its pod
-directory instead. Acceptance B20 reads these files (`docs/runbook-pod-ca.md`).
+directory instead. Its shutdown stops all pods at once, inside compose's
+`stop_grace_period` (60 s on the box). If it is killed first, the next manager, once it
+holds its lock, archives the logs left behind with a different last line (`found at the
+manager's start; the manager did not stop this proxy`): kept, not known to be complete.
+Acceptance B20 reads these files (`docs/runbook-pod-ca.md`).
 
 ## CLI
 

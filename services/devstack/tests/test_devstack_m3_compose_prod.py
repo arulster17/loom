@@ -248,6 +248,14 @@ def test_gateway_stops_gracefully_and_everything_restarts() -> None:
         assert svc.get("restart") == "unless-stopped", f"{name} restart {svc.get('restart')}"
 
 
+def test_poolmgr_has_time_to_archive_its_mock_pods_logs() -> None:
+    """B20's proxy half (docs/runbook-pod-ca.md): on SIGTERM the manager stops (up to
+    10 s), then stops every mock pod at once (5 s, then 5 s after SIGKILL) and archives
+    its proxy.log. Docker's default 10 s would SIGKILL it first."""
+    grace = str(services()["poolmgr"].get("stop_grace_period"))
+    assert grace in ("60s", "60"), f"poolmgr stop_grace_period {grace}"
+
+
 def test_poolmgr_starts_after_a_healthy_gateway() -> None:
     """P4: the edge is the reverse of the dev file's (§6.2)."""
     svcs = services()
