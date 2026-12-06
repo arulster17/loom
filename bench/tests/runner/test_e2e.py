@@ -475,7 +475,7 @@ def test_overall_cap_refusal_uses_prior_spend_through_the_cli(db, tmp_path):
     result = invoke("run", path, "--db", db, "--out", tmp_path)
     assert result.exit_code == 3, result.output
     assert "$0.00 in this DB" not in result.output
-    assert "$142.40 carried over" in result.output
+    assert "$146.30 carried over" in result.output  # $142.40 + $3.904562
     with session_scope(db) as s:
         assert (
             s.scalars(select(BenchExperiment).where(BenchExperiment.name == "after")).first()

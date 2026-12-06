@@ -7,7 +7,13 @@ from typer.testing import CliRunner
 from loom_bench.budget import BudgetConfig, caps_for, load_budget
 from loom_bench.cli import app
 from loom_bench.engines import draft_weights
-from loom_bench.experiment import ExpansionError, Experiment, expand, load_experiment
+from loom_bench.experiment import (
+    EXPERIMENTS_DIR,
+    ExpansionError,
+    Experiment,
+    expand,
+    load_experiment,
+)
 from loom_bench.money import parse_usd
 from loom_bench.plan import (
     AWS_TIMING,
@@ -72,13 +78,17 @@ def _plan(exp, overall_spent=0):
 def test_budget_yaml_caps():
     # overall_cap is the user's: $399.75 since 2026-12-05 ("count it but we can increase
     # the budget by 150 to 400 to compensate and not lose bench quality"), with the lost
-    # Phase 0 DB's $142.40 carried over, so at most $257.35 is left on a fresh DB.
+    # Phase 0 DB's $142.40 carried over, and the out-of-use PC DB's $3.904562 (the
+    # 2026-12-04 v2 smoke), so $253.445438 is left on a fresh DB. Pinned exactly: a cap
+    # moves only on the user's word, and spend off the DB is carried, never dropped.
     assert isinstance(BUDGET, BudgetConfig)
     assert BUDGET.per_experiment_cap == CAP_50
-    assert 0 < BUDGET.per_experiment_cap <= BUDGET.overall_cap <= parse_usd("$399.75")
-    assert BUDGET.carried_over_micros >= parse_usd("$142.40")
-    assert BUDGET.overall_cap - BUDGET.carried_over_micros <= parse_usd("$257.35")
-    assert any(c.amount == parse_usd("$142.40") for c in BUDGET.carried_over)
+    assert BUDGET.overall_cap == parse_usd("$399.75")
+    assert [(c.amount, c.date.isoformat()) for c in BUDGET.carried_over] == [
+        (parse_usd("$142.40"), "2026-12-04"),
+        (parse_usd("$3.904562"), "2026-12-04"),
+    ]
+    assert BUDGET.overall_cap - BUDGET.carried_over_micros == parse_usd("$253.445438")
 
 
 def test_budget_config_carried_over_entries_are_dated_and_positive():
@@ -115,6 +125,29 @@ def test_plan_counts_carried_over_spend(tmp_path):
         assert plan.ok is ok, plan.refusals
         assert plan.caps.carried_over == budget.carried_over_micros
         assert plan.caps.effective == (parse_usd("$40") if ok else parse_usd("$30"))
+
+
+BILLABLE_WITH_QUALITY = sorted(
+    p
+    for p in EXPERIMENTS_DIR.glob("*.yaml")
+    if (doc := read_yaml(p)).get("quality") and doc["provider"]["kind"] != "mock"
+)
+
+
+def test_some_billable_experiments_gate_quality():
+    assert len(BILLABLE_WITH_QUALITY) >= 10
+
+
+@pytest.mark.parametrize("path", BILLABLE_WITH_QUALITY, ids=lambda p: p.stem)
+def test_every_billable_experiment_gates_under_the_hard_limits(path):
+    # "Old limits, and REVIEW blocks" (the user, 2026-12-05): a paid run's gate measures
+    # divergence and holds it to KL 0.05 nats / top-1 95% or stricter. A spec naming an
+    # ad-hoc suite with looser limits, or none, would rank a config under them.
+    exp = load_experiment(path)
+    assert exp.quality is not None
+    policy = exp.quality.load().policy()
+    assert policy.max_kl is not None and policy.max_kl <= 0.05, policy.max_kl
+    assert policy.min_top1 is not None and policy.min_top1 >= 0.95, policy.min_top1
 
 
 @pytest.mark.parametrize("path", [QWEN, LLAMA], ids=lambda p: p.stem)
