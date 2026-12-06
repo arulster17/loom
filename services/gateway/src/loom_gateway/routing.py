@@ -32,6 +32,17 @@ from loom_platform.serving import load_serving, serving_path
 
 log = logging.getLogger("loom_gateway.routing")
 
+# The upstream pool (contracts §9 "Transport"). An idle pod connection is kept 60 s, below
+# the pod proxy's 75 s (`loom_podproxy.proxy.ProxyConfig.idle_timeout_s`), so the gateway
+# always drops an idle connection before the pod proxy closes it: never a request written
+# to a connection the other end is closing. httpx's default would be 5 s.
+UPSTREAM_KEEPALIVE_S = 60.0
+# Idle connections kept: the same as the connection cap. httpcore 1.0.9 counts every
+# connection, not only idle ones, against `max_keepalive_connections`
+# (`connection_pool.py`, `_assign_requests_to_connections`), so a lower value would close
+# every idle connection whenever more than that many are open.
+UPSTREAM_MAX_CONNECTIONS = 2048
+
 _PEM_CERT = re.compile(rb"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", re.S)
 
 
@@ -247,7 +258,12 @@ class ReloadingTransport(httpx.AsyncBaseTransport):
             return _Generation(version, None)
         return _Generation(
             version,
-            httpx.AsyncHTTPTransport(verify=ctx, http2=True, limits=self._limits, trust_env=False),
+            # HTTP/1.1 only: the pod proxy offers only `http/1.1`. With http2=True httpcore
+            # treats a connection still in its handshake as able to take more requests
+            # (it might become HTTP/2), so requests queue behind another request's
+            # handshake and then all but one are moved to the next new connection: one
+            # slow handshake would delay every request that arrived during it.
+            httpx.AsyncHTTPTransport(verify=ctx, http2=False, limits=self._limits, trust_env=False),
         )
 
     def _close_later(self, gen: _Generation) -> None:
@@ -301,13 +317,18 @@ class ReloadingTransport(httpx.AsyncBaseTransport):
 
 
 def upstream_client(s: GatewaySettings) -> httpx.AsyncClient:
-    """One pooled client for every pod: TLS 1.3, client certificate, pod CA, HTTP/2 where
-    the proxy offers it. The server name is checked per request (`sni_hostname`). The
-    TLS context follows the files on disk (`TlsSource`): new connections use the newest,
-    open streams keep theirs."""
+    """One pooled client for every pod: TLS 1.3, client certificate, pod CA, HTTP/1.1
+    keep-alive (idle connections kept `UPSTREAM_KEEPALIVE_S`). The server name is checked
+    per request (`sni_hostname`). The TLS context follows the files on disk
+    (`TlsSource`): new connections use the newest, open streams keep theirs."""
     return httpx.AsyncClient(
         transport=ReloadingTransport(
-            tls_source(s), httpx.Limits(max_connections=2048, max_keepalive_connections=512)
+            tls_source(s),
+            httpx.Limits(
+                max_connections=UPSTREAM_MAX_CONNECTIONS,
+                max_keepalive_connections=UPSTREAM_MAX_CONNECTIONS,
+                keepalive_expiry=UPSTREAM_KEEPALIVE_S,
+            ),
         ),
         timeout=httpx.Timeout(
             connect=s.upstream_connect_timeout_s,

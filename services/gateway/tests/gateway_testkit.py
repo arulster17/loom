@@ -55,6 +55,10 @@ class Behavior:
     fail_close: bool = False
     drop_after: int | None = None  # stream: kill the connection after this many tokens
     continuous_usage: bool = True  # honour stream_options.continuous_usage_stats
+    # After a stream's [DONE]: bytes sent anyway (junk), then a pause before the body ends
+    # (the chunked terminator comes late). The engine has finished: neither is an abort.
+    after_done_bytes: bytes = b""
+    after_done_delay_s: float = 0.0
 
 
 class EngineDropped(Exception):
@@ -316,6 +320,10 @@ class FakeEngine:
                     )
                 yield b"data: [DONE]\n\n"
                 finished = True
+                if b.after_done_bytes:
+                    yield b.after_done_bytes
+                if b.after_done_delay_s:
+                    await asyncio.sleep(b.after_done_delay_s)
             finally:
                 if not finished:
                     self.aborted += 1

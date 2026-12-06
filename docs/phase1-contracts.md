@@ -639,7 +639,9 @@ On SIGTERM the gateway (`python -m loom_gateway`, `GatewayServer`):
 4. waits up to 2 s more for connections to close, then cancels what is left (a
    non-streaming request still waiting on the engine settles `error`, releasing its
    reservation; its tokens are unbilled);
-5. waits up to 5 s for the settles it started, then closes Redis and Postgres.
+5. waits up to 5 s for the settles it started, cancels the upstream drains still running
+   (§9 "Stream reading", End of body; each closes its pod connection), then closes the
+   upstream client, Redis and Postgres.
 
 The process exits within about `LOOM_SHUTDOWN_GRACE_S` + 8 s (exit status: uvicorn
 re-raises the SIGTERM after a clean shutdown, so 143). **M3** (production compose,
@@ -994,9 +996,23 @@ servable model: `mock-pod-1` serves `qwen3-8b`, `mock-pod-2` serves
 a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
 
 - **Transport**: `https://<replica url>` (from the pool state), TLS 1.3, HTTP/1.1
-  keep-alive (the client offers h2, the proxy only `http/1.1`, below), pooled
-  connections: one per concurrent request, closed after 5 s idle (httpx's default
-  keep-alive expiry; `upstream_client` sets none). Client certificate
+  keep-alive only (the client offers no h2, and the proxy only `http/1.1`, below), pooled
+  connections: one per concurrent request, kept 60 s idle (`UPSTREAM_KEEPALIVE_S`,
+  `loom_gateway.routing`), below the pod proxy's 75 s, so the gateway always drops an
+  idle connection first. A connection goes back to the pool once its response was read
+  to the end: a non-streamed body always is, a stream's after its `[DONE]` ("Stream
+  reading", End of body). Up to 2048 connections, all of which may be kept idle (httpcore
+  1.0.9 counts every connection, not just idle ones, against the keep-alive cap). HTTP/2
+  is not offered because httpcore treats a connection still in its handshake as able to
+  carry more requests when h2 might be negotiated: requests then queue behind that one
+  handshake, and one slow handshake delays all of them *(M4)*.
+  Reuse has one exposure a new connection does not: a pooled connection whose pod is
+  gone (the pool is keyed by address, not server name, so also a new pod at the same IP
+  and port within 60 s). If the pod closed it (FIN), httpcore sees that when it takes the
+  connection from the pool and opens a new one; a reset fails the request written to it
+  before any byte (retry on another replica, else 502 `upstream_lost`); if nothing comes
+  back at all, the request waits like one whose pod is lost mid-request, up to the
+  request deadline (`LOOM_REQUEST_TIMEOUT_S`). Client certificate
   `LOOM_GATEWAY_CLIENT_CERT` / `_KEY`; the server certificate must chain to `LOOM_POD_CA_CERT` and name
   `replica.server_name` (the pod id; `mock-pod-1` in M1).
 - **Client certificate rotation and CA bundle** *(M3)*: the pool manager issues the
@@ -1047,7 +1063,43 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   every wake (§10): when a model's pool changes, the gateway drops the series of its
   replicas that left (`Router.pool`, `GatewayMetrics.forget_replicas`). A request still
   in flight on a dropped replica can add its series back; the next pool change drops it
-  again.
+  again. `loom_gateway_upstream_new_connections_total{model}` counts the same TCP
+  connects per model, without the replica label, so pool changes never remove it.
+  - **Per-request upstream timing** *(M4)*: once a request was dispatched, its `request`
+    log line carries the fields below, always present (null when not known), of the
+    upstream attempt whose response was used (`RequestCtx.timing`; failed attempts come
+    first, a context-fit resend last). Times are milliseconds as floats rounded to
+    0.001 ms. They are measurements, not attributions: a field says when something
+    happened at the gateway, not whether the network, the pod proxy or the engine took
+    the time.
+    - `pre_dispatch_ms`: receipt to the first upstream send (the `pre_dispatch` overhead
+      histogram's value, per request).
+    - `upstream_sent_ms`: receipt to this attempt's send (above `pre_dispatch_ms` only
+      after a retry or a context-fit resend).
+    - `upstream_wait_ms`: this attempt's send to httpcore starting to write it on a
+      connection (its `http11.send_request_headers.started` trace event): waiting for the
+      pool, plus TCP connect and TLS handshake when the connection is new.
+    - `upstream_headers_ms`, `upstream_first_byte_ms`: from that write's start to the
+      response's status line and headers being read, and to the first body bytes.
+    - `upstream_first_token_ms` (streams): from that write's start to reading the first
+      event with content (the event whose sending starts the gateway's TTFT).
+    - `first_token_sent_ms` (streams): receipt to that event's send to the client, the
+      gateway's TTFT unrounded (`ttft_ms` is it truncated to whole ms). So
+      `first_token_sent_ms - (upstream_sent_ms + upstream_wait_ms +
+      upstream_first_token_ms)` is the gateway's time from reading the first token to
+      sending it.
+    - `upstream_connect_ms`: TCP connect plus TLS handshake of this attempt's new
+      connection, null on a pooled one. `upstream_new_connection`: whether this attempt
+      opened one. `upstream_connects`: TCP connects the whole request made (every
+      attempt and the context fit's `/tokenize`).
+    - `upstream_min_rtt_us`: the kernel min_rtt (µs, `TCP_INFO`'s own unit) of this
+      attempt's connection, as the RTT histogram reads it; null off Linux. It is a
+      windowed minimum (Linux keeps it over `tcp_min_rtt_wlen`, 300 s by default), read
+      per response.
+    `loom_gateway_upstream_phase_seconds{model, stream, phase}` (phase `wait`, `headers`,
+    `first_byte`, `first_token`, as the fields above) is for dashboards and window
+    deltas only: a gated percentile must come from the raw log fields, never from
+    interpolation inside a histogram bucket.
 - **Header** `X-Loom-Pod-Token: <replica.token>`; the proxy refuses a request without
   it (403). No client headers are forwarded except `Content-Type` and `Accept`.
 - **Paths** the proxy forwards: `POST /v1/chat/completions`, `POST /v1/completions`,
@@ -1087,9 +1139,30 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
     `client_too_slow`, pod lost, the request deadline, gateway shutdown): the request
     settles `aborted` before any trailing write, for the prompt plus, per choice index,
     the highest running count received, or the engine's final usage if it was received.
-    The upstream is closed at once; there is no drain. The trailing writes (backlog,
+    The upstream is closed at once (the engine aborts the request), unless the engine's
+    `[DONE]` had already been read (End of body, below). The trailing writes (backlog,
     error chunk, `[DONE]`, final empty body) are bounded together at 5 s
     (`STREAM_FLUSH_S`); a client that is gone gets none.
+  - **End of body** *(M4)*: once the gateway has read the engine's `[DONE]`, the engine's
+    request is finished and there is nothing to abort. The rest of the upstream body
+    (normally only the HTTP/1.1 chunked terminator, which the pod proxy sends once the
+    engine's own response has ended) is then read in a background task
+    (`loom_gateway.proxy._drain`), so httpcore returns the connection to the pool; a
+    response not read to its end is a connection closed, and a new TCP connect and TLS
+    handshake for the next request. The task starts when `[DONE]` is read, whatever the
+    client does afterwards, and owns the upstream from then on. It reads for at most
+    `STREAM_DRAIN_S` (1 s) and `STREAM_DRAIN_BYTES` (64 KiB), then closes the upstream:
+    a no-op when the body ended (the connection is already pooled), a closed connection
+    otherwise. Results, in `loom_gateway_upstream_drains_total{model, result}`
+    (`complete` and `timeout` exported at 0 from a model's first stream): `complete` (the
+    body ended in time), `timeout`, `overflow` (more than 64 KiB after `[DONE]`), `error`
+    (a read failed), `cancelled` (the gateway stopped); every result but `complete` also
+    logs one INFO line, `upstream body did not end after [DONE]`, with `request_id`,
+    `model`, `replica`, `result`, `bytes` and `elapsed_ms`. None of them changes the
+    request: the settle, the status, the abort reason, the replica's health and the
+    client's response end do not wait for it or read it. If the task cannot start
+    (the gateway is stopping), the stream closes the upstream at once as before.
+    `Gateway.stop()` cancels the drains still running (§6 "Shutdown").
   - A stream whose `[DONE]` is sent to the client settles `ok` with the engine's final
     usage, before the client sees `[DONE]`. A client that reads a stream to its end has
     seen every event that was billed, so a pod lost mid-stream still bills the last
@@ -1143,7 +1216,9 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   - Rejected: keeping the gateway's reads paced by the client and draining the upstream
     for D seconds after a hang-up (what is left on the pod grows with how long the
     client stalled and can outlast D); draining to `[DONE]` (every cancel, the
-    playground's Stop included, would be billed `max_tokens`); unbounded read-ahead
+    playground's Stop included, would be billed `max_tokens`; this is about reading the
+    engine up to its `[DONE]` after a hang-up, not reading the end of body after a
+    `[DONE]` already received, End of body above); unbounded read-ahead
     (memory per stream up to `max_tokens` x bytes per token).
 - **Proxy behaviour** (`loom_podproxy`, tests in `services/podproxy/tests`): source-address
   allowlist (`LOOM_PODPROXY_ALLOW_IPS`) checked before the TLS handshake; TLS 1.3 only; a
