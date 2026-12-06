@@ -1,18 +1,25 @@
 """M4 acceptance items on load and the CA rollover: C8 (a companion of C10), C10, C11,
-C19 (docs/phase1-m4-spec.md §4, §5).
+C19 (docs/phase1-m4-spec.md §4, §5, §9 Q10).
 
 - C10 (§5 "Load test"): the Lab's own requests at the Lab's own times (the prepared sets,
-  P13), open loop through `http://gateway:8080/v1` from the `acceptance` container, 3
-  repetitions, combined as the Lab combines them (bench's `log_mean_ci`: geometric mean
-  over repetitions, log-t interval), judged by §9 Q3's rule against the Lab row read from
-  the Lab's CSVs (P12). A run where the client or a container fell behind is invalid, not
-  failed. One re-run after an invalid attempt, one after a miss.
-- C8 (§5 "RTT"): `loom_gateway_upstream_rtt_seconds` per replica over C10's measured
+  P13), open loop, 3 repetitions on each of two paths, interleaved on the same pod
+  (`C10_ORDER`): through `http://gateway:8080/v1` from the `acceptance` container (the
+  gateway path), and straight to the pod from the poolmgr container with the manager's
+  client certificate (the direct path, `m4_c10_direct`). Both clients keep their
+  connections alive. Combined as the Lab combines them (bench's `log_mean_ci`) and judged
+  by `m4_c10_judge`: the old rule of §9 Q3 on the gateway path (c), the direct path
+  against the Lab with its raw RTT (a), the gateway path against the direct path + 10 ms
+  (b), connection reuse per pair (r). A run where a client or a container fell behind, or
+  the two paths are not like-for-like, is invalid, not failed. One re-run after an invalid
+  attempt, one after a miss. Both paths' preflights run first.
+- C8 (§5 "RTT"): `loom_gateway_upstream_rtt_seconds` per replica over C10's gateway
   windows (C10 snapshots the histogram at each window's start and end and hands the deltas
-  over in `ctx.shared["c10_rtt"]`), plus 20 TCP connects from the poolmgr container.
+  over in `ctx.shared["c10_rtt"]`), the direct path's raw min_rtt samples
+  (`ctx.shared["c10_direct_rtt"]`), plus 20 TCP connects from the poolmgr container.
 - C11: M1 item d's `overhead_probe.py` piped into the poolmgr container against the real
-  pod, 400 pairs; the tenant key and the pod token travel on stdin (`M4_DATA`), never in
-  argv (§7 "Secrets"; item d passes `--api-key` in argv, which M4 refuses).
+  pod, 400 pairs in epochs on new connections on both paths; the tenant key and the pod
+  token travel on stdin (`M4_DATA`), never in argv (§7 "Secrets"; item d passes
+  `--api-key` in argv, which M4 refuses).
 - C19: runbook-pod-ca.md steps 1-3 as MANUAL steps while a light canaried request loop
   runs; failures per step with cause, the manager's adoption after each restart, the pod's
   certificate issuer before and after the switch, and the trust-failure lines (B20's list)
@@ -35,11 +42,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import csv
+import dataclasses
 import datetime as dt
 import json
 import math
 import os
 import re
+import secrets
+import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -54,11 +64,20 @@ from loom_bench.loadgen import native
 from loom_bench.loadgen.arrivals import poisson
 from loom_bench.loadgen.base import RunResult
 from loom_bench.metrics.summary import RunSummary, summarize_run
-from loom_bench.stats import log_mean_ci, percentile
+from loom_bench.stats import percentile
+from loom_devstack import m4_c10_judge as judge
 from loom_devstack import m4_lab
 from loom_devstack.acceptance import AcceptanceError, ItemResult, check, say
 from loom_devstack.m4_requests import RequestSet, RequestSetError, load_set
-from loom_devstack.m4_session import SERVING_MODE, Lead, NotRun, PodRow, SessionCtx
+from loom_devstack.m4_session import (
+    SERVING_MODE,
+    Lead,
+    NotRun,
+    PodRow,
+    SessionCtx,
+    SessionStop,
+    redact,
+)
 
 # ---------------------------------------------------------------------------- constants
 
@@ -99,10 +118,35 @@ LAB_WINDOW: dict[str, tuple[float, float, float]] = {
 }
 LAB_REPETITIONS = 3
 
-# §9 Q3, the pass rule; §5, the invalid-run rules.
-RTT_MARGIN_MS = 10.0  # TTFT p95 <= Lab high + RTT p95 + 10 ms
-MAX_ERROR_RATE = 0.01
+# §9 Q3 and Q10, the pass rules (m4_c10_judge); §5, the invalid-run rules.
+RTT_MARGIN_MS = judge.GATEWAY_BUDGET_MS  # TTFT p95 <= Lab high + RTT p95 + 10 ms (c), (b)
+MAX_ERROR_RATE = judge.MAX_ERROR_RATE
 SEND_LAG_P99_MS = 50.0
+# §9 Q10: each plan runs on both paths, on the same pod; the order of the pairs is ABBA
+# then AB, so the engine's drift falls on both paths. The rehearsal's one plan: (direct,
+# gateway).
+C10_ORDER: tuple[tuple[str, str], ...] = (
+    ("direct", "gateway"),
+    ("gateway", "direct"),
+    ("direct", "gateway"),
+)
+DIRECT_MODULE = "m4_c10_direct"
+# The direct repetition starts this long after the driver starts the exec, so the program
+# text (the repetition's requests, up to a few MB) is read and compiled before its t0.
+DIRECT_START_LEAD_S = 20.0
+DIRECT_EXEC_SLACK_S = 90.0  # the exec's timeout past start lead + duration + drain
+STOP_JOIN_S = 15.0  # after stopping the direct generator, wait this long for its exec
+C10_REP_OVERHEAD_S = 30.0  # per repetition, snapshots and setup (§6)
+# Both paths' clients keep idle connections 60 s: below the gateway's and the pod
+# proxy's 75 s, equal to the gateway's own upstream pool's (loom_gateway.routing).
+CLIENT_KEEPALIVE_S = 60.0
+PREFLIGHT_STREAMS = 3
+PREFLIGHT_MAX_TOKENS = 8
+PREFLIGHT_TIMEOUT_S = 60.0
+# 3 streams one after the other through a gateway that reuses its pod connections open at
+# most one (none if an idle one is pooled); one per stream opens at least 2.
+GATEWAY_PREFLIGHT_MAX_NEW = 1
+LOG_SLACK_S = 30.0  # `docker logs --until`: a request line is written at its settle
 # Neither the gateway nor `acceptance` has a CPU limit (`deploy/compose.prod.yml`); each is
 # one Python process, so one core (100% in `docker stats`) is where it stalls. A window is
 # invalid when either sits at >= 95% of that for 3 samples in a row (15 s at 5 s apart).
@@ -117,12 +161,20 @@ SUBSTRING_LEN = 40
 
 RTT_METRIC = "loom_gateway_upstream_rtt_seconds"
 OVERHEAD_METRIC = "loom_gateway_overhead_seconds"
+UPSTREAM_CONNECT_METRIC = "loom_gateway_upstream_connect_seconds"
+CERT_EXPIRY_METRIC = "loom_gateway_client_cert_expiry_seconds"
+# The gateway's per-request upstream phases (wait, headers, first_byte, first_token), from
+# the connection-reuse release on; read by name, "not available" before it.
+GW_PHASE_METRIC = "loom_gateway_upstream_phase_seconds"
+# The gateway's metrics inside the compose network, as the poolmgr container reaches them.
+GATEWAY_METRICS_INTERNAL = "http://gateway:9100/metrics"
 ENGINE_TTFT = "vllm:time_to_first_token_seconds"
 ENGINE_E2E = "vllm:e2e_request_latency_seconds"
 
 TCP_CONNECTS = 20
 C11_PAIRS = 400
 C11_P50_MS = 10.0
+C11_ROTATE_EVERY = 20  # §9 Q10: new connections on both paths every 20 pairs (20 epochs)
 
 C19_LOOP_EVERY_S = 2.0  # the light request loop: one short canaried request every 2 s
 ADOPT_WAIT_S = 180.0  # after each step: the recreated manager re-keys and publishes the pod
@@ -141,24 +193,21 @@ C19_STEPS = (
     (3, "drop", "put pod-ca-next = {}"),
 )  # fmt: skip
 
-# §5: the differences between the Lab's runs and M4's, named when a figure misses.
-CONFIG_DIFFERENCES = (
-    "the Lab's generator ran on the pod over loopback: M4 adds the gateway, mTLS and the RTT",
-    "the served engine adds --enable-prompt-tokens-details (plan §9)",
-    "the gateway asks for usage on every chunk (continuous_usage_stats, plan §8)",
-)
+# §5: the differences between the Lab's runs and M4's, listed (not as causes) with a miss.
+CONFIG_DIFFERENCES = judge.KNOWN_DIFFERENCES
 
 
 # ---------------------------------------------------------------------------- injectable I/O
 
 
 class Deps:
-    """The I/O the items do outside `ctx`, replaced in tests: the open-loop generator, its
-    async sleep, the gateway's metrics page, `docker` commands from the `acceptance`
-    container (stats, logs, ps) and the box's memory."""
+    """The I/O the items do outside `ctx`, replaced in tests: the open- and closed-loop
+    generators, their async sleep, the gateway's metrics page and log, `docker` commands
+    from the `acceptance` container (stats, logs, ps) and the box's memory."""
 
     def __init__(self) -> None:
         self.run_open_loop: Callable[..., Any] = native.run_open_loop
+        self.run_closed_loop: Callable[..., Any] = native.run_closed_loop
         self.sleep: Callable[[float], Any] = asyncio.sleep
 
     def metrics(self, url: str) -> str:
@@ -169,6 +218,39 @@ class Deps:
         if code != 0:
             raise AcceptanceError(f"docker {' '.join(argv[:2])}: exit {code}: {err[-300:]}")
         return out, err
+
+    def gateway_logs(
+        self, ctx: SessionCtx, since: dt.datetime, until: dt.datetime
+    ) -> list[str] | None:
+        """The gateway container's log lines between two times, or None (no container,
+        no `docker logs`: on the box the log driver is awslogs, and `docker logs` reads
+        Docker's local cache of it)."""
+        try:
+            out, _ = self.docker(
+                ctx,
+                "ps",
+                "-q",
+                "--filter",
+                f"label=com.docker.compose.project={ctx.poolmgr.project}",
+                "--filter",
+                "label=com.docker.compose.service=gateway",
+            )
+            ids = out.split()
+            if len(ids) != 1:
+                return None
+            out, err = self.docker(
+                ctx,
+                "logs",
+                "--since",
+                since.isoformat(),
+                "--until",
+                until.isoformat(),
+                ids[0],
+                timeout=120,
+            )
+        except Exception:
+            return None
+        return (out + "\n" + err).splitlines()
 
     def meminfo(self) -> dict[str, int] | None:
         """/proc/meminfo in kB (the host's, read from the container), or None."""
@@ -361,7 +443,23 @@ def check_load_inputs(requests_dir: Path, phase: str, roots: Sequence[Path]) -> 
         out.append(
             f"request set {phase}: rate {plans[0].rate_req_s}, not the Lab row's {lab.rate_req_s}"
         )
+    unbounded = sum(1 for p in plans for q in p.requests if not has_max_tokens(q))
+    if unbounded:
+        out.append(
+            f"request set {phase}: {unbounded} requests without max_tokens (C10's direct path"
+            " sends the gateway's body, which needs one, §5)"
+        )
     return out
+
+
+def has_max_tokens(req: PreparedRequest) -> bool:
+    """An explicit max_tokens (chat: or max_completion_tokens), so the gateway's body and
+    the direct path's are the same (`m4_c10_direct.upstream_payload`)."""
+    keys = ("max_tokens", "max_completion_tokens") if req.endpoint == "chat" else ("max_tokens",)
+    return any(
+        isinstance(req.payload.get(k), int) and not isinstance(req.payload.get(k), bool)
+        for k in keys
+    )
 
 
 def plan_reps(rset: RequestSet, *, rehearsal: bool) -> list[RepPlan]:
@@ -668,6 +766,7 @@ try:
             "--server-name", M4_DATA["server_name"],  # noqa: F821
             "--model", M4_DATA["model"],  # noqa: F821
             "--token-file", _token_file,
+            *M4_DATA.get("extra", []),  # noqa: F821
         ]
     )
 finally:
@@ -726,11 +825,15 @@ def _mem_bytes(text: str) -> int | None:
 
 
 def role_of(name: str) -> str | None:
-    """The compose service a container name belongs to, for the two §5 watches."""
+    """The compose service a container name belongs to, for §5's watches (the poolmgr
+    container's is recorded only: it also runs the manager and, in mode m3, the mock pods;
+    the direct generator's own CPU is its rule)."""
     if "-gateway-" in name:
         return "gateway"
     if "-acceptance-" in name:
         return "acceptance"
+    if "-poolmgr-" in name:
+        return "poolmgr"
     return None
 
 
@@ -830,8 +933,10 @@ def load_url(ctx: SessionCtx) -> str:
 def run_rep(
     ctx: SessionCtx, rp: RepPlan, key: str, rep: dict[str, Any] | None
 ) -> tuple[RunResult, Observation, dt.datetime]:
-    """One repetition: the open loop and its observer, `ctx.checkpoint()` every second
-    (a signal or the time box cancels the run and propagates)."""
+    """One gateway repetition: the open loop and its observer, `ctx.checkpoint()` every
+    second (a signal or the time box cancels the run and propagates). The client keeps its
+    connections alive (`CLIENT_KEEPALIVE_S`) and measures its loop's lag, as the direct
+    path's does."""
     obs = Observation()
     wall0 = ctx.clock.now()
 
@@ -851,6 +956,8 @@ def run_rep(
                 model=ctx.model,
                 load_value=rp.rate_req_s,
                 api_key=key,
+                keepalive_expiry_s=CLIENT_KEEPALIVE_S,
+                loop_lag=True,
             )
         )
         watch = asyncio.create_task(_observe(ctx, rp, rep, obs, t0))
@@ -874,17 +981,25 @@ def _rounded(v: float | None, nd: int = 3) -> float | None:
     return None if v is None else round(v, nd)
 
 
-def judge_rep(
-    ctx: SessionCtx, rp: RepPlan, result: RunResult, obs: Observation, gpus: int
-) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
-    """The repetition's numbers, its invalid reasons (§5) and its RTT deltas by replica."""
-    summary = summarize_run(result.records, window_s=rp.duration_s - rp.warmup_s, gpus=gpus)
-    measured = [r for r in result.records if not r.warmup]
-    lags = [r.queue_delay_s * 1000 for r in measured if r.queue_delay_s is not None]
-    lag_p99 = percentile(lags, 99) if lags else 0.0
+def judge_outcome(
+    ctx: SessionCtx,
+    rp: RepPlan,
+    *,
+    summary: RunSummary,
+    lag_p99: float,
+    saturated: int,
+    unsent: Any,
+    failed: dict[str, int],
+    obs: Observation,
+    roles: Sequence[str],
+    gateway: bool,
+) -> tuple[dict[str, Any], list[str], dict[str, Hist]]:
+    """A repetition's record and its invalid reasons by §5's rules (the client fell
+    behind; a container of `roles` sat at its CPU limit), on either path. `gateway`: the
+    repetition went through the gateway, so its RTT and overhead histograms are its own."""
     invalid: list[str] = []
-    if result.client_saturated_count > 0:
-        invalid.append(f"client_saturated_count {result.client_saturated_count} > 0")
+    if saturated > 0:
+        invalid.append(f"client_saturated_count {saturated} > 0")
     if lag_p99 > SEND_LAG_P99_MS:
         invalid.append(f"send lag p99 {lag_p99:.1f} ms > {SEND_LAG_P99_MS:.0f} ms")
     cpu: dict[str, dict[str, Any]] = {}
@@ -905,7 +1020,7 @@ def judge_rep(
             "peak_mem_bytes": mem.get(name),
         }
         role = role_of(name)
-        if role is not None and at_limit:
+        if role in roles and at_limit:
             invalid.append(f"the {role} container sat at its CPU limit ({name})")
     notes = list(obs.errors)
     if not obs.samples:
@@ -915,14 +1030,17 @@ def judge_rep(
         return str(snap.get(which) or "")
 
     model = {"model": ctx.model}
-    rtt = hist_deltas(
-        parse_histograms(page("gateway", obs.end), RTT_METRIC, match=model, by="replica"),
-        parse_histograms(page("gateway", obs.start), RTT_METRIC, match=model, by="replica"),
-    )
-    overhead = hist_deltas(
-        parse_histograms(page("gateway", obs.end), OVERHEAD_METRIC, by="phase"),
-        parse_histograms(page("gateway", obs.start), OVERHEAD_METRIC, by="phase"),
-    )
+    rtt: dict[str, Hist] = {}
+    overhead: dict[str, Hist] = {}
+    if gateway:
+        rtt = hist_deltas(
+            parse_histograms(page("gateway", obs.end), RTT_METRIC, match=model, by="replica"),
+            parse_histograms(page("gateway", obs.start), RTT_METRIC, match=model, by="replica"),
+        )
+        overhead = hist_deltas(
+            parse_histograms(page("gateway", obs.end), OVERHEAD_METRIC, by="phase"),
+            parse_histograms(page("gateway", obs.start), OVERHEAD_METRIC, by="phase"),
+        )
     engine = {
         label: merged(list(hist_deltas(
             parse_histograms(page("engine", obs.end), metric),
@@ -930,118 +1048,493 @@ def judge_rep(
         ).values())).summary_ms()
         for label, metric in (("ttft", ENGINE_TTFT), ("e2e", ENGINE_E2E))
     }  # fmt: skip
-    failed = Counter(
-        f"{r.status.value} {r.http_status}"
-        for r in measured
-        if r.status.value in ("error", "timeout")
-    )
-    doc = {
+    doc: dict[str, Any] = {
         "rep": rp.rep,
         "seed": rp.seed,
         "counts": summary.counts,
         "error_rate": summary.error_rate,
         "failed_by_status": dict(sorted(failed.items())),
         "ttft_p95_ms": _rounded(summary.ttft_ms.p95),
+        "ttft_mean_ms": _rounded(summary.ttft_ms.mean),
         "tpot_p95_ms": _rounded(summary.tpot_ms.p95),
         "output_tok_s": _rounded(summary.throughput.output_tok_s),
-        "client_saturated_count": result.client_saturated_count,
-        "unsent": result.meta.get("unsent"),
+        "client_saturated_count": saturated,
+        "unsent": unsent,
         "send_lag_p99_ms": round(lag_p99, 3),
         "cpu": cpu,
-        "rtt": {k: h.summary_ms() for k, h in sorted(rtt.items())},
-        "gateway_overhead": {k: h.summary_ms() for k, h in sorted(overhead.items())},
         "engine": engine,
-        "invalid": invalid,
+        "cached_prompt_fraction": summary.cached_prompt_fraction,
         "notes": notes,
     }
+    if gateway:
+        doc["rtt"] = {k: h.summary_ms() for k, h in sorted(rtt.items())}
+        doc["gateway_overhead"] = {k: h.summary_ms() for k, h in sorted(overhead.items())}
     if obs.mem_available_kb:
         doc["box_mem_available_min_kb"] = min(obs.mem_available_kb)
+    return doc, invalid, rtt
+
+
+def judge_rep(
+    ctx: SessionCtx, rp: RepPlan, result: RunResult, obs: Observation, gpus: int
+) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
+    """A gateway repetition's numbers, its invalid reasons (§5, unchanged: `invalid`)
+    and its RTT deltas by replica."""
+    summary = summarize_run(result.records, window_s=rp.duration_s - rp.warmup_s, gpus=gpus)
+    measured = [r for r in result.records if not r.warmup]
+    lags = [r.queue_delay_s * 1000 for r in measured if r.queue_delay_s is not None]
+    failed = Counter(
+        f"{r.status.value} {r.http_status}"
+        for r in measured
+        if r.status.value in ("error", "timeout")
+    )
+    doc, invalid, rtt = judge_outcome(
+        ctx,
+        rp,
+        summary=summary,
+        lag_p99=percentile(lags, 99) if lags else 0.0,
+        saturated=result.client_saturated_count,
+        unsent=result.meta.get("unsent"),
+        failed=dict(failed),
+        obs=obs,
+        roles=("gateway", "acceptance"),
+        gateway=True,
+    )
+    doc["invalid"] = invalid
     return summary, doc, rtt
 
 
-def _estimate(values: Sequence[float | None]) -> dict[str, Any] | None:
-    vals = [v for v in values if v is not None]
-    if not vals or len(vals) != len(values) or any(v <= 0 for v in vals):
-        return None
-    e = log_mean_ci(vals)
-    return {"mean": round(e.mean, 3), "lo": _rounded(e.lo), "hi": _rounded(e.hi), "n": e.n}
+def _gauge(text: str, name: str) -> float | None:
+    for line in text.splitlines():
+        m = _SAMPLE.match(line)
+        if m and m.group(1) == name:
+            with contextlib.suppress(ValueError):
+                return float(m.group(3))
+    return None
 
 
-def likely_causes(attempt: dict[str, Any], lab: LabFigures | None) -> list[str]:
-    """A miss's likely cause, from what the attempt recorded (§4 C10: "reported with its
-    likely cause")."""
-    causes: list[str] = []
-    misses = attempt.get("misses") or []
-    reps = attempt.get("reps") or []
-    pre = [(r.get("gateway_overhead") or {}).get("pre_dispatch", {}).get("p99_ms") for r in reps]
-    pre_high = [p for p in pre if p is not None and p > RTT_MARGIN_MS]
-    if any(m.startswith("error rate") for m in misses):
-        statuses: Counter[str] = Counter()
-        for r in reps:
-            statuses.update(r.get("failed_by_status") or {})
-        causes.append(f"failed requests by status: {dict(statuses)}")
-    if any(m.startswith("TTFT") for m in misses):
-        engine_p95 = [(r.get("engine") or {}).get("ttft", {}).get("p95_ms") for r in reps]
-        known = [e for e in engine_p95 if e is not None]
-        if pre_high:
-            causes.append(f"the gateway's pre-dispatch overhead p99 reached {max(pre_high)} ms")
-        if lab is not None and known and max(known) > lab.ttft_p95_ms.hi:
-            causes.append(
-                f"the engine's own TTFT p95 ({max(known)} ms) is above the Lab's high: "
-                "the engine, not the network"
-            )
-        elif known:
-            causes.append("the engine's own TTFT is within the Lab's: the network or the gateway")
-    if any(m.startswith("TPOT") for m in misses):
-        causes.append("decode is slower than the Lab's: the engine or the served config")
-    if any(m.startswith("output") for m in misses):
-        causes.append("fewer output tokens per second: slower decode or failed requests")
-    if misses:
-        causes.extend(CONFIG_DIFFERENCES)
-    return causes
+def gateway_window(ctx: SessionCtx, obs: Observation) -> tuple[dict[str, Any], list[str]]:
+    """The new gateway-to-pod TCP connections in a gateway repetition's window (the
+    `tcp` count of `loom_gateway_upstream_connect_seconds`, every release since M4's
+    first), and the new-invalid reasons that make the count meaningless: a page not read
+    at an edge, a gateway restart (the counter went back), a TLS reload (the client
+    certificate in use changed: the gateway opens a new pool)."""
+    start, end = obs.start.get("gateway"), obs.end.get("gateway")
+    if start is None or end is None:
+        return {"upstream_new_in_window": None}, [
+            "the gateway's metrics page was not read at a window edge: (r) cannot be counted"
+        ]
+    match = {"model": ctx.model, "phase": "tcp"}
 
+    def count(text: str) -> float:
+        hists = parse_histograms(text, UPSTREAM_CONNECT_METRIC, match=match, by="replica")
+        return merged(list(hists.values())).count
 
-def judge_attempt(
-    attempt: dict[str, Any], summaries: list[RunSummary], rtt_p95_ms: float, lab: LabFigures | None
-) -> None:
-    """§9 Q3 on the attempt's combined figures; fills `estimates`, `misses`, `verdict`."""
-    est = {
-        "ttft_p95_ms": _estimate([s.ttft_ms.p95 for s in summaries]),
-        "tpot_p95_ms": _estimate([s.tpot_ms.p95 for s in summaries]),
-        "output_tok_s": _estimate([s.throughput.output_tok_s for s in summaries]),
-    }
-    attempted = sum(s.counts["ok"] + s.counts["error"] + s.counts["timeout"] for s in summaries)
-    failed = sum(s.counts["error"] + s.counts["timeout"] for s in summaries)
-    error_rate = failed / attempted if attempted else 1.0
-    misses: list[str] = []
-    if error_rate > MAX_ERROR_RATE:
-        misses.append(f"error rate {error_rate:.4f} > {MAX_ERROR_RATE}")
-    if lab is not None:
-        ttft_bound = lab.ttft_p95_ms.hi + rtt_p95_ms + RTT_MARGIN_MS
-        rules = (
-            ("TTFT p95", est["ttft_p95_ms"], ttft_bound, "<="),
-            ("TPOT p95", est["tpot_p95_ms"], lab.tpot_p95_ms.hi, "<="),
-            ("output tok/s", est["output_tok_s"], lab.output_tok_s.lo, ">="),
+    new = count(end) - count(start)
+    invalid = []
+    if new < 0:
+        invalid.append("the gateway restarted in the window (its connection counter went back)")
+    exp0, exp1 = _gauge(start, CERT_EXPIRY_METRIC), _gauge(end, CERT_EXPIRY_METRIC)
+    if exp0 is not None and exp1 is not None and exp1 > exp0:
+        invalid.append(
+            "the gateway's client certificate changed in the window (a TLS reload opens a new"
+            " connection pool)"
         )
-        attempt["bounds"] = {
-            "ttft_p95_ms_max": round(ttft_bound, 3),
-            "tpot_p95_ms_max": lab.tpot_p95_ms.hi,
-            "output_tok_s_min": lab.output_tok_s.lo,
-            "error_rate_max": MAX_ERROR_RATE,
+    return {"upstream_new_in_window": int(new) if new >= 0 else None}, invalid
+
+
+def upstream_timing(
+    ctx: SessionCtx,
+    obs: Observation | None,
+    window: tuple[dt.datetime, dt.datetime],
+    *,
+    stream: bool,
+) -> dict[str, Any]:
+    """The gateway's per-request split over a window (record only): exact figures from
+    its request log (`m4_c10_judge.gateway_log_split`) and the exact means of its
+    upstream phase histogram. Either is "not available" on a release without it."""
+    out: dict[str, Any] = {}
+    lines = DEPS.gateway_logs(ctx, window[0], window[1] + dt.timedelta(seconds=LOG_SLACK_S))
+    out["log"] = (
+        judge.NOT_AVAILABLE
+        if lines is None
+        else judge.gateway_log_split(lines, model=ctx.model, stream=stream, window=window)
+    )
+    means: dict[str, Any] = judge.NOT_AVAILABLE  # type: ignore[assignment]
+    if obs is not None and obs.start.get("gateway") and obs.end.get("gateway"):
+        match = {"model": ctx.model, "stream": "true" if stream else "false"}
+        d = hist_deltas(
+            parse_histograms(obs.end["gateway"], GW_PHASE_METRIC, match=match, by="phase"),
+            parse_histograms(obs.start["gateway"], GW_PHASE_METRIC, match=match, by="phase"),
+        )
+        if d:
+            means = {
+                k: {"n": int(h.count), "mean_ms": round(h.sum / h.count * 1000, 3)}
+                for k, h in sorted(d.items())
+                if h.count > 0
+            }
+    out["phase_means_ms"] = means
+    return out
+
+
+def gateway_rep(
+    ctx: SessionCtx, rp: RepPlan, key: str, rep: dict[str, Any] | None, gpus: int
+) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
+    result, obs, wall0 = run_rep(ctx, rp, key, rep)
+    summary, doc, rtt = judge_rep(ctx, rp, result, obs, gpus)
+    start = wall0 + dt.timedelta(seconds=rp.warmup_s)
+    end = wall0 + dt.timedelta(seconds=rp.duration_s)
+    conn, invalid_new = gateway_window(ctx, obs)
+    conn.update(
+        client=result.meta.get("connections"),
+        requests_in_window=sum(1 for r in result.records if not r.warmup),
+        peak_inflight_window=result.meta.get("peak_inflight_window"),
+    )
+    doc.update(
+        path="gateway",
+        window=[start.isoformat(), end.isoformat()],
+        connections=conn,
+        loop_lag_ms=result.meta.get("loop_lag_ms"),
+        invalid_new=invalid_new,
+        upstream_timing=upstream_timing(ctx, obs, (start, end), stream=True),
+    )
+    ctx.shared.setdefault("c10_windows", []).append((start, end))
+    ctx.shared.setdefault("c10_rtt", []).append({"start": start, "end": end, "replicas": rtt})
+    return summary, doc, rtt
+
+
+# -- the direct path (m4_c10_direct, piped into the poolmgr container)
+
+
+def new_run_id() -> str:
+    return f"c10-{secrets.token_hex(8)}"
+
+
+def stop_direct(ctx: SessionCtx, run_id: str) -> None:
+    with contextlib.suppress(Exception):
+        ctx.poolmgr.module(DIRECT_MODULE, "c10-direct-stop", run_id, timeout=60)
+
+
+def run_direct(
+    ctx: SessionCtx, rp: RepPlan, rep: dict[str, Any], data: dict[str, Any], run_id: str
+) -> tuple[str, str, Observation]:
+    """The direct repetition: the piped generator in a thread (a cancelled run never
+    blocks the loop's shutdown), the observer from the planned start, `ctx.checkpoint()`
+    every second. On any exit but its end (a signal, the time box) the generator is
+    stopped in the container (killing `docker exec` alone would leave it running) before
+    the exception goes on. Returns ("ok", stdout) or ("error", reason)."""
+    obs = Observation()
+    timeout = DIRECT_START_LEAD_S + rp.planned_s + DIRECT_EXEC_SLACK_S
+
+    async def main() -> tuple[str, str]:
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[tuple[str, str]] = loop.create_future()
+
+        def settle(value: tuple[str, str]) -> None:
+            if not done.done():
+                done.set_result(value)
+
+        def work() -> None:
+            try:
+                value = (
+                    "ok",
+                    ctx.poolmgr.module(
+                        DIRECT_MODULE, "c10-direct", run_id, data=data, timeout=timeout
+                    ),
+                )
+            except Exception as e:
+                value = ("error", f"{type(e).__name__}: {e}"[:300])
+            with contextlib.suppress(RuntimeError):  # the loop is gone: nobody waits
+                loop.call_soon_threadsafe(settle, value)
+
+        threading.Thread(target=work, name="c10-direct", daemon=True).start()
+        watch = asyncio.create_task(_observe(ctx, rp, rep, obs, loop.time() + DIRECT_START_LEAD_S))
+        try:
+            while not done.done():
+                await asyncio.wait({done}, timeout=1.0)
+                ctx.checkpoint()
+            await watch
+            return done.result()
+        except BaseException:
+            await asyncio.to_thread(stop_direct, ctx, run_id)
+            await asyncio.wait({done}, timeout=STOP_JOIN_S)
+            raise
+        finally:
+            if not watch.done():
+                watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+    status, payload = asyncio.run(main())
+    return status, payload, obs
+
+
+def direct_rep(
+    ctx: SessionCtx, rp: RepPlan, rep: dict[str, Any] | None, gpus: int
+) -> tuple[RunSummary | None, dict[str, Any], dict[str, list[float]]]:
+    """One direct repetition: the same requests at the same times as the paired gateway
+    repetition, with a fresh `cache_salt`, from the poolmgr container to the pod."""
+    raw: dict[str, list[float]] = {"per_request": [], "per_connection": []}
+    doc: dict[str, Any] = {"rep": rp.rep, "seed": rp.seed, "path": "direct", "invalid": []}
+    if rep is None:
+        doc["invalid_new"] = ["no ready replica for the direct path"]
+        return None, doc, raw
+    wall0 = ctx.clock.now()
+    start_at = wall0 + dt.timedelta(seconds=DIRECT_START_LEAD_S)
+    run_id = new_run_id()
+    data = {
+        "url": rep["url"],
+        "server_name": rep["server_name"],
+        "token": rep["token"],
+        "model": ctx.model,
+        "requests": [dataclasses.asdict(r) for r in rp.requests[: len(rp.arrivals)]],
+        "arrivals": list(rp.arrivals),
+        "duration_s": rp.duration_s,
+        "warmup_s": rp.warmup_s,
+        "drain_timeout_s": rp.drain_timeout_s,
+        "request_timeout_s": rp.request_timeout_s,
+        "max_inflight": rp.max_inflight,
+        "rate_req_s": rp.rate_req_s,
+        "gpus": gpus,
+        "cache_salt": secrets.token_hex(8),
+        "start_at_unix": start_at.timestamp(),
+    }
+    status, payload, obs = run_direct(ctx, rp, rep, data, run_id)
+    parsed: dict[str, Any] | None = None
+    if status == "ok":
+        try:
+            parsed = _last_json(payload)
+        except (AcceptanceError, ValueError):
+            payload = "the direct script printed no JSON object"
+    if parsed is None or parsed.get("stopped") or "summary" not in parsed:
+        why = payload if parsed is None else "the direct repetition was stopped or incomplete"
+        doc["invalid_new"] = [f"the direct path failed: {redact(why)[:300]}"]
+        doc["notes"] = list(obs.errors)
+        return None, doc, raw
+    summary = RunSummary.model_validate(parsed["summary"])
+    out, invalid, _ = judge_outcome(
+        ctx,
+        rp,
+        summary=summary,
+        lag_p99=float(parsed.get("send_lag_p99_ms") or 0.0),
+        saturated=int(parsed.get("client_saturated_count") or 0),
+        unsent=parsed.get("unsent"),
+        failed=dict(parsed.get("failed_by_status") or {}),
+        obs=obs,
+        roles=(),  # the poolmgr container also runs the manager: its own CPU rule below
+        gateway=False,
+    )
+    doc.update(out)
+    cpu = [float(v) for v in parsed.get("cpu_pct") or []]
+    if judge.gen_cpu_at_limit(cpu):
+        invalid.append("the direct generator sat at its CPU limit")
+    t0 = dt.datetime.fromtimestamp(float(parsed.get("t0_unix") or start_at.timestamp()), dt.UTC)
+    start = t0 + dt.timedelta(seconds=rp.warmup_s)
+    end = t0 + dt.timedelta(seconds=rp.duration_s)
+    raw = {
+        "per_request": [float(v) for v in parsed.get("rtt_per_request_ms") or []],
+        "per_connection": [float(v) for v in parsed.get("rtt_per_connection_ms") or []],
+    }
+    conns = parsed.get("connections") or {}
+    doc.update(
+        window=[start.isoformat(), end.isoformat()],
+        connections={
+            "new_in_window": conns.get("new_in_window"),
+            "new_total": conns.get("new_total"),
+            "requests_in_window": parsed.get("requests_in_window"),
+            "peak_inflight_window": parsed.get("peak_inflight_window"),
+        },
+        loop_lag_ms=parsed.get("loop_lag_ms"),
+        generator_cpu_pct={"max": max(cpu) if cpu else None, "slices": len(cpu)},
+        rtt_raw=judge.rtt_raw(raw["per_request"], raw["per_connection"]),
+        headers_ms=judge.exact(parsed.get("headers_ms") or []),
+        first_byte_ms=judge.exact(parsed.get("first_byte_ms") or []),
+        start_late_s=parsed.get("start_late_s"),
+        salted=True,
+        errors=list(parsed.get("errors") or [])[:5],
+        invalid_new=invalid,
+    )
+    ctx.shared.setdefault("c10_windows", []).append((start, end))
+    ctx.shared.setdefault("c10_direct_rtt", []).append(
+        {
+            "start": start,
+            "end": end,
+            "ms": raw["per_request"],
+            "per_connection": raw["per_connection"],
         }
-        for label, e, bound, op in rules:
-            if e is None:
-                misses.append(f"{label}: no value")
-            elif (op == "<=" and e["mean"] > bound) or (op == ">=" and e["mean"] < bound):
-                misses.append(f"{label} {e['mean']} {'>' if op == '<=' else '<'} {bound:.3f}")
-    attempt.update(estimates=est, error_rate=round(error_rate, 6), rtt_p95_ms=rtt_p95_ms)
-    attempt["misses"] = misses
-    if any(r["invalid"] for r in attempt["reps"]):
-        attempt["verdict"] = "invalid"
-    else:
-        attempt["verdict"] = "miss" if misses else "pass"
-    if attempt["verdict"] == "miss":
-        attempt["likely_causes"] = likely_causes(attempt, lab)
+    )
+    return summary, doc, raw
+
+
+# -- preflights: free, before any load
+
+
+def preflight_requests(ctx: SessionCtx, endpoint: str) -> list[PreparedRequest]:
+    out = []
+    for i in range(PREFLIGHT_STREAMS):
+        text = f"{ctx.canary()} Reply with ok."
+        payload: dict[str, Any] = (
+            {"messages": [{"role": "user", "content": text}]}
+            if endpoint == "chat"
+            else {"prompt": text}
+        )
+        payload["max_tokens"] = PREFLIGHT_MAX_TOKENS
+        out.append(
+            PreparedRequest(
+                f"c10-preflight-{i}",
+                "chat" if endpoint == "chat" else "completions",
+                payload,
+                max_tokens=PREFLIGHT_MAX_TOKENS,
+            )
+        )
+    return out
+
+
+def _upstream_connects(text: str, model: str) -> float:
+    hists = parse_histograms(
+        text, UPSTREAM_CONNECT_METRIC, match={"model": model, "phase": "tcp"}, by="replica"
+    )
+    return merged(list(hists.values())).count
+
+
+def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
+    """Both paths, 3 short canaried streams one after the other, before any load (§4 C10):
+    each must succeed on one connection (the direct path's own count; the gateway path's
+    client and, on the gateway's metrics, its upstream), the direct path must read TCP_INFO
+    and accept `cache_salt`, and the poolmgr image's bench must keep its connections. A
+    failure here is deterministic: C10 fails at once instead of after a load run."""
+    endpoint = first.requests[0].endpoint if first.requests else "chat"
+    rep = ctx.ready_replica()
+    check(rep is not None, f"{ctx.model} has no ready replica for C10's direct path")
+    assert rep is not None
+    out: dict[str, Any] = {}
+    data = {
+        "url": rep["url"],
+        "server_name": rep["server_name"],
+        "token": rep["token"],
+        "model": ctx.model,
+        "requests": [dataclasses.asdict(r) for r in preflight_requests(ctx, endpoint)],
+        "cache_salt": secrets.token_hex(8),
+        "request_timeout_s": PREFLIGHT_TIMEOUT_S,
+    }
+    try:
+        raw = _last_json(
+            ctx.poolmgr.module(
+                DIRECT_MODULE,
+                "c10-direct-preflight",
+                new_run_id(),
+                data=data,
+                timeout=PREFLIGHT_TIMEOUT_S * 4,
+            )
+        )
+    except SessionStop:
+        raise
+    except (AcceptanceError, ValueError) as e:
+        raise AcceptanceError(f"C10's direct path preflight failed: {e}"[:400]) from None
+    out["direct"] = raw
+    check(
+        raw.get("bench_drains") is True and raw.get("bench_keepalive") is True,
+        "the poolmgr image's loom_bench does not keep its connections after [DONE]: the"
+        " direct path would pay a handshake per request (§9 Q10)",
+    )
+    if raw.get("cache_salt") == "refused":
+        raise AcceptanceError(
+            "the pod refuses cache_salt: the direct path has no prefix-cache isolation from"
+            " the gateway path (§9 Q10)"
+        )
+    n = PREFLIGHT_STREAMS
+    check(
+        raw.get("ok") == n and raw.get("requests") == n,
+        f"C10's direct path is unavailable: HTTP {raw.get('statuses')}",
+    )
+    check(
+        raw.get("new_connections") == 1,
+        f"the direct path opened {raw.get('new_connections')} connections for {n} streams one"
+        " after the other: the pod proxy or the client does not keep them",
+    )
+    check(
+        raw.get("min_rtt_read") == n,
+        "TCP_INFO min_rtt is not readable on the direct path: (a)'s RTT term cannot be measured",
+    )
+    check(raw.get("first_byte_read") == n, "the direct path timed no first byte")
+    trickle = ctx.trickle.paused() if ctx.trickle is not None else contextlib.nullcontext()
+    with trickle:  # its requests would share the gateway's pool
+        try:
+            before = DEPS.metrics(ctx.args.gateway_metrics)
+        except Exception as e:
+            raise AcceptanceError(
+                f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
+            ) from None
+        result = asyncio.run(
+            DEPS.run_closed_loop(
+                load_url(ctx),
+                preflight_requests(ctx, endpoint),
+                concurrency=1,
+                num_requests=n,
+                request_timeout_s=PREFLIGHT_TIMEOUT_S,
+                model=ctx.model,
+                api_key=key,
+                keepalive_expiry_s=CLIENT_KEEPALIVE_S,
+            )
+        )
+        try:
+            after = DEPS.metrics(ctx.args.gateway_metrics)
+        except Exception as e:
+            raise AcceptanceError(
+                f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
+            ) from None
+    statuses = [r.http_status for r in result.records]
+    client_new = (result.meta.get("connections") or {}).get("new_total")
+    upstream_new = int(_upstream_connects(after, ctx.model) - _upstream_connects(before, ctx.model))
+    out["gateway"] = {
+        "statuses": statuses,
+        "client_new_connections": client_new,
+        "upstream_new_connections": upstream_new,
+    }
+    check(
+        all(r.status.value == "ok" for r in result.records) and len(statuses) == n,
+        f"the gateway path's preflight failed: HTTP {statuses}",
+    )
+    check(
+        client_new == 1,
+        f"the gateway path's client opened {client_new} connections for {n} streams one after"
+        " the other: the gateway does not end its streams' bodies after [DONE]",
+    )
+    check(
+        upstream_new <= GATEWAY_PREFLIGHT_MAX_NEW,
+        f"the gateway opened {upstream_new} new upstream connections for {n} streams one"
+        " after the other: it does not reuse its connections to the pod (§9 Q10)",
+    )
+    return out
+
+
+# -- an attempt
+
+
+def attempt_planned_s(plans: Sequence[RepPlan]) -> float:
+    """An attempt's planned length: both paths' repetitions, each with
+    `C10_REP_OVERHEAD_S`, and the direct path's start lead (§6)."""
+    return sum(2 * (p.planned_s + C10_REP_OVERHEAD_S) + DIRECT_START_LEAD_S for p in plans)
+
+
+def _means(direct_docs: Sequence[dict[str, Any]], raw_req: Sequence[float]) -> dict[str, Any]:
+    """Exact means over the direct repetitions (record only): the client's TTFT, the
+    engine's (its histogram's sum / count) and the direct connections' min RTT."""
+    client = [d["ttft_mean_ms"] for d in direct_docs if d.get("ttft_mean_ms") is not None]
+    engine = [
+        d["engine"]["ttft"]["mean_ms"]
+        for d in direct_docs
+        if (d.get("engine") or {}).get("ttft", {}).get("mean_ms") is not None
+    ]
+    if not client or not engine or not raw_req or len(engine) != len(direct_docs):
+        return {}
+    c = sum(client) / len(client)
+    e = sum(engine) / len(engine)
+    r = sum(raw_req) / len(raw_req)
+    return {
+        "client": round(c, 3),
+        "engine": round(e, 3),
+        "rtt": round(r, 3),
+        "rest": round(c - e - r, 3),
+    }
 
 
 def run_attempt(
@@ -1052,27 +1545,60 @@ def run_attempt(
     key: str,
     reason: str,
 ) -> dict[str, Any]:
-    attempt: dict[str, Any] = {"reason": reason, "reps": []}
-    summaries: list[RunSummary] = []
+    """Every plan on both paths, in `C10_ORDER`, then the verdict (`m4_c10_judge`)."""
+    attempt: dict[str, Any] = {"reason": reason, "reps": [], "order": []}
+    g_sum: list[RunSummary] = []
+    d_sum: list[RunSummary] = []
     rtts: list[Hist] = []
-    for rp in plans:
-        ctx.checkpoint()
-        rep = ctx.ready_replica()
-        say(f"   c10: rep {rp.rep}, {len(rp.arrivals)} requests at {rp.rate_req_s:g} req/s")
-        result, obs, wall0 = run_rep(ctx, rp, key, rep)
-        summary, doc, rtt = judge_rep(ctx, rp, result, obs, gpus)
-        start = wall0 + dt.timedelta(seconds=rp.warmup_s)
-        end = wall0 + dt.timedelta(seconds=rp.duration_s)
-        doc["window"] = [start.isoformat(), end.isoformat()]
-        ctx.shared.setdefault("c10_windows", []).append((start, end))
-        ctx.shared.setdefault("c10_rtt", []).append({"start": start, "end": end, "replicas": rtt})
-        attempt["reps"].append(doc)
-        summaries.append(summary)
-        rtts.extend(rtt.values())
+    raw_req: list[float] = []
+    raw_conn: list[float] = []
+    pods: list[str | None] = []
+    for i, rp in enumerate(plans):
+        for path in C10_ORDER[i % len(C10_ORDER)]:
+            ctx.checkpoint()
+            rep = ctx.ready_replica()
+            pods.append(None if rep is None else str(rep.get("id")))
+            say(
+                f"   c10: rep {rp.rep} {path}, {len(rp.arrivals)} requests at {rp.rate_req_s:g}"
+                " req/s"
+            )
+            attempt["order"].append(f"{path} {rp.rep}")
+            if path == "gateway":
+                summary, doc, rtt = gateway_rep(ctx, rp, key, rep, gpus)
+                g_sum.append(summary)
+                rtts.extend(rtt.values())
+            else:
+                dsum, doc, raw = direct_rep(ctx, rp, rep, gpus)
+                if dsum is not None:
+                    d_sum.append(dsum)
+                raw_req += raw["per_request"]
+                raw_conn += raw["per_connection"]
+            attempt["reps"].append(doc)
+    if None in pods or len(set(pods)) > 1:
+        attempt["invalid_attempt"] = [
+            f"the ready pod changed within the attempt ({', '.join(str(p) for p in pods)})"
+        ]
     p95 = merged(rtts).quantile(0.95)
     if p95 is None:
-        attempt.setdefault("notes", []).append("no RTT samples: the pass rule adds 0 ms of RTT")
-    judge_attempt(attempt, summaries, round((p95 or 0.0) * 1000, 3), lab)
+        attempt.setdefault("notes", []).append("no RTT samples: the old rule (c) adds 0 ms of RTT")
+    rtt_hist_ms = round((p95 or 0.0) * 1000, 3)
+    raw_rtt = judge.rtt_raw(raw_req, raw_conn)
+    attempt["rtt_p95_ms"] = rtt_hist_ms
+    attempt["rtt"] = {
+        "gateway_hist_p95_ms": rtt_hist_ms,
+        "gateway_hist_interpolated": True,
+        "direct_raw": raw_rtt,
+    }
+    attempt["means"] = _means([d for d in attempt["reps"] if d["path"] == "direct"], raw_req)
+    judge.judge_attempt(
+        attempt,
+        g_sum,
+        d_sum,
+        rtt_hist_p95_ms=rtt_hist_ms,
+        raw_rtt=raw_rtt,
+        lab=lab,
+        rehearsal=ctx.rehearsal,
+    )
     return attempt
 
 
@@ -1085,11 +1611,14 @@ def _gpus(ctx: SessionCtx, phase: str) -> int:
 
 
 def c10(ctx: SessionCtx, res: ItemResult) -> None:
-    """C10: the load test against the Lab (§5). Calls `ctx.require_budget("c10 re-run",
-    <planned s>)` before a re-run. Puts 20 sampled prompt substrings in
-    `ctx.shared["c10_substrings"]` (C12), the measured windows in `ctx.shared["c10_windows"]`
-    (C8, C9) and their RTT deltas in `ctx.shared["c10_rtt"]` (C8). In the rehearsal
-    (`ctx.rehearsal`) a low rate on the mock backend."""
+    """C10: the load test (§5, §9 Q10), each repetition on the gateway path and on the
+    direct path, interleaved on the same pod (`C10_ORDER`), judged by `m4_c10_judge`.
+    Both paths' preflights run first. Calls `ctx.require_budget("c10 re-run", <planned
+    s>)` before a re-run. Puts 20 sampled prompt substrings in `ctx.shared["c10_substrings"]`
+    (C12), both paths' measured windows in `ctx.shared["c10_windows"]` (C8, C9), the
+    gateway's RTT deltas in `ctx.shared["c10_rtt"]` and the direct path's raw RTT samples
+    in `ctx.shared["c10_direct_rtt"]` (C8). In the rehearsal (`ctx.rehearsal`) a low rate
+    on the mock backend."""
     check(ctx.tenant is not None, "no test tenant")
     assert ctx.tenant is not None
     set_phase = REHEARSAL_SET if ctx.rehearsal else ctx.phase
@@ -1107,6 +1636,7 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     ctx.shared["c10_substrings"] = substrings
     ctx.shared["c10_windows"] = []
     ctx.shared["c10_rtt"] = []
+    ctx.shared["c10_direct_rtt"] = []
     if len(substrings) < SUBSTRINGS:
         res.notes.append(f"only {len(substrings)} distinctive prompt substrings for C12")
     if lab is not None and not math.isclose(lab.rate_req_s, first.rate_req_s, rel_tol=1e-9):
@@ -1126,11 +1656,18 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
         },
         gpus=gpus,
         lab=None if lab is None else lab.to_json(),
+        rules=judge.RULES,
     )
+    res.notes.append(
+        "histogram quantiles (the engine's, the gateway's overhead and RTT) are interpolated"
+        " inside their buckets and only their means are exact; none decides a verdict except"
+        " the old rule's RTT term (c), kept as it was"
+    )
+    res.numbers["preflight"] = c10_preflight(ctx, first, ctx.tenant.key)
     attempts: list[dict[str, Any]] = []
     res.numbers["attempts"] = attempts
     invalid_left, miss_left, reason = INVALID_RERUNS, MISS_RERUNS, "first"
-    planned = sum(p.planned_s for p in plans) + 30 * len(plans)
+    planned = attempt_planned_s(plans)
     while True:
         if attempts:
             ctx.require_budget("c10 re-run", planned)
@@ -1150,16 +1687,21 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     valid = [a for a in attempts if a["verdict"] != "invalid"]
     if not valid:
         res.numbers["verdict"] = "not measured"
-        reasons = sorted({i for a in attempts for r in a["reps"] for i in r["invalid"]})
+        reasons = sorted(
+            {i for a in attempts for r in a["reps"] for i in r.get("invalid") or []}
+            | {i for a in attempts for i in a.get("invalid_reasons") or []}
+        )
         raise AcceptanceError(f"not measured: every attempt was invalid ({'; '.join(reasons)})")
     final = valid[-1]
     res.numbers["verdict"] = final["verdict"]
     if ctx.rehearsal:
-        res.notes.append("rehearsal: the mock backend is not compared with the Lab")
+        res.notes.append(
+            "rehearsal: the mock backend is not compared with the Lab; (b) is recorded, not gated"
+        )
     check(
         final["verdict"] == "pass",
         f"missed: {'; '.join(final['misses'])};"
-        f" likely: {'; '.join(final.get('likely_causes', []))}",
+        f" observed: {'; '.join(final.get('observations') or [])}",
     )
 
 
@@ -1169,7 +1711,7 @@ def rehearsal_numbers(attempts: list[dict[str, Any]]) -> dict[str, Any]:
     free: list[int] = []
     for a in attempts:
         for r in a["reps"]:
-            for name, c in r["cpu"].items():
+            for name, c in (r.get("cpu") or {}).items():
                 if role_of(name) == "acceptance" and c.get("peak_mem_bytes"):
                     peak = max(peak, int(c["peak_mem_bytes"]))
             if "box_mem_available_min_kb" in r:
@@ -1189,9 +1731,11 @@ def rehearsal_numbers(attempts: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def c8(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
-    """C8: gateway-to-pod RTT per replica over C10's measured windows (from
-    `ctx.shared["c10_rtt"]`), the replica's RTT before C10 (C1's window included), plus 20
-    TCP connects from the poolmgr container. Waits for `lead.done`."""
+    """C8: gateway-to-pod RTT per replica over C10's gateway windows (from
+    `ctx.shared["c10_rtt"]`, the gateway's histogram, quantiles interpolated), the direct
+    path's raw min_rtt samples over its windows (`ctx.shared["c10_direct_rtt"]`, exact),
+    the replica's RTT before C10 (C1's window included), plus 20 TCP connects from the
+    poolmgr container. Waits for `lead.done`."""
     if lead.standalone:
         raise NotRun("C10 is not selected: C8 reads its windows")
     pod = ctx.ready_pod()
@@ -1229,6 +1773,12 @@ def c8(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
             per.setdefault(replica, []).append(h)
     res.numbers["c10_windows"] = len(windows)
     res.numbers["c10"] = {k: merged(v).summary_ms() for k, v in sorted(per.items())}
+    direct = ctx.shared.get("c10_direct_rtt") or []
+    res.numbers["c10_direct_raw"] = judge.rtt_raw(
+        [float(v) for w in direct for v in w.get("ms") or []],
+        [float(v) for w in direct for v in w.get("per_connection") or []],
+    )
+    res.numbers["c10_direct_windows"] = len(direct)
     check(windows, "C10 recorded no measured window")
     check(any(merged(v).count > 0 for v in per.values()), "no RTT samples in C10's windows")
     mine = res.numbers["c10"].get(pod.pod_id or "") or next(iter(res.numbers["c10"].values()))
@@ -1236,15 +1786,23 @@ def c8(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         res.numbers["tcp_minus_rtt_p50_ms"] = round(
             res.numbers["tcp_connect"]["p50_ms"] - mine["p50_ms"], 3
         )
-    res.notes.append("recorded, not gated (§4 C8); never folded into the gateway's overhead")
+    res.notes.append(
+        "recorded, not gated (§4 C8); never folded into the gateway's overhead. c10: the"
+        " gateway's histogram per replica (quantiles interpolated in its buckets);"
+        " c10_direct_raw: the direct path's per-request and per-connection min_rtt (exact)"
+    )
 
 
 # ---------------------------------------------------------------------------- C11
 
 
 def c11(ctx: SessionCtx, res: ItemResult) -> None:
-    """C11: gateway p50 added overhead against the real pod: `overhead_probe.py` in the
-    poolmgr container, 400 pairs, key and token on stdin."""
+    """C11: gateway p50 added overhead against the real pod (§4 C11, §9 Q10):
+    `overhead_probe.py` in the poolmgr container, 400 pairs in epochs of
+    `C11_ROTATE_EVERY` on new connections on both paths (the gateway's rotation verified
+    on its metrics), key and token on stdin. Fails at p50 >= 10 ms, or when an epoch's
+    rotation was not verified, or the direct path did not open exactly one connection per
+    epoch."""
     rep = ctx.ready_replica()
     check(rep is not None, f"{ctx.model} has no ready replica")
     check(ctx.tenant is not None, "no test tenant")
@@ -1254,6 +1812,7 @@ def c11(ctx: SessionCtx, res: ItemResult) -> None:
         before = parse_histograms(
             DEPS.metrics(ctx.args.gateway_metrics), OVERHEAD_METRIC, by="phase"
         )
+    start = ctx.clock.now()
     out = ctx.poolmgr.script(
         overhead_program(),
         "overhead",
@@ -1264,9 +1823,16 @@ def c11(ctx: SessionCtx, res: ItemResult) -> None:
             "server_name": rep["server_name"],
             "model": ctx.model,
             "pairs": C11_PAIRS,
+            "extra": [
+                "--rotate-every",
+                str(C11_ROTATE_EVERY),
+                "--gateway-metrics",
+                GATEWAY_METRICS_INTERNAL,
+            ],
         },
         timeout=1200,
     )
+    end = ctx.clock.now()
     result = _last_json(out)
     res.numbers.update(
         {k: round(v, 3) if isinstance(v, float) else v for k, v in result.items()},
@@ -1280,15 +1846,32 @@ def c11(ctx: SessionCtx, res: ItemResult) -> None:
             k: h.summary_ms() for k, h in sorted(hist_deltas(after, before).items())
         }
         res.notes.append(
-            "p99: the gateway's own overhead histogram over the probe (pre_dispatch, settle);"
-            " the probe reports p50 and p90 of each path"
+            "gateway_overhead: the gateway's own overhead histogram over the probe"
+            " (pre_dispatch, settle; quantiles interpolated in its buckets, means exact)"
         )
     except Exception as e:
         res.notes.append(f"gateway metrics: {type(e).__name__}")
+    res.numbers["upstream_timing"] = upstream_timing(ctx, None, (start, end), stream=False)
     p50 = result.get("overhead_p50_ms")
     check(isinstance(p50, int | float), "the probe reported no overhead_p50_ms")
     assert isinstance(p50, int | float)
-    check(float(p50) < C11_P50_MS, f"p50 overhead {float(p50):.3f} ms >= {C11_P50_MS:.0f} ms")
+    failures = []
+    if float(p50) >= C11_P50_MS:
+        failures.append(f"p50 overhead {float(p50):.3f} ms >= {C11_P50_MS:.0f} ms")
+    epochs = result.get("epochs")
+    if not result.get("gateway_metrics_read"):
+        failures.append("the probe could not read the gateway's metrics: rotations not verified")
+    if not isinstance(epochs, int) or result.get("gateway_rotations_verified") != epochs:
+        failures.append(
+            f"the gateway's connection was renewed in {result.get('gateway_rotations_verified')}"
+            f" of {epochs} epochs: the route-luck average does not hold"
+        )
+    if result.get("direct_new_connections") != epochs:
+        failures.append(
+            f"the direct path opened {result.get('direct_new_connections')} connections in"
+            f" {epochs} epochs, not one per epoch"
+        )
+    check(not failures, "; ".join(failures))
 
 
 # ---------------------------------------------------------------------------- C19

@@ -42,13 +42,19 @@ def test_counter_windows_pause_the_trickle_and_c10_has_its_companions() -> None:
     assert steps["c4"].inner == ("c1",) and steps["c4"].quiet
     assert steps["c5a"].quiet and steps["c5b"].quiet
     assert not steps["c10"].quiet
+    # C11's rotations count the gateway's new connections: no trickle may share its pool.
+    assert steps["c11"].quiet
+    assert {s.key: s for s in m4.session_steps("70b", ORDER_70B)}["c11"].quiet
     assert steps["c10"].companions == ("c3", "c8", "c9", m4.RENEWAL)
     assert steps["c7"].creates and steps["c6"].creates
     assert not {s.key: s for s in m4.session_steps("70b", ORDER_70B)}["c6"].creates
 
 
 def test_the_rehearsal_runs_no_pod_side_item() -> None:
-    assert m4.select_items("rehearse", None) == ["c0", "c7", "c4", "c1", "c5a", "c5b", "c10", "c18"]
+    # C11 and both of C10's paths run on the mock first (§9 Q10).
+    assert m4.select_items("rehearse", None) == [
+        "c0", "c7", "c4", "c1", "c5a", "c5b", "c11", "c10", "c18",
+    ]  # fmt: skip
     assert all(not s.companions for s in m4.session_steps("rehearse", m4.REHEARSE_ITEMS))
     with pytest.raises(m4.UsageError):
         m4.select_items("rehearse", "c13")

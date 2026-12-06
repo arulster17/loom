@@ -104,9 +104,13 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
     "rehearse": Decimal("0"),  # the mock backend's pods cost nothing
     "teardown": Decimal("0"),
 }
-# §3 "Time boxes from the first create": 8B 120 min, 70B 100 min. The rehearsal is free;
-# its box only bounds a hung run.
-TIME_BOX_S: dict[str, float] = {"8b": 7200, "70b": 6000, "rehearse": 3600, "teardown": 3600}
+# §3 "Time boxes from the first create": 8B 157 min, 70B 130 min (§9 Q10: C10 runs each
+# repetition on two paths). Each holds the session's steps and one C10 re-run, with the
+# slack the earlier boxes had: 8B 7140 + 2160 + 120 s; 70B 5760 + 1890 + 150 s
+# (test_devstack_m4_driver_budget.py derives them from `STEPS`). The 70B's 7800 s and a
+# 1200 s lease are the reaper's tail exactly, so `plan`'s 70B estimate stays $21.05. The
+# rehearsal is free; its box only bounds a hung run.
+TIME_BOX_S: dict[str, float] = {"8b": 9420, "70b": 7800, "rehearse": 3600, "teardown": 3600}
 MANUAL_TIMEOUT_S = 300.0  # §3: MANUAL steps in paid sessions wait at most 300 s
 NO_CAPACITY_WAIT_S = 1800.0  # §3: "waits up to 30 min with the manager's backoff"
 TRICKLE_EVERY_S = 60.0  # §3: "one short canaried request a minute"
@@ -858,9 +862,12 @@ class SessionCtx:
       "c1_calls": list of acceptance.Call (C1 -> C4)
       "c1_stream_usage": per streamed call, chunk counts with and without usage (C1 -> C4)
       "c10_substrings": list[str], 20 distinctive 40-character substrings (C10 -> C12)
-      "c10_windows": list of (start, end) aware UTC datetimes of C10's measured windows
-                     (C10 -> C8, C9)
-      "c10_rtt": per window, the gateway's RTT histogram deltas by replica (C10 -> C8)
+      "c10_windows": list of (start, end) aware UTC datetimes of C10's measured windows,
+                     both paths' (C10 -> C8, C9)
+      "c10_rtt": per gateway window, the gateway's RTT histogram deltas by replica
+                 (C10 -> C8)
+      "c10_direct_rtt": per direct window, {"start", "end", "ms": per-request min_rtt,
+                        "per_connection": per-connection min_rtt}, raw (C10 -> C8)
       "pod_engine_log_bytes": {"pod_id", "bytes"} of engine.log (C13 -> C12)
       "c1_window", "c10_window": (start, end) of the item (driver, from `windows`)
       "c6_replacement": PodRow of the replacement (C6 -> C15, 8B)

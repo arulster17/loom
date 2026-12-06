@@ -35,7 +35,7 @@ cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h),
 exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
 with a 630 s fallback terminate from the poolmgr container, a failed or terminated row
 while waiting for readiness stops the wake, a 30 min no-capacity wait, the
-time boxes from the first create (8B 120 min, 70B 100 min), MANUAL steps at most 300 s,
+time boxes from the first create (8B 157 min, 70B 130 min), MANUAL steps at most 300 s,
 and the one-a-minute canaried trickle between steps, paused in counter windows.
 
 Items live in four modules (`m4_items_tls`, `m4_items_usage`, `m4_items_pod`,
@@ -145,9 +145,12 @@ PAID_ITEMS = {
     "8b": frozenset(ITEMS),
     "70b": frozenset(ITEMS) - {"c15"},  # §4 C15: 8B only
 }
-# §3 step 1: tenant, SDK calls, counters, C5a and C5b, the open-loop generator at a low
-# rate, the report, stop and teardown logic. No RunPod, so no pod-side item.
-REHEARSE_ITEMS = frozenset({"c0", "c1", "c4", "c5a", "c5b", "c7", "c10", "c18"})
+# §3 step 1: tenant, SDK calls, counters, C5a and C5b, C11's rotating probe, the
+# open-loop generator on both of C10's paths at a low rate, the report, stop and teardown
+# logic. No RunPod, so no pod-side item. C11 and C10's direct path run here first so their
+# connection handling (TCP_INFO, the rotation, the reuse checks) is not first run on a
+# paid pod (§9 Q10).
+REHEARSE_ITEMS = frozenset({"c0", "c1", "c4", "c5a", "c5b", "c7", "c10", "c11", "c18"})
 ALWAYS = ("c0", "c7", "c18")  # the preflight, the wake, the teardown
 TENANT_PREFIX = "m4 acceptance "  # the driver's own test tenants (§5); C0 ignores their keys
 # Holds `loom-poolmgr reset` clears; C0 refuses a session while the model has one.
@@ -169,7 +172,11 @@ C12_SOURCES = ("c1", "c4", "c5a", "c5b", "c10", "c17", "c19")
 class Step:
     """One step of a session (§3 "Steps within a session"). `planned_s` is the planned
     length, MANUAL waits included, for the budget rule (§6's table at one attempt; C10's
-    re-runs check the budget again through `ctx.require_budget`)."""
+    re-runs check the budget again through `ctx.require_budget`). C10's is
+    `m4_items_load.attempt_planned_s` of the phase's set plus its preflights (both paths,
+    3 repetitions each: 8B 6 x (255 + 60 + 30) + 3 x 20 + 30 = 2160 s; 70B 6 x (180 + 90 +
+    30) + 3 x 20 + 30 = 1890 s); C11's holds its 400 pairs in 20 epochs, each with a
+    rotation and 2 warm pairs (§6)."""
 
     key: str
     planned_s: float
@@ -194,8 +201,8 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c5b", 240, quiet=True),
         Step("c16", 60),
         Step("c17", 120),
-        Step("c11", 120),
-        Step("c10", 1080, companions=C10_COMPANIONS),
+        Step("c11", 180, quiet=True),
+        Step("c10", 2160, companions=C10_COMPANIONS),
         Step("c19", 1200),
         Step("c12", 180),
         Step("c6", 420, creates=True),
@@ -212,8 +219,8 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c5b", 300, quiet=True),
         Step("c16", 60),
         Step("c17", 120),
-        Step("c11", 120),
-        Step("c10", 900, companions=C10_COMPANIONS),
+        Step("c11", 240, quiet=True),
+        Step("c10", 1890, companions=C10_COMPANIONS),
         Step("c19", 1200),
         Step("c12", 180),
         Step("c6", 60),
@@ -223,6 +230,7 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c4", 300, inner=("c1",), quiet=True),
         Step("c5a", 180, quiet=True),
         Step("c5b", 240, quiet=True),
+        Step("c11", 180, quiet=True),
         Step("c10", 600),
     ),
 }

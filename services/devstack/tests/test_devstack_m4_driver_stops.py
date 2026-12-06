@@ -158,7 +158,7 @@ def test_a_row_inserted_before_the_reply_starts_the_time_box(tmp_path: Path) -> 
     assert res.numbers["ready_after_s"] == 600
     assert ctx.first_create_at == T0  # the row's create, though it predates the wait
     assert ctx.report.session["creates"] == 1
-    k.clock.t = 6001
+    k.clock.t = 7801  # the 70B's box: 7800 s
     with pytest.raises(SessionStop) as e:
         ctx.checkpoint()
     assert e.value.reason == "time_box"
@@ -236,7 +236,7 @@ def test_wait_ready_for_a_replacement_skips_the_old_pod(tmp_path: Path) -> None:
 # -- time boxes and signals
 
 
-@pytest.mark.parametrize(("phase", "box"), [("8b", 7200), ("70b", 6000)])
+@pytest.mark.parametrize(("phase", "box"), [("8b", 9420), ("70b", 7800)])
 def test_the_time_box_from_the_first_create(tmp_path: Path, phase: str, box: int) -> None:
     ctx, k = make_ctx(tmp_path, phase=phase)
     ctx.first_create_at = T0

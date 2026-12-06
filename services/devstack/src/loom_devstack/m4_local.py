@@ -3,7 +3,8 @@
 pods, `LOOM_ENV=dev`) instead of the box in mode m3.
 
 It runs the rehearsal's items (`m4_acceptance.REHEARSE_ITEMS`: C0, the wake and C7, C1, C4,
-C5a, C5b, C10 at the rehearsal's low rate, C18's mock half) through the same code as the box
+C5a, C5b, C11 with its rotations, C10 on both paths at the rehearsal's low rate, C18's mock
+half) through the same code as the box
 run: the same session runner, stop rules and report, the poolmgr container reached with
 `docker exec` (`PoolmgrExec`, by the compose project's labels), the gateway's metrics and
 log, `docker stats`. What differs, and only with `--local`:

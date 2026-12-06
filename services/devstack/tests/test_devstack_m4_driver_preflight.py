@@ -211,7 +211,11 @@ def write_lab_set(
                 "expected_prompt_tokens": 1,
                 "max_tokens": 16,
                 "meta": {},
-                "body": {"model": "m", "messages": [{"role": "user", "content": "x"}]},
+                "body": {
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "x"}],
+                    "max_tokens": 16,
+                },
             }
             lines.append(json.dumps(row))
         meta.append({"rep": rep, "seed": 100 + rep, "requests": 2})
