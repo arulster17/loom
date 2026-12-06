@@ -873,8 +873,9 @@ def standing_status(gate: BenchGateDecision) -> Standing:
     - A divergence past the hard limits its policy recorded fails, whatever was stored
       (5dc44a8 widened the limits to 5x the noise floor and made such a divergence with
       passing tasks a REVIEW, or a PASS inside the widened limits).
-    - A divergence the policy required, stored as passing with nothing measured, is
-      inconclusive; so is a sanity check stored as passing with nothing measured.
+    - A divergence the policy required, stored as passing with nothing measured or not
+      stored at all, is inconclusive; so is a sanity check stored as passing with
+      nothing measured (no result, or a result over no outputs) or not stored at all.
     - The status is the worst of the stored decision and every check.
     """
     details = gate.details or {}
@@ -886,6 +887,8 @@ def standing_status(gate: BenchGateDecision) -> Standing:
     part = part if isinstance(part, Mapping) else {}
     sanity = details.get("sanity")
     sanity = sanity if isinstance(sanity, Mapping) else {}
+    sanity_result = sanity.get("result")
+    sanity_measured = isinstance(sanity_result, Mapping) and bool(sanity_result.get("n"))
     out = []
     for c in checks:
         if c.name == "divergence" and div is not None and div.over_limits() and c.verdict != "fail":
@@ -906,9 +909,23 @@ def standing_status(gate: BenchGateDecision) -> Standing:
                 reason="not measured, though the suite requires a divergence "
                 f"(stored as {c.verdict})",
             )
-        elif c.name == "sanity" and sanity.get("result") is None and c.verdict == "pass":
-            c = GateCheck(name=c.name, verdict="inconclusive", reason="not measured")
+        elif c.name == "sanity" and not sanity_measured and c.verdict == "pass":
+            c = GateCheck(
+                name=c.name, verdict="inconclusive", reason=f"not measured (stored as {c.verdict})"
+            )
         out.append(c)
+    # A check the decision never stored was not measured either.
+    names = {c.name for c in out}
+    if required and "divergence" not in names:
+        out.append(
+            GateCheck(
+                name="divergence",
+                verdict="inconclusive",
+                reason="not measured, though the suite requires a divergence (not stored)",
+            )
+        )
+    if "sanity" not in names:
+        out.append(GateCheck(name="sanity", verdict="inconclusive", reason="not stored"))
     status = gate.decision
     for c in out:
         status = _worse(c.verdict, status)
@@ -1073,6 +1090,12 @@ def with_quality(
     out = []
     for r in results:
         q = quality_for(r.config_hash, evals, gates, signoffs=signoffs)
+        so = None if q is None else q.signoff
+        if so is not None and so.config not in {r.name, r.cell_key, *r.cell_keys}:
+            raise ValueError(
+                f"sign-off {so.config!r} names gate decision {so.gate_decision}, whose "
+                f"config {r.config_hash[:12]} is {r.name!r} here, not {so.config!r}"
+            )
         if q is not None and q.baseline_config_hash in labels:
             q = q.model_copy(update={"baseline_label": labels[q.baseline_config_hash]})
         out.append(r.model_copy(update={"quality": q}))

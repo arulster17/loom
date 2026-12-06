@@ -5,8 +5,10 @@ cap), 4 stopped before a step that would pass the cap, 5 hard budget abort,
 6 reproduction or comparison outside normal variance, 7 quality gate blocked, 8 finished
 but some runs or quality evals failed (every load run failing marks the experiment failed
 and exits 1; a gate missing a side is inconclusive). Every gate verdict but a pass
-blocks and exits 7: fail, inconclusive and needs review alike (hard divergence limits;
-"Old limits, and REVIEW blocks", the user, 2026-12-05).
+blocks: fail, inconclusive and needs review alike (hard divergence limits; "Old limits,
+and REVIEW blocks", the user, 2026-12-05). `bench quality gate` exits 7 on a blocked
+verdict; `bench run` records and reports its gates (blocked ones are never ranked) and
+takes its exit code from its runs, not its gates.
 `bench compare` exits 2 when nothing in the two experiments matched.
 
 Experiment and run ids can be given in full or as a unique prefix of at least 4 hex
@@ -882,7 +884,9 @@ def quality_gate(
     db: DbOpt = None,
 ) -> None:
     """Re-decide the gate from stored per-item samples; exit 7 when blocked (any verdict
-    but a pass). --suite must be at least as strict as the recorded suite."""
+    but a pass). The policy (--suite, else the recorded suite) must be at least as
+    strict as the recorded suite and as the policy stored with the pair's latest
+    decision, with the same bootstrap seed and draw count; exit 2 otherwise."""
     from loom_bench.runner import gate_stored
 
     with _invalid_input("cannot re-decide the gate"):

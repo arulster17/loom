@@ -14,6 +14,7 @@ from loom_bench.quality.gate import (
     evaluate_gate,
     evaluate_task,
     looser_than,
+    recorded_policy,
     worst,
 )
 from loom_bench.quality.sanity import SanityLimits, SanityResult
@@ -278,7 +279,10 @@ def test_review_always_blocks():
     with pytest.raises(ValidationError):
         GatePolicy(review_blocks=False)
     assert GatePolicy().review_blocks is True
-    # A decision stored as REVIEW (the 5dc44a8 rule) still loads, and is blocked.
+    # The REVIEW verdict still validates in a decision document, and is blocked. (A
+    # document the 5dc44a8 rule stored does not validate as GateDecision: its policy and
+    # limits carry keys today's models forbid. Nothing validates stored documents; the
+    # report reads them as plain dicts, report.analyze.standing_status.)
     doc = gate(_div(0.01, 0.99)).details()
     doc["divergence"] = {**doc["divergence"], "verdict": "review"}
     doc["decision"] = "review"
@@ -305,6 +309,14 @@ def test_no_divergence_in_the_suite_passes_that_check():
 def test_sanity_not_measured_is_inconclusive():
     d = evaluate_gate(PASSING, PASSING, None, None, NO_DIV)
     assert d.sanity.verdict is Verdict.INCONCLUSIVE and d.sanity.reason == "not measured"
+    assert d.decision is Verdict.INCONCLUSIVE and d.blocked
+
+
+def test_sanity_over_no_outputs_is_inconclusive():
+    # Rates over zero outputs read 0.0: no check ran, so it must not pass.
+    none = SanityResult(n=0, counts={"empty": 0, "truncated": 0})
+    d = evaluate_gate(PASSING, PASSING, None, none, NO_DIV)
+    assert d.sanity.verdict is Verdict.INCONCLUSIVE and d.sanity.reason == "no outputs checked"
     assert d.decision is Verdict.INCONCLUSIVE and d.blocked
 
 
@@ -395,3 +407,36 @@ def test_looser_than_names_every_loosened_limit():
         "min_top1 None vs 0.95",
     ]
     assert looser_than(FAST, NO_DIV, ["a"]) == []
+
+
+def test_looser_than_refuses_another_bootstrap_seed_or_draw_count():
+    # Same limits, another seed or n_boot: the same samples' intervals re-rolled, which
+    # retried until one passes is a best of N.
+    assert looser_than(FAST.model_copy(update={"seed": 7}), FAST, ["a"]) == [
+        "seed 7 != 0 (a re-roll of the bootstrap)"
+    ]
+    for n_boot in (100, 2001):
+        assert looser_than(FAST.model_copy(update={"n_boot": n_boot}), FAST, ["a"]) == [
+            f"n_boot {n_boot} != 2000 (a re-roll of the bootstrap)"
+        ]
+
+
+def test_recorded_policy_reads_a_stored_policy_and_drops_superseded_keys():
+    doc = GatePolicy(seed=5, n_boot=500, max_kl=0.04).model_dump(mode="json")
+    assert recorded_policy(doc, FAST) == GatePolicy(seed=5, n_boot=500, max_kl=0.04)
+    # As the 5dc44a8 rule stored it: keys of that rule, review_blocks false, no seed or
+    # n_boot. The superseded keys are dropped; what is missing comes from the fallback.
+    legacy = {
+        "threshold": 0.02,
+        "min_samples": 300,
+        "max_kl": 0.05,
+        "min_top1": 0.95,
+        "noise_multiple": 5.0,
+        "ceiling_kl": 0.5,
+        "ceiling_top1": 0.8,
+        "review_blocks": False,
+    }
+    got = recorded_policy(legacy, FAST)
+    assert (got.threshold, got.min_samples, got.max_kl, got.min_top1) == (0.02, 300, 0.05, 0.95)
+    assert (got.seed, got.n_boot) == (FAST.seed, FAST.n_boot)
+    assert got.review_blocks is True

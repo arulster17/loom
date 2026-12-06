@@ -37,6 +37,7 @@ from .factories import (
     legacy_pass_over_absolute_details,
     legacy_review_details,
     make_runs,
+    measured_details,
     review_details,
     signoff_for,
 )
@@ -60,7 +61,7 @@ def results(all_runs, price_book):
         eval_row(h["vllm-awq"], "gsm8k", 0.70),
     ]
     gates = [
-        gate_row(h["vllm-bf16"], h["sglang-bf16"], "pass"),
+        gate_row(h["vllm-bf16"], h["sglang-bf16"], "pass", measured_details({"gsm8k": "pass"})),
         gate_row(h["vllm-bf16"], h["vllm-awq"], "fail"),
     ]
     return with_quality(out, evals, gates, signoffs=[])
@@ -354,6 +355,16 @@ def test_a_review_the_user_signed_off_is_ranked_with_their_words(results, price_
         'by the user on 2026-12-05: "ok to rank sglang-bf16"'
     )
     assert headline_row(report.boards[0].rows) is sglang
+
+
+def test_a_signoff_naming_another_config_is_refused(results, price_book):
+    # The user signs off a config by name: words naming vllm-awq never rank sglang-bf16,
+    # even with sglang-bf16's hashes and decision pinned.
+    h = {r.name: r.config_hash for r in results}
+    review = gate_row(h["vllm-bf16"], h["sglang-bf16"], "review", review_details())
+    misnamed = signoff_for(review, "vllm-awq")
+    with pytest.raises(ValueError, match="is 'sglang-bf16' here, not 'vllm-awq'"):
+        with_quality(results, [], [review], signoffs=[misnamed])
 
 
 def test_a_signoff_cannot_rank_a_decision_stored_under_the_old_rule(results, price_book):

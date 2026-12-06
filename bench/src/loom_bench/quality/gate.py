@@ -41,7 +41,7 @@ divergence limits whose divergence was not measured is INCONCLUSIVE: with the er
 its capture or scoring raised, else because none was recorded (e.g. a candidate scored
 against another baseline's reference). Only a suite without divergence limits passes that
 check unmeasured. A sanity rate above its limit FAILs, and sanity not measured is
-INCONCLUSIVE: missing data never counts as a pass.
+INCONCLUSIVE (so is a sanity check over no outputs): missing data never counts as a pass.
 
 The gate never decides REVIEW. The verdict stays only so that decisions stored between
 5dc44a8 and 2026-12-05 (divergence past noise-calibrated limits while every task passed)
@@ -135,11 +135,17 @@ def looser_than(policy: GatePolicy, recorded: GatePolicy, tasks: Iterable[str]) 
     """Where `policy` would let through what `recorded` would not, one clause per limit;
     empty when `policy` is at least as strict on every task in `tasks` and every check.
 
-    `bench quality gate --suite` re-decides a stored gate under another suite: only
-    under limits at least as strict as the recorded suite's, so a re-decision can never
-    waive what the recorded suite would block.
+    `bench quality gate` re-decides a stored gate only under limits at least as strict
+    as the recorded ones, so a re-decision can never waive what they would block. The
+    bootstrap's `seed` and `n_boot` must be the recorded ones: another seed or draw
+    count re-rolls the same samples' confidence intervals, and retrying until one comes
+    out PASS is a best of N.
     """
     out = []
+    if policy.seed != recorded.seed:
+        out.append(f"seed {policy.seed} != {recorded.seed} (a re-roll of the bootstrap)")
+    if policy.n_boot != recorded.n_boot:
+        out.append(f"n_boot {policy.n_boot} != {recorded.n_boot} (a re-roll of the bootstrap)")
     for task in sorted(set(tasks) | policy.tasks.keys() | recorded.tasks.keys()):
         if policy.threshold_for(task) > recorded.threshold_for(task):
             out.append(
@@ -162,6 +168,18 @@ def looser_than(policy: GatePolicy, recorded: GatePolicy, tasks: Iterable[str]) 
         if getattr(policy.sanity, name) > limit:
             out.append(f"sanity {name} {getattr(policy.sanity, name)} > {limit}")
     return out
+
+
+def recorded_policy(doc: Mapping[str, Any], fallback: GatePolicy) -> GatePolicy:
+    """The policy a stored decision recorded (`details["policy"]`), for `looser_than`.
+
+    Keys of superseded rules (5dc44a8's `noise_multiple`, `ceiling_*`, and its
+    `review_blocks: false`) are dropped: today's limits never read them. A key the stored
+    policy lacks takes `fallback`'s value (the suite as its file reads now)."""
+    keep = set(GatePolicy.model_fields) - {"review_blocks", "inconclusive_blocks"}
+    return GatePolicy.model_validate(
+        {**fallback.model_dump(), **{k: v for k, v in doc.items() if k in keep}}
+    )
 
 
 class TaskVerdict(_Strict):
@@ -424,6 +442,13 @@ def _divergence_verdict(
 def _sanity_verdict(sanity: SanityResult | None, policy: GatePolicy) -> CheckVerdict:
     if sanity is None:
         return CheckVerdict(verdict=Verdict.INCONCLUSIVE, reason="not measured")
+    if sanity.n == 0:
+        # No output checked: nothing was measured, so it is no pass.
+        return CheckVerdict(
+            verdict=Verdict.INCONCLUSIVE,
+            reason="no outputs checked",
+            result={**sanity.model_dump(mode="json"), "rates": sanity.rates},
+        )
     problems = sanity.violations(policy.sanity)
     rates = ", ".join(f"{k} {v:.2%}" for k, v in sanity.rates.items())
     return CheckVerdict(

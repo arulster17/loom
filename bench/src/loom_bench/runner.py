@@ -102,7 +102,7 @@ from loom_bench.providers.base import (
     SpotInterrupted,
 )
 from loom_bench.quality.divergence import DivergenceResult, ReferenceLogprobs
-from loom_bench.quality.gate import GateDecision, looser_than
+from loom_bench.quality.gate import GateDecision, looser_than, recorded_policy
 from loom_bench.quality.runner import (
     SuiteResult,
     TaskRun,
@@ -127,6 +127,7 @@ from loom_bench.store.db import session_scope
 from loom_bench.store.models import (
     BenchEvalRun,
     BenchExperiment,
+    BenchGateDecision,
     BenchRun,
     ExperimentStatus,
     TerminatedBy,
@@ -1498,16 +1499,32 @@ def gate_stored(
     noise floor, where present) and record it on the candidate's experiment. Returns
     (decision, baseline config hash, candidate config hash).
 
-    `suite` replaces the recorded suite's policy only when it is at least as strict
-    (`looser_than`): a re-decision never waives what the recorded suite would block."""
+    A re-decision never waives what was recorded (`looser_than`, which also refuses
+    another bootstrap seed or draw count, a re-roll): the policy it uses (the `suite`
+    override, else the recorded suite as its file reads now) must be at least as strict
+    as the policy stored with the latest decision on this (baseline, candidate) pair,
+    where one exists, and an override at least as strict as the recorded suite's file.
+    Raises ValueError, recording nothing, otherwise."""
     with session_scope(db_url) as s:
         base, cand = _latest_eval(s, baseline), _latest_eval(s, candidate)
+        prior = s.scalars(
+            select(BenchGateDecision)
+            .where(
+                BenchGateDecision.baseline_config_hash == base.config_hash,
+                BenchGateDecision.candidate_config_hash == cand.config_hash,
+            )
+            .order_by(BenchGateDecision.created_at.desc())
+            .limit(1)
+        ).first()
+        prior_id = None if prior is None else prior.id
+        prior_doc = None if prior is None else (prior.details or {}).get("policy")
     _, base_result = read_samples(base.samples_uri)
     suite_ref, cand_result = read_samples(cand.samples_uri)
     policy = load_quality_suite(suite_ref)
+    file_policy = policy.policy()
     if suite is not None:
         override = load_quality_suite(suite)
-        looser = looser_than(override.policy(), policy.policy(), cand_result.tasks)
+        looser = looser_than(override.policy(), file_policy, cand_result.tasks)
         if looser:
             raise ValueError(
                 f"suite {suite} is looser than the recorded suite {suite_ref} "
@@ -1515,6 +1532,22 @@ def gate_stored(
                 "least as strict"
             )
         policy = override
+    if prior_id is not None:
+        if not isinstance(prior_doc, dict):
+            raise ValueError(
+                f"gate decision {prior_id} recorded no policy, so a re-decision cannot be "
+                "shown to be at least as strict; nothing recorded"
+            )
+        looser = looser_than(
+            policy.policy(), recorded_policy(prior_doc, file_policy), cand_result.tasks
+        )
+        if looser:
+            name = suite if suite is not None else f"the recorded suite {suite_ref} as it reads now"
+            raise ValueError(
+                f"{name} is looser than the policy recorded with gate decision {prior_id} "
+                f"({'; '.join(looser)}); a stored gate is re-decided only under limits at "
+                "least as strict"
+            )
     base_div = read_sample_divergences(base.samples_uri)
     measured = read_sample_divergences(cand.samples_uri)
     # A candidate's divergence only applies against the baseline whose reference it used.
@@ -1523,9 +1556,10 @@ def gate_stored(
     if measured.error is not None:
         error = f"candidate divergence failed: {measured.error}"
     elif divergence is None and measured.divergence is not None:
-        ref = measured.reference_config_hash or "an unrecorded reference"
+        ref = measured.reference_config_hash
         error = (
-            f"the candidate's divergence was scored against {ref[:12]}, not this "
+            "the candidate's divergence was scored against "
+            f"{'an unrecorded reference' if ref is None else ref[:12]}, not this "
             f"baseline {base.config_hash[:12]}"
         )
     elif divergence is None and base_div.error is not None:

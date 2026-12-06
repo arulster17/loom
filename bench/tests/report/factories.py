@@ -262,6 +262,24 @@ def gate_row(
     )
 
 
+# A sanity check as a gate decision stores it once measured: 400 outputs, none flagged.
+SANITY_PASS: dict[str, Any] = {
+    "verdict": "pass",
+    "reason": "400 outputs: empty 0.00%",
+    "result": {"n": 400, "counts": {"empty": 0}, "rates": {"empty": 0.0}},
+}
+
+
+def measured_details(tasks: dict[str, str]) -> dict[str, Any]:
+    """`details` of a decision on `tasks` (task -> verdict) with sanity measured and a
+    suite without divergence limits: what the report needs to let a pass stand."""
+    return {
+        "tasks": [{"task": t, "verdict": v} for t, v in tasks.items()],
+        "sanity": SANITY_PASS,
+        "policy": {"max_kl": None, "min_top1": None},
+    }
+
+
 def _iv(point: float, lo: float, hi: float) -> dict[str, Any]:
     return Interval(
         point=point, lo=lo, hi=hi, n=48, confidence=0.95, n_boot=100, seed=0

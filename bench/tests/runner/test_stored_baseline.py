@@ -339,7 +339,11 @@ def test_bench_quality_gate_never_re_decides_under_looser_limits(gated, private_
     (cand,) = drifted
     looser = {**SUITE, "divergence": {**SUITE["divergence"], "max_kl": 0.5, "min_top1": 0.5}}
     no_div = {k: v for k, v in SUITE.items() if k != "divergence"}
-    for doc in (looser, no_div):
+    # The same limits under another bootstrap seed or draw count: a re-roll of the same
+    # samples, which retried until one passes is a best of N.
+    reseeded = {**SUITE, "seed": SUITE["seed"] + 1}
+    fewer_draws = {**SUITE, "gate": {**SUITE["gate"], "n_boot": 100}}
+    for doc in (looser, no_div, reseeded, fewer_draws):
         path = write_yaml(tmp_path / "looser.yaml", doc)
         with pytest.raises(ValueError, match="looser than the recorded suite"):
             gate_stored(private_db, ref["config_hash"], cand, suite=str(path))
@@ -351,6 +355,61 @@ def test_bench_quality_gate_never_re_decides_under_looser_limits(gated, private_
     path = write_yaml(tmp_path / "stricter.yaml", stricter)
     decision, _, _ = gate_stored(private_db, ref["config_hash"], cand, suite=str(path))
     assert decision.decision.value == "fail" and decision.blocked
+
+
+def _cand_hash(private_db, outcome, decision: str) -> str:
+    with session_scope(private_db) as s:
+        return s.scalars(
+            select(BenchGateDecision.candidate_config_hash).where(
+                BenchGateDecision.experiment_id == outcome.experiment_id,
+                BenchGateDecision.decision == decision,
+            )
+        ).first()
+
+
+def test_bench_quality_gate_holds_a_re_decision_to_the_policy_it_recorded(
+    gated, stored, private_db
+):
+    # The suite file a decision names is loosened in place after the decision: a plain
+    # re-decision (no --suite) reads the file as it is now, so it is held to the policy
+    # stored with the latest decision on that pair, and refused.
+    outcome, _, ref = gated
+    cand = _cand_hash(private_db, outcome, "pass")
+    suite = stored[1]
+    original = suite.read_text(encoding="utf-8")
+    try:
+        loosened = {
+            **SUITE,
+            "gate": {**SUITE["gate"], "threshold": 0.5},
+            "divergence": {**SUITE["divergence"], "max_kl": 0.5},
+        }
+        write_yaml(suite, loosened)
+        with pytest.raises(ValueError, match="as it reads now is looser than the policy") as e:
+            gate_stored(private_db, ref["config_hash"], cand)
+        assert "threshold 0.5 > 0.06" in str(e.value) and "max_kl 0.5 vs 0.08" in str(e.value)
+    finally:
+        suite.write_text(original, encoding="utf-8")
+    with session_scope(private_db) as s:  # nothing recorded
+        n = s.query(BenchGateDecision).filter_by(candidate_config_hash=cand).count()
+    assert n == 1
+    # The file as recorded re-decides the same way.
+    decision, _, _ = gate_stored(private_db, ref["config_hash"], cand)
+    assert decision.decision.value == "pass"
+
+
+def test_a_divergence_scored_against_another_reference_is_inconclusive(gated, private_db):
+    # Gated against another config of the same experiment: the candidate's divergence
+    # was scored against the stored baseline's reference, so it does not apply here.
+    outcome, _, ref = gated
+    cand = _cand_hash(private_db, outcome, "pass")
+    other = _cand_hash(private_db, outcome, "fail")
+    decision, base_hash, _ = gate_stored(private_db, other, cand)
+    assert decision.divergence.verdict.value == "inconclusive"
+    assert decision.divergence.reason == (
+        f"not measured: the candidate's divergence was scored against "
+        f"{ref['config_hash'][:12]}, not this baseline {base_hash[:12]}"
+    )
+    assert decision.blocked
 
 
 def test_the_plan_names_the_stored_baseline_and_the_ungated_tasks(stored):

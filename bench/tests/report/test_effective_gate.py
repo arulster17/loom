@@ -13,6 +13,7 @@ from .factories import (
     legacy_details,
     legacy_pass_over_absolute_details,
     legacy_review_details,
+    measured_details,
     review_details,
     signoff_for,
 )
@@ -22,9 +23,7 @@ STRICT = {"gsm8k": "pass", "ifeval": "inconclusive", "tool_calling_strict": "fai
 
 
 def _gate(decision: str, day: int, tasks: dict[str, str]) -> BenchGateDecision:
-    row = gate_row(
-        BASE, CAND, decision, {"tasks": [{"task": t, "verdict": v} for t, v in tasks.items()]}
-    )
+    row = gate_row(BASE, CAND, decision, measured_details(tasks))
     row.id = uuid.uuid5(uuid.NAMESPACE_URL, f"gate/{day}/{decision}")
     row.created_at = datetime(2026, 11, day, tzinfo=UTC)
     return row
@@ -37,7 +36,7 @@ def test_a_later_narrower_gate_does_not_clear_an_earlier_failure() -> None:
     assert effective_gate([gsm8k_pass, full_fail]) is full_fail
     q = quality_for(CAND, [], [full_fail, gsm8k_pass], signoffs=[])
     assert q is not None and q.gate == "fail"
-    assert {c.name for c in q.checks} == set(STRICT)
+    assert {c.name for c in q.checks} == {*STRICT, "sanity"}
 
 
 def test_a_later_gate_that_reran_every_task_replaces_the_earlier_one() -> None:
@@ -103,6 +102,35 @@ def test_a_stored_pass_with_nothing_measured_is_inconclusive() -> None:
     assert standing_status(_stored("pass", 4, no_sanity)).status == "inconclusive"
     # Within the hard limits and measured: the stored pass stands.
     assert standing_status(_stored("pass", 4, legacy_details("pass", 0.01, 0.99))).status == "pass"
+
+
+def test_a_stored_pass_missing_a_check_or_over_no_outputs_is_inconclusive() -> None:
+    # A check the decision never stored was not measured either; nor is a sanity check
+    # over no outputs (its rates read 0.0).
+    no_sanity = legacy_details("pass", 0.01, 0.99)
+    del no_sanity["sanity"]
+    standing = standing_status(_stored("pass", 4, no_sanity))
+    assert standing.status == "inconclusive"
+    assert ("sanity", "inconclusive", "not stored") in {
+        (c.name, c.verdict, c.reason) for c in standing.checks
+    }
+    no_div = legacy_details("pass", 0.01, 0.99)
+    del no_div["divergence"]  # its policy requires one (0.05 / 95%)
+    standing = standing_status(_stored("pass", 4, no_div))
+    assert standing.status == "inconclusive"
+    assert any(c.name == "divergence" and c.verdict == "inconclusive" for c in standing.checks)
+    zero = legacy_details("pass", 0.01, 0.99)
+    zero["sanity"] = {
+        "verdict": "pass",
+        "reason": "0 outputs: ",
+        "result": {"n": 0, "counts": {}, "rates": {}},
+    }
+    assert standing_status(_stored("pass", 4, zero)).status == "inconclusive"
+    # Without divergence limits in its policy, a decision that stored no divergence and
+    # a measured sanity check stands.
+    assert standing_status(_stored("pass", 4, measured_details({"gsm8k": "pass"}))).status == (
+        "pass"
+    )
 
 
 def test_a_legacy_inconclusive_past_the_hard_limits_is_a_fail() -> None:
