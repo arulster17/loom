@@ -56,6 +56,7 @@ from loom_gateway.sse import (
     sse_payloads,
     token_counts,
 )
+from loom_gateway.upstream_error import describe, plain
 from loom_gateway.upstream_timing import (
     FirstByteStream,
     UpstreamTiming,
@@ -529,9 +530,15 @@ class Proxy:
         ctx.held = None
         self.router.release(replica, failed=failed)
 
-    def _failed(self, ctx: RequestCtx, replica: Replica, why: str) -> None:
+    def _failed(self, ctx: RequestCtx, replica: Replica, why: str | BaseException) -> None:
+        """One failed attempt: the replica released as failed, counted and logged.
+        `why` is the exception the attempt raised, or the gateway's own word for a
+        failure that is none (`status 502`, `bad JSON`, `timeout`). The line keeps
+        `error` (the class name, or that word) and adds the reason, its TLS class and
+        whether it is a trust failure (`loom_gateway.upstream_error`)."""
         self._release(ctx, replica, failed=True)
         self.metrics.upstream_failures.labels(ctx.model_id, replica.id).inc()
+        failure = plain(why) if isinstance(why, str) else describe(why, secrets=(replica.token,))
         log.warning(
             "upstream attempt failed",
             extra={
@@ -539,7 +546,8 @@ class Proxy:
                     "request_id": str(ctx.request_id),
                     "model": ctx.model_id,
                     "replica": replica.id,
-                    "error": why,
+                    **failure.fields(),
+                    "probe": False,
                 }
             },
         )
@@ -638,7 +646,7 @@ class Proxy:
             try:
                 resp = await self._send_fitting(ctx, replica, stream=False)
             except httpx.HTTPError as e:
-                self._failed(ctx, replica, type(e).__name__)
+                self._failed(ctx, replica, e)
                 continue
             if resp.status_code in _PASS_THROUGH:
                 self._release(ctx, replica)
@@ -675,7 +683,7 @@ class Proxy:
             try:
                 resp = ctx.upstream = await self._send_fitting(ctx, replica, stream=True)
             except httpx.HTTPError as e:
-                self._failed(ctx, replica, type(e).__name__)
+                self._failed(ctx, replica, e)
                 continue
             if resp.status_code != 200:
                 try:
@@ -696,7 +704,7 @@ class Proxy:
                 first = await anext(payloads)
             except (httpx.HTTPError, StopAsyncIteration) as e:
                 await resp.aclose()
-                self._failed(ctx, replica, type(e).__name__)
+                self._failed(ctx, replica, e)
                 continue
             first_at = time.perf_counter()
             # The stream response owns the replica and the upstream from here.

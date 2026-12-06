@@ -150,6 +150,10 @@ services:
   poolmgr:
     image: ${LOOM_IMAGE_POOLMGR:?run loom-deploy apply (compose.env sets the image)}
     restart: unless-stopped
+    # The shutdown, before SIGKILL: manager.stop() (up to 10 s), then, with the mock
+    # backend, every pod stopped at once (up to 5 s, then 5 s after SIGKILL) and its
+    # proxy.log archived (B20, docs/runbook-pod-ca.md). Docker's default 10 s is too short.
+    stop_grace_period: 60s
     command: ["loom-poolmgr", "run"]
     depends_on:
       gateway:
