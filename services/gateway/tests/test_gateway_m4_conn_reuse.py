@@ -11,7 +11,11 @@ M4 8B session opened one TCP+TLS connection to the pod per streamed request).
   oversized one is bounded (`STREAM_DRAIN_S`, `STREAM_DRAIN_BYTES`).
 - Idle pod connections live `UPSTREAM_KEEPALIVE_S` (60 s, below the pod proxy's 75 s),
   and the client speaks HTTP/1.1 only, so no request waits for another's handshake.
-- The request log line carries the upstream timing fields.
+- The request log line carries the upstream timing fields; `upstream_connects` counts
+  the context fit's `/tokenize` too.
+- A pooled connection the pod closed is replaced, not written to (asyncio and uvloop);
+  on Linux the pod connections carry the dead-peer socket options.
+- The gateway's stop cancels the drains still running before its upstream pool closes.
 
 Connections are counted with `loom_gateway_upstream_connect_seconds_count{phase="tcp"}`
 (each TCP connect) and `loom_gateway_upstream_new_connections_total`. Every wait is
@@ -25,7 +29,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import socket
 import sys
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,20 +40,39 @@ from typing import Any
 
 import httpx
 import pytest
+import redis
+import uvloop
 from gateway_m3_cert_kit import issue, new_ca
 from gateway_testkit import (
     POD_TOKEN,
     Certs,
     FakeEngine,
+    make_tenant,
     mtls_server_config,
     replica,
     serve,
     set_ready,
 )
+from redis.asyncio import Redis
 from starlette.responses import Response
 
+from loom_bench.mock.config import MockConfig
+from loom_bench.mock.server import create_app as mock_app
+from loom_bench.registry import Registry
 from loom_gateway import proxy as proxy_module
-from loom_gateway.routing import UPSTREAM_KEEPALIVE_S, ReloadingTransport
+from loom_gateway.app import create_app
+from loom_gateway.routing import (
+    UPSTREAM_KEEPALIVE_S,
+    UPSTREAM_TCP_KEEPCNT,
+    UPSTREAM_TCP_KEEPIDLE_S,
+    UPSTREAM_TCP_KEEPINTVL_S,
+    UPSTREAM_TCP_USER_TIMEOUT_MS,
+    ReloadingTransport,
+    upstream_socket_options,
+)
+from loom_gateway.settings import GatewaySettings
+from loom_platform.pool import pool_key, wake_key
+from loom_platform.testing import DEFAULT_REDIS, REDIS_ENV
 from loom_podproxy.proxy import PodProxy, ProxyConfig, server_ssl_context
 
 pytestmark = [pytest.mark.postgres, pytest.mark.redis]
@@ -120,6 +146,14 @@ def request_fields(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
         for r in caplog.records
         if r.name == "loom_gateway.request" and r.getMessage() == "request"
     ]
+
+
+async def wait_logged(caplog: pytest.LogCaptureFixture, n: int) -> None:
+    """Wait for `n` `request` lines. Call it inside the `caplog.at_level` block: a stream
+    logs its line in its settle, which can end after the client has its last event (the
+    openai SDK waits only 0.1 s for the end of body after [DONE]), and a line logged once
+    the block has exited is dropped."""
+    assert await wait_for(lambda: len(request_fields(caplog)) >= n), len(request_fields(caplog))
 
 
 async def own_engine(stack: Any, certs: Certs, engine: FakeEngine, rid: str) -> None:
@@ -238,6 +272,7 @@ async def test_sequential_streams_reuse_one_upstream_connection(
             chunks = await send(stack, client)
             assert chunks
             await wait_drained(stack, i + 1)
+        await wait_logged(caplog, 5)
 
     assert connects(stack) == 1
     assert connects(stack, phase="tls") == 1
@@ -252,6 +287,8 @@ async def test_sequential_streams_reuse_one_upstream_connection(
     assert [f["status"] for f in fields] == ["ok"] * 5
     assert [f["upstream_new_connection"] for f in fields] == [True] + [False] * 4
     assert [f["upstream_connects"] for f in fields] == [1, 0, 0, 0, 0]
+    ports = {f["upstream_local_port"] for f in fields}
+    assert len(ports) == 1 and isinstance(next(iter(ports)), int), ports
     # No response is left open on the transport once the bodies were read.
     transport = stack.gateway.client._transport
     assert isinstance(transport, ReloadingTransport)
@@ -420,13 +457,29 @@ async def test_a_late_end_of_body_never_delays_the_client_or_the_settle(
 ) -> None:
     """The engine's body ends 30 s after [DONE]. The client's stream still ends and the
     request settles `ok` at once; only the drain waits (its connection busy, so the next
-    request opens another). The gateway's stop cancels it (`close_drains`)."""
+    request opens another). `close_drains` cancels it (the gateway's real stop:
+    test_the_gateway_stop_cancels_drains_before_the_pool_closes)."""
     monkeypatch.setattr(proxy_module, "STREAM_DRAIN_S", 30.0)
     stack.engine.behavior.after_done_delay_s = 30.0
-    client = stack.openai(await stack.tenant())
-    async with asyncio.timeout(10):  # a failure bound, not a timing check
-        chunks = await stream_chat(stack, client)
-    assert chunks
+    t = await stack.tenant()
+    client = stack.openai(t)
+    # Plain httpx, read to the end of the gateway's body: the openai SDK stops waiting
+    # 0.1 s after [DONE], so it would not see a held-back end of the response.
+    body = b""
+    async with (
+        asyncio.timeout(10),  # a failure bound, not a timing check
+        httpx.AsyncClient(timeout=30) as c,
+        c.stream(
+            "POST",
+            f"{stack.url}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {t.key}"},
+            json={"model": stack.small, "messages": MESSAGES, "max_tokens": 5, "stream": True},
+        ) as r,
+    ):
+        assert r.status_code == 200
+        async for part in r.aiter_bytes():
+            body += part
+    assert body.rstrip().endswith(b"data: [DONE]")
     [event] = await stack.wait_events(1)
     assert event.status == "ok"
     assert drains(stack, "complete") == 0
@@ -494,7 +547,9 @@ async def test_request_log_has_upstream_timing(
     with caplog.at_level(logging.INFO, logger="loom_gateway"):
         await stream_chat(stack, client)
         await wait_drained(stack, 1)
+        await wait_logged(caplog, 1)
         await chat(stack, client)
+        await wait_logged(caplog, 2)
     s, n = request_fields(caplog)
 
     for f in (s, n):
@@ -519,6 +574,8 @@ async def test_request_log_has_upstream_timing(
     )
 
     assert n["upstream_new_connection"] is False and n["upstream_connects"] == 0
+    assert isinstance(s["upstream_local_port"], int)
+    assert n["upstream_local_port"] == s["upstream_local_port"]  # the same connection
     assert n["upstream_connect_ms"] is None
     assert n["upstream_first_token_ms"] is None and n["first_token_sent_ms"] is None
 
@@ -549,8 +606,280 @@ async def test_a_retry_counts_both_attempts_connects(
     client = stack.openai(await stack.tenant())
     with caplog.at_level(logging.INFO, logger="loom_gateway"):
         assert await stream_chat(stack, client)
+        await wait_logged(caplog, 1)
     [f] = request_fields(caplog)
     assert f["status"] == "ok"
     assert f["upstream_connects"] == 2
     assert f["upstream_new_connection"] is True
     assert f["upstream_sent_ms"] > f["pre_dispatch_ms"]
+
+
+async def test_the_context_fit_tokenize_connects_are_counted(
+    make_stack: Any, certs: Certs, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`upstream_connects` counts every attempt, the context fit's `/tokenize` included.
+    The engine (the bench's mock, which refuses a `max_tokens` that does not fit the
+    context next to the prompt, as vLLM does) answers every request with
+    `connection: close`, so each of the request's three upstream calls (the refused
+    send, `/tokenize`, the resend) opens a connection: 3, where leaving `/tokenize` out
+    would give 2."""
+    stack = await make_stack(ready=False)
+    cfg = MockConfig(models=[stack.small, stack.big], time_scale=0.01, max_model_len=32_768)
+    port = await stack.track_server(
+        serve(closing_every_response(mock_app(cfg)), **mtls_server_config(certs))
+    )
+    await set_ready(stack.redis, stack.small, [replica("mock", port)])
+    t = await stack.tenant()
+    messages = [{"role": "user", "content": " ".join(["word"] * 20_000)}]
+    with caplog.at_level(logging.INFO, logger="loom_gateway"):
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post(
+                f"{stack.url}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {t.key}"},
+                json={"model": stack.small, "messages": messages},
+            )
+        assert r.status_code == 200, r.text
+        await wait_logged(caplog, 1)
+    [f] = request_fields(caplog)
+    assert f["status"] == "ok"
+    assert f["upstream_connects"] == 3
+    assert f["upstream_new_connection"] is True  # the resend's own connection
+    assert f["upstream_sent_ms"] > f["pre_dispatch_ms"]  # the resend, not the first send
+    assert connects(stack, "mock") == 3
+
+
+def closing_every_response(app: Any) -> Any:
+    """`app` with `connection: close` on every response: the server closes each
+    connection after one response, and the client opens a new one for the next."""
+
+    async def wrapped(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+
+        async def closing_send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = [*message.get("headers", []), (b"connection", b"close")]
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await app(scope, receive, closing_send)
+
+    return wrapped
+
+
+# ------------------------------------------------------------------ a pod that is gone
+
+
+async def test_upstream_connections_detect_a_silent_dead_peer(stack: Any) -> None:
+    """Reuse keeps connections open to pods that may vanish without a FIN or a reset.
+    On Linux every pod connection has TCP keep-alive (5 s idle, every 5 s, 3 probes) and
+    a 20 s TCP_USER_TIMEOUT, so the kernel fails a dead one in about 20 s instead of the
+    request waiting for its 600 s read timeout. The effect needs a kernel-level blackhole
+    (root), so this checks the options on the live socket; off Linux there are none."""
+    await chat(stack, stack.openai(await stack.tenant()))
+    transport = stack.gateway.client._transport
+    assert isinstance(transport, ReloadingTransport)
+    assert transport._gen.transport is not None
+    pool = transport._gen.transport._pool
+    assert pool._socket_options == upstream_socket_options()
+    if sys.platform != "linux":
+        assert upstream_socket_options() == []
+        return
+    [conn] = pool.connections
+    sock = conn._connection._network_stream.get_extra_info("socket")  # type: ignore[attr-defined]
+    assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+    tcp = socket.IPPROTO_TCP
+    assert sock.getsockopt(tcp, socket.TCP_KEEPIDLE) == UPSTREAM_TCP_KEEPIDLE_S == 5
+    assert sock.getsockopt(tcp, socket.TCP_KEEPINTVL) == UPSTREAM_TCP_KEEPINTVL_S == 5
+    assert sock.getsockopt(tcp, socket.TCP_KEEPCNT) == UPSTREAM_TCP_KEEPCNT == 3
+    assert sock.getsockopt(tcp, socket.TCP_USER_TIMEOUT) == UPSTREAM_TCP_USER_TIMEOUT_MS
+    assert UPSTREAM_TCP_USER_TIMEOUT_MS == 20_000
+
+
+async def test_a_pooled_connection_the_pod_closed_is_replaced(
+    make_stack: Any, certs: Certs
+) -> None:
+    """The engine's server closes idle connections after 1 s (a FIN). A stream after
+    that idle gap must not be written to the closed connection: httpcore sees it
+    readable when it takes it from the pool and opens a new one. The request is `ok`
+    with no upstream failure or retry (with one replica, a failure would be a 502)."""
+    stack = await make_stack(ready=False)
+    engine = FakeEngine("k1")
+    port = await stack.track_server(
+        serve(engine.app(), timeout_keep_alive=1, **mtls_server_config(certs))
+    )
+    stack.exit_stack.push_async_callback(stack.gateway.client.aclose)
+    await set_ready(stack.redis, stack.small, [replica("k1", port)])
+    client = stack.openai(await stack.tenant())
+    assert await stream_chat(stack, client)
+    await wait_drained(stack, 1)
+    # Past the engine's 1 s keep-alive, and until its close has reached the gateway's
+    # socket, so the test never races the server's close (in production the pod proxy's
+    # 75 s against the gateway's 60 s keeps that race away).
+    await asyncio.sleep(1.0)
+    assert await wait_for(lambda: peer_closed(stack.gateway))
+    assert await stream_chat(stack, client)
+    events = await stack.wait_events(2)
+    assert [e.status for e in events] == ["ok", "ok"]
+    assert connects(stack, "k1") == 2
+    assert (
+        sample(stack, "loom_gateway_upstream_failures_total", model=stack.small, replica="k1") == 0
+    )
+    assert sample(stack, "loom_gateway_upstream_retries_total", model=stack.small) == 0
+
+
+def peer_closed(gateway: Any) -> bool:
+    """Every pooled pod connection of `gateway` reads as closed by its peer (or expired):
+    what httpcore checks when it takes a connection from the pool."""
+    transport = gateway.client._transport
+    assert isinstance(transport, ReloadingTransport) and transport._gen.transport is not None
+    pool = transport._gen.transport._pool
+    return all(c.has_expired() for c in pool.connections)
+
+
+def _redis_url() -> str:
+    explicit = os.environ.get(REDIS_ENV)
+    url = explicit or DEFAULT_REDIS
+    try:
+        redis.Redis.from_url(url, socket_connect_timeout=2).ping()
+    except redis.ConnectionError as e:
+        if explicit:
+            raise
+        pytest.skip(f"Redis not reachable: {e}")
+    return url
+
+
+async def _pod_closed_connection_under_uvloop(
+    pg_url: str, redis_url: str, certs: Certs, registry: Registry
+) -> dict[str, Any]:
+    model = registry.models[0].id
+    engine = FakeEngine("k1")
+    rds = Redis.from_url(redis_url)
+    stream = f"loom:test:usage:{uuid.uuid4().hex}"
+    settings = GatewaySettings(
+        database_url=pg_url,
+        redis_url=redis_url,
+        usage_stream=stream,
+        pool_cache_ttl_s=0,
+        log_level="WARNING",
+        gateway_client_cert=str(certs.client_cert),
+        gateway_client_key=str(certs.client_key),
+        pod_ca_cert=str(certs.ca),
+    )
+    tenant = await make_tenant(pg_url, key_limits=None)
+    body = {"model": model, "messages": MESSAGES, "max_tokens": 5, "stream": True}
+    try:
+        app = create_app(settings, registry=registry)
+        async with (
+            serve(engine.app(), timeout_keep_alive=1, **mtls_server_config(certs)) as port,
+            serve(app) as gw_port,
+            httpx.AsyncClient(timeout=30) as client,
+        ):
+            await set_ready(rds, model, [replica("k1", port)])
+            url = f"http://127.0.0.1:{gw_port}/v1/chat/completions"
+            auth = {"Authorization": f"Bearer {tenant.key}"}
+            gw = app.state.gateway
+            reg = gw.metrics.registry
+
+            def sample(name: str, **labels: str) -> float:
+                v = reg.get_sample_value(name, {"model": model, **labels})
+                return 0.0 if v is None else float(v)
+
+            texts, closed = [], False
+            for i in range(2):
+                r = await client.post(url, json=body, headers=auth)
+                texts.append((r.status_code, r.text))
+                await wait_for(
+                    lambda n=i + 1: (
+                        sample("loom_gateway_upstream_drains_total", result="complete") >= n
+                    ),
+                    3.0,
+                )
+                if i == 0:
+                    await asyncio.sleep(1.0)  # past the engine's 1 s keep-alive
+                    closed = await wait_for(lambda: peer_closed(gw))
+            return {
+                "responses": texts,
+                "peer_closed_seen": closed,
+                "connects": sample(
+                    "loom_gateway_upstream_connect_seconds_count", replica="k1", phase="tcp"
+                ),
+                "failures": sample("loom_gateway_upstream_failures_total", replica="k1"),
+                "retries": sample("loom_gateway_upstream_retries_total"),
+            }
+    finally:
+        keys = [k async for k in rds.scan_iter(f"loom:org:{tenant.org_id}:*")]
+        await rds.delete(stream, pool_key(model), wake_key(model), *keys)
+        await rds.aclose()
+
+
+def test_a_pooled_connection_the_pod_closed_is_replaced_under_uvloop(
+    pg_url: str, certs: Certs, test_registry: Registry
+) -> None:
+    """The test above in production's event loop (uvloop, whose sockets behave
+    differently; see T11 in test_gateway_m4_rtt_stack.py): both streams answer 200 and
+    end with [DONE], two connects, no upstream failure or retry. Also shows the dead-peer
+    socket options can be set on uvloop's sockets (a failure would fail the connect)."""
+    r = uvloop.run(_pod_closed_connection_under_uvloop(pg_url, _redis_url(), certs, test_registry))
+    assert r["peer_closed_seen"]  # uvloop's sockets show the engine's close to httpcore
+    for status, text in r["responses"]:
+        assert status == 200, text
+        assert text.rstrip().endswith("data: [DONE]")
+    assert r["connects"] == 2
+    assert r["failures"] == 0
+    assert r["retries"] == 0
+
+
+# ------------------------------------------------------------------ the gateway's stop
+
+
+async def test_the_gateway_stop_cancels_drains_before_the_pool_closes(
+    make_stack: Any, test_registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gateway of its own (its lifespan ends inside the test) streams once; the engine
+    holds its end of body back, so the drain is still running when the gateway stops.
+    `Gateway.stop` cancels it (counted `cancelled`, the upstream closed) before the
+    upstream client closes."""
+    monkeypatch.setattr(proxy_module, "STREAM_DRAIN_S", 30.0)
+    stack = await make_stack()
+    stack.engine.behavior.after_done_delay_s = 30.0
+    t = await stack.tenant()
+    app = create_app(
+        stack.gateway.settings,
+        registry=test_registry,
+        cold_start_s=stack.gateway.cold_start_s,
+    )
+    gw = app.state.gateway
+    order: list[str] = []
+    async with serve(app) as port:
+        proxy = gw.proxy
+        close_drains, client_aclose = proxy.close_drains, gw.client.aclose
+
+        async def spy_close_drains() -> None:
+            await close_drains()
+            order.append("close_drains")
+
+        async def spy_client_aclose() -> None:
+            order.append(f"client.aclose drains={len(proxy.drains)}")
+            await client_aclose()
+
+        monkeypatch.setattr(proxy, "close_drains", spy_close_drains)
+        monkeypatch.setattr(gw.client, "aclose", spy_client_aclose)
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {t.key}"},
+                json={"model": stack.small, "messages": MESSAGES, "max_tokens": 5, "stream": True},
+            )
+        assert r.status_code == 200
+        assert await wait_for(lambda: len(proxy.drains) == 1)
+        [upstream] = proxy.drains.values()
+    # The lifespan has ended: Gateway.stop ran.
+    assert order == ["close_drains", "client.aclose drains=0"]
+    assert not proxy.drains
+    assert upstream.is_closed
+    v = gw.metrics.registry.get_sample_value(
+        "loom_gateway_upstream_drains_total", {"model": stack.small, "result": "cancelled"}
+    )
+    assert v == 1

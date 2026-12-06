@@ -62,6 +62,7 @@ class UpstreamTiming:
     connects: int = 0  # TCP connects this attempt completed (0: a pooled connection)
     connect_s: float | None = None  # their TCP connect plus TLS handshake time
     min_rtt_s: float | None = None  # `min_rtt_s` of the connection that carried it
+    local_port: int | None = None  # that connection's local TCP port (`local_port`)
 
     def connected(self, phase: str, elapsed: float) -> None:
         if phase == "tcp":
@@ -158,3 +159,20 @@ def min_rtt_s(response: Any) -> float | None:
     if us in (0, _NO_SAMPLE):
         return None
     return float(us) / 1e6
+
+
+def local_port(response: Any) -> int | None:
+    """The local TCP port of the connection that carried `response`, which tells the
+    connections apart among those open at the same time (a later connection may get the
+    same port again); None where it cannot be read. Never raises: it runs in the request
+    path. Read before the body, as `min_rtt_s` is (a uvloop PseudoSocket raises once its
+    connection is closed)."""
+    try:
+        stream = response.extensions.get("network_stream")
+        sock = stream.get_extra_info("socket") if stream is not None else None
+        if sock is None:
+            return None
+        port = sock.getsockname()[1]
+    except Exception:
+        return None
+    return port if isinstance(port, int) else None

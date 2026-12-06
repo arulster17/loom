@@ -747,6 +747,36 @@ async def test_after_the_gateway_stop_no_drain_starts() -> None:
     h.assert_closed_at_once()
 
 
+async def test_a_drain_stopped_before_its_first_step_still_closes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`close_drains` right after a drain was created, before the task ran at all.
+    Cancelling a task before its first step never enters its coroutine (its `finally`
+    would not run); the stop still closes the upstream, counts `cancelled` and logs."""
+    h = Harness(budget=None)
+    body = h.upstream.body()
+    task = h.proxy.start_drain(
+        h.upstream,  # type: ignore[arg-type]
+        body,
+        sse_payloads(body),
+        model=MODEL,
+        request_id="r",
+        replica_id="r1",
+    )
+    assert task is not None and h.proxy.drains
+    with caplog.at_level(logging.INFO, logger="loom_gateway"):
+        async with asyncio.timeout(WAIT_S):
+            await h.close()
+    assert task.cancelled()
+    assert h.upstream.closed.is_set()
+    assert h.drains("cancelled") == 1 and h.drains() == 1
+    assert not h.proxy.drains
+    [line] = [
+        r for r in caplog.records if r.getMessage() == "upstream body did not end after [DONE]"
+    ]
+    assert line.fields["result"] == "cancelled"  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize("limit", [4095, 0])
 def test_backlog_setting_has_a_floor(limit: int) -> None:
     with pytest.raises(ValueError):

@@ -1010,9 +1010,28 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   gone (the pool is keyed by address, not server name, so also a new pod at the same IP
   and port within 60 s). If the pod closed it (FIN), httpcore sees that when it takes the
   connection from the pool and opens a new one; a reset fails the request written to it
-  before any byte (retry on another replica, else 502 `upstream_lost`); if nothing comes
-  back at all, the request waits like one whose pod is lost mid-request, up to the
-  request deadline (`LOOM_REQUEST_TIMEOUT_S`). Client certificate
+  before any byte (retry on another replica, else 502 `upstream_lost`). If nothing comes
+  back at all (the pod's host or network died), Linux's dead-peer detection bounds the
+  wait (`upstream_socket_options`, `loom_gateway.routing`): TCP keep-alive probes an idle
+  connection after 5 s, every 5 s, 3 times, and data the gateway sent that stays
+  unacknowledged for 20 s (`TCP_USER_TIMEOUT`, which also bounds the probes) fails the
+  connection. So a dead idle connection is dropped from the pool within about 20 s; a
+  request written to a dead pod fails within about 20 s, before its first byte (retry on
+  another replica, else 502 `upstream_lost`); and a stream whose pod dies mid-stream ends
+  `upstream_lost` about 20-25 s after its last byte, not at the request deadline. A
+  healthy pod's kernel acknowledges both at once, whatever its engine is doing, so slow
+  first tokens and long streams are not affected; a network outage longer than about
+  20 s now fails the requests on it. Not tested end to end (that needs a kernel-level
+  blackhole, root in CI); the tests check the options are set on the pod connections.
+  A connection in steady use is never handshaken again: only a new TLS context (a changed
+  client certificate, key or pod CA file: a new pool, `ReloadingTransport`) or 60 s idle
+  ends it. So after a pod-side TLS change (a re-key, its trust bundle), gateway traffic
+  can keep running on connections authenticated before the change; a test that must
+  show a handshake against the pod's new configuration (M4's C19) has to observe one,
+  e.g. a request line with `upstream_new_connection: true` after the change, by leaving
+  the model's gateway traffic idle for more than `UPSTREAM_KEEPALIVE_S` (60 s) first. The
+  same holds for a test that wants new gateway-to-pod connections on purpose (C11's
+  route sampling): the gateway has no control that closes its pool. Client certificate
   `LOOM_GATEWAY_CLIENT_CERT` / `_KEY`; the server certificate must chain to `LOOM_POD_CA_CERT` and name
   `replica.server_name` (the pod id; `mock-pod-1` in M1).
 - **Client certificate rotation and CA bundle** *(M3)*: the pool manager issues the
@@ -1040,7 +1059,11 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   response (generation requests, a context-fit resend included), read when its headers
   arrive: the kernel's minimum TCP RTT (Linux `TCP_INFO` min_rtt) of the connection that
   carried it, with no gateway or pod processing time. Being a minimum, it is a floor and
-  shows no queueing. `loom_gateway_upstream_connect_seconds{model, replica, phase}`
+  shows no queueing. Its samples count requests, not connections: with pooled
+  connections every response on one connection observes that connection's windowed
+  minimum again, so long-lived connections weigh more and pull its percentiles down. For
+  per-connection samples use the request log's `upstream_min_rtt_us` with
+  `upstream_local_port` ("Per-request upstream timing", below), one per connection. `loom_gateway_upstream_connect_seconds{model, replica, phase}`
   covers new connections only: `tcp` is the TCP connect (one round trip, plus DNS when
   the replica host is a name; not on RunPod, where it is an IP), `tls` the TLS 1.3
   handshake (one round trip plus handshake crypto). Both are wall time on the gateway's
@@ -1066,7 +1089,9 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
   again. `loom_gateway_upstream_new_connections_total{model}` counts the same TCP
   connects per model, without the replica label, so pool changes never remove it.
   - **Per-request upstream timing** *(M4)*: once a request was dispatched, its `request`
-    log line carries the fields below, always present (null when not known), of the
+    log line carries the fields below, present (null when not known) unless computing
+    them failed (then all are absent and `upstream timing fields failed` is logged at
+    ERROR with the `request_id`), of the
     upstream attempt whose response was used (`RequestCtx.timing`; failed attempts come
     first, a context-fit resend last). Times are milliseconds as floats rounded to
     0.001 ms. They are measurements, not attributions: a field says when something
@@ -1095,7 +1120,14 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
     - `upstream_min_rtt_us`: the kernel min_rtt (µs, `TCP_INFO`'s own unit) of this
       attempt's connection, as the RTT histogram reads it; null off Linux. It is a
       windowed minimum (Linux keeps it over `tcp_min_rtt_wlen`, 300 s by default), read
-      per response.
+      per response, so under reuse every request on one connection repeats that
+      connection's window, not a sample of its own (see `loom_gateway_upstream_rtt_seconds`
+      above).
+    - `upstream_local_port`: the local TCP port of this attempt's connection, which tells
+      the connections apart among those open at the same time (a port can come back on a
+      later connection, whose first request then has `upstream_new_connection: true`).
+      Group by it (split at each `upstream_new_connection: true`) for per-connection
+      figures, such as one min_rtt per connection; null where the socket cannot be read.
     `loom_gateway_upstream_phase_seconds{model, stream, phase}` (phase `wait`, `headers`,
     `first_byte`, `first_token`, as the fields above) is for dashboards and window
     deltas only: a gated percentile must come from the raw log fields, never from
@@ -1161,7 +1193,8 @@ a replica's URL host and `server_name` are the same (`https://mock-pod-1:8443`).
     `model`, `replica`, `result`, `bytes` and `elapsed_ms`. None of them changes the
     request: the settle, the status, the abort reason, the replica's health and the
     client's response end do not wait for it or read it. If the task cannot start
-    (the gateway is stopping), the stream closes the upstream at once as before.
+    (the gateway is stopping, or creating it failed), the stream closes the upstream at
+    once as before.
     `Gateway.stop()` cancels the drains still running (§6 "Shutdown").
   - A stream whose `[DONE]` is sent to the client settles `ok` with the engine's final
     usage, before the client sees `[DONE]`. A client that reads a stream to its end has

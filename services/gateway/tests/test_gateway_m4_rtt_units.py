@@ -41,6 +41,7 @@ from loom_gateway.upstream_timing import (
     FirstByteStream,
     UpstreamTiming,
     connect_trace,
+    local_port,
     min_rtt_s,
 )
 
@@ -309,6 +310,25 @@ def test_min_rtt_never_raises() -> None:
             raise ValueError("negative file descriptor")
 
     assert min_rtt_s(response_over(Closed())) is None
+
+
+def test_local_port_of_a_connected_socket(tcp_pair: socket.socket) -> None:
+    """The connection's local port (any platform): tells pooled connections apart in the
+    request log (`upstream_local_port`)."""
+    assert local_port(response_over(tcp_pair)) == tcp_pair.getsockname()[1]
+
+
+def test_local_port_without_a_socket_or_on_error_is_none() -> None:
+    """No stream, no socket, or a socket that raises (uvloop's closed PseudoSocket): no
+    value, never an exception."""
+
+    class Closed:
+        def getsockname(self) -> Any:
+            raise ValueError("negative file descriptor")
+
+    assert local_port(SimpleNamespace(extensions={})) is None
+    assert local_port(response_over(None)) is None
+    assert local_port(response_over(Closed())) is None
 
 
 # ------------------------------------------------------------------ series pruning (T9)

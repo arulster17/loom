@@ -60,6 +60,7 @@ from loom_gateway.upstream_timing import (
     FirstByteStream,
     UpstreamTiming,
     connect_trace,
+    local_port,
     min_rtt_s,
 )
 from loom_platform import errors
@@ -187,8 +188,9 @@ class Proxy:
         # Open streams, so shutdown can cut and settle them (abort_streams).
         self.live: set[StreamResponse] = set()
         self.shutting_down = False
-        # Upstream bodies read to their end after a stream's [DONE] (`_drain`).
-        self.drains: set[asyncio.Task[None]] = set()
+        # Upstream bodies read to their end after a stream's [DONE] (`_drain`), each with
+        # the upstream it owns.
+        self.drains: dict[asyncio.Task[None], httpx.Response] = {}
         self._drains_closed = False
 
     def start_drain(
@@ -216,19 +218,31 @@ class Proxy:
                 replica_id=replica_id,
             )
         )
-        self.drains.add(task)
-        task.add_done_callback(self.drains.discard)
+        self.drains[task] = upstream
+        task.add_done_callback(lambda t: self.drains.pop(t, None))
         return task
 
     async def close_drains(self) -> None:
         """Gateway stop, before the upstream client closes: cancel the drains still
-        running (each closes its connection) and start no more."""
+        running (each closes its connection) and start no more.
+
+        A task cancelled before its first step never enters its coroutine, so its
+        `finally` (the close, the count, the log line) would not run: one yield first
+        lets every drain already created start, and the upstreams of drains that ended
+        cancelled are closed here too (closing a closed response does nothing)."""
         self._drains_closed = True
-        tasks = list(self.drains)
-        for task in tasks:
+        if not self.drains:
+            return
+        await asyncio.sleep(0)
+        running = list(self.drains.items())
+        for task, _ in running:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(task for task, _ in running), return_exceptions=True)
+        for task, upstream in running:
+            if task.cancelled():
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(STREAM_DRAIN_S):
+                        await upstream.aclose()
 
     async def abort_streams(self, timeout_s: float = SHUTDOWN_SETTLE_S) -> int:
         """Shutdown: cut every open stream (error chunk and [DONE] to the client, the
@@ -323,6 +337,11 @@ class Proxy:
         try:  # observability only: never fails a settle that has been recorded
             upstream = self._upstream_fields(ctx, ttft_s)
         except Exception:
+            # The fields are then absent from the line (contracts §9 "Network timing").
+            log.exception(
+                "upstream timing fields failed",
+                extra={"fields": {"request_id": str(ctx.request_id)}},
+            )
             upstream = {}
         log.info(
             "request",
@@ -381,6 +400,7 @@ class Proxy:
             "upstream_new_connection": t.connects > 0,
             "upstream_connects": sum(a.connects for a in ctx.attempts),
             "upstream_min_rtt_us": None if t.min_rtt_s is None else round(t.min_rtt_s * 1e6),
+            "upstream_local_port": t.local_port,
         }
 
     async def _spool(self, event: UsageEvent, error: Exception) -> None:
@@ -423,6 +443,7 @@ class Proxy:
         # Before the body: a response with `connection: close` (the pod proxy's own 502,
         # 503 and 403) closes its connection once the body is read.
         rtt = timing.min_rtt_s = min_rtt_s(resp)
+        timing.local_port = local_port(resp)
         if rtt is not None:
             self.metrics.upstream_rtt.labels(ctx.model_id, replica.id).observe(rtt)
         if not stream:
