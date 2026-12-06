@@ -102,7 +102,7 @@ from loom_bench.providers.base import (
     SpotInterrupted,
 )
 from loom_bench.quality.divergence import DivergenceResult, ReferenceLogprobs
-from loom_bench.quality.gate import GateDecision
+from loom_bench.quality.gate import GateDecision, looser_than
 from loom_bench.quality.runner import (
     SuiteResult,
     TaskRun,
@@ -1495,12 +1495,25 @@ def gate_stored(
 ) -> tuple[GateDecision, str, str]:
     """Re-decide the gate from stored per-item samples (and the stored divergence and
     noise floor, where present) and record it on the candidate's experiment. Returns
-    (decision, baseline config hash, candidate config hash)."""
+    (decision, baseline config hash, candidate config hash).
+
+    `suite` replaces the recorded suite's policy only when it is at least as strict
+    (`looser_than`): a re-decision never waives what the recorded suite would block."""
     with session_scope(db_url) as s:
         base, cand = _latest_eval(s, baseline), _latest_eval(s, candidate)
     _, base_result = read_samples(base.samples_uri)
     suite_ref, cand_result = read_samples(cand.samples_uri)
-    policy = load_quality_suite(suite or suite_ref)
+    policy = load_quality_suite(suite_ref)
+    if suite is not None:
+        override = load_quality_suite(suite)
+        looser = looser_than(override.policy(), policy.policy(), cand_result.tasks)
+        if looser:
+            raise ValueError(
+                f"suite {suite} is looser than the recorded suite {suite_ref} "
+                f"({'; '.join(looser)}); a stored gate is re-decided only under limits at "
+                "least as strict"
+            )
+        policy = override
     base_div = read_sample_divergences(base.samples_uri)
     measured = read_sample_divergences(cand.samples_uri)
     # A candidate's divergence only applies against the baseline whose reference it used.
@@ -1508,6 +1521,12 @@ def gate_stored(
     error = None
     if measured.error is not None:
         error = f"candidate divergence failed: {measured.error}"
+    elif divergence is None and measured.divergence is not None:
+        ref = measured.reference_config_hash or "an unrecorded reference"
+        error = (
+            f"the candidate's divergence was scored against {ref[:12]}, not this "
+            f"baseline {base.config_hash[:12]}"
+        )
     elif divergence is None and base_div.error is not None:
         error = f"baseline divergence capture failed: {base_div.error}"
     decision = gate_against_baseline(

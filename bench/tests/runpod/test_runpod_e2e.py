@@ -50,6 +50,12 @@ pytestmark = [pytest.mark.timeout(240), pytest.mark.xdist_group("runpod-e2e")]
 BUCKET = "loom-bench-test"
 VLLM = "vllm/vllm-openai@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90"
 SGLANG = "lmsysorg/sglang@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469"
+# Hard limits at mock scale (8 prompts x 8 tokens). Measured on these mocks (jitter 0.25
+# a side, byte-level, deterministic per config): vLLM's own floor reaches self-KL 0.042 /
+# self top-1 81.9%; SGLang vs vLLM KL 0.034 / top-1 92.7%; the FP8 row vs BF16 KL 0.037 /
+# 90.2% (Qwen3), 0.038 / 91.1% (Llama, floor 0.039 / 91.9%). Stricter on both axes than
+# the 5dc44a8 rule's effective limits here (2 x the floor, a 60% top-1 ceiling: KL 0.083
+# / top-1 63.7% on Qwen3, KL 0.079 / 83.9% on Llama).
 SUITE = {
     "suite": "runpod-e2e",
     "model": "qwen3-8b",
@@ -59,13 +65,7 @@ SUITE = {
         {"name": "arithmetic", "kind": "toy_arithmetic", "params": {"n": 60, "seed": 7}},
         {"name": "json_schema", "kind": "json_schema"},
     ],
-    "divergence": {
-        "prompts": 8,
-        "top_k": 5,
-        "max_new_tokens": 8,
-        "noise_multiple": 2.0,
-        "ceiling_top1": 0.6,
-    },
+    "divergence": {"prompts": 8, "top_k": 5, "max_new_tokens": 8, "max_kl": 0.07, "min_top1": 0.85},
 }
 
 
@@ -334,7 +334,7 @@ def test_sglang_is_gated_against_vllm_across_pods(runpod_run):
     outcome, _, sim, _ = runpod_run
     (gate,) = outcome.gates
     assert gate.cell.startswith("sglang") or "sglang" in gate.cell
-    assert gate.decision in ("pass", "review")
+    assert gate.decision == "pass" and not gate.blocked
     evals = [s for s in sim.scripts("run_job") if "BENCH_CMD=(quality job)" in s]
     loads = [s for s in sim.scripts("run_job") if "BENCH_CMD=(job run)" in s]
     assert len(evals) == 2 and len(loads) == 2

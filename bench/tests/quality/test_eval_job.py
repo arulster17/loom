@@ -89,7 +89,8 @@ async def test_capture_on_the_baseline_then_score_the_candidate(clean_url, broke
         self_divergence=base.reference.self_divergence,
     )
     assert decision.divergence.verdict is Verdict.FAIL
-    assert "hard ceiling" in decision.divergence.reason
+    assert "nats exceeds 0.0500" in decision.divergence.reason
+    assert "hard limits KL 0.0500 nats, top-1 95.00%" in decision.divergence.reason
     assert decision.blocked
 
 

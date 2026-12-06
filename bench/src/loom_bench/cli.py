@@ -4,9 +4,9 @@ Exit codes: 0 ok, 1 failed, 2 invalid input, 3 refused by the planner (over a
 cap), 4 stopped before a step that would pass the cap, 5 hard budget abort,
 6 reproduction or comparison outside normal variance, 7 quality gate blocked, 8 finished
 but some runs or quality evals failed (every load run failing marks the experiment failed
-and exits 1; a gate missing a side is inconclusive). A gate that needs
-review (divergence above the calibrated limits while every task passes) exits 0 unless
-the suite sets `gate.review_blocks`, in which case it is blocked and exits 7.
+and exits 1; a gate missing a side is inconclusive). Every gate verdict but a pass
+blocks and exits 7: fail, inconclusive and needs review alike (hard divergence limits;
+"Old limits, and REVIEW blocks", the user, 2026-12-05).
 `bench compare` exits 2 when nothing in the two experiments matched.
 
 Experiment and run ids can be given in full or as a unique prefix of at least 4 hex
@@ -328,12 +328,7 @@ def render_outcome(outcome: Outcome, results: list[ConfigResult] | None = None) 
     if outcome.reason:
         console.print(f"[{color}]reason:[/] {outcome.reason}")
     for g in outcome.gates:
-        if g.blocked:
-            verdict = "[red]BLOCKED"
-        elif g.decision == "review":
-            verdict = "[yellow]allowed, needs review"
-        else:
-            verdict = "[green]allowed"
+        verdict = "[red]BLOCKED" if g.blocked else "[green]allowed"
         console.print(f"quality gate {g.cell} vs {g.baseline}: {g.decision} ({verdict}[/])")
     render_goodput(results or [])
 
@@ -884,8 +879,8 @@ def quality_gate(
     ] = None,
     db: DbOpt = None,
 ) -> None:
-    """Re-decide the gate from stored per-item samples; exit 7 when blocked (REVIEW
-    exits 0 unless the suite makes it block)."""
+    """Re-decide the gate from stored per-item samples; exit 7 when blocked (any verdict
+    but a pass). --suite must be at least as strict as the recorded suite."""
     from loom_bench.runner import gate_stored
 
     with _invalid_input("cannot re-decide the gate"):

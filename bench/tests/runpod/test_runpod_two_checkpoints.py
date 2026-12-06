@@ -59,6 +59,12 @@ ROWS = {
 }
 
 
+# Hard limits at mock scale (8 prompts x 8 tokens). Measured on these mocks (jitter 0.25
+# a side, byte-level, deterministic per config): vLLM's own floor reaches self-KL 0.042 /
+# self top-1 81.9%; SGLang vs vLLM KL 0.034 / top-1 92.7%; the FP8 row vs BF16 KL 0.037 /
+# 90.2% (Qwen3), 0.038 / 91.1% (Llama, floor 0.039 / 91.9%). Stricter on both axes than
+# the 5dc44a8 rule's effective limits here (2 x the floor, a 60% top-1 ceiling: KL 0.083
+# / top-1 63.7% on Qwen3, KL 0.079 / 83.9% on Llama).
 def suite_for(model: str, also: list[str]) -> dict[str, Any]:
     return {
         "suite": "two-checkpoints",
@@ -74,8 +80,8 @@ def suite_for(model: str, also: list[str]) -> dict[str, Any]:
             "prompts": 8,
             "top_k": 5,
             "max_new_tokens": 8,
-            "noise_multiple": 2.0,
-            "ceiling_top1": 0.6,
+            "max_kl": 0.07,
+            "min_top1": 0.85,
         },
     }
 
@@ -239,7 +245,7 @@ def test_quality_only_two_checkpoints_run_on_one_pod_without_load(quality_run):
     assert (sim.jobs[1].tokenizer.repo, sim.jobs[1].tokenizer.revision) == fp8
     (gate,) = outcome.gates
     assert (gate.cell, gate.baseline) == (cand.key, base.key)
-    assert gate.decision in ("pass", "review")
+    assert gate.decision == "pass" and not gate.blocked
     with session_scope(ctx.db_url) as s:
         kinds = sorted(c.kind for c in s.scalars(select(BenchColdStart)))
         runs = list(s.scalars(select(BenchRun)))
@@ -323,7 +329,7 @@ def test_the_fp8_cell_is_scored_on_the_bf16_reference_and_gated_against_it(pod_r
         assert job.suite.model == base.spec.id and job.suite.covers(job.served_model)
     (gate,) = outcome.gates
     assert (gate.cell, gate.baseline) == (cand.key, base.key)
-    assert gate.decision in ("pass", "review")
+    assert gate.decision == "pass" and not gate.blocked
 
 
 def test_runs_record_each_cells_checkpoint_and_precision(pod_run):

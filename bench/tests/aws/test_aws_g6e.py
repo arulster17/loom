@@ -225,6 +225,12 @@ def _sharegpt(n: int = 40) -> bytes:
     return json.dumps(convs).encode()
 
 
+# Hard limits at mock scale (8 prompts x 8 tokens). Measured on these mocks (jitter 0.25
+# a side, byte-level, deterministic per config): vLLM's own floor reaches self-KL 0.042 /
+# self top-1 81.9%; SGLang vs vLLM KL 0.034 / top-1 92.7%; the FP8 row vs BF16 KL 0.037 /
+# 90.2% (Qwen3), 0.038 / 91.1% (Llama, floor 0.039 / 91.9%). Stricter on both axes than
+# the 5dc44a8 rule's effective limits here (2 x the floor, a 60% top-1 ceiling: KL 0.083
+# / top-1 63.7% on Qwen3, KL 0.079 / 83.9% on Llama).
 def _suite(also: list[str]) -> dict[str, Any]:
     return {
         "suite": "aws-g6e",
@@ -240,8 +246,8 @@ def _suite(also: list[str]) -> dict[str, Any]:
             "prompts": 8,
             "top_k": 5,
             "max_new_tokens": 8,
-            "noise_multiple": 2.0,
-            "ceiling_top1": 0.6,
+            "max_kl": 0.07,
+            "min_top1": 0.85,
         },
     }
 
@@ -463,6 +469,7 @@ def test_every_cell_runs_its_passes_and_fp8_kv8_is_gated_against_bf16(aws_run):
     ] * replicates
     (gate,) = outcome.gates
     assert (gate.cell, gate.baseline) == ("fp8-kv8", "bf16")
+    assert gate.decision == "pass" and not gate.blocked
     with session_scope(ctx.db_url) as s:
         evs = list(s.scalars(select(BenchEvalRun)))
     assert {e.config_hash for e in evs} == {c.config_hash for c in cells}

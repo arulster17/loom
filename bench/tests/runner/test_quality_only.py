@@ -111,7 +111,7 @@ async def test_replicated_passes_pool_into_one_gated_result(ctx, suite):
         assert sorted(Counter(r.config_hash for r in evals).values()) == [2, 2]  # pooled rows
         (gate,) = s.query(BenchGateDecision).filter(BenchGateDecision.experiment_id == eid).all()
         assert gate.details["baseline_replicates"] == gate.details["candidate_replicates"] == 3
-        assert gate.details["method"].endswith("/v2")
+        assert gate.details["method"].endswith("/v3")
         assert gate.details["divergence"]["verdict"] != "inconclusive"
         uri = evals[0].samples_uri
     assert uri is not None

@@ -27,34 +27,35 @@ regression the data already shows.
 
 `GATE_METHOD` names this procedure and is stored with every decision.
 
-Logprob divergence is judged against the noise floor measured on the baseline
-(`self_divergence`: the baseline scored against its own reference under
-different batching). The limits are
+Logprob divergence has hard limits (the user's decision, 2026-12-05: "Old limits,
+and REVIEW blocks"), the rule this gate had before 5dc44a8 (2026-10-05):
 
-    KL limit      = max(max_kl, noise_multiple x self-KL CI upper bound)
-    disagreement  = max(1 - min_top1, noise_multiple x self-disagreement CI upper bound)
+- mean KL above `max_kl` (0.05 nats) or top-1 agreement below `min_top1` (95%)
+                                                -> FAIL, whatever the task verdicts
+- otherwise                                     -> PASS
 
-and, whatever the floor, a hard ceiling (`ceiling_kl`, `ceiling_top1`):
+The baseline's self-divergence (`self_divergence`: the baseline scored against its own
+reference under different batching, its noise floor) is still measured and is reported
+with every decision, for information only: it never sets or widens a limit. A suite with
+divergence limits whose divergence was not measured is INCONCLUSIVE: with the error when
+its capture or scoring raised, else because none was recorded (e.g. a candidate scored
+against another baseline's reference). Only a suite without divergence limits passes that
+check unmeasured. A sanity rate above its limit FAILs, and sanity not measured is
+INCONCLUSIVE: missing data never counts as a pass.
 
-- divergence beyond the ceiling                              -> FAIL
-- divergence beyond the limits, every task PASS               -> REVIEW
-- divergence beyond the limits, any task FAIL / INCONCLUSIVE  -> FAIL
-- otherwise                                                   -> PASS
-
-Without a self-divergence the absolute `max_kl` / `min_top1` are the limits and
-the reason says the check is uncalibrated. A divergence that should have been measured
-but failed (its capture or scoring raised) is INCONCLUSIVE, with the error as reason;
-the task verdicts are still decided and reported. A sanity rate above its limit FAILs.
-The overall decision is the worst part (FAIL > INCONCLUSIVE > REVIEW > PASS);
-the change is blocked on FAIL, on INCONCLUSIVE unless `inconclusive_blocks` is
-off, and on REVIEW only when `review_blocks` is on.
+The gate never decides REVIEW. The verdict stays only so that decisions stored between
+5dc44a8 and 2026-12-05 (divergence past noise-calibrated limits while every task passed)
+still load; the report re-derives those under the hard limits (`report.analyze`). The
+overall decision is the worst part (FAIL > INCONCLUSIVE > REVIEW > PASS); the change is
+blocked on FAIL, INCONCLUSIVE and REVIEW alike (`inconclusive_blocks` and `review_blocks`
+are fixed true).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -66,17 +67,20 @@ from loom_bench.stats import paired_bootstrap_delta
 Threshold = Annotated[float, Field(ge=0.0, lt=1.0)]
 Nats = Annotated[float, Field(ge=0.0)]
 Share = Annotated[float, Field(ge=0.0, le=1.0)]
-NoiseMultiple = Annotated[float, Field(ge=1.0)]
 MinSamples = Annotated[int, Field(ge=2)]
 RESOLUTION_FACTOR = 3.0
 # v1: one pass per side. v2: per-item means over each side's replicates, and reasons
-# that name a CI wholly below zero.
-GATE_METHOD = "paired-bootstrap-over-items/replicate-means/v2"
+# that name a CI wholly below zero. v3 (2026-12-05): hard divergence limits (the noise
+# floor is reported only), REVIEW and INCONCLUSIVE always block, and a required
+# divergence or sanity check that was not measured is INCONCLUSIVE.
+GATE_METHOD = "paired-bootstrap-over-items/replicate-means/v3"
 
 
 class Verdict(StrEnum):
     PASS = "pass"
-    REVIEW = "review"  # divergence beyond the calibrated limits while every task passes
+    # Not decided since 2026-12-05 (hard divergence limits): kept for decisions stored
+    # under the 5dc44a8 rule; always blocks, and never ranks without the user's sign-off.
+    REVIEW = "review"
     FAIL = "fail"
     INCONCLUSIVE = "inconclusive"
 
@@ -103,27 +107,20 @@ class GatePolicy(_Strict):
     confidence: Annotated[float, Field(gt=0.0, lt=1.0)] = 0.95
     n_boot: Annotated[int, Field(ge=100)] = 10_000
     seed: int = 0
-    inconclusive_blocks: bool = True
+    # Fixed true: missing data never lets a change through.
+    inconclusive_blocks: Literal[True] = True
     tasks: dict[str, TaskPolicy] = Field(default_factory=dict)
-    # Divergence: absolute limits (the calibrated ones are never stricter), the multiple of
-    # the baseline's measured self-divergence the limits widen to, and the hard ceiling.
+    # Divergence: hard limits (None: this suite measures no divergence). The baseline's
+    # noise floor is reported with each decision and never moves them.
     max_kl: Nats | None = 0.05
     min_top1: Share | None = 0.95
-    noise_multiple: NoiseMultiple = 5.0
-    ceiling_kl: Nats | None = 0.5
-    ceiling_top1: Share | None = 0.80
-    review_blocks: bool = False
+    # Fixed true: "Old limits, and REVIEW blocks" (the user, 2026-12-05).
+    review_blocks: Literal[True] = True
     sanity: SanityLimits = Field(default_factory=SanityLimits)
 
-    @model_validator(mode="after")
-    def _ceiling_beyond_limits(self) -> Self:
-        lim_kl, ceil_kl = self.max_kl, self.ceiling_kl
-        if lim_kl is not None and ceil_kl is not None and ceil_kl <= lim_kl:
-            raise ValueError("ceiling_kl must be above max_kl")
-        lim_top1, ceil_top1 = self.min_top1, self.ceiling_top1
-        if lim_top1 is not None and ceil_top1 is not None and ceil_top1 >= lim_top1:
-            raise ValueError("ceiling_top1 must be below min_top1")
-        return self
+    @property
+    def divergence_required(self) -> bool:
+        return self.max_kl is not None or self.min_top1 is not None
 
     def threshold_for(self, task: str) -> float:
         tp = self.tasks.get(task)
@@ -132,6 +129,39 @@ class GatePolicy(_Strict):
     def min_samples_for(self, task: str) -> int:
         tp = self.tasks.get(task)
         return self.min_samples if tp is None or tp.min_samples is None else tp.min_samples
+
+
+def looser_than(policy: GatePolicy, recorded: GatePolicy, tasks: Iterable[str]) -> list[str]:
+    """Where `policy` would let through what `recorded` would not, one clause per limit;
+    empty when `policy` is at least as strict on every task in `tasks` and every check.
+
+    `bench quality gate --suite` re-decides a stored gate under another suite: only
+    under limits at least as strict as the recorded suite's, so a re-decision can never
+    waive what the recorded suite would block.
+    """
+    out = []
+    for task in sorted(set(tasks) | policy.tasks.keys() | recorded.tasks.keys()):
+        if policy.threshold_for(task) > recorded.threshold_for(task):
+            out.append(
+                f"{task}: threshold {policy.threshold_for(task)} > {recorded.threshold_for(task)}"
+            )
+        if policy.min_samples_for(task) < recorded.min_samples_for(task):
+            out.append(
+                f"{task}: min_samples {policy.min_samples_for(task)} < "
+                f"{recorded.min_samples_for(task)}"
+            )
+    if policy.confidence < recorded.confidence:
+        out.append(f"confidence {policy.confidence} < {recorded.confidence}")
+    if recorded.max_kl is not None and (policy.max_kl is None or policy.max_kl > recorded.max_kl):
+        out.append(f"max_kl {policy.max_kl} vs {recorded.max_kl}")
+    if recorded.min_top1 is not None and (
+        policy.min_top1 is None or policy.min_top1 < recorded.min_top1
+    ):
+        out.append(f"min_top1 {policy.min_top1} vs {recorded.min_top1}")
+    for name, limit in recorded.sanity.model_dump().items():
+        if getattr(policy.sanity, name) > limit:
+            out.append(f"sanity {name} {getattr(policy.sanity, name)} > {limit}")
+    return out
 
 
 class TaskVerdict(_Strict):
@@ -159,16 +189,14 @@ class CheckVerdict(_Strict):
 
 
 class DivergenceLimits(_Strict):
-    """The divergence limits one decision applied, and where they came from."""
+    """The divergence limits one decision applied, and the baseline's noise floor."""
 
-    calibrated: bool  # False: no self-divergence, the absolute limits were used
-    noise_multiple: float
-    self_kl: float | None  # CI upper bound of the baseline's self-KL
-    self_top1: float | None  # CI lower bound of the baseline's self top-1 agreement
+    rule: Literal["absolute"] = "absolute"  # hard limits; the floor never moves them
     max_kl: float | None
     min_top1: float | None
-    ceiling_kl: float | None
-    ceiling_top1: float | None
+    floor_measured: bool  # whether the baseline's self-divergence was measured
+    self_kl: float | None  # CI upper bound of the baseline's self-KL; reported only
+    self_top1: float | None  # CI lower bound of its self top-1 agreement; reported only
 
 
 class DivergenceVerdict(CheckVerdict):
@@ -216,8 +244,6 @@ class GateDecision(_Strict):
         head = f"gate {self.decision.value.upper()}"
         if self.blocked:
             head += " (blocked)"
-        elif self.decision is Verdict.REVIEW:
-            head += " (needs review, not blocking)"
         return "\n".join([head, *(f"  {r}" for r in self.reasons)])
 
 
@@ -319,66 +345,56 @@ def evaluate_task(
 def divergence_limits(
     policy: GatePolicy, self_divergence: DivergenceResult | None
 ) -> DivergenceLimits:
-    """Limits for a candidate's divergence: the absolute ones, widened to
-    `noise_multiple` x the baseline's self-divergence when it was measured."""
-    common: dict[str, Any] = {
-        "noise_multiple": policy.noise_multiple,
-        "ceiling_kl": policy.ceiling_kl,
-        "ceiling_top1": policy.ceiling_top1,
-    }
+    """The policy's hard divergence limits, with the baseline's noise floor (its
+    self-divergence) attached for the reader when it was measured. The floor never
+    widens a limit."""
     if self_divergence is None:
         return DivergenceLimits(
-            calibrated=False,
-            self_kl=None,
-            self_top1=None,
             max_kl=policy.max_kl,
             min_top1=policy.min_top1,
-            **common,
+            floor_measured=False,
+            self_kl=None,
+            self_top1=None,
         )
     kl, top1 = self_divergence.kl, self_divergence.top1
-    self_kl = kl.point if kl.hi is None else kl.hi
-    self_top1 = top1.point if top1.lo is None else top1.lo
-    m = policy.noise_multiple
-    max_kl = None if policy.max_kl is None else max(policy.max_kl, m * self_kl)
-    min_top1 = (
-        None
-        if policy.min_top1 is None
-        else max(0.0, 1.0 - max(1.0 - policy.min_top1, m * (1.0 - self_top1)))
-    )
     return DivergenceLimits(
-        calibrated=True,
-        self_kl=self_kl,
-        self_top1=self_top1,
-        max_kl=max_kl,
-        min_top1=min_top1,
-        **common,
+        max_kl=policy.max_kl,
+        min_top1=policy.min_top1,
+        floor_measured=True,
+        self_kl=kl.point if kl.hi is None else kl.hi,
+        self_top1=top1.point if top1.lo is None else top1.lo,
     )
 
 
 def limits_text(lim: DivergenceLimits) -> str:
     kl = "none" if lim.max_kl is None else f"{lim.max_kl:.4f} nats"
     top1 = "none" if lim.min_top1 is None else f"{lim.min_top1:.2%}"
-    if not lim.calibrated:
-        return f"uncalibrated (no self-divergence measured): absolute limits KL {kl}, top-1 {top1}"
-    assert lim.self_kl is not None and lim.self_top1 is not None
-    return (
-        f"limits KL {kl}, top-1 {top1}: the looser of the absolute limits and "
-        f"{lim.noise_multiple:g}x the baseline's noise floor "
-        f"(self-KL <= {lim.self_kl:.4f} nats, self top-1 >= {lim.self_top1:.2%})"
-    )
+    if not lim.floor_measured:
+        floor = "noise floor not measured"
+    else:
+        assert lim.self_kl is not None and lim.self_top1 is not None
+        floor = (
+            f"noise floor (reported, not a limit): self-KL <= {lim.self_kl:.4f} nats, "
+            f"self top-1 >= {lim.self_top1:.2%}"
+        )
+    return f"hard limits KL {kl}, top-1 {top1}; {floor}"
 
 
 def _divergence_verdict(
     div: DivergenceResult | None,
     self_div: DivergenceResult | None,
-    tasks: Sequence[TaskVerdict],
     policy: GatePolicy,
     error: str | None = None,
 ) -> DivergenceVerdict:
     if error is not None:
         return DivergenceVerdict(verdict=Verdict.INCONCLUSIVE, reason=f"not measured: {error}")
     if div is None:
-        return DivergenceVerdict(verdict=Verdict.PASS, reason="not measured")
+        if not policy.divergence_required:
+            return DivergenceVerdict(verdict=Verdict.PASS, reason="not in this suite")
+        return DivergenceVerdict(
+            verdict=Verdict.INCONCLUSIVE,
+            reason="not measured: the suite requires a divergence and none was recorded",
+        )
     lim = divergence_limits(policy, self_div)
     kl, top1 = div.kl.point, div.top1.point
     record: dict[str, Any] = {
@@ -386,46 +402,28 @@ def _divergence_verdict(
         "limits": lim,
         "self_divergence": None if self_div is None else self_div.model_dump(mode="json"),
     }
-    broken = []
-    if lim.ceiling_kl is not None and kl > lim.ceiling_kl:
-        broken.append(f"mean KL {kl:.4f} nats is above the hard ceiling {lim.ceiling_kl:.4f}")
-    if lim.ceiling_top1 is not None and top1 < lim.ceiling_top1:
-        broken.append(
-            f"top-1 agreement {top1:.2%} is below the hard ceiling {lim.ceiling_top1:.2%}"
-        )
-    if broken:
-        return DivergenceVerdict(verdict=Verdict.FAIL, reason="; ".join(broken), **record)
+    measured = f"{div.n_prompts} prompts, {div.n_positions} positions"
     over = []
     if lim.max_kl is not None and kl > lim.max_kl:
         over.append(f"mean KL {kl:.4f} nats exceeds {lim.max_kl:.4f}")
     if lim.min_top1 is not None and top1 < lim.min_top1:
         over.append(f"top-1 agreement {top1:.2%} is below {lim.min_top1:.2%}")
-    if not over:
-        measured = f"{div.n_prompts} prompts, {div.n_positions} positions"
-        return DivergenceVerdict(
-            verdict=Verdict.PASS,
-            reason=f"KL {kl:.4f} nats, top-1 {top1:.2%} ({measured}); {limits_text(lim)}",
-            **record,
-        )
-    undecided = [t.task for t in tasks if t.verdict is not Verdict.PASS]
-    if undecided:
+    if over:
         return DivergenceVerdict(
             verdict=Verdict.FAIL,
-            reason=f"{'; '.join(over)}, and {', '.join(undecided)} did not pass "
-            f"non-inferiority; {limits_text(lim)}",
+            reason=f"{'; '.join(over)} ({measured}); {limits_text(lim)}",
             **record,
         )
     return DivergenceVerdict(
-        verdict=Verdict.REVIEW,
-        reason=f"needs review: {'; '.join(over)} while every task passed non-inferiority; "
-        f"{limits_text(lim)}",
+        verdict=Verdict.PASS,
+        reason=f"KL {kl:.4f} nats, top-1 {top1:.2%} ({measured}); {limits_text(lim)}",
         **record,
     )
 
 
 def _sanity_verdict(sanity: SanityResult | None, policy: GatePolicy) -> CheckVerdict:
     if sanity is None:
-        return CheckVerdict(verdict=Verdict.PASS, reason="not measured")
+        return CheckVerdict(verdict=Verdict.INCONCLUSIVE, reason="not measured")
     problems = sanity.violations(policy.sanity)
     rates = ", ".join(f"{k} {v:.2%}" for k, v in sanity.rates.items())
     return CheckVerdict(
@@ -451,11 +449,12 @@ def evaluate_gate(
     """Decide whether `candidate` may replace `baseline`; see the module docstring.
 
     `self_divergence` is the baseline scored against its own divergence reference under
-    different batching: the noise floor the divergence limits are calibrated on.
+    different batching: its noise floor, reported with the decision and never a limit.
     `divergence_error` is why a divergence the suite asks for was not measured (its
     capture or scoring failed): the divergence check is then inconclusive, with that
-    reason, and the task verdicts stand. `*_replicates` is how many passes each side's
-    item scores average (`pool_replicates`); they are recorded with the decision.
+    reason, and the task verdicts stand. `sanity` None is inconclusive too.
+    `*_replicates` is how many passes each side's item scores average
+    (`pool_replicates`); they are recorded with the decision.
     """
     policy = policy or GatePolicy()
     if baseline.keys() != candidate.keys():
@@ -463,14 +462,11 @@ def evaluate_gate(
             f"task sets differ: baseline {sorted(baseline)}, candidate {sorted(candidate)}"
         )
     tasks = [evaluate_task(name, baseline[name], candidate[name], policy) for name in baseline]
-    div = _divergence_verdict(divergence, self_divergence, tasks, policy, divergence_error)
+    div = _divergence_verdict(divergence, self_divergence, policy, divergence_error)
     san = _sanity_verdict(sanity, policy)
     decision = worst([t.verdict for t in tasks] + [div.verdict, san.verdict])
-    blocked = (
-        decision is Verdict.FAIL
-        or (decision is Verdict.INCONCLUSIVE and policy.inconclusive_blocks)
-        or (decision is Verdict.REVIEW and policy.review_blocks)
-    )
+    # Every verdict but PASS blocks (inconclusive_blocks and review_blocks are fixed true).
+    blocked = decision is not Verdict.PASS
     return GateDecision(
         decision=decision,
         blocked=blocked,

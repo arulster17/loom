@@ -383,12 +383,16 @@ SUITE = {
         {"name": "arithmetic", "kind": "toy_arithmetic", "params": {"n": 60, "seed": 7}},
         {"name": "json_schema", "kind": "json_schema"},
     ],
+    # Hard limits at mock scale. Measured on this Llama path (12 prompts x 16 tokens,
+    # jitter 0.25 a side, deterministic per config): the BF16 floor reaches self-KL 0.039 /
+    # self top-1 92.7%; the FP8 row KL 0.051 / top-1 91.2%. Stricter on both axes than the
+    # 5dc44a8 rule's effective limits here (2 x the floor: KL 0.078, top-1 85.4%).
     "divergence": {
         "prompts": 12,
         "top_k": 5,
         "max_new_tokens": 16,
-        "noise_multiple": 2.0,
-        "ceiling_top1": 0.6,
+        "max_kl": 0.07,
+        "min_top1": 0.87,
     },
 }
 
@@ -397,8 +401,8 @@ SUITE = {
 def test_an_in_run_bf16_baseline_gates_the_fp8_row(ctx, tmp_path):
     # The H100 draft's gate wiring on the mock: the BF16 cell captures the reference and
     # the FP8 row's cell (another registry entry) is scored on it and gated against it.
-    # The FP8 noise is low enough to pass with a clear margin (top-1 91% vs a 85% limit):
-    # this test is about the wiring, not where the gate's line sits.
+    # The FP8 noise is low enough to pass with a clear margin (KL 0.051 vs 0.07, top-1
+    # 91.2% vs 87%): this test is about the wiring, not where the gate's line sits.
     suite = write_yaml(tmp_path / "suite.yaml", SUITE)
     jitter = {"logprob_jitter": 0.25}
     exp = Experiment.model_validate(
