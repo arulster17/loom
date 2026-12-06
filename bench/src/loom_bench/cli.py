@@ -256,6 +256,7 @@ def _analyze_experiments(
 ) -> list[ConfigResult]:
     """ConfigResults with quality for these experiments: the one analysis behind
     `bench report`, the results site and the summary printed after `bench run`."""
+    from loom_bench.quality.signoff import load_signoffs
     from loom_bench.report import analyze_runs, default_price_resolver, with_quality
     from loom_bench.store import repo
 
@@ -267,6 +268,7 @@ def _analyze_experiments(
         results,
         repo.list_eval_runs(session, experiment_ids),
         repo.list_gate_decisions(session, experiment_ids),
+        signoffs=load_signoffs(),
     )
 
 

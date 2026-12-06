@@ -231,6 +231,15 @@ def quality_sentence(r: ConfigResult, names: Mapping[str, str]) -> str:
         )
     elif q.gate == "fail":
         text += " It is not ranked."
+    elif q.gate == "review" and q.signoff is None:
+        text += (
+            " A review blocks the config until the user signs it off by name with a date"
+            " (bench/quality-signoffs.yaml): it is not ranked or quoted."
+        )
+    elif q.gate == "review" and q.signoff is not None:
+        text += (
+            f' The user signed it off on {q.signoff.date.isoformat()}: "{q.signoff.user_words}".'
+        )
     return text
 
 

@@ -32,6 +32,7 @@ from loom_bench import __version__
 from loom_bench.cost import CostAllocation
 from loom_bench.prices import Competitors, PriceBook, load_competitors, load_prices
 from loom_bench.provenance import GitInfo, canonical_json, git_info
+from loom_bench.quality.signoff import QualitySignoff, load_signoffs
 from loom_bench.registry import REPO_ROOT, Registry, load_registry
 from loom_bench.report.analyze import (
     ColdStartStat,
@@ -49,7 +50,9 @@ from loom_bench.store.models import BenchExperiment, BenchRun
 
 # 2: Estimate.method (log-scale CIs), Methodology.ci_methods. 3: price columns
 # (ConfigResult.prices and spot, committed_1y and as_run costs; PriceSource.as_run).
-SCHEMA_VERSION = 3
+# 4: hard divergence limits (GateDivergence: floor_measured, legacy; no noise_multiple
+# or calibrated), Quality.signoff, and gate statuses re-derived under the 2026-12-05 rules.
+SCHEMA_VERSION = 4
 
 MANIFEST = "manifest.json"
 COMPETITIVENESS = "competitiveness.json"
@@ -294,6 +297,7 @@ def export_snapshot(
     competitors: Competitors | None = None,
     git: GitInfo | None = None,
     generated_at: datetime | None = None,
+    signoffs: Sequence[QualitySignoff] | None = None,
 ) -> Manifest:
     """Write a results snapshot of `experiment_ids` to `out_dir`, replacing a previous one.
 
@@ -304,7 +308,8 @@ def export_snapshot(
     results.
     The SLO defaults to the one recorded in the experiment specs and run summaries (they
     must agree); cost allocation defaults to all_output.
-    Price book, registry and competitors default to the files in the repository.
+    Price book, registry, competitors and the user's quality sign-offs default to the
+    files in the repository.
     """
     out = Path(out_dir)
     price_book = price_book or load_prices()
@@ -332,6 +337,7 @@ def export_snapshot(
             results,
             repo.list_eval_runs(session, exp_ids),
             repo.list_gate_decisions(session, exp_ids),
+            signoffs=load_signoffs() if signoffs is None else signoffs,
         )
     cold_starts = cold_starts_by_config(repo.list_cold_starts(session, exp_ids), results)
     models = _model_snapshots(results, cold_starts, registry)

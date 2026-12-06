@@ -318,15 +318,15 @@ def test_quality_for_candidate_and_baseline(results):
         eval_row(cand, "ifeval", 0.69),
     ]
     gates = [gate_row(base, cand, "fail")]
-    q = quality_for(cand, evals, gates)
+    q = quality_for(cand, evals, gates, signoffs=[])
     assert q.gate == "fail" and q.baseline_config_hash == base
     assert [t.task for t in q.tasks] == ["gsm8k", "ifeval"]
     assert q.tasks[0].delta == pytest.approx(-0.09)
     assert q.worst().task == "gsm8k"
-    assert quality_for(base, evals, gates).gate == "baseline"
-    assert quality_for(r["sglang-bf16"].config_hash, evals, gates) is None
+    assert quality_for(base, evals, gates, signoffs=[]).gate == "baseline"
+    assert quality_for(r["sglang-bf16"].config_hash, evals, gates, signoffs=[]) is None
 
-    attached = by_name(with_quality(results, evals, gates))
+    attached = by_name(with_quality(results, evals, gates, signoffs=[]))
     assert attached["vllm-awq"].quality.gate == "fail"
     assert attached["sglang-bf16"].quality is None
 
@@ -342,7 +342,7 @@ def test_strict_tool_calling_is_listed_after_tool_calling_and_noted(results):
         eval_row(cand, "tool_calling", 0.45),
         eval_row(cand, "json_schema", 0.97),
     ]
-    q = quality_for(cand, evals, [gate_row(base, cand, "fail")])
+    q = quality_for(cand, evals, [gate_row(base, cand, "fail")], signoffs=[])
     assert [t.task for t in q.tasks] == ["json_schema", "tool_calling", "tool_calling_strict"]
     assert [t.note is not None for t in q.tasks] == [False, False, True]
     assert "tool_calling is the headline" in q.tasks[2].note
@@ -458,11 +458,11 @@ def test_gate_reference_is_named_by_precision_and_hardware(price_book):
     )
     h = {r.name: r.config_hash for r in results}
     gates = [gate_row(h["bf16"], h["fp8-kv8"], "inconclusive")]
-    gated = {r.name: r for r in with_quality(results, [], gates)}
+    gated = {r.name: r for r in with_quality(results, [], gates, signoffs=[])}
     q = gated["fp8-kv8"].quality
     assert q.baseline_label == "BF16 (RunPod L40S)"
     assert q.baseline_text == "BF16 (RunPod L40S)"
     # a reference outside the analysed results falls back to a labelled short hash
     outside = [gate_row("a" * 64, h["fp8-kv8"], "inconclusive")]
-    (alone,) = with_quality([gated["fp8-kv8"]], [], outside)
+    (alone,) = with_quality([gated["fp8-kv8"]], [], outside, signoffs=[])
     assert alone.quality.baseline_text == "reference config aaaaaaaaaaaa"

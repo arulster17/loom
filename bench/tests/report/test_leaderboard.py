@@ -18,7 +18,9 @@ from loom_bench.report.leaderboard import (
     RowStatus,
     build_leaderboard,
     cold_text,
+    headline_row,
     md_headers,
+    no_headline_reason,
     quality_text,
     render_csv,
     render_html,
@@ -32,8 +34,11 @@ from .factories import (
     assert_self_contained,
     eval_row,
     gate_row,
+    legacy_pass_over_absolute_details,
+    legacy_review_details,
     make_runs,
     review_details,
+    signoff_for,
 )
 
 
@@ -58,7 +63,7 @@ def results(all_runs, price_book):
         gate_row(h["vllm-bf16"], h["sglang-bf16"], "pass"),
         gate_row(h["vllm-bf16"], h["vllm-awq"], "fail"),
     ]
-    return with_quality(out, evals, gates)
+    return with_quality(out, evals, gates, signoffs=[])
 
 
 @pytest.fixture(scope="module")
@@ -171,7 +176,7 @@ def test_scores_without_a_gate_show_strict_tool_calling_beside_the_headline(pric
         eval_row(result.config_hash, "gsm8k", 0.9553),
         eval_row(result.config_hash, "tool_calling", 0.45),
     ]
-    (scored,) = with_quality([result], evals, [])
+    (scored,) = with_quality([result], evals, [], signoffs=[])
     assert quality_text(scored) == (
         "no gate · gsm8k 0.955, tool_calling 0.450, tool_calling_strict 0.950"
     )
@@ -301,29 +306,85 @@ def test_html_is_self_contained_with_dark_mode(report):
         assert f"<code>bench reproduce {row.result.reproduce_run_id()}</code>" in html
 
 
-def test_review_is_ranked_and_flagged(results, price_book):
+def _review_board(results, price_book, details, *, signed=False):
     h = {r.name: r.config_hash for r in results}
-    gates = [
-        gate_row(h["vllm-bf16"], h["sglang-bf16"], "review", review_details()),
-        gate_row(h["vllm-bf16"], h["vllm-awq"], "fail"),
-    ]
+    review = gate_row(h["vllm-bf16"], h["sglang-bf16"], "review", details)
+    gates = [review, gate_row(h["vllm-bf16"], h["vllm-awq"], "fail")]
     evals = [eval_row(h["vllm-bf16"], "gsm8k", 0.80), eval_row(h["sglang-bf16"], "gsm8k", 0.80)]
-    report = build_leaderboard(with_quality(results, evals, gates), price_book=price_book)
-    rows = {r.result.name: r for r in report.boards[0].rows}
+    signoffs = [signoff_for(review, "sglang-bf16")] if signed else []
+    report = build_leaderboard(
+        with_quality(results, evals, gates, signoffs=signoffs), price_book=price_book
+    )
+    return report, {r.result.name: r for r in report.boards[0].rows}
+
+
+def test_an_unsigned_review_is_not_ranked_or_quoted(results, price_book):
+    # Until 2026-12-05 a review ranked like a pass (rank 1 here). "Old limits, and
+    # REVIEW blocks" (the user): unranked and never quoted until the user signs it off.
+    report, rows = _review_board(results, price_book, review_details())
     sglang = rows["sglang-bf16"]
-    assert (sglang.rank, sglang.status) == (1, RowStatus.RANKED)
-    divergence = REVIEW_DIVERGENCE
-    assert sglang.recommendation.endswith(
-        "quality needs review vs BF16 (AWS g6e.xlarge): tasks pass but logprob divergence "
-        f"({divergence})"
+    assert sglang.result.quality.gate == "review" and sglang.result.quality.signoff is None
+    assert (sglang.rank, sglang.status) == (None, RowStatus.QUALITY_UNVERIFIED)
+    assert sglang.recommendation.startswith(
+        f"Not ranked: quality needs review vs BF16 (AWS g6e.xlarge) ({REVIEW_DIVERGENCE}); "
+        "not ranked or quoted until the user signs it off (bench/quality-signoffs.yaml)"
+    )
+    board = report.boards[0]
+    head = headline_row(board.rows)
+    assert head is not None and head.result.name != "sglang-bf16"
+    assert headline_row([sglang]) is None
+    assert (
+        "sglang-bf16: quality needs review vs BF16 (AWS g6e.xlarge), not signed off by the user"
+        in (no_headline_reason([sglang]))
     )
     assert "+0.000 (gsm8k) · needs review" in render_markdown(report)
-    html = render_html(report)
-    assert '<span class="badge review">needs review</span>' in html
+    assert '<span class="badge review">needs review</span>' in render_html(report)
     csv_rows = {r["config"]: r for r in csv.DictReader(io.StringIO(render_csv(report)))}
     assert csv_rows["sglang-bf16"]["quality_gate"] == "review"
-    assert csv_rows["sglang-bf16"]["quality_divergence"] == divergence
+    assert csv_rows["sglang-bf16"]["quality_divergence"] == REVIEW_DIVERGENCE
     assert csv_rows["vllm-awq"]["quality_divergence"] == ""
+
+
+def test_a_review_the_user_signed_off_is_ranked_with_their_words(results, price_book):
+    report, rows = _review_board(results, price_book, review_details(), signed=True)
+    sglang = rows["sglang-bf16"]
+    assert (sglang.rank, sglang.status) == (1, RowStatus.RANKED)
+    assert sglang.recommendation.endswith(
+        f"quality needs review vs BF16 (AWS g6e.xlarge) ({REVIEW_DIVERGENCE}), signed off "
+        'by the user on 2026-12-05: "ok to rank sglang-bf16"'
+    )
+    assert headline_row(report.boards[0].rows) is sglang
+
+
+def test_a_signoff_cannot_rank_a_decision_stored_under_the_old_rule(results, price_book):
+    # Every REVIEW stored under 5dc44a8 was past the hard limits: it stands as a fail,
+    # and a sign-off naming it is refused rather than ranking it.
+    _, rows = _review_board(results, price_book, legacy_review_details())
+    assert rows["sglang-bf16"].status is RowStatus.GATE_FAILED
+    assert rows["sglang-bf16"].result.quality.gate == "fail"
+    with pytest.raises(ValueError, match="which is fail, not review"):
+        _review_board(results, price_book, legacy_review_details(), signed=True)
+
+
+def test_a_legacy_pass_past_the_hard_limits_is_not_ranked(results, price_book):
+    h = {r.name: r.config_hash for r in results}
+    gates = [
+        gate_row(h["vllm-bf16"], h["sglang-bf16"], "pass", legacy_pass_over_absolute_details())
+    ]
+    report = build_leaderboard(with_quality(results, [], gates, signoffs=[]), price_book=price_book)
+    sglang = next(r for r in report.boards[0].rows if r.result.name == "sglang-bf16")
+    assert sglang.status is RowStatus.GATE_FAILED and sglang.rank is None
+
+
+def test_a_reference_not_at_bf16_is_not_ranked(results, price_book):
+    # vllm-awq (AWQ weights) as a gate's reference: nothing checked its quality.
+    h = {r.name: r.config_hash for r in results}
+    gates = [gate_row(h["vllm-awq"], h["sglang-bf16"], "pass")]
+    report = build_leaderboard(with_quality(results, [], gates, signoffs=[]), price_book=price_book)
+    awq = next(r for r in report.boards[0].rows if r.result.name == "vllm-awq")
+    assert awq.result.quality.gate == "baseline"
+    assert awq.status is RowStatus.QUALITY_UNVERIFIED and awq.rank is None
+    assert "the gate's reference at AWQ, not BF16" in awq.recommendation
 
 
 def test_html_escapes_untrusted_text(results, price_book):
