@@ -767,8 +767,18 @@ trickled until the start's deadline (PR #64, "A weight download that trickles");
 56630e3b (eb73cb9, $1.11) got EU-NL-1 again, downloaded at about 6 MB/s (weights ready at
 46 min), completed 18 load runs and hit its 60-min TTL. No clean pass because L40S stock
 was in EU-NL-1 only, where HF downloads do not fit the smoke's TTL (US-NC-1 downloaded
-within a 9-min cold start). The user then stopped paying for smokes (2026-12-04): runs 1-4
-together ran every v2 path live at least once, so v2 counts as verified.
+within a 9-min cold start). The user then stopped paying for smokes (2026-12-04). Status
+(corrected 2026-12-05): v2 paths exercised one by one; no end-to-end smoke pass yet, so the
+first-smoke checklist above has never passed in one run. Never seen live on the final code
+(#61-#64, #67): evals, divergence and the gate (run 1 only, before every fix); SGLang on v2
+(run 1 only), with the two-pod reaper `kept` check and accrual; #64's download restart
+firing; #67's too-slow check; the create answer's `status` `PROVISIONING` and `mounts`
+(the bench records neither, nor the `DELETE`'s status, so those checks need a bench change
+on the release before any run can show them). The US-pinned `runpod-smoke-fp8` on the M4
+release can close the vLLM path only if it passes every check of the list above for its
+one pod (the reaper invoke from the PC, `aws.exe` with the admin profile); the SGLang path
+stays open until a full `runpod-smoke` passes on the final code. A failure stays a failure.
+The whole rule: `docs/runpod-v2-migration-spec.md` §9 step 7.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug
