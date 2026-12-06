@@ -206,11 +206,6 @@ def quality_blocks(r: ConfigResult) -> bool:
     return not reference_precision(r)
 
 
-def signed_off(r: ConfigResult) -> bool:
-    """A review the user signed off (bench/quality-signoffs.yaml)."""
-    return r.quality is not None and r.quality.gate == "review" and r.quality.signoff is not None
-
-
 def status_of(r: ConfigResult) -> RowStatus:
     if _out_cost(r) is None:
         return RowStatus.NO_COST
@@ -412,7 +407,7 @@ def rank(
 
 def quality_verified(r: ConfigResult) -> bool:
     """The gate's reference at BF16, or a gate pass against it: quality shown equal to
-    BF16. A review the user signed off ranks but is not shown equal (`signed_off`)."""
+    BF16. A review the user signed off ranks but is not shown equal."""
     q = r.quality
     if q is None:
         return False
