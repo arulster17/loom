@@ -226,9 +226,23 @@ def test_report_ranks_the_gate_failed_config_last(outcome, db, tmp_path):
         assert all(r["config_hash"] not in failed_hashes for r in board if r["rank"])
 
 
-def _regate(db: str, which: str):
-    row = _decisions(db)[which]
-    return CliRunner().invoke(
+def _regate(db: str, row: BenchGateDecision, expect: str):
+    """Re-decide `row`'s pair through the CLI and check it recorded exactly one new
+    decision, `expect`, for that pair."""
+
+    def pair_decisions() -> list[str]:
+        with session_scope(db) as s:
+            return list(
+                s.scalars(
+                    select(BenchGateDecision.decision).where(
+                        BenchGateDecision.baseline_config_hash == row.baseline_config_hash,
+                        BenchGateDecision.candidate_config_hash == row.candidate_config_hash,
+                    )
+                )
+            )
+
+    before = pair_decisions()
+    result = CliRunner().invoke(
         app,
         [
             "quality",
@@ -241,21 +255,27 @@ def _regate(db: str, which: str):
             db,
         ],
     )
+    after = pair_decisions()
+    assert len(after) == len(before) + 1, (before, after, result.output)
+    assert sorted(after) == sorted([*before, expect]), (before, after, result.output)
+    return result
 
 
 def test_quality_gate_cli_redecides_with_the_stored_floor(outcome, db, tmp_path):
-    # Re-deciding records a new decision: work on a copy so the other tests see one each.
+    # Re-deciding records a new decision: work on a copy so the other tests see one each,
+    # and read the three run decisions before any re-decision adds to them.
     copy = tmp_path / "regate.db"
     shutil.copy(db.removeprefix("sqlite:///"), copy)
     db = f"sqlite:///{copy}"
-    ok = _regate(db, "pass")
+    rows = _decisions(db)
+    ok = _regate(db, rows["pass"], "pass")
     assert ok.exit_code == 0, ok.output
     assert "gate PASS" in ok.output and "noise floor (reported, not a limit)" in ok.output
     # The 5dc44a8 rule exited 0 here ("gate REVIEW (needs review, not blocking)").
-    drifted = _regate(db, "drifted")
+    drifted = _regate(db, rows["drifted"], "fail")
     assert drifted.exit_code == 7, drifted.output
     assert "gate FAIL (blocked)" in drifted.output and "exceeds 0.0800" in drifted.output
-    fail = _regate(db, "broken")
+    fail = _regate(db, rows["broken"], "fail")
     assert fail.exit_code == 7, fail.output
     assert "nats exceeds 0.0800" in fail.output
 

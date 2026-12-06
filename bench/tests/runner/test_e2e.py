@@ -3,6 +3,7 @@
 import asyncio
 import itertools
 import json
+import shutil
 import statistics
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -177,7 +178,7 @@ def test_smoke_hosts_cold_warm_and_teardown(smoke):
 
 
 @shares_smoke
-def test_smoke_quality_suite_and_gate(smoke):
+def test_smoke_quality_suite_and_gate(smoke, tmp_path):
     with session_scope(smoke.db) as s:
         evals = list(s.scalars(select(BenchEvalRun)))
         gates = list(s.scalars(select(BenchGateDecision)))
@@ -186,10 +187,17 @@ def test_smoke_quality_suite_and_gate(smoke):
     assert len(gates) == 1 and gates[0].decision == "pass"
     assert "quality gate small-batch vs baseline: pass" in smoke.output
 
+    # Re-deciding records a new decision: work on a copy, so the shared smoke DB keeps the
+    # run's one decision for the other tests (and for this test's repeats).
+    copy = tmp_path / "regate.db"
+    shutil.copy(smoke.db.removeprefix("sqlite:///"), copy)
+    db = f"sqlite:///{copy}"
     base, cand = gates[0].baseline_config_hash, gates[0].candidate_config_hash
-    result = invoke("quality", "gate", "--baseline", base, "--candidate", cand, "--db", smoke.db)
+    result = invoke("quality", "gate", "--baseline", base, "--candidate", cand, "--db", db)
     assert result.exit_code == 0, result.output
     assert "PASS" in result.output.upper()
+    with session_scope(db) as s:
+        assert sorted(s.scalars(select(BenchGateDecision.decision))) == ["pass", "pass"]
 
 
 @shares_smoke
