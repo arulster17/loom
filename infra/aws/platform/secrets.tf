@@ -68,3 +68,42 @@ resource "aws_secretsmanager_secret_policy" "platform" {
     ]
   })
 }
+
+# The RDS-managed secret of the master user loom_owner (rds.tf, manage_master_user_password)
+# gets the same kind of policy: only the instance role reads it (loom-deploy's migrate on
+# the box, iam.tf ReadTheRdsMasterSecret). RDS made the secret and keeps managing it: RDS
+# works on it through its service-linked role AWSServiceRoleForRDS, whose AWS-managed policy
+# (AmazonRDSServiceRolePolicy) grants it DescribeSecret, PutSecretValue, RotateSecret,
+# UpdateSecret, UpdateSecretVersionStage, ListSecretVersionIds, DeleteSecret and
+# TagResource on rds!* secrets, never GetSecretValue. So this policy, which denies only
+# GetSecretValue, leaves RDS's rotation and management as they are (CloudTrail, 2026-12-02:
+# the secret's first rotation was DescribeSecret, PutSecretValue and RotateSecret by that
+# role). If RDS ever makes a new secret (management turned off and on, or a new instance),
+# its ARN changes: the new secret has no policy until the next apply replaces this one.
+resource "aws_secretsmanager_secret_policy" "rds_master" {
+  secret_arn = aws_db_instance.platform.master_user_secret[0].secret_arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "OnlyTheReaderRoleReads"
+        Effect    = "Deny"
+        Principal = { AWS = "*" }
+        Action    = ["secretsmanager:GetSecretValue"]
+        Resource  = "*"
+        Condition = {
+          ArnNotEquals = {
+            "aws:PrincipalArn" = aws_iam_role.instance.arn
+          }
+        }
+      },
+      {
+        Sid       = "TheReaderRole"
+        Effect    = "Allow"
+        Principal = { AWS = aws_iam_role.instance.arn }
+        Action    = ["secretsmanager:GetSecretValue"]
+        Resource  = "*"
+      },
+    ]
+  })
+}

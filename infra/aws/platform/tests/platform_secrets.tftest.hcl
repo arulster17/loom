@@ -193,3 +193,85 @@ run "source_has_no_secret_values" {
     error_message = "No aws_secretsmanager_secret_version: secret values never enter Terraform state (§5.2)."
   }
 }
+
+# B4 (docs/phase1-m3-acceptance.md): no platform secret readable by the user's principal,
+# the RDS-managed master secret included. Its resource policy (secrets.tf,
+# aws_secretsmanager_secret_policy.rds_master) is attached to the RDS instance's
+# master_user_secret[0].secret_arn, names the instance role and no other principal, denies
+# secretsmanager:GetSecretValue to Principal * under exactly one condition (aws:PrincipalArn
+# not the instance role), allows it to the instance role, and governs no other action: RDS
+# manages and rotates the secret through its service-linked role with DescribeSecret,
+# PutSecretValue, RotateSecret, UpdateSecret, UpdateSecretVersionStage and the like, never
+# GetSecretValue, so a policy that touches only GetSecretValue cannot lock RDS out.
+run "rds_master_secret_is_read_by_the_instance_role_only" {
+  command = plan
+
+  assert {
+    condition     = aws_secretsmanager_secret_policy.rds_master.secret_arn == aws_db_instance.platform.master_user_secret[0].secret_arn
+    error_message = "The master secret's policy is attached to aws_db_instance.platform.master_user_secret[0].secret_arn; got ${aws_secretsmanager_secret_policy.rds_master.secret_arn}."
+  }
+
+  assert {
+    condition     = aws_secretsmanager_secret_policy.rds_master.secret_arn == "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-mock-AbCdEf"
+    error_message = "Test setup: the master secret's ARN comes from the mock (tests/mocks/aws, aws_db_instance)."
+  }
+
+  assert {
+    condition = toset(regexall(
+      "arn:aws:iam::[0-9]{12}:(?:role|user|root)[A-Za-z0-9+=,.@_/-]*",
+      aws_secretsmanager_secret_policy.rds_master.policy
+    )) == toset([aws_iam_role.instance.arn])
+    error_message = "The master secret's policy names the instance role and no other principal; got ${aws_secretsmanager_secret_policy.rds_master.policy}."
+  }
+
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_secretsmanager_secret_policy.rds_master.policy).Statement :
+      s.Effect == "Deny"
+      && toset(flatten([s.Action])) == toset(["secretsmanager:GetSecretValue"])
+      && try(toset(flatten([s.Principal.AWS])) == toset(["*"]), s.Principal == "*", false)
+      && try(toset(flatten([s.Resource])) == toset(["*"]), false)
+      && try(toset(keys(s.Condition)) == toset(["ArnNotEquals"]), false)
+      && try(toset(keys(s.Condition.ArnNotEquals)) == toset(["aws:PrincipalArn"]), false)
+      && try(toset(flatten([s.Condition.ArnNotEquals["aws:PrincipalArn"]])) == toset([aws_iam_role.instance.arn]), false)
+    ])
+    error_message = "The master secret's policy has a Deny of secretsmanager:GetSecretValue to Principal * on * whose only condition is ArnNotEquals aws:PrincipalArn = the instance role; got ${aws_secretsmanager_secret_policy.rds_master.policy}."
+  }
+
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_secretsmanager_secret_policy.rds_master.policy).Statement :
+      s.Effect == "Allow"
+      && contains(flatten([s.Action]), "secretsmanager:GetSecretValue")
+      && try(toset(flatten([s.Principal.AWS])) == toset([aws_iam_role.instance.arn]), false)
+      && length(try(s.Condition, {})) == 0
+    ])
+    error_message = "The master secret's policy allows secretsmanager:GetSecretValue to the instance role, with no condition; got ${aws_secretsmanager_secret_policy.rds_master.policy}."
+  }
+
+  # Every statement governs GetSecretValue only: no Deny or Allow of another action, and no
+  # NotAction or NotPrincipal (a Deny with either would reach RDS's own calls).
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_secretsmanager_secret_policy.rds_master.policy).Statement :
+      toset(flatten([try(s.Action, [])])) == toset(["secretsmanager:GetSecretValue"])
+      && try(s.NotAction, null) == null
+      && try(s.NotPrincipal, null) == null
+    ])
+    error_message = "Each statement of the master secret's policy governs secretsmanager:GetSecretValue only (no other action, no NotAction, no NotPrincipal), so RDS's management and rotation are untouched; got ${aws_secretsmanager_secret_policy.rds_master.policy}."
+  }
+
+  # The instance role still reads it: its policy allows GetSecretValue on the master
+  # secret's ARN (iam.tf ReadTheRdsMasterSecret).
+  assert {
+    condition = anytrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.instance.policy).Statement : [
+        for a in flatten([s.Action]) : [
+          for r in flatten([s.Resource]) :
+          s.Effect == "Allow" && a == "secretsmanager:GetSecretValue" && r == aws_db_instance.platform.master_user_secret[0].secret_arn
+        ]
+      ]
+    ]))
+    error_message = "The instance policy allows secretsmanager:GetSecretValue on the master secret; got ${aws_iam_role_policy.instance.policy}."
+  }
+}
