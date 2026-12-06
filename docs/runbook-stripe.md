@@ -22,7 +22,8 @@ Facts the steps rely on:
   the first attempt got 502, Stripe retried on its own 14-16 s later (21:05:06 → 21:05:20
   and 22:42:57 → 22:43:13 UTC), and the dashboard then showed the next retry in 50 and 51
   minutes. How many retries follow was not observed. How long Stripe still lets an event be
-  resent (dashboard or `stripe events resend`) was not measured either. Each retry and each
+  resent (dashboard or `stripe events resend`) was not measured either. B7 stays partly until
+  both are measured (`docs/phase1-m3-acceptance.md`, B7 row, says how). Each retry and each
   resend is signed afresh.
 - A Checkout Session expires 1 hour after it is created: billing sends `expires_at` = now +
   3600 s and `adaptive_pricing.enabled` = false

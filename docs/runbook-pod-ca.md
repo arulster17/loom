@@ -191,6 +191,25 @@ Gateway keep-alive connections authenticated with the old CA's client certificat
 the drop until they close (a pod's proxy keeps open connections on SIGHUP). That matters
 only for a compromised key (below).
 
+**Trust scan, every rollover (required from 2026-12-05).** The gates above read `docker
+logs` at one moment; this scan covers the whole window, the proxies included.
+
+- After each step's gate, and once after step 3: `aws logs filter-log-events
+  --log-group-name /loom/platform --start-time <the rollover's start, in ms>` with each of
+  `CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`,
+  `PEER_DID_NOT_RETURN_A_CERTIFICATE` and `"certificate required"` as the filter pattern:
+  0 events in the gateway's and the manager's streams.
+- Positive control: the same window holds the step's gateway line `reloaded the client
+  certificate and pod CA bundle` and lines from the recreated manager after its `poolmgr
+  started at` time. Without both the scan is invalid (logs not delivered yet): repeat it.
+- On real pods, also read every pod proxy's `TLS handshake with ... failed` lines
+  (`/opt/loom/proxy-venv.log` on the pod, over SSH) over the whole window, before any
+  termination, teardown included. A pod terminated before its log was read over the whole
+  window (a replacement, a teardown, a restart) leaves the proxy half unmeasured for it:
+  the rollover's trust check is then partly, not pass.
+- A trust-reason line fails the rollover (see "Going back").
+- Record the counts and the controls with the rollover's results.
+
 ### Going back
 
 - **From step 1 (rollback 1->0)**: put `pod-ca-next` = `{}` and deploy (not a stage move:
@@ -299,7 +318,12 @@ the old pods' directories with their `proxy.log`: on SIGTERM the manager stops
 which terminates every pod and deletes its directory (`local.py:164-184`). So the
 proxy-side check sees each set of pods only until the next apply; the gateway's
 `upstream attempt failed` lines (CloudWatch) cover the whole run. Each gate can run as
-a Run Command (B20 ran every gate so); no interactive session is needed.
+a Run Command (B20 ran every gate so); no interactive session is needed. This copy still
+loses the lines written between the read and the recreate, so the proxy half is complete
+only if the manager keeps `proxy.log` (a poolmgr change), or a follower holds each file open
+from its pod's start (`tail -n +1 -f`, one per pod directory, started as it appears), with a
+positive control: each copy holds its proxy's start line and its last line before the
+recreate. B20 is partly for this reason (`docs/phase1-m3-acceptance.md`).
 
 m3-d's overhead probe (`loom-m3-acceptance`) trusts `/certs/ca.crt`, the signer alone: do
 not run it mid-rollover.

@@ -196,8 +196,17 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    secret's policy denies only `GetSecretValue` to you); it never reads the box's paths.
    `loom-deploy` prints neither the access key secret nor the derived password. After a
    rotation, delete the IAM user's old access key.
-4. Check (B4): each of the nine containers `describe-secret` shows a version. The user's
-   principal cannot read them: only the instance role can.
+4. Check (B4): each of the nine containers `describe-secret` shows a version. Then check,
+   do not assume, that your own principal cannot read any secret (only its reader role can,
+   `infra/aws/platform/secrets.tf`): with each of your profiles, `aws sts
+   get-caller-identity` (the expected principal) and `aws secretsmanager list-secrets`
+   showing all 14 `loom/platform/` secrets (M4's included); then for each, `describe-secret`
+   succeeds and `get-secret-value --secret-id loom/platform/<name> --query ARN --output
+   text` fails with `AccessDeniedException`. Only that error counts: any other answer
+   (`ResourceNotFoundException` for a secret with no version, an expired token, a region
+   error) leaves that secret unchecked. A read that is wrongly allowed still sends the
+   value to your machine (`--query` trims only the printout), so record the error codes
+   only. Until every secret answers so, B4 is partly (`docs/phase1-m3-acceptance.md`).
 
 ## 5. Images and the first deploy (B5, B6)
 
@@ -358,6 +367,43 @@ From the internet: `https://<domain>/signin` shows the product name in its title
 heading. Then, with the agent running, each alarm that began in ALARM (section 2) sends
 its OK mail.
 
+**Every release: the CloudWatch log scan (required from 2026-12-05).** m3-i scans the
+containers' logs only; the log group `/loom/platform` is scanned by hand. B26 scanned it
+once (2026-12-02, release 2b2c7fd); releases 7b07406, 076e3db and 9cf1e8d were not
+scanned. A release without the scan is "not scanned", never "checked".
+
+- When: after every full apply of a release sha not yet scanned on this box, in serving
+  mode m3 (mock pods, free), before any acceptance session or other use of that release;
+  and after every M4 session, over that session's window.
+- The release scan is B26's m3-i half, with the operator's read-only credentials and plain
+  `aws`:
+  1. Get a test org's API key for the scan (the user makes it in the web app, as for B26).
+     Send one request through `https://api.<domain>/v1` with a fresh random canary in the
+     prompt; note its request id and time.
+  2. At least 5 minutes later, run `aws logs filter-log-events --log-group-name
+     /loom/platform --start-time <request time - 60 s, in ms> --filter-pattern
+     '"<string>"'` for each of: the canary, its prefix, a fragment of the completion, the
+     key and its secret half. Expect 0 events each. Repeat on `/loom/platform/prometheus`
+     (the agent's metrics: no request text belongs there).
+  3. Positive control: the same window unfiltered has events in both groups, and the
+     request id is found in `/loom/platform` (metadata only). Without the control the scan
+     is invalid (logs not delivered yet): wait and repeat. Zero hits with no control is
+     never a pass.
+  4. Revoke the key.
+- The M4 session scan, over the session's window (start to teardown): the same search for
+  fragments of the session's prompts (the sets in `/var/lib/loom/acceptance/requests/`),
+  completion fragments in the session's report and the session's API keys. Positive
+  control: request ids from the session's report are found.
+- Record the release sha or the session, the window, each string's count and the control,
+  where that release's or session's results are recorded.
+- A hit fails the release: treat it as a leak. Roll back, rotate the key, and remove the
+  logging before the release is used again.
+- Free, and still possible: `/loom/platform` keeps 30 days, so the windows of 7b07406,
+  076e3db and 9cf1e8d (2026-12-02 to 2026-12-05, M4's 8B session included) can be scanned
+  until about 2027-01-01 (2026-12-02's events go first) for the acceptance and driver
+  prompts and the completion fragments in their reports, with the same positive control.
+  Record each release as scanned, with its counts, or as "not scanned".
+
 ## 6. The P4 rule, rollback, changing the name or domain
 
 **P4.** The gateway is updated before the pool manager in every release (the order above
@@ -447,7 +493,9 @@ ALARM mail arrives (record the minutes); start it: the OK mail arrives.
 - Prometheus the same way on 9090.
 - Logs: CloudWatch log group `/loom/platform` (30 days; the `awslogs` driver). No prompt,
   completion or key ever reaches them: the containers' logs are scanned by m3-i, and the
-  CloudWatch log group is checked by B26 (by hand, with operator credentials).
+  CloudWatch log group was checked by B26 once (2026-12-02, 2b2c7fd; by hand, with operator
+  credentials; 7b07406, 076e3db and 9cf1e8d not scanned) and is scanned on every release
+  and after every M4 session from 2026-12-05 on (section 5, "Every release").
 
 ## 10. M3 acceptance (B10-B19, B26)
 
@@ -496,7 +544,8 @@ loom_deploy status
 A payment made meanwhile arrives by Stripe's retry or a resend from the dashboard. Then
 run the acceptance again in full (a run cut short is not B10-B19 evidence).
 
-B26 runs m3-i's CloudWatch half (the only place it is checked) and repeats m3-p
+B26 runs m3-i's CloudWatch half (the only place it was checked until 2026-12-05; section 5's
+"Every release" scan repeats it on every release) and repeats m3-p
 independently, by hand with your own credentials and plain `aws` commands, not through
 `loom-deploy acceptance` (spec §13).
 
