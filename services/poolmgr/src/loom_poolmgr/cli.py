@@ -212,6 +212,7 @@ async def _run(settings: PoolmgrSettings) -> int:
         local = LocalServing(
             cold_start_s=settings.poolmgr_local_cold_start_s,
             root=state / "pods",
+            log_archive=state / "pod-logs",
             host=host,
             bind="127.0.0.1" if host in ("127.0.0.1", "localhost") else "0.0.0.0",
         )

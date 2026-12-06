@@ -85,6 +85,20 @@ also has the upstream timing (contracts §9 "Network timing"): `pre_dispatch_ms`
 `upstream_local_port` (which connection carried it); gated figures are computed from
 these, not from the matching histograms.
 
+Each failed upstream attempt logs `upstream attempt failed` with `request_id`, `model`,
+`replica`, `error` (the exception's class, or `status 502`, `bad JSON`, `timeout`) and,
+so that a rejected pod certificate reads differently from a refused connection
+(`loom_gateway/upstream_error.py`): `reason` (the message and what it wraps, at most 600
+characters, the pod token and raw protocol bytes cut out), `tls` (`verify_failed`,
+`peer_alert`, `tls_error` or null), `tls_reason` (OpenSSL's code), `trust` (a trust
+failure) and `probe` (false). A pod CA rollover's trust scan filters CloudWatch with
+`{ $.msg = "upstream attempt failed" && $.trust IS TRUE }`. Its positive control is the
+trust probe (`loom_gateway/trust_probe.py`): a file `trust-probe` holding
+`{"url": "https://<host>[:port]/...", "server_name": "<name>"}` in the settle spool's
+directory makes the gateway send one GET through its upstream client (pod TLS context, no
+pod token) and log the result as the same line with `replica` `trust-probe` and `probe`
+true (`docs/runbook-pod-ca.md`, "Trust scan, every rollover").
+
 ## Tests
 
 ```

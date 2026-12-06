@@ -19,8 +19,9 @@
 - `LOOM_POOLMGR_LOCAL_HOST`: `provider: local`, the host the gateway reaches the local
   pods' proxies at (127.0.0.1; any other value makes them listen on all interfaces);
 - `LOOM_POOLMGR_STATE_DIR`: where the manager keeps its per-pod SSH known_hosts files
-  (and, in dev, a generated SSH key and CA); required outside dev (known_hosts must
-  survive a restart), a temporary directory in dev when unset;
+  (and, in dev, a generated SSH key and CA; with `provider: local`, the pods' directories
+  in `pods/` and their archived proxy logs in `pod-logs/`); required outside dev
+  (known_hosts must survive a restart), a temporary directory in dev when unset;
 - `LOOM_POOLMGR_ALLOW_CIDRS`: dev only, `provider: local` only: comma-separated CIDRs
   added to the local pods' proxy allowlist (compose: its network's fixed subnet, so the
   gateway container reaches them while `gateway_egress_cidrs` stays empty);

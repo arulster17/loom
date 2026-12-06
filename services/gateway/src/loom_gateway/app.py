@@ -61,6 +61,7 @@ from loom_gateway.request_body import (
 from loom_gateway.routing import Router, upstream_client
 from loom_gateway.settings import GatewaySettings
 from loom_gateway.spool import SettleSpool, default_spool_path
+from loom_gateway.trust_probe import TrustProbe, probe_path
 from loom_platform import errors
 from loom_platform.auth import AuthRecord
 from loom_platform.db import open_pool
@@ -130,6 +131,7 @@ class Gateway:
         self._listener: asyncio.Task[None] | None = None
         self._calls = 0  # generate() calls in progress (a stream's ends at its first byte)
         self._releases: set[asyncio.Task[None]] = set()  # releases of lost reserves
+        self.trust_probe: TrustProbe | None = None
 
     async def start(self) -> None:
         s = self.settings
@@ -172,6 +174,12 @@ class Gateway:
         self.spool.open()
         self.spool.start()
         self.proxy = Proxy(s, self.limiter, self.router, self.client, self.metrics, self.spool)
+        # The rollover's positive control (loom_gateway.trust_probe): a request file next to
+        # the settle spool asks for one handshake through the upstream client.
+        path = probe_path(s.settle_spool_path)
+        if path is not None:
+            self.trust_probe = TrustProbe(self.client, path)
+            self.trust_probe.start()
         if s.auth_listen:
             self._listener = asyncio.create_task(self.auth.listen_forever(s.database_url))
             try:
@@ -214,6 +222,8 @@ class Gateway:
         # Upstream bodies still being read after a [DONE]: cancelled, each closing its
         # connection, before the client's pool closes under them.
         await self.proxy.close_drains()
+        if self.trust_probe is not None:
+            await self.trust_probe.stop()
         await self.client.aclose()
         await self.pg.close()
         await self.redis.aclose()
