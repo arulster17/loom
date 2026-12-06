@@ -43,14 +43,21 @@ class SseServer:
     accepted: int = 0
     requests: int = 0
     _server: asyncio.Server | None = field(default=None, repr=False)
+    _handlers: set[asyncio.Task[None]] = field(default_factory=set, repr=False)
 
     async def __aenter__(self) -> SseServer:
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
         return self
 
     async def __aexit__(self, *exc: object) -> None:
+        """Ends the handlers still open (one may sleep in `end_delay_s`): since Python
+        3.12.1 `wait_closed` waits for every connection, which would add that sleep to
+        the test."""
         assert self._server is not None
         self._server.close()
+        for task in self._handlers:
+            task.cancel()
+        await asyncio.gather(*self._handlers, return_exceptions=True)
         await self._server.wait_closed()
 
     @property
@@ -61,6 +68,9 @@ class SseServer:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.accepted += 1
+        me = asyncio.current_task()
+        assert me is not None
+        self._handlers.add(me)
         try:
             while True:
                 head = await reader.readuntil(b"\r\n\r\n")
@@ -96,9 +106,10 @@ class SseServer:
                     await asyncio.sleep(self.end_delay_s)
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
             pass
         finally:
+            self._handlers.discard(me)
             writer.close()
 
 
@@ -118,8 +129,10 @@ async def test_sequential_streams_share_one_connection() -> None:
 
 async def test_open_loop_opens_no_more_connections_than_requests_in_flight() -> None:
     """20 requests 50 ms apart against a fast server: the pool reuses its connections, so
-    the server accepts at most as many as were ever in flight at once (before: 20), and
-    the generator counts the same connections."""
+    the server accepts at most as many as can be in flight at once (`max_inflight`, 8;
+    before the fix: 20, one per request), and the generator counts the same
+    connections. Usually 1 or 2; a stall of the shared event loop can put more requests
+    in flight at once, so the bound is the pool's size, not the usual count."""
     async with SseServer() as srv:
         res = await native.run_open_loop(
             srv.url,
@@ -134,7 +147,7 @@ async def test_open_loop_opens_no_more_connections_than_requests_in_flight() -> 
         )
     assert all(r.status is RequestStatus.OK for r in res.records)
     assert srv.requests == 20
-    assert srv.accepted <= 3  # in flight at once: 1 or 2 here; never one per request
+    assert 1 <= srv.accepted <= 8  # never one per request (20)
     assert res.meta["connections"]["new_total"] == srv.accepted
     assert 0 <= res.meta["connections"]["new_in_window"] <= srv.accepted
     assert res.meta["peak_inflight_window"] >= 1
@@ -168,7 +181,8 @@ async def test_a_late_terminator_is_waited_for_at_most_the_drain_time(
         took = time.perf_counter() - t0
         second = await send(http, srv.url, req(1), t0, timeout_s=10)
     assert first.status is RequestStatus.OK and second.status is RequestStatus.OK
-    assert first.finished_at_s is not None and first.finished_at_s < took
+    # The record ends at [DONE]; the 0.2 s drain after it is outside its latency.
+    assert first.finished_at_s is not None and took - first.finished_at_s >= 0.15
     assert took < 2.5  # the 3 s terminator was not waited for
     assert srv.accepted == 2
 
@@ -179,10 +193,13 @@ async def test_the_request_timeout_during_the_drain_keeps_the_record_ok(
     """`timeout_s` firing after `[DONE]`, while the client waits for the terminator,
     must not turn a complete answer into a TIMEOUT."""
     monkeypatch.setattr(openai_stream, "DRAIN_AFTER_DONE_S", 10.0)
-    async with SseServer(end_delay_s=5.0) as srv, httpx.AsyncClient(trust_env=False) as http:
-        rec = await send(http, srv.url, req(0), time.perf_counter(), timeout_s=0.5)
+    async with SseServer(end_delay_s=6.0) as srv, httpx.AsyncClient(trust_env=False) as http:
+        t0 = time.perf_counter()
+        rec = await send(http, srv.url, req(0), t0, timeout_s=2.0)
+        took = time.perf_counter() - t0
     assert rec.status is RequestStatus.OK and rec.error is None
     assert rec.completion_tokens == 2
+    assert took < 5.0  # the timeout ended the drain, not the 6 s terminator
 
 
 async def test_an_error_event_still_closes_at_once() -> None:

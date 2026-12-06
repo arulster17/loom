@@ -206,9 +206,11 @@ def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Pa
     assert "stopped" not in out, out
     s = out["summary"]
     assert s["counts"]["ok"] == len([a for a in range(12) if 0.1 * a >= 0.3])
-    # Sequential at 100 ms apart on a 30 ms answer: one kept-alive connection.
-    assert srv.accepted == 1 and out["connections"]["new_total"] == 1
-    assert out["connections"]["new_in_window"] == 0
+    # 100 ms apart on a ~30 ms answer: usually one kept-alive connection; a stall of
+    # the loop can overlap a few requests, never one connection per request (12).
+    conns = out["connections"]
+    assert srv.accepted == conns["new_total"] and 1 <= conns["new_total"] <= 3
+    assert 0 <= conns["new_in_window"] <= conns["new_total"] - 1  # the first is in warm-up
     assert out["requests_in_window"] == 9 and len(out["headers_ms"]) >= 8
     assert len(out["first_byte_ms"]) == len(out["headers_ms"])
     assert all(f >= h for h, f in zip(out["headers_ms"], out["first_byte_ms"], strict=True))
@@ -226,7 +228,7 @@ def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Pa
     if sys.platform == "linux":
         assert len(out["rtt_per_request_ms"]) == len(out["headers_ms"])
         assert all(v > 0 for v in out["rtt_per_request_ms"])
-        assert len(out["rtt_per_connection_ms"]) == 1
+        assert 1 <= len(out["rtt_per_connection_ms"]) <= conns["new_total"]
 
 
 def test_a_stop_marker_before_the_start_means_no_run(tmp_path: Path) -> None:
@@ -308,6 +310,7 @@ def test_the_preflight_sees_one_connection_and_the_salt_accepted() -> None:
     assert out["ok"] == out["requests"] == 3 and out["statuses"] == [200, 200, 200]
     assert out["new_connections"] == 1 and srv.accepted == 1
     assert out["cache_salt"] == "accepted" and out["first_byte_read"] == 3
+    assert out["cached_read"] == 3  # usage carries prompt_tokens_details.cached_tokens
     assert out["bench_drains"] is True and out["bench_keepalive"] is True
     if sys.platform == "linux":
         assert out["min_rtt_read"] == 3

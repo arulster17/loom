@@ -23,7 +23,9 @@ through the gateway cut after its first event, which makes the gateway close the
 connection that carried it. That the next request through the gateway opened exactly one
 new connection is checked on its metrics (`--gateway-metrics`), and an epoch counts as
 rotated only then. `WARM_PER_EPOCH` unmeasured pairs follow, so the handshakes stay out of
-the measured times. Nothing is subtracted from either path.
+the measured times. Nothing is subtracted from either path. The probe stops after the
+first epoch whose rotation was not verified (`stopped_early`): that result cannot pass,
+and each further epoch could spend `ROTATE_WINDOW_S` more on hang-ups.
 
     python overhead_probe.py --api-key loom_sk_... --pairs 300
 """
@@ -274,6 +276,11 @@ def run_pairs(
         d += ed
         g += eg
         i += n
+        if not rotated:
+            # The epoch's rotation was not verified, so the result cannot pass (C11);
+            # going on would spend up to `ROTATE_WINDOW_S` of pod time per epoch.
+            epochs[-1]["stopped_here"] = True
+            break
     return d, g, epochs
 
 
@@ -307,6 +314,7 @@ def report(
     rtts = [e["direct_min_rtt_ms"] for e in epochs if e["direct_min_rtt_ms"] is not None]
     out.update(
         epochs=len(epochs),
+        stopped_early=any(e.get("stopped_here") for e in epochs),
         gateway_rotations_verified=sum(1 for e in epochs if e["rotated"]),
         gateway_metrics_read=not getattr(paths, "metrics_failed", False),
         rotation_tries=getattr(paths, "rotation_tries", None),

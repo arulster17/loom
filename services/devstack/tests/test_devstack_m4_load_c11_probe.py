@@ -7,9 +7,10 @@ rotation verified on its connection counter, and the report's p99s and direct RT
 from __future__ import annotations
 
 import socket
+import ssl
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any
 
 import httpx
@@ -80,10 +81,17 @@ def test_with_rotation_each_epoch_starts_on_new_connections() -> None:
     assert probe.report(d, g, epochs, FakePaths(rotate_ok=False))["gateway_metrics_read"]
 
 
-def test_unverified_rotations_are_counted() -> None:
+def test_the_probe_stops_after_the_first_unverified_rotation() -> None:
+    """That result cannot pass C11; going on could spend `ROTATE_WINDOW_S` of pod time on
+    hang-ups in each of the remaining epochs."""
     paths = FakePaths(rotate_ok=False)
-    d, g, epochs = probe.run_pairs(paths, 40, warmup=0, rotate_every=20)
-    assert probe.report(d, g, epochs, paths)["gateway_rotations_verified"] == 0
+    d, g, epochs = probe.run_pairs(paths, 400, warmup=0, rotate_every=20)
+    assert len(d) == len(g) == 20 and paths.calls.count("rotate") == 1
+    out = probe.report(d, g, epochs, paths)
+    assert out["epochs"] == 1 and out["gateway_rotations_verified"] == 0
+    assert out["stopped_early"] is True and out["pairs"] == 20
+    assert probe.report(*probe.run_pairs(FakePaths(), 40, warmup=0, rotate_every=20),
+                        FakePaths())["stopped_early"] is False  # fmt: skip
 
 
 def page(connects: float, model: str = "qwen3-8b") -> str:
@@ -182,3 +190,58 @@ def test_min_rtt_is_read_from_a_loopback_connection() -> None:
     finally:
         srv.shutdown()
     assert rtt is not None and 0 < rtt < 50
+
+
+class _Chat(BaseHTTPRequestHandler):
+    """Answers every POST with a small JSON body, keep-alive; counts connections."""
+
+    protocol_version = "HTTP/1.1"
+    accepted = 0
+
+    def setup(self) -> None:
+        type(self).accepted += 1
+        super().setup()
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        body = b'{"choices": []}'
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def test_the_direct_path_counts_its_real_connections_and_renews_them() -> None:
+    """C11 gates `direct_new_connections == epochs`: the count comes from httpcore's
+    trace on real sockets, and `fresh_direct` really opens a new connection."""
+    _Chat.accepted = 0
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Chat)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    paths = probe.HttpPaths(
+        tls=ssl.create_default_context(),
+        direct_url=f"http://127.0.0.1:{srv.server_port}/v1/chat/completions",
+        server_name="pod1",
+        token="t",
+        gw_url="http://127.0.0.1:9/v1/chat/completions",
+        api_key="k",
+        body={"messages": []},
+        model="qwen3-8b",
+        metrics_url=None,
+    )
+    try:
+        for _ in range(3):
+            paths.via_pod()
+        assert paths.direct_connects == 1
+        paths.fresh_direct()
+        paths.via_pod()
+        paths.via_pod()
+    finally:
+        paths.close()
+        srv.shutdown()
+        srv.server_close()
+    assert paths.direct_connects == 2 and _Chat.accepted == 2

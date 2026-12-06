@@ -654,24 +654,25 @@ def test_c0_takes_a_serving_balance_up_to_50(
     assert (ctx.acceptance_dir / START_FILE).exists()
 
 
-@pytest.mark.parametrize(("balance", "ok"), [("21.05", True), ("21.049999", False)])
+@pytest.mark.parametrize(("balance", "ok"), [("21.7517", True), ("21.7516", False)])
 def test_the_70b_c0_needs_a_balance_of_at_least_the_sessions_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: str, ok: bool
 ) -> None:
     # P5: RunPod stops the pods when the balance runs out, so C0 takes no less than the
-    # session's own plan: on the 70B the reaper's tail, 2.5 h x $8.42/h = $21.05 (§6).
+    # session's own plan: on the 70B its box and a lease, 9300 s x $8.42/h = $21.7517
+    # (§6; above the reaper's tail, $21.05).
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
     ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
     confirm = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
     answer_manual(ctx, k.clock, "c0", {**confirm, "balance_usd": balance}, at=5)
     res = m4.run_item(ctx, "c0", m4.c0)
-    assert res.numbers["plan"]["estimate_usd"] == "21.0500"
+    assert res.numbers["plan"]["estimate_usd"] == "21.7517"
     if ok:
         assert res.status == "PASS", res.notes
     else:
         assert res.status == "FAIL"
-        assert any("< the session's plan $21.05" in n for n in res.notes), res.notes
+        assert any("< the session's plan $21.7517" in n for n in res.notes), res.notes
         assert not M4Start.load(ctx.acceptance_dir / START_FILE).fp8_smoke_runs
 
 
@@ -756,6 +757,23 @@ def test_a_paid_c0_refuses_a_local_rehearsal_report() -> None:
     assert got == ["the rehearsal report is a local one (--local, the dev stack), not the box's"]
     box = {**local, "session": {"gateway_url": PUBLIC}}
     assert m4.check_rehearsal(box, RELEASE, "example.test") == []
+
+
+@pytest.mark.parametrize("dropped", [("c10",), ("c11",), ("c10", "c11", "c18")])
+def test_a_paid_c0_refuses_a_rehearsal_that_skipped_items(dropped: tuple[str, ...]) -> None:
+    """Every rehearsal item must be in the report and PASS: a `rehearse --only c1` report
+    (no C10 with both paths and their preflights, no C11) does not open a paid session."""
+    doc = {
+        "release": RELEASE,
+        "passed": True,
+        "stop": None,
+        "items": [i for i in items_of("rehearse") if i["item"] not in dropped],
+        "session": {"gateway_url": PUBLIC},
+    }
+    got = m4.check_rehearsal(doc, RELEASE, "example.test")
+    assert got == [
+        f"the rehearsal of this release did not run every item: {sorted(dropped)} missing"
+    ]
 
 
 @pytest.mark.parametrize(

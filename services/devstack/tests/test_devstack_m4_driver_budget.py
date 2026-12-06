@@ -207,10 +207,10 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
         lease_ttl_s=1200,
         smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
     )
-    assert v70.ok and v70.session_s == 7800
-    # The 70B's box and a lease (9000 s) are the reaper's tail exactly, so a wake whose
-    # manager is lost before the container starts still sets the estimate: $21.05.
-    assert v70.estimate_micros == usd_micros("21.05")
+    assert v70.ok and v70.session_s == 8100
+    # The 70B's box and a lease (9300 s) are above the reaper's tail (9000 s): 9300 s at
+    # $8.42/h, $21.7517.
+    assert v70.estimate_micros == usd_micros("21.751666666666")
     assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 0
     # A retried smoke: both runs count in M4-to-date.
     retried = m4.plan_verdict(
@@ -244,17 +244,20 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
 
 @pytest.mark.parametrize(
     ("phase", "full", "short", "edge_full", "edge_short"),
-    [("8b", "3.422", "2.90", "29.078", "29.60"), ("70b", "21.05", "21.05", "13.02", "13.02")],
+    [
+        ("8b", "3.422", "2.90", "29.078", "29.60"),
+        ("70b", "21.751666666666", "21.05", "12.318333", "13.02"),
+    ],
 )
 def test_the_plan_is_the_box_or_the_reaper_tail(
     phase: str, full: str, short: str, edge_full: str, edge_short: str
 ) -> None:
-    # §6 "Bounds": every session wakes a pod and counts at least the reaper's tail. The
-    # 8B's box and a lease (10620 s, §9 Q10's longer C10) are above the tail, so its full
-    # session costs more than a short one; the 70B's are the tail exactly, so fewer steps
-    # do not lower its estimate. The open cap at the edge: the 8B's $32.50 less the
-    # estimate; before the 70B the smoke passed at $0.93, so r is 0 and the pods' edge is
-    # $35 - $0.93 - $21.05 = $13.02.
+    # §6 "Bounds": every session wakes a pod and counts at least the reaper's tail. Both
+    # boxes and a lease (8B 10620 s, 70B 9300 s; §9 Q10's longer C10) are above the tail
+    # (9000 s), so a full session costs more than a short one, which counts the tail. The
+    # open cap at the edge: the 8B's $32.50 less the estimate; before the 70B the smoke
+    # passed at $0.93, so r is 0 and the pods' edge is $35 - $0.93 - the estimate
+    # ($12.3183 for the full session, $13.02 for a short one).
     smoke = [SmokeRun("r1", Decimal("0.93"))] if phase == "70b" else []
     start = M4Start(started_at=T0 - 5 * HOUR)
     for items, tail, edge in (
@@ -268,17 +271,17 @@ def test_the_plan_is_the_box_or_the_reaper_tail(
             assert v.ok is ok
 
 
-@pytest.mark.parametrize(("phase", "slack"), [("8b", 120), ("70b", 150)])
+@pytest.mark.parametrize(("phase", "slack"), [("8b", 120), ("70b", 450)])
 def test_each_time_box_holds_the_steps_and_one_c10_rerun(phase: str, slack: int) -> None:
-    """§3, §6: the box holds the session's steps and one C10 re-run with the slack the
-    earlier boxes had (8B 120 s), not a second re-run (a miss then an invalid attempt is
-    cut by the box, as before)."""
+    """§3, §6: the box holds the session's steps and one C10 re-run with the slack each
+    box had before §9 Q10 (8B 7200 = 6000 + 1080 + 120 s, 70B 6000 = 4650 + 900 + 450 s),
+    not a second re-run (a miss then an invalid attempt is cut by the box, as before)."""
     steps = m4.session_steps(phase, m4.run_order(phase))
     total = sum(s.planned_s for s in steps)
     c10 = next(s.planned_s for s in steps if s.key == "c10")
     assert TIME_BOX_S[phase] == total + c10 + slack
     assert TIME_BOX_S[phase] < total + 2 * c10
-    assert TIME_BOX_S["70b"] + 1200 == REAPER_TAIL_S
+    assert TIME_BOX_S[phase] + 1200 > REAPER_TAIL_S
 
 
 @pytest.mark.parametrize(("phase", "planned"), [("8b", 2160), ("70b", 1890)])

@@ -39,10 +39,11 @@ WORDS = (
     "meadow nickel orchid pepper quartz raven saffron tundra umber violet willow xenon"
 ).split()
 # A profile: TTFT and TPOT (s), output tokens, send lag (s), saturated count, failed
-# requests (the first `fail` get a 502), and the connection counts the client reports.
+# requests (the first `fail` get a 502), the connection counts the client reports and the
+# cached prompt share (the gateway always reports cached tokens; None: no usage details).
 PROFILE = {
     "ttft": 0.30, "tpot": 0.030, "tokens": 400, "lag": 0.0, "saturated": 0, "fail": 0,
-    "new_in_window": 2, "loop_lag_p99": 2.0, "cached": None,
+    "new_in_window": 2, "loop_lag_p99": 2.0, "cached": 0.0,
 }  # fmt: skip
 DIRECT = {**PROFILE, "ttft": 0.295, "rtt_ms": [20.0, 21.0, 22.0, 24.0], "cpu": [30.0] * 3}
 
@@ -150,7 +151,15 @@ class FakeLoad:
         **kw: Any,
     ) -> RunResult:
         p = {**PROFILE, **self.profiles[min(len(self.calls), len(self.profiles) - 1)]}
-        self.calls.append({"base_url": base_url, "n": len(arrivals), **kw})
+        self.calls.append(
+            {
+                "base_url": base_url,
+                "n": len(arrivals),
+                "arrivals": [float(a) for a in arrivals],
+                "request_ids": [r.request_id for r in requests[: len(arrivals)]],
+                **kw,
+            }
+        )
         return RunResult(
             records=records(requests, arrivals, kw["warmup_s"], p),
             mode=LoadMode.OPEN_LOOP,
@@ -171,24 +180,32 @@ class FakeLoad:
 
 
 class FakeClosedLoop:
-    """The gateway preflight's closed loop: `n` OK records, `client_new` connections."""
+    """The gateway preflight's closed loop: `n` records, all at `status` (or, per call,
+    the next of `statuses`, the last repeating), `client_new` connections."""
 
     def __init__(self, client_new: int = 1, status: int = 200) -> None:
         self.client_new = client_new
         self.status = status
+        self.statuses: list[list[int]] = []
         self.calls: list[dict[str, Any]] = []
 
     async def __call__(
         self, base_url: str, requests: Sequence[PreparedRequest], **kw: Any
     ) -> RunResult:
         self.calls.append({"base_url": base_url, "requests": list(requests), **kw})
+        n = kw["num_requests"]
+        codes = (
+            self.statuses[min(len(self.calls), len(self.statuses)) - 1]
+            if self.statuses
+            else [self.status] * n
+        )
         recs = []
-        for i, req in enumerate(requests[: kw["num_requests"]]):
+        for i, req in enumerate(requests[:n]):
             rec = RequestRecord(
                 request_id=req.request_id,
-                status=RequestStatus.OK if self.status == 200 else RequestStatus.ERROR,
+                status=RequestStatus.OK if codes[i] == 200 else RequestStatus.ERROR,
                 sent_at_s=float(i),
-                http_status=self.status,
+                http_status=codes[i],
             )
             recs.append(rec)
         return RunResult(
@@ -298,7 +315,7 @@ def _data(stdin: str) -> dict[str, Any]:
 PREFLIGHT_OK = {
     "statuses": [200, 200, 200], "ok": 3, "new_connections": 1, "min_rtt_read": 3,
     "first_byte_read": 3, "requests": 3, "cache_salt": "accepted", "bench_drains": True,
-    "bench_keepalive": True,
+    "bench_keepalive": True, "cached_read": 3,
 }  # fmt: skip
 
 

@@ -35,7 +35,7 @@ cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h),
 exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
 with a 630 s fallback terminate from the poolmgr container, a failed or terminated row
 while waiting for readiness stops the wake, a 30 min no-capacity wait, the
-time boxes from the first create (8B 157 min, 70B 130 min), MANUAL steps at most 300 s,
+time boxes from the first create (8B 157 min, 70B 135 min), MANUAL steps at most 300 s,
 and the one-a-minute canaried trickle between steps, paused in counter windows.
 
 Items live in four modules (`m4_items_tls`, `m4_items_usage`, `m4_items_pod`,
@@ -722,10 +722,11 @@ def check_rehearsal(
     """§4 C0, §3 step 1: a paid session needs the free rehearsal's report for this
     release, run on the box (not `--local`) through the public URL (its C5a and C5b
     measure Caddy, Docker's NAT and both TCP legs: the C5b gate rests on it), not stopped,
-    and every item PASS (it covers the driver and the control-plane paths on the same
-    commit). One exception (§3 step 1): a C5b that FAILed because its measured cut did not
-    come under 6 MB (`c5b_measured_off`) does not block the paid sessions; `c5b_gate` then
-    switches their C5b off (recorded NOT RUN; C5a still runs) until a re-plan."""
+    and every item of `REHEARSE_ITEMS` present and PASS (it covers the driver and the
+    control-plane paths on the same commit). One exception (§3 step 1): a C5b that FAILed
+    because its measured cut did not come under 6 MB (`c5b_measured_off`) does not block
+    the paid sessions; `c5b_gate` then switches their C5b off (recorded NOT RUN; C5a still
+    runs) until a re-plan."""
     if rehearsal is None:
         return ["no rehearsal report (m4-rehearse.json): run `loom-m4-acceptance rehearse`"]
     got = str(rehearsal.get("release") or "")
@@ -750,6 +751,11 @@ def check_rehearsal(
     ]
     if not items or failed:
         out.append(f"the rehearsal of this release did not pass: {failed or 'no items'}")
+    # Every rehearsal item, not only those the report holds: a `rehearse --only c1` report
+    # has no C10 (both paths and their preflights) and no C11 (§9 Q10).
+    missing = sorted(REHEARSE_ITEMS - {str(i.get("item")) for i in items})
+    if items and missing:
+        out.append(f"the rehearsal of this release did not run every item: {missing} missing")
     if rehearsal.get("stop"):
         out.append(f"the rehearsal stopped ({(rehearsal.get('stop') or {}).get('reason')})")
     return out

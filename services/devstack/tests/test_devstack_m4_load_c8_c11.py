@@ -198,8 +198,14 @@ def test_c11_fails_at_ten_ms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         ({"gateway_metrics_read": False}, "could not read the gateway's metrics"),
         ({"direct_new_connections": 21}, "opened 21 connections in 20 epochs"),
         ({"epochs": None, "gateway_rotations_verified": None}, "renewed in None of None"),
+        (
+            {"pairs": 60, "epochs": 3, "gateway_rotations_verified": 2,
+             "direct_new_connections": 3, "stopped_early": True},
+            "stopped after 60 of 400 pairs",
+        ),
+        ({"pairs": 380}, "measured 380 pairs, not 400"),
     ],
-)
+)  # fmt: skip
 def test_c11_fails_when_the_connections_were_not_renewed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over: dict[str, Any], message: str
 ) -> None:

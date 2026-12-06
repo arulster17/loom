@@ -530,6 +530,8 @@ async def _preflight(d: dict[str, Any], salt: str | None, ssl_context: Any) -> d
         "new_connections": (result.meta.get("connections") or {}).get("new_total"),
         "min_rtt_read": sum(1 for s in transport.samples if s.min_rtt_s is not None),
         "first_byte_read": sum(1 for s in transport.samples if s.first_byte is not None),
+        # Usage with prompt_tokens_details.cached_tokens: the prefix-cache rule needs it.
+        "cached_read": sum(1 for r in result.records if r.cached_prompt_tokens is not None),
         "requests": len(result.records),
     }
 

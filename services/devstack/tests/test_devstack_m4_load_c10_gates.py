@@ -24,15 +24,17 @@ from loom_devstack import m4_items_load as load
 LAB = load.lab_figures("8b", [REPO])  # TTFT p95 high 360.854, TPOT high 42.681, tok/s lo 627.6
 
 
-def summary(ttft_s: float, *, tpot_s: float = 0.030, fail: int = 0) -> RunSummary:
+def summary(
+    ttft_s: float, *, tpot_s: float = 0.030, fail: int = 0, tokens: int = 400
+) -> RunSummary:
     reqs = [{"request_id": f"r{i}"} for i in range(40)]
     arrivals = [0.25 * i for i in range(40)]
-    p = {**PROFILE, "ttft": ttft_s, "tpot": tpot_s, "fail": fail}
+    p = {**PROFILE, "ttft": ttft_s, "tpot": tpot_s, "fail": fail, "tokens": tokens}
     return summarize_run(records(reqs, arrivals, 1.0, p), window_s=9.0, gpus=1)
 
 
 def rep(
-    path: str, n: int, *, new: int = 2, requests: int = 36, lag: float = 2.0,
+    path: str, n: int, *, new: int | None = 2, requests: int = 36, lag: float | None = 2.0,
     cached: float | None = 0.0, ttft: float | None = None, invalid: list[str] | None = None,
     invalid_new: list[str] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
@@ -57,7 +59,7 @@ def rep(
 def attempt(
     g_ttft: float, d_ttft: float, *, r_hist: float = 23.5, r_raw: float | None = 21.0,
     reps: list[dict[str, Any]] | None = None, rehearsal: bool = False, lab: Any = LAB,
-    g_fail: int = 0,
+    g_fail: int = 0, d_tpot: float = 0.030, d_tokens: int = 400,
 ) -> dict[str, Any]:  # fmt: skip
     a: dict[str, Any] = {
         "reps": reps
@@ -68,7 +70,7 @@ def attempt(
     judge.judge_attempt(
         a,
         [summary(g_ttft / 1000, fail=g_fail)] * 3,
-        [summary(d_ttft / 1000)] * 3,
+        [summary(d_ttft / 1000, tpot_s=d_tpot, tokens=d_tokens)] * 3,
         rtt_hist_p95_ms=r_hist,
         raw_rtt=raw,
         lab=lab,
@@ -133,6 +135,19 @@ def test_b_is_the_gateways_ten_ms(over: float, verdict: str) -> None:
     assert a["verdict"] == verdict, a["misses"]
     if verdict == "miss":
         assert a["misses"] == [f"(b) gateway TTFT p95 {300.0 + over} > 310.000"]
+
+
+def test_a_gates_the_direct_paths_tpot_and_tok_s_against_the_lab() -> None:
+    """(a) is not TTFT alone: a direct path slower per token than the Lab's high, or with
+    less output than the Lab's low, misses although the gateway path passes (c) and (b)."""
+    a = attempt(300.0, 295.0, d_tpot=0.050)
+    assert a["verdict"] == "miss" and a["gates"]["c"]["tpot_p95_ms"]["pass"]
+    assert a["misses"] == ["(a) direct TPOT p95 50.0 > 42.681"]
+    # 36 measured requests x 100 tokens in 9 s: 400 tok/s, below the Lab's low (627.6).
+    a = attempt(300.0, 295.0, d_tokens=100)
+    assert a["verdict"] == "miss" and a["gates"]["c"]["output_tok_s"]["pass"]
+    assert a["misses"] == ["(a) direct output tok/s 400.0 < 627.574"]
+    assert a["gates"]["a"]["output_tok_s"]["pass"] is False
 
 
 def test_c_is_kept_when_the_raw_rtt_is_above_the_histograms() -> None:
@@ -244,6 +259,32 @@ def test_the_direct_generators_loop_may_not_lag_more_than_the_gateway_clients(
     reps = [rep(p, n, lag=d_lag if p == "direct" else 2.0) for n in range(3)
             for p in ("direct", "gateway")]  # fmt: skip
     assert (attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid") is invalid
+
+
+@pytest.mark.parametrize(
+    ("path", "field", "reason"),
+    [
+        ("direct", "new", "no count of the direct path's new connections"),
+        ("gateway", "new", "no count of the gateway's upstream new connections"),
+        ("direct", "lag", "no loop-lag figure for the direct generator"),
+        ("gateway", "lag", "no loop-lag figure for the gateway path's client"),
+        ("direct", "cached", "no cached prompt share on the direct path"),
+        ("gateway", "cached", "no cached prompt share on the gateway path"),
+    ],
+)
+def test_a_missing_like_for_like_figure_is_invalid_never_a_pass(
+    path: str, field: str, reason: str
+) -> None:
+    """A guard that cannot be checked does not pass: the attempt is new-invalid (after
+    (c), so an old-rule miss stays a miss)."""
+    reps = [rep(p, n, **({field: None} if p == path else {})) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 295.0, reps=reps)
+    assert a["verdict"] == "invalid"
+    assert any(reason in r for r in a["invalid_reasons"]), a["invalid_reasons"]
+    if field == "new":
+        assert a["gates"]["r"]["pass"] is False and not a["misses"]
+    assert attempt(500.0, 295.0, reps=reps)["verdict"] == "miss"
 
 
 def test_the_rehearsal_gates_errors_and_reuse_and_records_b() -> None:

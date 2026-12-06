@@ -11,6 +11,7 @@ and substrings handed to C8, C9 and C12, and the secrets rule. The gates' own lo
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from pathlib import Path
 from typing import Any
@@ -139,10 +140,17 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert n["lab"]["ttft_p95_ms"]["hi"] == pytest.approx(360.854)
     assert set(n["rules"]) == {"a", "b", "c", "r", "order"}
     attempt = n["attempts"][0]
-    # ABBA then AB: each plan on both paths, the engine's drift shared.
+    # G D | D G | D G: each plan on both paths, each path at the same mean position (the
+    # engine's drift shared), and never two gateway repetitions in a row.
     assert attempt["order"] == [
-        "direct 0", "gateway 0", "gateway 1", "direct 1", "direct 2", "gateway 2",
+        "gateway 0", "direct 0", "direct 1", "gateway 1", "direct 2", "gateway 2",
     ]  # fmt: skip
+    paths = [o.split()[0] for o in attempt["order"]]
+    assert all(not (a == b == "gateway") for a, b in itertools.pairwise(paths))
+    assert (
+        sum(i for i, p in enumerate(paths) if p == "gateway")
+        == sum(i for i, p in enumerate(paths) if p == "direct") + 1
+    )  # G 0+3+5 = 8, D 1+2+4 = 7: as D G | G D | D G (1+2+5, 0+3+4)
     assert attempt["verdict"] == "pass" and attempt["rtt_p95_ms"] == pytest.approx(23.5)
     assert attempt["bounds"]["ttft_p95_ms_max"] == pytest.approx(360.854 + 23.5 + 10)
     est = attempt["estimates"]
@@ -186,9 +194,16 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert len(salts) == 3
     first = box.direct_calls[0]["data"]
     assert first["url"] == "https://198.51.100.7:40001" and first["server_name"] == "pod1"
-    assert first["arrivals"] == pytest.approx(fake.calls[0]["n"] * [0.0], abs=1e9)
-    assert len(first["requests"]) == fake.calls[0]["n"]
+    assert first["token"] == TOKEN  # on the direct script's stdin (argv checked below)
     assert first["requests"][0]["payload"]["messages"][0]["content"] == prompt(0, 0)
+    # Each pair (rep i on both paths, in either order) sends the same requests at the
+    # same times: the direct path gets rep i's plan, not another rep's.
+    assert len({tuple(c["arrivals"]) for c in fake.calls}) == 3  # the reps differ
+    for i, (gw_call, d_call) in enumerate(zip(fake.calls, box.direct_calls, strict=True)):
+        d = d_call["data"]
+        assert d["arrivals"] == gw_call["arrivals"], i
+        assert [r["request_id"] for r in d["requests"]] == gw_call["request_ids"], i
+        assert gw_call["request_ids"][0] == f"r{i}-0"
     # The preflights ran first, on both paths.
     assert n["preflight"]["gateway"] == {
         "statuses": [200, 200, 200], "client_new_connections": 1, "upstream_new_connections": 1,
@@ -374,7 +389,7 @@ def test_c10_stops_on_a_signal_mid_gateway_run(
     monkeypatch.setattr(load.DEPS, "run_open_loop", hang)
     with pytest.raises(SessionStop, match="SIGTERM"):
         load.c10(ctx, ItemResult("c10", ""))
-    assert cancelled == [True] and len(box.direct_calls) == 1  # the first pair's direct ran
+    assert cancelled == [True] and box.direct_calls == []  # the first repetition: gateway
 
 
 def test_c10_stops_the_direct_generator_in_the_container_on_a_signal(
@@ -395,7 +410,7 @@ def test_c10_stops_the_direct_generator_in_the_container_on_a_signal(
         load.c10(ctx, ItemResult("c10", ""))
     run_id = box.direct_calls[0]["args"][1]
     assert box.stops == [run_id] and run_id.startswith("c10-")
-    assert fake.calls == []
+    assert len(fake.calls) == 1  # the first pair's gateway repetition ran before it
 
 
 @pytest.mark.parametrize(
@@ -416,6 +431,107 @@ def test_c10_direct_preflight_fails_before_any_load(
     res = run_c10(ctx)
     assert res.status == "FAIL" and any(message in n for n in res.notes), res.notes
     assert fake.calls == [] and box.direct_calls == [] and "attempts" not in res.numbers
+
+
+def test_c10_preflight_tries_a_path_once_more_after_failed_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 502 in a preflight (the pod proxy's keep-alive race, §5) is transient: each path
+    is tried once more as a whole, and the second try decides."""
+    ctx, k, fake, box = setup(tmp_path, monkeypatch)
+    flaky = {**box.preflight, "ok": 2, "statuses": [502, 200, 200], "cache_salt": "unknown"}
+    answers = [flaky, box.preflight]
+
+    def preflight(args: list[str], stdin: str) -> str:
+        box.preflight_calls.append({"args": args})
+        return json.dumps(answers[min(len(box.preflight_calls), 2) - 1]) + "\n"
+
+    k.runner.scripts["c10-direct-preflight"] = preflight
+    box.closed.statuses = [[200, 502, 200], [200, 200, 200]]
+    box.connect_step = 1  # per scrape after the 2nd: the retry's reads see 1 new
+    res = run_c10(ctx)
+    assert res.status == "PASS", res.notes
+    assert len(box.preflight_calls) == 2 and len(box.closed.calls) == 2
+    retried = res.numbers["preflight"]["retried"]
+    assert [r["path"] for r in retried] == ["direct", "gateway"]
+    assert retried[1]["first_statuses"] == [200, 502, 200]
+    # Failing twice fails C10 before any load.
+    ctx, _, fake, box = setup(tmp_path / "b", monkeypatch)
+    box.closed.statuses = [[502, 200, 200]]
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and any("preflight failed: HTTP [502" in n for n in res.notes)
+    assert len(box.closed.calls) == 2 and fake.calls == []
+
+
+def test_c10_direct_preflight_retries_only_status_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deterministic failure (more than one connection) is not retried; a refused salt
+    is not either."""
+    for change in ({"new_connections": 3}, {"cache_salt": "refused", "ok": 0}):
+        ctx, _, _, box = setup(tmp_path / str(len(change)), monkeypatch)
+        box.preflight.update(change)
+        assert run_c10(ctx).status == "FAIL"
+        assert len(box.preflight_calls) == 1
+
+
+def test_c10_paid_preflight_needs_cached_tokens_from_the_pod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without prompt_tokens_details the prefix-cache rule cannot be applied: a paid C10
+    fails before any load; the rehearsal's mock reports none and is not asked."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
+    box.preflight["cached_read"] = 0
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and any("no cached prompt tokens" in n for n in res.notes)
+    assert fake.calls == []
+    ctx, _, _, box = setup(
+        tmp_path / "r", monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no")
+    )
+    box.preflight["cached_read"] = 0
+    assert run_c10(ctx).status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("profile", "reason"),
+    [
+        ({"saturated": 2}, "client_saturated_count 2 > 0"),
+        ({"lag": 0.080}, "send lag p99 80.0 ms > 50 ms"),
+        ({"cpu": [96.0, 97.0, 99.0]}, "the direct generator sat at its CPU limit"),
+        ({"loop_lag_p99": 9.0}, "the direct generator's loop lag p99 9.0 ms"),
+        ({"cached": None}, "no cached prompt share on the direct path"),
+    ],
+)
+def test_c10_a_direct_generator_that_fell_behind_makes_the_attempt_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: dict[str, Any], reason: str
+) -> None:
+    """The direct path's own invalid rules: a slow direct generator would make (b)
+    easier, so it is never measured as a pass. Both attempts invalid: not measured."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
+    box.direct_profiles = [profile]
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and res.numbers["verdict"] == "not measured"
+    assert [a["verdict"] for a in res.numbers["attempts"]] == ["invalid", "invalid"]
+    assert any(reason in n for n in res.notes), res.notes
+    assert len(fake.calls) == 6 and len(box.direct_calls) == 6
+
+
+def test_c10_a_failed_direct_exec_stops_the_generator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An exec that fails (its timeout, the docker CLI) may leave the generator running
+    in the container: the driver stops it at once, before the next repetition."""
+    ctx, k, _, box = setup(tmp_path, monkeypatch)
+
+    def broken(args: list[str], stdin: str) -> str:
+        box.direct_calls.append({"args": args})
+        raise TimeoutError("docker exec timed out")
+
+    k.runner.scripts["c10-direct"] = broken
+    res = run_c10(ctx)
+    assert res.numbers["verdict"] == "not measured"
+    assert box.stops == [c["args"][1] for c in box.direct_calls] and len(box.stops) == 6
+    assert any("the direct path failed: TimeoutError" in n for n in res.notes), res.notes
 
 
 @pytest.mark.parametrize(
@@ -459,8 +575,8 @@ def test_c10_a_gateway_restart_or_tls_reload_makes_the_window_invalid(
     """The certificate's expiry jumping up (a reload: a new pool) makes the window
     invalid, not a reuse miss."""
     ctx, _, _, box = setup(tmp_path, monkeypatch)
-    # Scrapes: 2 preflight, 2 for the direct window, then the first gateway window (5, 6).
-    box.cert_expiry = [86400.0 - i for i in range(5)] + [200000.0] * 100
+    # Scrapes: 2 preflight, then the first gateway window (3, 4).
+    box.cert_expiry = [86400.0 - i for i in range(3)] + [200000.0] * 100
     box.connect_step = 30
     res = run_c10(ctx)
     first = res.numbers["attempts"][0]
@@ -519,7 +635,7 @@ def test_c10_rehearsal_runs_both_paths_at_a_low_rate_without_the_lab(
     assert res.numbers["lab"] is None and res.numbers["rate_req_s"] == load.REHEARSAL_RATE
     assert len(fake.calls) == 1 and len(box.direct_calls) == 1
     attempt = res.numbers["attempts"][0]
-    assert attempt["order"] == ["direct 0", "gateway 0"]
+    assert attempt["order"] == ["gateway 0", "direct 0"]
     assert attempt["gates"]["b"]["gated"] is False and attempt["gates"]["b"]["pass"] is False
     call = fake.calls[0]
     assert (call["duration_s"], call["warmup_s"]) == (90.0, 15.0)

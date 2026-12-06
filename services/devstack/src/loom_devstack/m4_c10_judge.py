@@ -20,7 +20,14 @@ over the 3 repetitions) on the gateway and direct paths:
 - (b) the gateway's budget: G TTFT p95 <= D TTFT p95 + 10 ms.
 - (r) connection reuse, per pair: the new gateway-to-pod connections in the gateway
   repetition's window exceed the direct repetition's by at most `reuse_slack` (both
-  pools start cold, see the same arrivals and keep idle connections 60 s).
+  pools start cold: the direct generator is a new process, and a gateway repetition
+  never follows another, so the gateway's 60 s idle pool has emptied but for the
+  trickle's or the preflight's one connection; both see the same arrivals and keep idle
+  connections 60 s).
+
+A figure a like-for-like rule needs (a path's new connections, its loop lag or, on paid
+runs, its cached prompt share) that is missing makes the attempt invalid (new-invalid),
+never passes the rule.
 
 Verdict, in this order (`verdict`): old-invalid -> "invalid"; (c) missed -> "miss";
 new-invalid -> "invalid"; (r), (a) or (b) missed -> "miss"; else "pass". Old-invalid is
@@ -191,7 +198,11 @@ def pair_checks(
         "direct_new": d_new,
         "requests": {"gateway": g_req, "direct": d_req},
         "slack": slack,
+        "counted": isinstance(g_new, int | float) and isinstance(d_new, int | float),
     }
+    for name, v in (("the gateway's upstream", g_new), ("the direct path's", d_new)):
+        if not isinstance(v, int | float):
+            invalid.append(f"rep {rep}: no count of {name} new connections: (r) not checked")
     if isinstance(g_new, int | float) and isinstance(d_new, int | float):
         if g_new - d_new > slack:
             misses.append(
@@ -223,10 +234,16 @@ def pair_checks(
             f"rep {rep}: the direct generator's loop lag p99 {lag_d} ms > the gateway"
             f" client's {lag_g} ms + {LOOP_LAG_ASYM_MS:g} ms"
         )
-    elif lag_d is None:
-        invalid.append(f"rep {rep}: no loop-lag figure for the direct generator")
+    for name, lag in (("the direct generator", lag_d), ("the gateway path's client", lag_g)):
+        if lag is None:
+            invalid.append(f"rep {rep}: no loop-lag figure for {name}")
     for name, v in (("gateway", cg), ("direct", cd)):
-        if v is not None and v > CACHE_FRACTION_MAX:
+        if v is None:
+            invalid.append(
+                f"rep {rep}: no cached prompt share on the {name} path: the prefix-cache rule"
+                " not checked"
+            )
+        elif v > CACHE_FRACTION_MAX:
             invalid.append(
                 f"rep {rep}: {name} prefix-cache hits {v:.4f} of prompt tokens"
                 f" > {CACHE_FRACTION_MAX:g}"
@@ -311,7 +328,11 @@ def judge_attempt(
         later += r_miss
         new_invalid += r_inv
         pairs.append(record)
-    gates["r"] = {"pass": not any(m.startswith("connection reuse") for m in later)}
+    gates["r"] = {
+        "pass": bool(pairs)
+        and all(p["counted"] for p in pairs)
+        and not any(m.startswith("connection reuse") for m in later)
+    }
     if d is None:
         new_invalid.append("the direct path measured nothing")
     else:

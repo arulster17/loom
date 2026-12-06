@@ -122,12 +122,17 @@ LAB_REPETITIONS = 3
 RTT_MARGIN_MS = judge.GATEWAY_BUDGET_MS  # TTFT p95 <= Lab high + RTT p95 + 10 ms (c), (b)
 MAX_ERROR_RATE = judge.MAX_ERROR_RATE
 SEND_LAG_P99_MS = 50.0
-# §9 Q10: each plan runs on both paths, on the same pod; the order of the pairs is ABBA
-# then AB, so the engine's drift falls on both paths. The rehearsal's one plan: (direct,
-# gateway).
+# §9 Q10: each plan runs on both paths, on the same pod. The order G D | D G | D G puts
+# each path at the same mean position (G 1, 4, 6; D 2, 3, 5: as D G | G D | D G does), so
+# the engine's linear drift falls on both, and never runs two gateway repetitions in a
+# row: the gateway keeps idle pod connections 60 s, so a gateway repetition right after
+# another would start with the first one's peak pool while the direct generator (a new
+# process each time) starts cold. Before each gateway repetition comes a direct one
+# (longer than 60 s) or, for the first, only the 3 preflight streams (one connection, as
+# the trickle's). The rehearsal's one plan: (gateway, direct).
 C10_ORDER: tuple[tuple[str, str], ...] = (
-    ("direct", "gateway"),
     ("gateway", "direct"),
+    ("direct", "gateway"),
     ("direct", "gateway"),
 )
 DIRECT_MODULE = "m4_c10_direct"
@@ -1219,9 +1224,10 @@ def run_direct(
 ) -> tuple[str, str, Observation]:
     """The direct repetition: the piped generator in a thread (a cancelled run never
     blocks the loop's shutdown), the observer from the planned start, `ctx.checkpoint()`
-    every second. On any exit but its end (a signal, the time box) the generator is
-    stopped in the container (killing `docker exec` alone would leave it running) before
-    the exception goes on. Returns ("ok", stdout) or ("error", reason)."""
+    every second. On any exit but its end (a signal, the time box, a failed exec) the
+    generator is stopped in the container (killing `docker exec` alone would leave it
+    running) before the exception goes on or the error is returned. Returns ("ok",
+    stdout) or ("error", reason)."""
     obs = Observation()
     timeout = DIRECT_START_LEAD_S + rp.planned_s + DIRECT_EXEC_SLACK_S
 
@@ -1251,6 +1257,15 @@ def run_direct(
         try:
             while not done.done():
                 await asyncio.wait({done}, timeout=1.0)
+                ctx.checkpoint()
+            if done.result()[0] != "ok":
+                # The exec failed (its timeout, the docker CLI): the generator may still
+                # run in the container, into the next repetition's warm-up. Stop it, and
+                # do not wait out the observer's window for a repetition already lost.
+                await asyncio.to_thread(stop_direct, ctx, run_id)
+                return done.result()
+            while not watch.done():  # the observer's window, still at 1 s checkpoints
+                await asyncio.wait({watch}, timeout=1.0)
                 ctx.checkpoint()
             await watch
             return done.result()
@@ -1395,28 +1410,9 @@ def _upstream_connects(text: str, model: str) -> float:
     return merged(list(hists.values())).count
 
 
-def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
-    """Both paths, 3 short canaried streams one after the other, before any load (§4 C10):
-    each must succeed on one connection (the direct path's own count; the gateway path's
-    client and, on the gateway's metrics, its upstream), the direct path must read TCP_INFO
-    and accept `cache_salt`, and the poolmgr image's bench must keep its connections. A
-    failure here is deterministic: C10 fails at once instead of after a load run."""
-    endpoint = first.requests[0].endpoint if first.requests else "chat"
-    rep = ctx.ready_replica()
-    check(rep is not None, f"{ctx.model} has no ready replica for C10's direct path")
-    assert rep is not None
-    out: dict[str, Any] = {}
-    data = {
-        "url": rep["url"],
-        "server_name": rep["server_name"],
-        "token": rep["token"],
-        "model": ctx.model,
-        "requests": [dataclasses.asdict(r) for r in preflight_requests(ctx, endpoint)],
-        "cache_salt": secrets.token_hex(8),
-        "request_timeout_s": PREFLIGHT_TIMEOUT_S,
-    }
+def _direct_preflight(ctx: SessionCtx, data: dict[str, Any]) -> dict[str, Any]:
     try:
-        raw = _last_json(
+        return _last_json(
             ctx.poolmgr.module(
                 DIRECT_MODULE,
                 "c10-direct-preflight",
@@ -1429,6 +1425,67 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         raise
     except (AcceptanceError, ValueError) as e:
         raise AcceptanceError(f"C10's direct path preflight failed: {e}"[:400]) from None
+
+
+def _gateway_preflight(ctx: SessionCtx, endpoint: str, key: str) -> tuple[RunResult, float, float]:
+    """The gateway path's 3 streams with the trickle paused (its requests would share the
+    gateway's pool), between two reads of the gateway's connection counter."""
+    trickle = ctx.trickle.paused() if ctx.trickle is not None else contextlib.nullcontext()
+    with trickle:
+        try:
+            before = _upstream_connects(DEPS.metrics(ctx.args.gateway_metrics), ctx.model)
+        except Exception as e:
+            raise AcceptanceError(
+                f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
+            ) from None
+        result = asyncio.run(
+            DEPS.run_closed_loop(
+                load_url(ctx),
+                preflight_requests(ctx, endpoint),
+                concurrency=1,
+                num_requests=PREFLIGHT_STREAMS,
+                request_timeout_s=PREFLIGHT_TIMEOUT_S,
+                model=ctx.model,
+                api_key=key,
+                keepalive_expiry_s=CLIENT_KEEPALIVE_S,
+            )
+        )
+        try:
+            after = _upstream_connects(DEPS.metrics(ctx.args.gateway_metrics), ctx.model)
+        except Exception as e:
+            raise AcceptanceError(
+                f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
+            ) from None
+    return result, before, after
+
+
+def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
+    """Both paths, 3 short canaried streams one after the other, before any load (§4 C10):
+    each must succeed on one connection (the direct path's own count; the gateway path's
+    client and, on the gateway's metrics, its upstream), the direct path must read TCP_INFO
+    and accept `cache_salt` (and, on a paid pod, report cached prompt tokens), and the
+    poolmgr image's bench must keep its connections. A path whose streams did not all
+    succeed (a 5xx, a transport error: transient) is tried once more, as a whole; every
+    other check is deterministic and fails C10 at once instead of after a load run."""
+    endpoint = first.requests[0].endpoint if first.requests else "chat"
+    rep = ctx.ready_replica()
+    check(rep is not None, f"{ctx.model} has no ready replica for C10's direct path")
+    assert rep is not None
+    out: dict[str, Any] = {"retried": []}
+    n = PREFLIGHT_STREAMS
+    data = {
+        "url": rep["url"],
+        "server_name": rep["server_name"],
+        "token": rep["token"],
+        "model": ctx.model,
+        "requests": [dataclasses.asdict(r) for r in preflight_requests(ctx, endpoint)],
+        "cache_salt": secrets.token_hex(8),
+        "request_timeout_s": PREFLIGHT_TIMEOUT_S,
+    }
+    raw = _direct_preflight(ctx, data)
+    if raw.get("cache_salt") != "refused" and raw.get("ok") != n:
+        out["retried"].append({"path": "direct", "first_statuses": raw.get("statuses")})
+        raw = _direct_preflight(ctx, data)
     out["direct"] = raw
     check(
         raw.get("bench_drains") is True and raw.get("bench_keepalive") is True,
@@ -1440,7 +1497,6 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
             "the pod refuses cache_salt: the direct path has no prefix-cache isolation from"
             " the gateway path (§9 Q10)"
         )
-    n = PREFLIGHT_STREAMS
     check(
         raw.get("ok") == n and raw.get("requests") == n,
         f"C10's direct path is unavailable: HTTP {raw.get('statuses')}",
@@ -1455,44 +1511,32 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         "TCP_INFO min_rtt is not readable on the direct path: (a)'s RTT term cannot be measured",
     )
     check(raw.get("first_byte_read") == n, "the direct path timed no first byte")
-    trickle = ctx.trickle.paused() if ctx.trickle is not None else contextlib.nullcontext()
-    with trickle:  # its requests would share the gateway's pool
-        try:
-            before = DEPS.metrics(ctx.args.gateway_metrics)
-        except Exception as e:
-            raise AcceptanceError(
-                f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
-            ) from None
-        result = asyncio.run(
-            DEPS.run_closed_loop(
-                load_url(ctx),
-                preflight_requests(ctx, endpoint),
-                concurrency=1,
-                num_requests=n,
-                request_timeout_s=PREFLIGHT_TIMEOUT_S,
-                model=ctx.model,
-                api_key=key,
-                keepalive_expiry_s=CLIENT_KEEPALIVE_S,
-            )
+    if not ctx.rehearsal:  # the mock backend reports no prompt_tokens_details
+        check(
+            raw.get("cached_read") == n,
+            "the pod reports no cached prompt tokens on the direct path: the prefix-cache"
+            " rule (like-for-like, §5) cannot be applied",
         )
-        try:
-            after = DEPS.metrics(ctx.args.gateway_metrics)
-        except Exception as e:
-            raise AcceptanceError(
-                f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
-            ) from None
+
+    def all_ok(result: RunResult) -> bool:
+        statuses = [r.http_status for r in result.records]
+        return all(r.status.value == "ok" for r in result.records) and len(statuses) == n
+
+    result, before, after = _gateway_preflight(ctx, endpoint, key)
+    if not all_ok(result):
+        out["retried"].append(
+            {"path": "gateway", "first_statuses": [r.http_status for r in result.records]}
+        )
+        result, before, after = _gateway_preflight(ctx, endpoint, key)
     statuses = [r.http_status for r in result.records]
     client_new = (result.meta.get("connections") or {}).get("new_total")
-    upstream_new = int(_upstream_connects(after, ctx.model) - _upstream_connects(before, ctx.model))
+    upstream_new = int(after - before)
     out["gateway"] = {
         "statuses": statuses,
         "client_new_connections": client_new,
         "upstream_new_connections": upstream_new,
     }
-    check(
-        all(r.status.value == "ok" for r in result.records) and len(statuses) == n,
-        f"the gateway path's preflight failed: HTTP {statuses}",
-    )
+    check(all_ok(result), f"the gateway path's preflight failed: HTTP {statuses}")
     check(
         client_new == 1,
         f"the gateway path's client opened {client_new} connections for {n} streams one after"
@@ -1866,6 +1910,13 @@ def c11(ctx: SessionCtx, res: ItemResult) -> None:
             f"the gateway's connection was renewed in {result.get('gateway_rotations_verified')}"
             f" of {epochs} epochs: the route-luck average does not hold"
         )
+    if result.get("stopped_early"):
+        failures.append(
+            f"the probe stopped after {result.get('pairs')} of {C11_PAIRS} pairs, at the first"
+            " epoch whose rotation was not verified"
+        )
+    elif result.get("pairs") != C11_PAIRS:
+        failures.append(f"the probe measured {result.get('pairs')} pairs, not {C11_PAIRS}")
     if result.get("direct_new_connections") != epochs:
         failures.append(
             f"the direct path opened {result.get('direct_new_connections')} connections in"

@@ -104,13 +104,15 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
     "rehearse": Decimal("0"),  # the mock backend's pods cost nothing
     "teardown": Decimal("0"),
 }
-# §3 "Time boxes from the first create": 8B 157 min, 70B 130 min (§9 Q10: C10 runs each
+# §3 "Time boxes from the first create": 8B 157 min, 70B 135 min (§9 Q10: C10 runs each
 # repetition on two paths). Each holds the session's steps and one C10 re-run, with the
-# slack the earlier boxes had: 8B 7140 + 2160 + 120 s; 70B 5760 + 1890 + 150 s
-# (test_devstack_m4_driver_budget.py derives them from `STEPS`). The 70B's 7800 s and a
-# 1200 s lease are the reaper's tail exactly, so `plan`'s 70B estimate stays $21.05. The
+# slack each box had before (8B 7200 = 6000 + 1080 + 120 s; 70B 6000 = 4650 + 900 + 450
+# s): 8B 7140 + 2160 + 120 s; 70B 5760 + 1890 + 450 s (test_devstack_m4_driver_budget.py
+# derives them from `STEPS`). The 70B's 450 s covers its cold start's spread (C7 is
+# planned at the worst, 13.5 min, and still varies). Its 8100 s and a 1200 s lease are
+# above the reaper's tail (9000 s), so `plan`'s 70B estimate is the box's, $21.75. The
 # rehearsal is free; its box only bounds a hung run.
-TIME_BOX_S: dict[str, float] = {"8b": 9420, "70b": 7800, "rehearse": 3600, "teardown": 3600}
+TIME_BOX_S: dict[str, float] = {"8b": 9420, "70b": 8100, "rehearse": 3600, "teardown": 3600}
 MANUAL_TIMEOUT_S = 300.0  # §3: MANUAL steps in paid sessions wait at most 300 s
 NO_CAPACITY_WAIT_S = 1800.0  # §3: "waits up to 30 min with the manager's backoff"
 TRICKLE_EVERY_S = 60.0  # §3: "one short canaried request a minute"
