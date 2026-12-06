@@ -196,12 +196,17 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    secret's policy denies only `GetSecretValue` to you); it never reads the box's paths.
    `loom-deploy` prints neither the access key secret nor the derived password. After a
    rotation, delete the IAM user's old access key.
-4. Check (B4): each of the nine containers `describe-secret` shows a version. Then check,
-   do not assume, that your own principal cannot read any secret (only its reader role can,
-   `infra/aws/platform/secrets.tf`): with each of your profiles, `aws sts
-   get-caller-identity` (the expected principal) and `aws secretsmanager list-secrets`
-   showing all 14 `loom/platform/` secrets (M4's included); then for each, `describe-secret`
-   succeeds and `get-secret-value --secret-id loom/platform/<name> --query ARN --output
+4. Check (B4): with each of your profiles, `aws sts get-caller-identity` (the expected
+   principal) and `aws secretsmanager list-secrets` showing all 14 `loom/platform/`
+   secrets of `infra/aws/platform/secrets.tf` (M3's 11, `pod-ca-next` and
+   `serving-runpod-key` among them, and M4's `poolmgr-runpod-key`, `poolmgr-ssh` and
+   `poolmgr-lease-writer`). Then for each, `describe-secret` succeeds and lists an
+   `AWSCURRENT` version in `VersionIdsToStages` (every secret has a value; `pod-ca-next`
+   holding `{}` counts; `serving-runpod-key`, `poolmgr-runpod-key` and
+   `poolmgr-lease-writer` have none until M4's operator steps put them: record each
+   secret without one by name, and B4 is partly until it has a version). Then check, do not assume, that
+   your own principal cannot read any secret (only its reader role can, `secrets.tf`):
+   for each, `get-secret-value --secret-id loom/platform/<name> --query ARN --output
    text` fails with `AccessDeniedException`. Only that error counts: any other answer
    (`ResourceNotFoundException` for a secret with no version, an expired token, a region
    error) leaves that secret unchecked. A read that is wrongly allowed still sends the

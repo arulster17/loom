@@ -199,9 +199,21 @@ logs` at one moment; this scan covers the whole window, the proxies included.
   `CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`,
   `PEER_DID_NOT_RETURN_A_CERTIFICATE` and `"certificate required"` as the filter pattern:
   0 events in the gateway's and the manager's streams.
-- Positive control: the same window holds the step's gateway line `reloaded the client
-  certificate and pod CA bundle` and lines from the recreated manager after its `poolmgr
-  started at` time. Without both the scan is invalid (logs not delivered yet): repeat it.
+- Positive control, delivery: the same window holds the step's gateway line `reloaded
+  the client certificate and pod CA bundle` and lines from the recreated manager after
+  its `poolmgr started at` time. Without both the scan is invalid (logs not delivered
+  yet): repeat it.
+- Positive control, visibility: the delivery lines prove only that logs arrived, not that
+  a trust failure would show. The gateway's only upstream-failure line, `upstream attempt
+  failed`, logs the exception's class alone (`services/gateway/src/loom_gateway/proxy.py`,
+  `_failed`): a pod certificate the gateway rejects logs `ConnectError`, like a refused
+  connection, and none of the strings above can appear in it. Until the gateway logs an
+  upstream failure's TLS reason (the exception's message and cause chain, a gateway
+  change), the gateway's half of this scan measures nothing: record it as "not
+  measured", never as 0 trust failures, and the rollover's trust check is partly. Once it
+  does, the scan also needs one handshake provoked in the window from the gateway's
+  upstream client against a server whose certificate chains to a CA it does not trust,
+  found by the same filter; without that line the scan is invalid.
 - On real pods, also read every pod proxy's `TLS handshake with ... failed` lines
   (`/opt/loom/proxy-venv.log` on the pod, over SSH) over the whole window, before any
   termination, teardown included. A pod terminated before its log was read over the whole
@@ -286,7 +298,8 @@ their certificates over mTLS from inside the manager's container. Run it once wi
 load going (acceptance B20): no request may fail for a trust reason (none of
 `CERTIFICATE_VERIFY_FAILED`, `TLSV1_ALERT_UNKNOWN_CA`, `PEER_DID_NOT_RETURN_A_CERTIFICATE`
 or `certificate required` in the gateway's `upstream attempt failed` lines or the pods'
-proxy `TLS handshake with ... failed` lines). Record the failures in the
+proxy `TLS handshake with ... failed` lines; the gateway's lines show a trust reason only
+once the gateway logs it, see "Trust scan, every rollover"). Record the failures in the
 windows after each of the three manager recreates with their step and cause.
 
 With the mock backend the manager's local pods die when the manager is recreated, so no
@@ -317,7 +330,8 @@ the old pods' directories with their `proxy.log`: on SIGTERM the manager stops
 (`cli.py:260-262`) and its shutdown calls `LocalServing.aclose()` (`cli.py:273-276`),
 which terminates every pod and deletes its directory (`local.py:164-184`). So the
 proxy-side check sees each set of pods only until the next apply; the gateway's
-`upstream attempt failed` lines (CloudWatch) cover the whole run. Each gate can run as
+`upstream attempt failed` lines (CloudWatch) cover the whole run in time but hold no TLS
+reason (only the exception's class), so they cannot show a trust failure. Each gate can run as
 a Run Command (B20 ran every gate so); no interactive session is needed. This copy still
 loses the lines written between the read and the recreate, so the proxy half is complete
 only if the manager keeps `proxy.log` (a poolmgr change), or a follower holds each file open

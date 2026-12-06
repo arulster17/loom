@@ -1246,8 +1246,10 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    experiment's `max_spend`, the per-experiment and the overall remaining). On 2026-12-05
    the user decided to count the lost DB's $142.40 as carried-over spend and raise
    `overall_cap` by $150, from $249.75 to $399.75 ("count it but we can increase the budget by 150 to 400 to compensate and not lose bench quality";
-   [PLAN.md](PLAN.md), "Gate rule and audit answers"; the cap in force is
-   `bench/budget.yaml`'s). The bench
+   [PLAN.md](PLAN.md), "Gate rule and audit answers"). The raise lands only in the same
+   change that records the carry-over as spend the budget check counts (the $142.40, the
+   PC's WSL DB's $3.90 and the operator EC2 DB's spend), never before it; until that
+   change merges, the cap in force is `bench/budget.yaml`'s $249.75. The bench
    results DB on this PC is a standalone container, `loom-bench-postgres` (postgres:16,
    127.0.0.1:5433, volume `loom-bench_pgdata`), not compose: the dev stack's network pins
    subnet 10.213.0.0/24, so a second compose project cannot create its network.)*

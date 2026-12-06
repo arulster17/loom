@@ -488,7 +488,8 @@ The final verification at the branch head passed (2a2c23e) and Stage A was merge
 estimate of the running cost is about $69 a month (its §14, recounted on 2026-12-02 after
 the CloudWatch metrics trim; first about $63). Stage B ran by 2026-12-03: B4, B7, B20 and
 B10-B19's m3-a are partly (corrected 2026-12-05: each row names a check its pass rule needs
-that was not made, and what closes it), so M4's P1 is not met until they pass, and the
+that was not made, and what closes it), so M4 spec §2's P1 ("B1-B26 passed") is not met
+until they pass, and the
 other items passed (B22 is keep: the site stays up with no teardown); the cost check
 corrected §14 to about $68 a month; results are in
 [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
