@@ -258,11 +258,12 @@ class GateDivergence(BaseModel):
         """From `GateDecision.details()`; None when no divergence was measured.
 
         Decisions stored before 2026-12-05 recorded noise-calibrated limits (`limits`
-        has `calibrated`); they are held to the absolute limits in their `policy`, the
-        ones the gate now applies, and their floor is kept for the reader."""
+        has `calibrated`), or none at all (before 5dc44a8); they are held to the absolute
+        limits in their `policy`, the ones the gate now applies, and any floor they
+        recorded is kept for the reader."""
         div = details.get("divergence") or {}
-        result, limits = div.get("result"), div.get("limits")
-        if result is None or limits is None:
+        result, limits = div.get("result"), div.get("limits") or {}
+        if result is None:
             return None
         legacy = "rule" not in limits
         if legacy:

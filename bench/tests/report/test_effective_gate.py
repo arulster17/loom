@@ -160,3 +160,20 @@ def test_a_signoff_on_a_decision_that_is_not_a_review_is_refused() -> None:
     passed.details = {**passed.details, "decision": "pass"}
     with pytest.raises(ValueError, match="which is pass, not review"):
         quality_for(CAND, [], [passed], signoffs=[signoff_for(passed, "cand")])
+
+
+def test_a_decision_from_before_5dc44a8_is_read_against_its_policy_limits() -> None:
+    # Before 5dc44a8 a decision recorded its divergence without `limits`; its policy held
+    # the hard limits then too.
+    details = legacy_details("pass", 0.01, 0.99)
+    del details["divergence"]["limits"]
+    div = GateDivergence.from_details(details)
+    assert div is not None and div.legacy and not div.floor_measured
+    assert (div.max_kl, div.min_top1) == (0.05, 0.95)
+    assert div.text() == (
+        "KL 0.0100 nats (limit 0.0500), top-1 99.0% (limit 95.0%); noise floor not measured"
+    )
+    assert standing_status(_stored("pass", 4, details)).status == "pass"
+    over = legacy_details("pass", 0.08, 0.99)
+    del over["divergence"]["limits"]
+    assert standing_status(_stored("pass", 4, over)).status == "fail"
