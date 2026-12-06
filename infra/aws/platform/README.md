@@ -263,10 +263,13 @@ step passes. Spend and the spec's own choices drive most of them.
 | AWS-0033 | LOW | `aws_ecr_repository.loom` (six) | Same, for the repositories |
 | AWS-0098 | LOW | `aws_secretsmanager_secret.platform` (ten: `stripe`, `auth`, `internal-token`, `app-db-password`, `redis`, `pod-ca`, `poolmgr-client`, `ses-smtp`, `grafana`, `serving-runpod-key`) | Secrets use the AWS-managed key; a customer-managed key would add cost and a second policy to every reader |
 | AWS-0143 | LOW | `aws_iam_user.ses_smtp` | The SES SMTP user holds its policy directly (spec §5.2, and a test reads `aws_iam_user_policy.ses_smtp`) |
+| AWS-0133 | LOW | `aws_db_instance.platform` | Performance Insights is off: the spec does not ask for it, and support on `db.t4g.micro` is unverified without AWS access |
+| AWS-0066 | LOW | `aws_lambda_function.serving_reaper` | No X-Ray tracing: its role is an exact allowlist (spec §5.6, A6) with no tracing permission |
 
 The table above is what the user accepted for M3 on 2026-11-19, test mode only (trivy on
 this stack at 2a52a13; LM11 reviews it before live mode). CI labels each pinned finding
-from that tree: `user-2026-11-19` only if trivy reports the same finding there.
+from that tree: `user-2026-11-19` only if trivy reports the same finding there and that
+tree's ignore file (the 13 entries accepted) names its check ID and file.
 
 ### Muted since M4, NOT reviewed by the user (LM11)
 
@@ -283,10 +286,11 @@ with them, which is not an acceptance. **For the user's review, by name:**
 | AWS-0098 | LOW | `aws_secretsmanager_secret.platform["poolmgr-lease-writer"]` | 80dc7c0 (M4, 2026-12-01) | Same |
 | AWS-0143 | LOW | `aws_iam_user.poolmgr_lease_writer` | 80dc7c0 (M4, 2026-12-01) | The user holds its one inline policy (the lease prefix only) directly. The design is the user's choice in `docs/phase1-m4-spec.md` §9 Q2 (b); that choice is not a review of this finding |
 
-The resource names follow trivy's report; the pin is checked against trivy's actual output
-in CI, and any name trivy reports differently is corrected there, not here.
-| AWS-0133 | LOW | `aws_db_instance.platform` | Performance Insights is off: the spec does not ask for it, and support on `db.t4g.micro` is unverified without AWS access |
-| AWS-0066 | LOW | `aws_lambda_function.serving_reaper` | No X-Ray tracing: its role is an exact allowlist (spec §5.6, A6) with no tracing permission |
+The two tables, the pin and the frozen sets in
+`services/devstack/tests/test_devstack_ci_trivy_pin.py` must name the same resources, and
+CI checks the pin against trivy's actual output. A name trivy reports differently is not
+corrected in the pin alone: the difference is resolved by name in all three, and a finding
+none of them lists is a new one, pending until the user reviews it here.
 
 ## Resource count and names (spec A28)
 

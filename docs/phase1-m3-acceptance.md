@@ -61,6 +61,11 @@ terraform test        # under mock_provider: no AWS call
 The same job then runs `tflint` (config `.github/terraform/tflint.hcl`) and `trivy config`
 with `.github/terraform/trivyignore.yaml`, both as pinned images. Every accepted trivy
 finding has its reason in `infra/aws/platform/README.md`.
+Since 2026-12-05 (gate audit 2.18) an ignore entry alone no longer passes: an entry mutes
+a check in a whole file, so it also muted resources added later with no review. The job
+also runs trivy without the ignore file and checks its findings, per resource, against
+`.github/terraform/trivy-findings.json`, where each is labelled as the user's 2026-11-19
+acceptance (checked against the accepted tree, 2a52a13) or as pending, not reviewed (LM11).
 
 The production stack on one machine (A15; spec §13, §6.12) is CI job `m3-prod-stack`. It
 needs Linux (the harness uses `/dev/shm`), Docker with compose 2.24 or later, and the

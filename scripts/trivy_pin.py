@@ -5,7 +5,7 @@ an accepted file is muted with no review (the M4 secrets and the lease-writer us
 CI job `terraform` therefore also runs trivy WITHOUT the ignore file, with
 `--include-non-failures`, on the stack (`head`) and on the tree the user accepted the
 findings on (`accepted`, commit 2a52a13, 2026-11-19), and this script checks, for the
-stack:
+stack, with that tree's ignore file (the 13 entries the user accepted):
 
 - the FAIL findings, as a multiset of (check ID, file, resource), equal the pin's:
   a new one fails ("needs the user's review"), and so does a pinned one trivy no longer
@@ -13,7 +13,9 @@ stack:
 - the files trivy scanned (its result targets) equal the pin's `targets`: a file trivy
   could not parse, or a new file, changes them;
 - each pinned finding's `review` label is mechanical: `user-2026-11-19` exactly when
-  trivy reports the same finding on the accepted tree, `pending-LM11` otherwise.
+  trivy reports the same finding on the accepted tree AND that tree's ignore file has an
+  entry for its check ID and file (a check a newer trivy adds, firing on old resources,
+  is not the user's acceptance), `pending-LM11` otherwise.
 
 On a mismatch it prints the stack's pin as trivy's output makes it, ready to paste after
 review (a new finding is `pending-LM11` until the user accepts it by name). Exit 1 on a
@@ -21,13 +23,15 @@ mismatch or unusable input, 0 when everything matches. Stdlib only: it runs on t
 runner's python3.
 
     python3 scripts/trivy_pin.py --stack infra/aws/platform \\
-        --pins .github/terraform/trivy-findings.json --accepted accepted.json head.json
+        --pins .github/terraform/trivy-findings.json --accepted accepted.json \\
+        --accepted-ignore accepted-trivyignore.yaml head.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -38,6 +42,10 @@ PENDING = "pending-LM11"
 LABELS = (USER, PENDING)
 
 Finding = tuple[str, str, str]  # (check ID, target file, resource)
+Entry = tuple[str, str]  # (check ID, file): what one path of an ignore entry mutes
+
+# An entry in the ignore file's documented form: `- id: AWS-0000`, then `paths: [...]`.
+IGNORE_ENTRY = re.compile(r"^\s*-\s+id:\s*(\S+)\s*\n\s+paths:\s*\[([^\]]*)\]", re.M)
 
 
 class Unusable(Exception):
@@ -75,6 +83,25 @@ def read_scan(path: Path) -> tuple[Counter[Finding], set[str]]:
     return findings, targets
 
 
+def read_ignore(path: Path) -> set[Entry]:
+    """The (check ID, file) pairs an ignore file mutes. Stdlib only, so it reads the
+    documented form; an entry in any other form makes the file Unusable."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise Unusable(f"{path}: unreadable ({e})") from None
+    entries = IGNORE_ENTRY.findall(text)
+    ids = re.findall(r"^\s*-\s+id:", text, re.M)
+    if not entries or len(entries) != len(ids):
+        raise Unusable(f"{path}: {len(ids)} entries, {len(entries)} of them in the documented form")
+    return {(check_id(i), p) for i, paths in entries for p in re.findall(r'"([^"]+)"', paths)}
+
+
+def accepted_by_user(key: Finding, accepted: Counter[Finding], ignored: set[Entry]) -> bool:
+    """Reported on the tree the user accepted, and muted there by an entry they accepted."""
+    return key in accepted and (key[0], key[1]) in ignored
+
+
 def pinned(stack: dict[str, Any]) -> tuple[Counter[Finding], dict[Finding, set[str]]]:
     counts: Counter[Finding] = Counter()
     labels: dict[Finding, set[str]] = {}
@@ -85,18 +112,25 @@ def pinned(stack: dict[str, Any]) -> tuple[Counter[Finding], dict[Finding, set[s
     return counts, labels
 
 
-def as_pin(findings: Counter[Finding], targets: set[str], accepted: Counter[Finding]) -> str:
+def as_pin(
+    findings: Counter[Finding], targets: set[str], accepted: Counter[Finding], ignored: set[Entry]
+) -> str:
     """The stack's pin as trivy's output makes it (labels from the accepted tree)."""
     rows = [
-        {"id": i, "target": t, "resource": r, "review": USER if (i, t, r) in accepted else PENDING}
-        for (i, t, r), n in sorted(findings.items())
+        {
+            "id": key[0],
+            "target": key[1],
+            "resource": key[2],
+            "review": USER if accepted_by_user(key, accepted, ignored) else PENDING,
+        }
+        for key, n in sorted(findings.items())
         for _ in range(n)
     ]
     return json.dumps({"targets": sorted(targets), "findings": rows}, indent=2)
 
 
 def check(
-    stack_name: str, pins: dict[str, Any], head: Path, accepted_scan: Path
+    stack_name: str, pins: dict[str, Any], head: Path, accepted_scan: Path, accepted_ignore: Path
 ) -> tuple[list[str], str]:
     """Problems (empty when the pin holds) and the pin as trivy's output makes it."""
     stacks = pins.get("stacks") or {}
@@ -106,6 +140,7 @@ def check(
     try:
         findings, targets = read_scan(head)
         accepted, _ = read_scan(accepted_scan)
+        ignored = read_ignore(accepted_ignore)
     except Unusable as e:
         return [str(e)], ""
     want, labels = pinned(stack)
@@ -138,9 +173,14 @@ def check(
                 f"{key}: labelled {USER}, but trivy does not report it on the tree the user"
                 " accepted (2a52a13): no recorded review covers it"
             )
-        if label == PENDING and key in accepted:
+        elif label == USER and not accepted_by_user(key, accepted, ignored):
+            problems.append(
+                f"{key}: labelled {USER}, but the ignore file the user accepted (2a52a13) has"
+                " no entry for its check ID and file: no recorded review covers it"
+            )
+        if label == PENDING and accepted_by_user(key, accepted, ignored):
             problems.append(f"{key}: labelled {PENDING}, but the user accepted it on 2026-11-19")
-    return problems, as_pin(findings, targets, accepted)
+    return problems, as_pin(findings, targets, accepted, ignored)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,13 +189,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--stack", required=True, help="e.g. infra/aws/platform")
     p.add_argument("--pins", required=True, type=Path, help="trivy-findings.json")
     p.add_argument("--accepted", required=True, type=Path, help="trivy JSON on 2a52a13's tree")
+    p.add_argument("--accepted-ignore", required=True, type=Path, help="2a52a13's trivyignore.yaml")
     args = p.parse_args(argv)
     try:
         pins = json.loads(args.pins.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         print(f"::error::{args.pins}: unreadable ({e})")
         return 1
-    problems, actual = check(args.stack, pins, args.head, args.accepted)
+    problems, actual = check(args.stack, pins, args.head, args.accepted, args.accepted_ignore)
     if not problems:
         print(f"{args.stack}: trivy's findings, per resource, match the pin")
         return 0

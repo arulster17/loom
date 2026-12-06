@@ -458,7 +458,8 @@ jobs:
       # an accepted file was muted with no review. Without the ignore file, trivy's FAIL
       # findings per resource must equal .github/terraform/trivy-findings.json, the files it
       # scanned must equal the pinned ones, and a finding labelled as the user's acceptance
-      # must be one trivy reports on the tree the user accepted (2a52a13, 2026-11-19).
+      # must be one trivy reports on the tree the user accepted (2a52a13, 2026-11-19), in a
+      # check ID and file that tree's ignore file names (the 13 entries the user accepted).
       # `--exit-code 0`: findings do not fail trivy here (the pin judges them); an error does.
       - name: trivy findings per resource against the pin (no ignore file)
         run: |
@@ -471,8 +472,9 @@ jobs:
           }
           scan "/repo/$STACK" head
           scan "/runner/accepted/$STACK" accepted
+          git -C "$GITHUB_WORKSPACE" show "$accepted:.github/terraform/trivyignore.yaml" > "$RUNNER_TEMP/trivy/accepted-trivyignore.yaml"
           pins="$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json"
-          python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK" --pins "$pins" --accepted "$RUNNER_TEMP/trivy/accepted.json" "$RUNNER_TEMP/trivy/head.json"
+          python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK" --pins "$pins" --accepted "$RUNNER_TEMP/trivy/accepted.json" --accepted-ignore "$RUNNER_TEMP/trivy/accepted-trivyignore.yaml" "$RUNNER_TEMP/trivy/head.json"
 
   # A15 (docs/phase1-m3-spec.md §13): the production compose stack (deploy/compose.prod.yml
   # with local images, a TLS Postgres standing in for RDS, a throwaway CA) comes up in

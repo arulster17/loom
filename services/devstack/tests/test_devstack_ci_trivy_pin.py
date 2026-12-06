@@ -149,17 +149,30 @@ def pin_doc(*rows: tuple[tuple[str, str, str], str], targets: tuple[str, ...]) -
     return {"stacks": {"s": {"targets": list(targets), "findings": findings}}}
 
 
+def ignore_file(path: Path, entries: list[tuple[str, str]]) -> Path:
+    """An ignore file in the documented form: one entry per (check ID, file)."""
+    lines = ["misconfigurations:"]
+    for check, file in entries:
+        lines += [f"  - id: {check}", f'    paths: ["{file}"]', "    statement: >-", "      x"]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
 def run_check(
     pin_script: ModuleType,
     tmp_path: Path,
     doc: dict[str, Any],
     head: list[tuple[str, str, str]],
     accepted: list[tuple[str, str, str]],
+    ignored: list[tuple[str, str]] | None = None,
     **extra: Any,
 ) -> list[str]:
+    """`ignored`: the accepted tree's ignore entries (default: one per accepted finding)."""
     h = scan(tmp_path / "head.json", head, **extra)
     a = scan(tmp_path / "accepted.json", accepted)
-    problems, _ = pin_script.check("s", doc, h, a)
+    entries = [(i, t) for i, t, _ in accepted] if ignored is None else ignored
+    ig = ignore_file(tmp_path / "accepted-trivyignore.yaml", entries or [("AWS-0000", "x.tf")])
+    problems, _ = pin_script.check("s", doc, h, a, ig)
     return list(problems)
 
 
@@ -207,16 +220,60 @@ def test_review_labels_are_checked_against_the_accepted_tree(
     assert "not exactly one of" in problem
 
 
+def test_the_users_label_needs_an_entry_the_user_accepted(
+    pin_script: ModuleType, tmp_path: Path
+) -> None:
+    """A finding trivy reports on the accepted tree is the user's only if that tree's
+    ignore file (the user's 13 entries) mutes its check ID in its file: a check a newer
+    trivy adds fires on old resources too, and nobody reviewed it."""
+    user, pending = pin_script.USER, pin_script.PENDING
+    targets = ("iam.tf", "secrets.tf")
+    only_a = [(A[0], A[1])]
+    doc = pin_doc((A, user), (B, user), targets=targets)
+    (problem,) = run_check(pin_script, tmp_path, doc, [A, B], [A, B], only_a)
+    assert "has no entry for its check ID and file" in problem, problem
+    doc = pin_doc((A, user), (B, pending), targets=targets)
+    assert run_check(pin_script, tmp_path, doc, [A, B], [A, B], only_a) == []
+    # Same check ID, another file: not covered either.
+    other_file = [(A[0], A[1]), (B[0], "secrets.tf")]
+    doc = pin_doc((A, user), (B, user), targets=targets)
+    (problem,) = run_check(pin_script, tmp_path, doc, [A, B], [A, B], other_file)
+    assert "has no entry for its check ID and file" in problem, problem
+
+
+def test_the_ignore_file_is_read_in_its_documented_form(
+    pin_script: ModuleType, tmp_path: Path
+) -> None:
+    """The script reads the ignore file without YAML (stdlib only on the runner): the
+    current file reads as YAML does, and an entry in another form fails rather than
+    dropping out."""
+    entries = yaml.safe_load(IGNORE.read_text(encoding="utf-8"))["misconfigurations"]
+    want = {(e["id"], path) for e in entries for path in e["paths"]}
+    assert pin_script.read_ignore(IGNORE) == want
+    assert len(entries) == 13
+    odd = tmp_path / "odd.yaml"
+    odd.write_text(
+        'misconfigurations:\n  - id: AWS-0001\n    paths: ["a.tf"]\n'
+        "  - id: AWS-0002\n    paths:\n      - b.tf\n"
+    )
+    with pytest.raises(pin_script.Unusable, match="1 of them in the documented form"):
+        pin_script.read_ignore(odd)
+
+
 def test_unusable_trivy_output_fails(pin_script: ModuleType, tmp_path: Path) -> None:
     doc = pin_doc(targets=())
     empty = tmp_path / "empty.json"
     empty.write_text(json.dumps({"Results": []}))
-    problems, _ = pin_script.check("s", doc, empty, empty)
+    ig = ignore_file(tmp_path / "ignore.yaml", [(A[0], A[1])])
+    problems, _ = pin_script.check("s", doc, empty, empty, ig)
     assert problems and "no Results" in problems[0]
     missing = tmp_path / "missing.json"
-    problems, _ = pin_script.check("s", doc, missing, empty)
+    problems, _ = pin_script.check("s", doc, missing, empty, ig)
     assert problems and "unreadable" in problems[0]
-    assert pin_script.check("other", doc, empty, empty)[0] == ["no pin for stack other"]
+    head = scan(tmp_path / "head.json", [A])
+    problems, _ = pin_script.check("s", doc, head, head, tmp_path / "no-ignore.yaml")
+    assert problems and "unreadable" in problems[0]
+    assert pin_script.check("other", doc, empty, empty, ig)[0] == ["no pin for stack other"]
 
 
 def test_a_mismatch_prints_the_pin_trivy_makes(
@@ -228,7 +285,9 @@ def test_a_mismatch_prints_the_pin_trivy_makes(
     pins_file.write_text(json.dumps(doc))
     head = scan(tmp_path / "head.json", [A, B])
     accepted = scan(tmp_path / "accepted.json", [A])
-    args = ["--stack", "s", "--pins", str(pins_file), "--accepted", str(accepted), str(head)]
+    ig = ignore_file(tmp_path / "ignore.yaml", [(A[0], A[1])])
+    args = ["--stack", "s", "--pins", str(pins_file), "--accepted", str(accepted)]
+    args += ["--accepted-ignore", str(ig), str(head)]
     assert pin_script.main(args) == 1
     out = capsys.readouterr().out
     printed = json.loads(out[out.index("{") :])
@@ -291,14 +350,32 @@ def test_instance_keys_in_the_pin_are_the_codes() -> None:
     assert ecr_keys == pinned_ecr == set(ECR)
 
 
+def table_rows(text: str) -> list[list[str]]:
+    """The data rows (cells stripped) of the first Markdown table in `text`, which must be
+    one block of `|` lines: a row cut off from its table by other text renders as text."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("|"))
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("|")), len(lines))
+    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in lines[start:end]]
+    assert set(rows[1][0]) <= {"-"} and rows[1][0], f"no header row: {lines[start : start + 2]}"
+    return rows[2:]
+
+
 def test_the_readme_lists_every_pending_resource_for_the_users_review() -> None:
+    """The accepted table holds every check ID the user accepted (and no other); the
+    unreviewed table holds exactly the pending resources; no table row sits anywhere else
+    in the section (a row cut off from its table renders as text, under whichever heading
+    it fell, and reads as reviewed or unreviewed by its place)."""
     readme = (PLATFORM / "README.md").read_text(encoding="utf-8")
-    section = readme[readme.index("### Muted since M4, NOT reviewed by the user (LM11)") :]
-    section = section[: section.index("\n## ")] if "\n## " in section else section
-    for _, check_id, resource in PENDING_LM11:
-        row = f"| {check_id} | LOW | `{resource}` |"
-        assert row in section, row
-    accepted = readme[readme.index("## Accepted findings") : readme.index("### Muted since M4")]
+    section = readme[readme.index("## Accepted findings") :]
+    section = section[: section.index("\n## ", 1)]
+    accepted, pending = section.split("### Muted since M4, NOT reviewed by the user (LM11)")
+    accepted_rows, pending_rows = table_rows(accepted), table_rows(pending)
+    assert sorted(r[0] for r in accepted_rows) == sorted({c for _, c, _ in USER_ACCEPTED})
+    platform_pending = {(c, r) for s, c, r in PENDING_LM11 if s == "infra/aws/platform"}
+    assert sorted((r[0], r[2].strip("`")) for r in pending_rows) == sorted(platform_pending)
+    in_tables = len(accepted_rows) + len(pending_rows) + 4  # two header and two rule lines
+    assert sum(line.startswith("|") for line in section.splitlines()) == in_tables
     assert "poolmgr_lease_writer" not in accepted and "fourteen" not in accepted
     for key in ("pod-ca-next", "poolmgr-runpod-key", "poolmgr-ssh", "poolmgr-lease-writer"):
         assert key not in accepted, key
@@ -321,6 +398,9 @@ def test_ci_runs_trivy_without_the_ignore_file_against_the_pin() -> None:
     assert 'pins="$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json"' in step
     # The accepted tree is the infra commit of the 2026-11-19 acceptance.
     assert "accepted=2a52a13b44466b7db4595a25b8ec3aad6f0cfb71" in step
+    # ...and its ignore file, the 13 entries the user accepted, from that commit.
+    assert 'show "$accepted:.github/terraform/trivyignore.yaml"' in step
+    assert '--accepted-ignore "$RUNNER_TEMP/trivy/accepted-trivyignore.yaml"' in step
     assert 'scan "/repo/$STACK" head' in step and 'scan "/runner/accepted/$STACK" accepted' in step
     # The ignore-file step stays as it was.
     (old,) = [r for r in steps if "--ignorefile" in r]
