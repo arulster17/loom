@@ -162,7 +162,7 @@ def test_the_m4_driver_runs_detached_with_its_own_arguments(
         assert option_values(opts, "-p") == [PROJECT]
 
 
-@pytest.mark.parametrize("code", [1, 3])
+@pytest.mark.parametrize("code", [1, 3, 4])  # 4: incomplete (an item NOT RUN)
 def test_the_drivers_exit_code_is_passed_on(box: Box, code: int) -> None:
     ready(box)
     box.docker_cfg["run_exit"] = {"acceptance": code}

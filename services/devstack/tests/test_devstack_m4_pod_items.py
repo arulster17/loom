@@ -818,7 +818,8 @@ def test_the_pod_items_run_in_the_drivers_session(tmp_path: Path) -> None:
     assert list(got) == ["c0", "c7", "c13", "c14", "c16", m4.RENEWAL, "c18"]
     bad = {i: (r.status, r.notes) for i, r in got.items() if r.status != "PASS"}
     assert not bad, bad
-    assert ctx.report.stop is None and ctx.report.passed
+    # Every item it ran passed; an `--only` run is incomplete as a session (exit 4).
+    assert ctx.report.stop is None and not ctx.report.failed and ctx.report.exit_code == 4
     assert got["c18"].numbers["session_spend_usd"] != "0.0000"
 
 

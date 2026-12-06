@@ -21,8 +21,11 @@ Item modules import only this module (and `acceptance.py`'s helpers), never
 
 An item is `def cN(ctx: SessionCtx, res: ItemResult) -> None`: it fills `res.numbers` and
 `res.notes`, raises (`check`, any exception) to fail, raises `NotRun` to be recorded as
-not run (a MANUAL step that timed out, a gate that is off), and lets `SessionStop` (and
-its `StopRequested`) through: those end the session.
+not run (a MANUAL step that timed out, C19 left mid-rollover), and lets `SessionStop` (and
+its `StopRequested`) through: those end the session. A NOT RUN item never passes: the
+session's report is then incomplete (`M4Report.passed` false, exit 4, §3, §7). The only
+item a session skips by plan is recorded `N/A` with its reason (`PLANNED_NA`: C15 on the
+70B).
 """
 
 from __future__ import annotations
@@ -57,6 +60,69 @@ MODEL_OF: dict[str, str] = {
 }
 # The serving mode `loom-deploy apply --serving` must have set for the phase (§2 P10).
 SERVING_MODE: dict[str, str] = {"8b": "m4-8b", "70b": "m4-70b", "rehearse": "m3"}
+
+# The items of each phase (§4). The driver (`m4_acceptance`) re-exports these; the report
+# (`M4Report`) and `check_session_report` judge completeness against them.
+ITEMS = (
+    "c0", "c1", "c2", "c3", "c4", "c5a", "c5b", "c6", "c7", "c8", "c9", "c10", "c11",
+    "c12", "c13", "c14", "c15", "c16", "c17", "c18", "c19",
+)  # fmt: skip
+RENEWAL = "c14-renewal"  # C14's renewal half, overlapped with C10: its own report entry
+PAID_ITEMS = {
+    "8b": frozenset(ITEMS),
+    "70b": frozenset(ITEMS) - {"c15"},  # §4 C15: 8B only
+}
+# §3 step 1: tenant, SDK calls, counters, C5a and C5b, C11's rotating probe, the
+# open-loop generator on both of C10's paths at a low rate, the report, stop and teardown
+# logic. No RunPod, so no pod-side item. C11 and C10's direct path run here first so their
+# connection handling (TCP_INFO, the rotation, the reuse checks) is not first run on a
+# paid pod (§9 Q10).
+REHEARSE_ITEMS = frozenset({"c0", "c1", "c4", "c5a", "c5b", "c7", "c10", "c11", "c18"})
+# The only items a full session skips by plan (§4), recorded with status "N/A" and this
+# reason. Nothing else may be N/A: any other skipped item is NOT RUN, and the session does
+# not pass (§9 Q11, the user's rule of 2026-12-05).
+PLANNED_NA: dict[str, dict[str, str]] = {"70b": {"c15": "§4 C15: the 8B only"}}
+
+
+def expected_items(phase: str) -> frozenset[str]:
+    """Every item a complete report of `phase` holds as PASS: the phase's items, plus
+    C14's renewal half in a paid session; `teardown` is C18 alone."""
+    if phase == "rehearse":
+        return REHEARSE_ITEMS
+    if phase == "teardown":
+        return frozenset({"c18"})
+    return PAID_ITEMS[phase] | {RENEWAL}
+
+
+def planned_na(phase: str, item: str) -> bool:
+    return item in PLANNED_NA.get(phase, {})
+
+
+# §3 step 1, §4 C5b: the slow reader's cut must come under 6 MB, measured from the
+# gateway's own `stream cut` log line (never an estimate).
+GATE_BYTES = 6_000_000
+
+
+def c5b_problems(c5b: Any, who: str) -> list[str]:
+    """A report's `session.c5b` against the gate: cut fired, the bytes at the cut an int
+    from the gateway's log, under 6 MB. Missing data is a problem, never a pass."""
+    if not isinstance(c5b, dict):
+        return [f"{who}: no C5b record (session.c5b)"]
+    out = []
+    if c5b.get("cut_fired") is not True:
+        out.append(f"{who}: the slow reader was not cut (client_too_slow)")
+    got = c5b.get("bytes_at_cut")
+    if not isinstance(got, int) or isinstance(got, bool):
+        out.append(f"{who}: the bytes at the cut were not measured ({got!r})")
+    elif got >= GATE_BYTES:
+        out.append(f"{who}: the cut came at {got} bytes, not under 6 MB ({GATE_BYTES})")
+    if c5b.get("bytes_source") != "gateway_log":
+        out.append(
+            f"{who}: the bytes at the cut come from {c5b.get('bytes_source')!r}, not the"
+            " gateway's `stream cut` log line"
+        )
+    return out
+
 
 MICROS_PER_USD = 1_000_000
 # M4's cap. CLAUDE.md's standing approval (user, 2026-12-01): "M4 serving runs (cap $35:
@@ -165,8 +231,9 @@ class StopRequested(SessionStop):
 
 
 class NotRun(Exception):
-    """An item that did not run, with the reason: a MANUAL step's timeout, a gate that is
-    off (C5b without the rehearsal's cut). The session goes on."""
+    """An item that did not run, with the reason (a MANUAL step's timeout, C19 left
+    mid-rollover). The session goes on, but it does not pass: NOT RUN makes the report
+    incomplete (`M4Report.passed` false, exit 4, §3, §7)."""
 
 
 # ---------------------------------------------------------------------------- the clock
@@ -802,11 +869,56 @@ class M4Report(Report):
         self.stopping: dict[str, Any] | None = None
         self.session: dict[str, Any] = {}
 
+    def _ok(self, i: ItemResult) -> bool:
+        return i.status == "PASS" or (i.status == "N/A" and planned_na(self.phase, i.item))
+
+    @property
+    def not_run(self) -> list[str]:
+        """Items recorded NOT RUN, or N/A that the plan does not skip."""
+        return [
+            i.item
+            for i in self.items
+            if i.status == "NOT RUN" or (i.status == "N/A" and not planned_na(self.phase, i.item))
+        ]
+
+    @property
+    def missing(self) -> list[str]:
+        """Items of the phase the report does not hold at all (an `--only` run, a stop)."""
+        got = {i.item for i in self.items}
+        return sorted(expected_items(self.phase) - got)
+
+    @property
+    def complete(self) -> bool:
+        return not self.missing and not self.not_run
+
+    @property
+    def failed(self) -> bool:
+        """An item FAILed or a stop rule fired."""
+        return self.stop is not None or any(i.status == "FAIL" for i in self.items)
+
     @property
     def passed(self) -> bool:
-        """Every item PASS or NOT RUN, at least one item, and no stop."""
-        ok = all(i.status in ("PASS", "NOT RUN") for i in self.items)
-        return ok and bool(self.items) and self.stop is None
+        """Every item of the phase PASS (or N/A where the plan skips it, `PLANNED_NA`), no
+        other status anywhere, and no stop. NOT RUN, a missing item and an `--only` run
+        never pass (§3, §9 Q11)."""
+        return (
+            bool(self.items)
+            and self.stop is None
+            and self.complete
+            and all(self._ok(i) for i in self.items)
+        )
+
+    @property
+    def exit_code(self) -> int:
+        """0 passed; 1 an item failed or a stop rule fired; 4 incomplete (an item NOT
+        RUN, an unplanned N/A or missing, and nothing failed)."""
+        if self.passed:
+            return 0
+        if self.failed or not all(
+            self._ok(i) or i.status in ("NOT RUN", "N/A") for i in self.items
+        ):
+            return 1
+        return 4
 
     def to_json(self) -> dict[str, Any]:
         doc = super().to_json()
@@ -824,6 +936,9 @@ class M4Report(Report):
             stopping=self.stopping,
             session=self.session,
             passed=self.passed,
+            complete=self.complete,
+            not_run=self.not_run,
+            missing=self.missing,
         )
         return doc
 

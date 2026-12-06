@@ -128,7 +128,9 @@ def test_the_trickle_is_paused_in_counter_windows_only(tmp_path: Path) -> None:
     assert ctx.trickle is not None and ctx.trickle.stopped  # every exit path stops it
 
 
-def test_c5b_is_not_run_when_its_gate_is_off(tmp_path: Path) -> None:
+def test_a_paid_c5b_with_its_gate_off_fails(tmp_path: Path) -> None:
+    """§9 Q11: C0 refuses a paid session with the gate off; reaching C5b with it off is a
+    FAIL, never a C5b switched off. The old rule recorded NOT RUN and passed."""
     ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
     ready_box(ctx, k)
     rec = Recorder()
@@ -136,8 +138,77 @@ def test_c5b_is_not_run_when_its_gate_is_off(tmp_path: Path) -> None:
     run(ctx, rec, "c1,c4,c5a,c5b")
     assert "c5b" not in rec.calls and "c5a" in rec.calls
     c5b = ctx.results["c5b"]
-    assert c5b.status == "NOT RUN" and "test gate" in c5b.notes[0]
-    assert ctx.report.passed  # NOT RUN does not fail the session
+    assert c5b.status == "FAIL" and "test gate" in c5b.notes[0]
+    assert not ctx.report.passed and ctx.report.exit_code == 1
+
+
+def test_a_not_run_item_never_passes_the_session(tmp_path: Path) -> None:
+    """The old `passed` counted NOT RUN as passing (exit 0); now the report is incomplete,
+    exit 4, and names the item."""
+    from loom_devstack.m4_session import NotRun
+
+    ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
+    ready_box(ctx, k)
+    rec = Recorder()
+    rec.raises["c3"] = NotRun("MANUAL c3: no probe within 300 s")
+    run(ctx, rec)
+    assert ctx.results["c3"].status == "NOT RUN"
+    r = ctx.report
+    assert r.stop is None and not r.failed
+    assert not r.passed and not r.complete and r.not_run == ["c3"]
+    assert r.exit_code == 4
+    doc = r.to_json()
+    assert doc["passed"] is False and doc["complete"] is False and doc["not_run"] == ["c3"]
+
+
+def test_a_fail_and_a_not_run_exit_1(tmp_path: Path) -> None:
+    from loom_devstack.m4_session import NotRun
+
+    ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
+    ready_box(ctx, k)
+    rec = Recorder()
+    rec.raises["c3"] = NotRun("MANUAL c3: no probe within 300 s")
+    rec.raises["c2"] = AssertionError("a 200 without a client certificate")
+    run(ctx, rec)
+    assert ctx.report.exit_code == 1 and not ctx.report.passed
+
+
+def test_an_only_session_is_incomplete(tmp_path: Path) -> None:
+    """An `--only` run never passes as a session: its report misses items (exit 4)."""
+    ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
+    ready_box(ctx, k)
+    run(ctx, Recorder(), "c2,c13")
+    r = ctx.report
+    assert all(i.status == "PASS" for i in r.items)
+    assert not r.passed and "c19" in r.missing and r.exit_code == 4
+
+
+def test_the_70b_records_c15_as_its_one_planned_na(tmp_path: Path) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    k.platform.add_row("pod1", model=MODEL_OF["70b"], ready=True, created_at=T0)
+    ctx.trickle = Trickle(lambda: None, k.clock)
+    rec = Recorder()
+    run(ctx, rec)
+    got = {i.item: i for i in ctx.report.items}
+    assert got["c15"].status == "N/A" and "8B only" in got["c15"].notes[0]
+    assert "c15" not in rec.calls
+    assert ctx.report.passed and ctx.report.complete and ctx.report.exit_code == 0
+
+
+def test_an_unplanned_na_does_not_pass() -> None:
+    from loom_devstack.m4_session import M4Report
+
+    r = M4Report("8b", MODEL_OF["8b"])
+    for item in sorted(m4.PAID_ITEMS["8b"] | {m4.RENEWAL}):
+        r.items.append(ItemResult(item, item, status="N/A" if item == "c3" else "PASS"))
+    assert not r.passed and r.not_run == ["c3"] and r.exit_code == 4
+    r70 = M4Report("70b", MODEL_OF["70b"])
+    for item in sorted(m4.PAID_ITEMS["70b"] | {m4.RENEWAL}):
+        r70.items.append(ItemResult(item, item))
+    r70.items.append(ItemResult("c15", "c15", status="N/A"))
+    assert r70.passed and r70.exit_code == 0
+    r70.items.append(ItemResult("c19", "c19", status="SKIPPED"))  # an unknown status
+    assert not r70.passed and r70.exit_code == 1
 
 
 def test_an_items_stop_ends_the_session_and_still_tears_down(tmp_path: Path) -> None:
@@ -397,11 +468,10 @@ def test_c5b_numbers_reach_the_report_for_the_next_gate(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, phase="rehearse")
     k.platform.add_row("local-1", ready=True, price=None, created_at=T0)
     rec = Recorder()
-    rec.hooks["c5b"] = lambda c, r: c.shared.__setitem__(
-        "c5b", {"cut_fired": True, "bytes_at_cut": 2_400_000}
-    )
+    cut = {"cut_fired": True, "bytes_at_cut": 2_400_000, "bytes_source": "gateway_log"}
+    rec.hooks["c5b"] = lambda c, r: c.shared.__setitem__("c5b", dict(cut))
     run(ctx, rec)
-    assert ctx.report.session["c5b"] == {"cut_fired": True, "bytes_at_cut": 2_400_000}
+    assert ctx.report.session["c5b"] == cut
     doc = {"release": "r" * 40, "session": ctx.report.session}
     assert m4.c5b_gate("8b", "r" * 40, doc, None) == (True, "rehearsal cut at 2400000 bytes")
     assert m4.c5b_gate("70b", "r" * 40, doc, None)[0] is False  # the 8B's cut is needed too
