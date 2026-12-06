@@ -2,7 +2,8 @@
 
 Plan `phase1-runpod-plan.md` §13 row M4-1; M3 spec §7 ("Rollover outage", "M4
 prerequisite"). Status: spec, 2026-11-30; review fixes the same day; option A implemented
-the same day. One decision is the user's (scope of "zero downtime", below: B is not built).
+the same day. The user chose A on 2026-12-06 and scheduled B for M5 (below; B is not
+built yet: [issue #80](https://github.com/arulster17/loom/issues/80)).
 
 ## Goal and scope
 
@@ -19,6 +20,14 @@ pod (`manager.py:1657-1667`): three short 503 `model_unavailable` windows, again
 M3's rollover. The runbook, B20 and the plan's "Done" note say exactly this.
 
 ### Decision for the user
+
+**Decided 2026-12-06: A, with B scheduled.** The user's words: "A but add this to a later
+phase/milestone so it happens (B)". A is what M4 runs and C19 checks (M4 spec §4 C19: a
+failed request passes only as a 503 `model_unavailable` inside a measured manager-restart
+window, with a `Retry-After` of 1-240 s). B is a planned M5 item ([PLAN.md](PLAN.md),
+Decisions, "C19 / M4-1 option (2026-12-06)"; [issue
+#80](https://github.com/arulster17/loom/issues/80)); once B ships, the rollover check
+allows no failed request.
 
 - **A (this spec)**: trust-safe rollover; each step has the usual manager-restart gap.
 - **B (real zero downtime)**: the manager reloads its CA, bundle and client files on an
