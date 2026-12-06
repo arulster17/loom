@@ -260,8 +260,12 @@ def test_m3_stage_b_table_is_parsed_with_its_known_rows() -> None:
         assert PASS_CELL.match(results[item]), f"{item}: {results[item]!r}"
     # Corrected 2026-12-05: each names a check its pass rule needs that was not made. One
     # of these changes only with the measurement that closes it, in the same commit.
-    for item in ("B7", "B20", "m3-a"):
+    for item in ("B7", "B20"):
         assert results[item].lower().startswith("partly"), f"{item}: {results[item]!r}"
+    # m3-a, partly from 2026-12-05, passed on 2026-12-06: P1a's, P1b's and H2's ALARM mails
+    # arrived after the operator set each alarm to ALARM. Its row is scanned for gap words
+    # like every pass row.
+    assert PASS_CELL.match(results["m3-a"]), f"m3-a: {results['m3-a']!r}"
     # B4, measured 2026-12-06: the RDS-managed master user secret is readable by the
     # user's admin principal. It stays a FAIL until a re-check of all 15 secrets passes.
     assert results["B4"].lower().startswith("fail"), f"B4: {results['B4']!r}"

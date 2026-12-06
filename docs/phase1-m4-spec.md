@@ -14,7 +14,8 @@ stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it afte
 P1 (M3 Stage B) is not met: recorded done on 2026-12-03, it was reopened by the
 corrections of 2026-12-05 (B7, B20 and m3-a partly) and 2026-12-06 (B4 FAIL: the RDS
 master user secret is readable by `loom-admin`;
-[phase1-m3-acceptance.md](phase1-m3-acceptance.md)). Done since: P5 (the serving account: funded with
+[phase1-m3-acceptance.md](phase1-m3-acceptance.md)); m3-a passed on 2026-12-06 (P1a's,
+P1b's and H2's ALARM mails arrived), so B4, B7 and B20 remain. Done since: P5 (the serving account: funded with
 $50 by the user, 2026-12-04, §9 Q8; auto-pay and auto-reload off, confirmed by the user
 2026-12-04), P16 (the RunPod REST v2 migration, added 2026-12-03: merged as PR #53; v2
 paths exercised one by one, no end-to-end smoke pass yet; the US-pinned runpod-smoke-fp8
@@ -79,7 +80,7 @@ all of them hold (C0 checks the ones it can see).
 
 | # | Prerequisite | Where it is tracked |
 |---|---|---|
-| P1 | M3 Stage B done: the box up on a release of `main`, B1-B26 passed | Not met: recorded done 2026-12-03, corrected 2026-12-05 (B7, B20, m3-a partly) and 2026-12-06 (B4 FAIL: the RDS master user secret is readable by `loom-admin`); [phase1-m3-acceptance.md](phase1-m3-acceptance.md), Stage B table |
+| P1 | M3 Stage B done: the box up on a release of `main`, B1-B26 passed | Not met: recorded done 2026-12-03, corrected 2026-12-05 (B7, B20, m3-a partly) and 2026-12-06 (B4 FAIL: the RDS master user secret is readable by `loom-admin`); m3-a passed on 2026-12-06, so B4 (FAIL), B7 and B20 (partly) remain; [phase1-m3-acceptance.md](phase1-m3-acceptance.md), Stage B table |
 | P2 | M4-1, the pod CA rollover | Done (PR #27); plan §13, "M4 prerequisites from M3" |
 | P3 | `openssh-client` in the poolmgr image (`OpenSshExec` runs `ssh`, `cli.py:209`) | Done (PR #30; `services/poolmgr/Dockerfile:17`) |
 | P4 | The gateway-to-pod RTT metric in the gateway's Prometheus endpoint | Done (PR #31; `loom_gateway_upstream_rtt_seconds`, `loom_gateway/metrics.py:129-130`) |
