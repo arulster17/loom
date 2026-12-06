@@ -13,8 +13,8 @@ its local state.
 |---|---|
 | `network.tf` | VPC `10.42.0.0/16`, one public subnet (the box), two private subnets (RDS), internet gateway, route tables, security groups (box: 80/443 in; RDS: 5432 from the box only). No NAT gateway |
 | `ec2.tf`, `user_data.sh.tftpl`, `dlm.tf` | `t4g.medium` Amazon Linux 2023 arm64 box (IMDSv2, hop limit 1, no key pair, SSM only), 30 GB root and a separate 20 GB data volume at `/var/lib/loom` (`prevent_destroy`), Elastic IP, log groups `/loom/platform` and `/loom/platform/prometheus`, daily snapshots of the data volume (7 kept) |
-| `rds.tf` | PostgreSQL 16 `db.t4g.micro`, 20 GB gp3, encrypted, single AZ, 7-day backups, `rds.force_ssl = 1`, TCP keepalives, master user `loom_owner` with an RDS-managed secret |
-| `secrets.tf` | Fourteen secret containers under `loom/platform/` (no values, ever; M4 added `poolmgr-runpod-key`, `poolmgr-ssh`, `poolmgr-lease-writer`) with resource policies that deny `secretsmanager:GetSecretValue` to every principal except the secret's one reader role (the instance role, or the serving reaper role for `serving-runpod-key`) and allow that role |
+| `rds.tf` | PostgreSQL 16 `db.t4g.micro`, 20 GB gp3, encrypted, single AZ, 7-day backups, `rds.force_ssl = 1`, TCP keepalives, master user `loom_owner` with an RDS-managed secret (its resource policy is in `secrets.tf`) |
+| `secrets.tf` | Fourteen secret containers under `loom/platform/` (no values, ever; M4 added `poolmgr-runpod-key`, `poolmgr-ssh`, `poolmgr-lease-writer`) with resource policies that deny `secretsmanager:GetSecretValue` to every principal except the secret's one reader role (the instance role, or the serving reaper role for `serving-runpod-key`) and allow that role; the same kind of policy on the RDS-managed master secret (`rds_master`, reader: the instance role), which governs `GetSecretValue` only, so RDS's own management and rotation (its service-linked role, which has no `GetSecretValue`) are unchanged |
 | `iam.tf` | Instance role, GitHub OIDC role for `images.yml`, serving reaper role, SES SMTP user `loom-ses-smtp` (spec §5.6 lists every grant), and (M4) the lease writer `loom-poolmgr-lease-writer` |
 | `ecr.tf` | Repositories `loom/gateway`, `billing`, `web`, `poolmgr`, `devstack`, `caddy` (immutable tags, scan on push, last 20 images) |
 | `s3.tf` | Lease bucket (M4) and releases bucket (`var.releases_bucket`): private, SSE, TLS-only policy, versioning off |
@@ -295,13 +295,14 @@ none of them lists is a new one, pending until the user reviews it here.
 ## Resource count and names (spec A28)
 
 Counted from the code with the default variables (`route53_zone_id = null`,
-`create_github_oidc_provider = true`): `grep -h '^resource' *.tf` gives **91 resource
+`create_github_oidc_provider = true`): `grep -h '^resource' *.tf` gives **92 resource
 blocks**; four of them fan out (`aws_secretsmanager_secret` and `_secret_policy`: 14 each;
 `aws_ecr_repository` and `aws_ecr_lifecycle_policy`: 6 each) and `aws_route53_record` has
-none without a zone id, so a plan with defaults has **126 resource instances**. Per type
+none without a zone id, so a plan with defaults has **127 resource instances**. Per type
 (block count; instances where different): `aws_cloudwatch_metric_alarm` 25 (24 in
-`alarms.tf`, H3 in `healthcheck.tf`); `aws_secretsmanager_secret` and
-`aws_secretsmanager_secret_policy` 1 block each (14 instances each);
+`alarms.tf`, H3 in `healthcheck.tf`); `aws_secretsmanager_secret` 1 block
+(14 instances); `aws_secretsmanager_secret_policy` 2 blocks (`platform`, 14 instances, and
+`rds_master`, 1: the RDS-managed master secret's policy);
 `aws_ecr_repository` and `aws_ecr_lifecycle_policy` 1 block each (6 instances each);
 `aws_route53_record` 1 block (0 instances with defaults); `aws_iam_role` 4 (`instance`,
 `github_images`, `serving_reaper`, `dlm`); `aws_iam_role_policy` 3;
@@ -322,7 +323,9 @@ reaper's); `aws_s3_bucket`, `_policy`, `_public_access_block` and
 `aws_lambda_function_event_invoke_config`, `aws_lambda_permission`,
 `aws_cloudwatch_event_rule` and `aws_cloudwatch_event_target` 1 each. Recount with the
 same `grep` after any change here. (`terraform test` runs under mock providers and prints
-no resource total.) The RDS-managed master secret is created by RDS, not Terraform.
+no resource total.) The RDS-managed master secret is created by RDS, not Terraform; only
+its resource policy (`rds_master`) is Terraform's. The A28 plan (2026-12-01) and B2's
+apply had 91 blocks and 126 instances, before `rds_master` (2026-12-06).
 
 ## Teardown (spec §6.10, B22)
 

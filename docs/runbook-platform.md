@@ -211,7 +211,13 @@ aws ssm get-command-invocation --region $AWS_REGION --instance-id $INSTANCE --co
    (`ResourceNotFoundException` for a secret with no version, an expired token, a region
    error) leaves that secret unchecked. A read that is wrongly allowed still sends the
    value to your machine (`--query` trims only the printout), so record the error codes
-   only. Until every secret answers so, B4 is partly (`docs/phase1-m3-acceptance.md`).
+   only. Do the same for the RDS-managed master secret, the 15th (its policy is
+   `secrets.tf`'s `rds_master`): its ARN comes from `aws rds describe-db-instances
+   --db-instance-identifier loom-platform --query
+   'DBInstances[0].MasterUserSecret.SecretArn' --output text`; `describe-secret` on it
+   lists an `AWSCURRENT` version, and `get-secret-value --secret-id <that ARN> --query ARN
+   --output text` fails with `AccessDeniedException`. Until every secret answers so, B4 is
+   partly (`docs/phase1-m3-acceptance.md`).
 
 ## 5. Images and the first deploy (B5, B6)
 
@@ -640,7 +646,8 @@ keeps the master password as of the restore time, with no managed secret of its 
 CLI help: `--manage-master-user-password` on this restore applies to RDS for Oracle only).
 RDS rotates the live instance's secret (every 7 days by default), so after a rotation later
 than the restore time that secret no longer opens the temporary instance; and the box's
-role may read only the live instance's secret (`iam.tf`, `ReadTheRdsMasterSecret`).
+role may read only the live instance's secret (`iam.tf`, `ReadTheRdsMasterSecret`), which
+no other principal may read (its resource policy, `secrets.tf` `rds_master`).
 
 0. Set up the shell (nothing here is a secret):
 
