@@ -1003,7 +1003,8 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
     if ctx.phase == "70b":
         need += ["p11_reaper_live", "fp8_smoke_passed"]
     prompt = (
-        f"confirm {', '.join(need)}: CLAUDE.md's standing approval gives M4 a ${M4_CAP_USD} cap;"
+        f"confirm {', '.join(need)}: cap_usd is the driver's ${M4_CAP_USD} cap (CLAUDE.md, within"
+        " the user's $48 approval for all of M4, 2026-12-05, spec §9 Q11: answer 35, not 48);"
         f" the RunPod serving balance is at least ${usd(plan.estimate_micros)} (the session's"
         f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop), with no top-up since"
         f" its ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5)"
@@ -1023,7 +1024,11 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
             "preflight refused: cap_usd and balance_usd must be numbers"
         ) from None
     if cap != M4_CAP_USD:
-        raise AcceptanceError(f"preflight refused: CLAUDE.md's cap is ${cap}, not ${M4_CAP_USD}")
+        raise AcceptanceError(
+            f"preflight refused: cap_usd is ${cap}, not the driver's ${M4_CAP_USD} (the $48 M4"
+            " approval covers what the driver cannot gate; raising the driver's cap is a code"
+            " change for the user)"
+        )
     if usd_micros(balance) > usd_micros(SERVING_BALANCE_MAX_USD):
         raise AcceptanceError(
             f"preflight refused: the balance ${balance} > ${SERVING_BALANCE_MAX_USD},"

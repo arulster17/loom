@@ -659,7 +659,9 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
 @pytest.mark.parametrize(
     ("answer", "why"),
     [
-        ({**CONFIRM, "cap_usd": 25}, "cap is $25"),
+        ({**CONFIRM, "cap_usd": 25}, "cap_usd is $25"),
+        # §9 Q11: the user's $48 covers all of M4; the driver's own cap stays $35.
+        ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $35"),
         ({**CONFIRM, "balance_usd": "50.01"}, "balance $50.01 > $50"),
         ({**CONFIRM, "balance_usd": 1}, "balance $1 < the session's plan"),
         ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
