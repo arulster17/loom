@@ -342,8 +342,10 @@ mock; no RunPod credential is on the box.
   superuser, owns no table) with `sslmode=verify-full` and the pinned RDS CA bundle;
   `loom-deploy` refuses to render any other URL. Only the one-shot `migrate` container has
   the RDS master user `loom_owner` (whose password is RDS-managed and never in Terraform
-  state; the secret's resource policy denies `GetSecretValue` to every principal but the
-  instance role, `infra/aws/platform/secrets.tf`). RDS forces TLS and is reachable from the instance's security group only.
+  state). That secret's resource policy (`infra/aws/platform/secrets.tf`, `rds_master`;
+  not applied yet, so not live: M3 B4) denies `GetSecretValue` to every principal but the
+  instance role once applied; until then an admin principal can still read it. RDS forces
+  TLS and is reachable from the instance's security group only.
 - **Redis.** TLS only (no plaintext port) with a password and a CA that `loom-deploy
   secrets init` generated; `appendonly yes`, `noeviction`; not published.
 - **Pod PKI.** The pod CA (2 years) and the pool manager's client certificate are secrets

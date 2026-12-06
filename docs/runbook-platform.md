@@ -646,8 +646,9 @@ keeps the master password as of the restore time, with no managed secret of its 
 CLI help: `--manage-master-user-password` on this restore applies to RDS for Oracle only).
 RDS rotates the live instance's secret (every 7 days by default), so after a rotation later
 than the restore time that secret no longer opens the temporary instance; and the box's
-role may read only the live instance's secret (`iam.tf`, `ReadTheRdsMasterSecret`), which
-no other principal may read (its resource policy, `secrets.tf` `rds_master`).
+role may read only the live instance's secret (`iam.tf`, `ReadTheRdsMasterSecret`). Once
+its resource policy (`secrets.tf` `rds_master`) is applied, no other principal may read
+it either; it is not applied yet (M3 B4), so until then an admin principal still can.
 
 0. Set up the shell (nothing here is a secret):
 
