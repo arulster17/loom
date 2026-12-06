@@ -1243,7 +1243,11 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    the Mac again. The Phase 0 results DB (41 experiments, $142.40) was found on neither machine;
    the user chose a fresh results DB (2026-12-04), so `bench/budget.yaml`'s `overall_cap`
    counts against an empty history (the effective cap is still the least of the
-   experiment's `max_spend`, the per-experiment and the overall remaining). The bench
+   experiment's `max_spend`, the per-experiment and the overall remaining). On 2026-12-05
+   the user decided to count the lost DB's $142.40 as carried-over spend and raise
+   `overall_cap` by $150, from $249.75 to $399.75 ("count it but we can increase the budget by 150 to 400 to compensate and not lose bench quality";
+   [PLAN.md](PLAN.md), "Gate rule and audit answers"; the cap in force is
+   `bench/budget.yaml`'s). The bench
    results DB on this PC is a standalone container, `loom-bench-postgres` (postgres:16,
    127.0.0.1:5433, volume `loom-bench_pgdata`), not compose: the dev stack's network pins
    subnet 10.213.0.0/24, so a second compose project cannot create its network.)*
