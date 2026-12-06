@@ -162,6 +162,7 @@ DEPENDS = {
     "c3": ("c10",),  # overlapped with C10 so it costs no pod time
     "c8": ("c10",),  # C10's windows
     "c9": ("c10",),  # during C10
+    "c12": ("c13",),  # engine.log's size before the run (§4 C12: it grew during the run)
 }
 # C12 looks for the prompts of these items: a selection without any of them would pass
 # C12 on nothing, so it needs at least one (the trickle's alone are not enough).

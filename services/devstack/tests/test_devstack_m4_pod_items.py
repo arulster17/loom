@@ -361,6 +361,38 @@ def test_c12_fails_on_a_container_log_hit_and_a_flat_engine_log(tmp_path: Path) 
         pod.c12(ctx2, ItemResult("c12", "t"))
 
 
+def test_c12_fails_when_the_refused_request_is_not_refused(tmp_path: Path) -> None:
+    """§4 C12's 4xx is a check (the old rule wrote a note and passed)."""
+    ctx, _, box = c12_ctx(tmp_path)
+    box.ssh.append(("grep -r -a -c -H -F -f -", grep_answer({}, SIZES)))
+    with_logs(ctx, {"c1": "fine\n"})
+    ctx.http.status = 200
+    with pytest.raises(AcceptanceError, match="got 200, not a 4xx"):
+        pod.c12(ctx, ItemResult("c12", "t"))
+
+
+def test_c12_fails_without_c13_s_engine_log_size(tmp_path: Path) -> None:
+    """No size from C13 on this pod: engine.log's growth is not measured, a failure (the
+    old rule wrote a note and passed)."""
+    for earlier in (None, {"pod_id": "another-pod", "bytes": 10}):
+        ctx, _, box = c12_ctx(tmp_path / str(bool(earlier)))
+        if earlier is None:
+            del ctx.shared["pod_engine_log_bytes"]
+        else:
+            ctx.shared["pod_engine_log_bytes"] = earlier
+        box.ssh.append(("grep -r -a -c -H -F -f -", grep_answer({}, SIZES)))
+        with_logs(ctx, {"c1": "fine\n"})
+        with pytest.raises(AcceptanceError, match="growth is not measured"):
+            pod.c12(ctx, ItemResult("c12", "t"))
+
+
+def test_c12_needs_the_public_client(tmp_path: Path) -> None:
+    ctx, _, _ = c12_ctx(tmp_path)
+    ctx.http = None
+    with pytest.raises(AcceptanceError, match="no public client"):
+        pod.c12(ctx, ItemResult("c12", "t"))
+
+
 def test_grep_script_heredoc_terminator_avoids_the_patterns() -> None:
     s = pod.grep_script(["@END@ in a prompt", "plain"])
     end = re.search(r"<<'(M4PATTERNS_[0-9a-f]+)'", s)
@@ -460,6 +492,21 @@ def test_c13_lists_every_setup_problem(tmp_path: Path) -> None:
         "/etc/loom/proxy is {'mode': '755', 'owner': 'loomproxy'}, not 700 loomproxy",
     ):
         assert part in msg
+
+
+def test_c13_fails_when_engine_log_s_size_is_not_read(tmp_path: Path) -> None:
+    """`stat` printing "none": C12 would have no size to judge growth from."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    box.ssh.append(
+        (
+            "podproxy_help_rc",
+            lambda s: SETUP_OUT.replace("engine_log_bytes 20", "engine_log_bytes none"),
+        )
+    )
+    with pytest.raises(AcceptanceError, match="size not read"):
+        pod.c13(ctx, ItemResult("c13", "t"))
+    assert "pod_engine_log_bytes" not in ctx.shared
 
 
 def test_c13_notes_a_harmless_pid1_python_difference(tmp_path: Path) -> None:

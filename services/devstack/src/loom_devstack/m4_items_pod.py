@@ -555,12 +555,16 @@ def refused_request(ctx: SessionCtx) -> dict[str, Any]:
 
 def c12(ctx: SessionCtx, res: ItemResult) -> None:
     """C12: no prompt text in any log: the canaries (`ctx.report.canaries`) and C10's
-    substrings (`ctx.shared["c10_substrings"]`) on stdin to a grep over SSH; counts only."""
-    if ctx.http is not None:
-        refused = refused_request(ctx)
-        res.numbers["refused_request"] = refused
-        if not 400 <= refused["status"] < 500:
-            res.notes.append(f"the request meant to be refused got {refused['status']}, not a 4xx")
+    substrings (`ctx.shared["c10_substrings"]`) on stdin to a grep over SSH; counts only.
+    Both of §4's conditions are checks (§9 Q11): the refused request gets a 4xx, and
+    engine.log grew from C13's size on this pod (no size: not measured, a failure)."""
+    check(ctx.http is not None, "no public client: the refused request cannot be sent")
+    refused = refused_request(ctx)
+    res.numbers["refused_request"] = refused
+    check(
+        400 <= refused["status"] < 500,
+        f"the request meant to be refused got {refused['status']}, not a 4xx",
+    )
     canaries = snapshot(ctx.report.canaries)
     substrings = [str(s) for s in ctx.shared.get("c10_substrings") or []]
     patterns, dropped = pod_patterns(ctx, [*canaries, *substrings])
@@ -584,12 +588,12 @@ def c12(ctx: SessionCtx, res: ItemResult) -> None:
     check(pod["grep_rc"] in ("0", "1"), f"grep on the pod: rc {pod['grep_rc']}")
     check(not hit_files, f"prompt text in pod logs (matching lines per file): {hit_files}")
     check(engine is not None and engine > 0, f"{ENGINE_LOG} is missing or empty ({engine})")
-    if before is None:
-        res.notes.append(
-            "engine.log's size before the run is unknown (C13 did not run on this pod)"
-        )
-    else:
-        check(engine > before, f"{ENGINE_LOG} did not grow during the run ({before} -> {engine})")
+    check(
+        before is not None,
+        f"{ENGINE_LOG}'s size before the run is unknown (C13 recorded none on this pod):"
+        " its growth is not measured",
+    )
+    check(engine > before, f"{ENGINE_LOG} did not grow during the run ({before} -> {engine})")
     check(not box["hits"], f"prompt text in container logs (patterns per container): {box['hits']}")
 
 
@@ -857,6 +861,8 @@ def c13(ctx: SessionCtx, res: ItemResult) -> None:
         problems.append(f"the allow file holds {allow}, not exactly ['{eip}/32']")
     if not res.numbers["proxy_from_venv"]:
         problems.append("the proxy does not run from /opt/loom/proxy-venv")
+    if not log_bytes.isdigit():
+        problems.append(f"engine.log's size not read ({log_bytes!r}): C12 needs it")
     check(not problems, "; ".join(problems))
 
 

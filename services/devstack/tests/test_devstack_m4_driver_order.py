@@ -72,8 +72,11 @@ def test_only_always_adds_the_preflight_the_wake_and_the_teardown() -> None:
         ("8b", "c15", "c15 needs c6"),
         ("8b", "c3", "c3 needs c10"),
         ("8b", "c8,c9", "c8 needs c10"),
-        ("70b", "c12", "c12 needs at least one of"),
+        ("70b", "c12,c13", "c12 needs at least one of"),
         ("8b", "c12,c13", "c12 needs at least one of"),
+        # §9 Q11: C12 judges engine.log's growth from C13's size.
+        ("70b", "c1,c12", "c12 needs c13"),
+        ("8b", "c10,c12", "c12 needs c13"),
     ],
 )
 def test_only_refuses_a_missing_dependency(phase: str, only: str, needs: str) -> None:
@@ -84,7 +87,7 @@ def test_only_refuses_a_missing_dependency(phase: str, only: str, needs: str) ->
 def test_only_accepts_a_selection_with_its_dependencies() -> None:
     assert "c4" in m4.select_items("8b", "c1,c4")
     assert "c15" in m4.select_items("8b", "c6,c15")
-    assert "c12" in m4.select_items("70b", "c1,c12")
+    assert "c12" in m4.select_items("70b", "c1,c12,c13")
 
 
 @pytest.mark.parametrize("only", ["", "c1,,c4", "c99", "m3-0"])
