@@ -486,9 +486,12 @@ The final verification at the branch head passed (2a2c23e) and Stage A was merge
 (`terraform apply`, DNS, deploy, the live acceptance B1-B26, teardown) has the user's yes
 (2026-12-02) with its cap ($25 over a 14-day window; a $75 a month AWS budget). The spec's
 estimate of the running cost is about $69 a month (its §14, recounted on 2026-12-02 after
-the CloudWatch metrics trim; first about $63). Stage B passed by 2026-12-03 (every B
-item; B22 keep, so the site stays up with no teardown; the cost check corrected §14 to
-about $68 a month); results are in [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
+the CloudWatch metrics trim; first about $63). Stage B ran by 2026-12-03: B4, B7, B20 and
+B10-B19's m3-a are partly (corrected 2026-12-05: each row names a check its pass rule needs
+that was not made, and what closes it), so M4's P1 is not met until they pass, and the
+other items passed (B22 is keep: the site stays up with no teardown); the cost check
+corrected §14 to about $68 a month; results are in
+[phase1-m3-acceptance.md](phase1-m3-acceptance.md).
 P1-P4 below are done in M3 (spec §5.3, §6.6, §7): P1 by the alarms
 `loom-platform-p1a-serving-reaper-errors` and `loom-platform-p1b-serving-reaper-not-running`
 and the reaper role's `s3:ListBucket` on the lease bucket (with `s3:GetObject` on `serving/leases/*` only); P2 by the alarms

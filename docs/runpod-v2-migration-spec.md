@@ -17,7 +17,9 @@ and the user's choice to add a bench "reaper not running" alarm (D15). Updated a
 the review of the built branch: a 2xx create answer Loom cannot use is ambiguous everywhere
 and counted in poolmgr (D2, D10), `bench reap` reports a failed terminate (D8), the closed
 copies close the pod's nested objects (D14), and a third bench alarm mails on a Loom-named
-queued pod (D15 (c)); §10 item 33.
+queued pod (D15 (c)); §10 item 33. Post-merge (corrected 2026-12-05): the four paid
+smokes of 2026-12-04 exercised the v2 paths one by one; no end-to-end smoke pass yet (§9
+step 7, which lists what was never seen live and what can close it).
 
 ## 1. Problem and scope
 
@@ -1300,15 +1302,57 @@ RunPod or AWS call beyond the read-only reads of the user's answer 2.
    key is passed per command through `WSLENV`. Preflight: key found, bench account empty,
    the RunPod secret `hf_token` present, the AWS identity the IAM user used for
    presigning, settings load with the v2 URLs, clean tree. Results DB: step 1.)*
-7. *(Done 2026-12-04 in four runs: $3.87 by the bench account's balance ($143.0008 before
+7. *(Ran 2026-12-04 in four runs, none passed: $3.87 by the bench account's balance ($143.0008 before
    run 1, $139.1334 after run 4; the DB accrual is $3.90, 3,904,562 micros in `bench_spend`;
    the per-run figures below, rounded to cents, sum to $3.91). The user approved the
-   re-runs that day, then chose to stop paying for smokes: no run passed end to end, but
-   together they ran every v2 path live at least once (create, including a capacity 400
-   and stock steering; GET and list; a runtime gap tolerated; REST `DELETE`; the TTL
+   re-runs that day, then chose to stop paying for smokes. No run passed end to end. The v2
+   paths were exercised one by one across runs 1-4 (create, including a capacity 400 and
+   stock steering; GET and list; a runtime gap tolerated; REST `DELETE`; the TTL
    watchdog's `podTerminate`; reaper dry runs; engine start, load jobs, evals,
-   divergence, the gate; the stall guard), so the migration counts as verified (user,
-   2026-12-04).
+   divergence, the gate; the stall guard): no end-to-end smoke pass yet. This step's pass
+   rule, one clean `runpod-smoke` ("stop and report on any failure", below), is not met.
+   Corrected 2026-12-05 under the user's rule of that day ("i am very against having
+   explained misses if the test is not good"): the earlier wording here (PR #65) recorded
+   more than the runs showed, and the repository never held the user's own words for it.
+   Never seen live on the final code:
+   - no single commit ran every step;
+   - evals, divergence and the gate ran only in run 1 (6b7128b), before every fix (#61-#64,
+     #67);
+   - SGLang ran only in run 1 (pod `8nfbs6eqvt7afw`), so its create, start and terminate,
+     the two-pod reaper `kept` check and the accrual across two pods never ran on the final
+     code;
+   - #64's restart never fired (run 4's ~6 MB/s stayed above its 64 MiB per 120 s floor;
+     run 3 predates #64);
+   - #67's too-slow check never ran live (merged after the runs);
+   - §2's S row "A created pod starts `PROVISIONING`" was recorded as `RUNNING`: no create answer was
+     saved (PR #66 used two `GET` answers), and the bench records neither the create
+     answer's `status` and `mounts` (`providers/runpod.py`: `Host.info` keeps the GPU
+     type, the datacenter and the cost) nor the `DELETE`'s status (`runpod_api.py`'s
+     `delete_pod` also takes a 404 `pod not found` as done, and logs neither);
+   - the accrual-against-billing check covered one of run 1's two pods.
+   What closes it. A run closes v2 only if it passes every check this step lists below:
+   exit 0 and `completed`; the create answer's `id`, `status` `PROVISIONING`, `cost`,
+   `gpu`, `cloud`, `dataCenterId` and `mounts` with no `persistent`; the SSH address from
+   `runtime.ports`; the `DELETE`'s 204; the sysinfo `data_center` line and both presence
+   flags; any capacity 400's `detail`; the bench reaper's dry-run invoke while the pods
+   run, with `kept` equal to the live pods (from the PC with the operator's admin profile
+   and `aws.exe`: the operator EC2's role cannot invoke it); the DB accrual against `GET
+   /v2/billing/pods` for every pod; every pod gone from the list; and
+   `docs/runbook-runpod.md` Section 5. Each check needs saved evidence; a check whose
+   evidence the run does not record is not seen, never passed. So v2 cannot close on
+   `main` as of c501e90: a bench change that records the redacted create answer's
+   `status` and `mounts` keys and logs the REST `DELETE`'s status code (bench code, not
+   this record) must be on the release the closing run uses. The US-pinned
+   `runpod-smoke-fp8` on that M4 release (M4 spec §3 step 3) can then close v2 **for the
+   vLLM serving path only**: it runs one pod (one L40S, `vllm` then `vllm-fp8`), with no
+   SGLang, no code-completion workload and the `phase0-strict` subset, so the SGLang path,
+   the two-pod `kept` check and the accrual across two pods stay open until a full
+   `runpod-smoke` on the final code passes (a separate paid yes). A failure stays a
+   failure, and v2 stays open if both of the FP8 smoke's runs fail. How a v2-only failure
+   counts against M4's two-run limit is M4 spec §3's (`MAX_SMOKE_RUNS`); a run that never
+   got a pod neither closes v2 nor counts as one of the two (user, 2026-12-04, M4 spec §9
+   Q9(c)). #64's restart and #67's too-slow check fire only on a slow host, so a clean
+   pass will not show them firing: they stay unit-tested only.
    - Run 1: experiment 57733138, `main` 6b7128b, exit 8, $0.70 (DB accrual $0.6998;
      balance drop $0.6986 once billing settled). vLLM pod `eruw78gepmmlqr` and SGLang pod
      `8nfbs6eqvt7afw`, Secure 1x L40S, US-NC-1. Create and GET fields: `id`, `status`
