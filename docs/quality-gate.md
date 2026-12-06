@@ -3,11 +3,13 @@
 Loom never ships a cheaper config without measuring that it is as good. Any change that can
 alter model outputs (quantization, engine or engine version, speculative decoding, KV-cache
 dtype, context extension) runs the model's pinned eval suite on the current config (the
-**baseline**) and the proposed one (the **candidate**), and the gate decides PASS, REVIEW,
-FAIL or INCONCLUSIVE. FAIL blocks the change; INCONCLUSIVE blocks it too unless the suite
-says otherwise. REVIEW (every task passes, but the logprob divergence is above the limits
-calibrated on the baseline's own numerical noise) is reported everywhere the decision
-shows and does not block unless the suite says so.
+**baseline**) and the proposed one (the **candidate**), and the gate decides PASS, FAIL or
+INCONCLUSIVE. Only PASS lets the change through: FAIL and INCONCLUSIVE block it, and no
+suite can switch that off. Logprob divergence has hard limits (KL 0.05 nats, top-1 95%):
+past either, the gate fails whatever the task scores. The user, 2026-12-05: "Old limits,
+and REVIEW blocks". REVIEW, a verdict the gate decided from 2026-10-05 (5dc44a8) to
+2026-12-05, is no longer decided; a stored one blocks and is never ranked or quoted
+without the user's dated sign-off ([Sign-offs](#sign-offs)).
 
 Code: `bench/src/loom_bench/quality/`. Suites: `bench/evals/<model>.yaml`.
 
@@ -354,8 +356,9 @@ the drop is real, and the reason says so whatever the verdict: a PASS reads "non
 at t pts, but measurably lower (CI below 0)", an INCONCLUSIVE reads "a real drop (CI below
 0), not shown to be within t pts". An INCONCLUSIVE therefore never hides a regression the
 data already shows. The procedure is named by `GATE_METHOD`
-(`paired-bootstrap-over-items/replicate-means/v2`), stored in every decision with each
-side's replicate count.
+(`paired-bootstrap-over-items/replicate-means/v3`; v3, 2026-12-05: hard divergence limits,
+every verdict but PASS blocks, and a required check that was not measured is
+INCONCLUSIVE), stored in every decision with each side's replicate count.
 
 ### Replicated passes (engine nondeterminism)
 
@@ -423,63 +426,113 @@ reading: on IFEval, SGLang is between equal and about 2 points below vLLM, with 
 point most likely. That is not shown to be within the 2-point margin, so the gate stays
 blocked.
 
-Logprob divergence (below) is held to limits calibrated on the baseline's measured noise
-floor, with self-KL taken at the upper and self top-1 agreement at the lower bound of
-their bootstrap CIs:
-
-- KL limit = max(`max_kl`, `noise_multiple` x self-KL);
-- top-1 limit = 1 - max(1 - `min_top1`, `noise_multiple` x (1 - self top-1)), i.e. the
-  allowed disagreement scales the same way;
-- hard ceiling: `ceiling_kl`, `ceiling_top1`, whatever the floor.
+Logprob divergence (below) has hard limits, `max_kl` and `min_top1` (0.05 nats and 95% in
+both shipped suites). They are the limits this gate had before 5dc44a8 (2026-10-05), which
+widened them to 5x the baseline's measured noise floor up to a ceiling (KL 0.5, top-1 80%)
+and made a divergence past them with every task passing a non-blocking REVIEW. The user,
+2026-12-05: "Old limits, and REVIEW blocks".
 
 | Divergence (checked in order) | Divergence verdict |
 |---|---|
-| asked for by the suite but failed (capture or scoring raised) | INCONCLUSIVE ("not measured: ...", with the error) |
-| not measured | PASS ("not measured") |
-| mean KL > `ceiling_kl` or top-1 < `ceiling_top1` | FAIL |
-| within both calibrated limits | PASS |
-| beyond a limit, and every task PASSes | REVIEW |
-| beyond a limit, and any task FAILs or is INCONCLUSIVE | FAIL |
+| asked for by the suite but failed (capture or scoring raised, or scored against another baseline's reference) | INCONCLUSIVE ("not measured: ...", with the error) |
+| asked for by the suite, none recorded | INCONCLUSIVE ("not measured: the suite requires a divergence and none was recorded") |
+| the suite has no divergence limits | PASS ("not in this suite") |
+| mean KL > `max_kl` or top-1 < `min_top1` | FAIL, whatever the task verdicts |
+| otherwise (equality passes) | PASS |
 
-Without a self-divergence (a reference captured with plain `capture`, or older artefacts)
-the absolute `max_kl` / `min_top1` are the limits and the reason says "uncalibrated".
+The limits apply to the point estimates (mean KL and top-1 agreement over the scored
+positions), as before 5dc44a8. The baseline's noise floor (its self-divergence: self-KL at
+the upper and self top-1 agreement at the lower bound of their bootstrap CIs) is measured
+in every run and reported with each decision, for information only: it shows how much of a
+candidate's divergence kernel noise alone explains, and never moves a limit. Without a
+self-divergence (a reference captured with plain `capture`) the reason says "noise floor
+not measured"; the limits are the same.
 
-| Suite default | Value | Why |
+| Suite setting | Value | Why |
 |---|---|---|
-| `noise_multiple` | 5 | another engine's BF16 kernels perturb logits the way batch variance does (a different reduction order), so the gap is a small factor, not orders of magnitude |
-| `max_kl`, `min_top1` | 0.05 nats, 95% | the limits never get stricter, so a bit-exact baseline (zero floor) does not flag last-ulp differences |
-| `ceiling_kl` | 0.5 nats | the candidate gives the reference's confident token ~60% (e^-0.5) of its probability on average: a different model, not noise |
-| `ceiling_top1` | 80% | one teacher-forced token in five changes; sound quantizations stay well above it, broken templates, RoPE scaling or weights do not |
-| `review_blocks` | false | REVIEW asks a person to look; task scores already passed |
+| `max_kl`, `min_top1` | 0.05 nats, 95% | hard limits ("Old limits, and REVIEW blocks", the user, 2026-12-05); every divergence on record is inside them (the worst, 8b-config-sweep fp8-kv8: KL 0.0109, top-1 95.8%) |
+| `review_blocks` | true, fixed | "Old limits, and REVIEW blocks" (the user, 2026-12-05); `false` does not validate |
+| `inconclusive_blocks` | true, fixed | missing data never lets a change through; `false` does not validate |
+| `floor_concurrency` | 1 | the baseline's second scoring pass, each request alone (16 at capture), for the reported noise floor |
+
+The test suites under `bench/tests` set their own, mock-scale hard limits (the mock's flat
+next-token distributions flip their top-1 far more easily than a model's); each is
+stricter on both axes than what the 5dc44a8 rule applied to the same mock, and each file
+records the divergence it measured.
 
 Sanity FAILs when any rate exceeds its limit (defaults: empty 1%, truncated 2%,
-repetition 2%, language drift 2%).
+repetition 2%, language drift 2%), and is INCONCLUSIVE when it was not measured.
 
-The overall decision is the worst of all parts (FAIL > INCONCLUSIVE > REVIEW > PASS).
-`blocked` is true on FAIL, on INCONCLUSIVE while `gate.inconclusive_blocks` is on (the
-default), and on REVIEW only while `gate.review_blocks` is on (default off). `bench quality
-gate` exits 7 when blocked and 0 otherwise, REVIEW included; `bench run` prints each gate
-as BLOCKED, "allowed, needs review" or allowed. Every part carries a human-readable
-reason, e.g.
+The overall decision is the worst of all parts (FAIL > INCONCLUSIVE > REVIEW > PASS), and
+`blocked` is true for every decision but PASS. `bench quality gate` exits 7 when blocked
+and 0 on a pass; `bench run` prints each gate as BLOCKED or allowed. `bench quality gate
+--suite` re-decides a stored gate under another suite only when that suite is at least as
+strict as the recorded one on every limit (`gate.looser_than`: thresholds, min_samples,
+confidence, divergence and sanity limits); otherwise it refuses and records nothing.
+Every part carries a human-readable reason, e.g.
 
 ```
 gate FAIL (blocked)
   arithmetic: delta -26.50 pts [-30.75 pts, -22.50 pts], n=400 is a drop of more than 1.00 pts
   json_schema: delta -23.33 pts [-35.00 pts, -13.33 pts], n=60 is a drop of more than 6.00 pts
-  divergence: mean KL 2.0022 nats is above the hard ceiling 0.5000; top-1 agreement 21.71% is below the hard ceiling 80.00%
+  divergence: mean KL 2.0022 nats exceeds 0.0500; top-1 agreement 21.71% is below 95.00% (48 prompts, 3000 positions); hard limits KL 0.0500 nats, top-1 95.00%; noise floor (reported, not a limit): self-KL <= 0.0000 nats, self top-1 >= 100.00%
   sanity: 460 outputs: empty 0.00%, truncated 0.00%, repetition 0.00%, language_drift 0.00%
 
-gate REVIEW (needs review, not blocking)
-  ...
-  divergence: needs review: top-1 agreement 87.70% is below 95.00% while every task passed non-inferiority; limits KL 0.0500 nats, top-1 95.00%: the looser of the absolute limits and 5x the baseline's noise floor (self-KL <= 0.0000 nats, self top-1 >= 100.00%)
+gate FAIL (blocked)
+  arithmetic: delta +0.00 pts [-0.75 pts, +0.75 pts], n=400: non-inferior at 1.00 pts
+  json_schema: delta +0.00 pts [-5.00 pts, +5.00 pts], n=60: non-inferior at 6.00 pts
+  divergence: top-1 agreement 87.70% is below 95.00% (48 prompts, 1536 positions); hard limits KL 0.0500 nats, top-1 95.00%; noise floor (reported, not a limit): self-KL <= 0.0000 nats, self top-1 >= 100.00%
+  sanity: ...
 ```
+
+The second is a drift with every task passing: the 5dc44a8 rule made it a non-blocking
+REVIEW.
 
 `GateDecision.details()` is the JSON stored in `bench_gate_decisions.details`; its
 `divergence` carries the candidate's result, the baseline's `self_divergence` and the
-`limits` applied (calibrated or not, the noise multiple, the self-KL and self top-1 bounds
-used, the resulting limits and the ceiling). Reports and the site rank a REVIEW config
-normally and badge it "needs review", with the divergence against its limits and the
-noise floor in its recommendation and on its model page.
+`limits` applied: `{"rule": "absolute", "max_kl", "min_top1", "floor_measured",
+"self_kl", "self_top1"}` (the floor bounds reported, not used). Decisions stored before
+2026-12-05 carry the 5dc44a8 shape (`calibrated`, `noise_multiple`, the widened limits and
+the ceiling); reports read both.
+
+### Decisions stored under the 5dc44a8 rule
+
+The report re-derives every stored decision under the rules in force
+(`report.analyze.standing_status`) before it picks the one that stands, and never passes
+more than the stored decision did:
+
+- a divergence past the hard limits its policy recorded (`policy.max_kl`,
+  `policy.min_top1`) is a FAIL, whatever was stored (a REVIEW, or a PASS inside the
+  widened limits);
+- a divergence the policy required, stored as passing with nothing measured ("not
+  measured", e.g. `bench quality gate` against another baseline's reference), is
+  INCONCLUSIVE; so is a sanity check stored as passing with nothing measured;
+- the decision is the worst of the stored one and every re-derived check.
+
+`effective_gate` then picks the decision that stands from those re-derived verdicts, and a
+later decision replaces an earlier, worse one only if it re-decided everything the earlier
+one did (its tasks, and the divergence and sanity when measured). No committed report
+changes verdict: every divergence on record is inside the hard limits, and none is a
+REVIEW. Every REVIEW the 5dc44a8 rule could store was past the hard limits (its widened
+limits were never stricter), so each one stands as a FAIL.
+
+### Sign-offs
+
+`bench/quality-signoffs.yaml` holds the user's sign-offs (`quality.signoff`). A REVIEW
+decision is never ranked or quoted until the user signs that decision off by name with a
+date; the sign-off then shows with it in the report, the summary and on the site. Each
+entry pins the decision (its `bench_gate_decisions` id, both config hashes and the KL and
+top-1 the user saw), quotes the user's words, dates them (on or after 2026-12-05, not in
+the future) and links where they can be read (an `https://` URL: the user's GitHub
+comment or commit). The report refuses a sign-off that does not match its decision, or
+that names a decision which is not a review once re-derived. Only the user's words add an
+entry, and a test pins the file's contents, so an entry shows in review.
+
+The file is empty, and today nothing can be signed off: the gate no longer decides REVIEW
+(this is the implementer's reading of "Old limits, and REVIEW blocks": with hard limits,
+a divergence past them fails, so nothing is left for REVIEW to cover), and every stored
+REVIEW stands as a FAIL. The record exists so the rule holds whatever produces a REVIEW
+later.
 
 ### How verdicts rank (reports and the site)
 
@@ -488,8 +541,11 @@ only on a gate pass against its BF16 reference, and the reference itself ranks.
 
 | Gate | Leaderboard status | Ranked | Quoted (index, pricing, summary) |
 |---|---|---|---|
-| baseline (the reference) | ranked, or untrusted | yes when trusted | rank 1; untrusted only as a flagged comparison point when nothing ranks |
-| PASS, REVIEW | ranked, or untrusted | yes when trusted | as above |
+| baseline (the reference), BF16 weights and auto KV | ranked, or untrusted | yes when trusted | rank 1; untrusted only as a flagged comparison point when nothing ranks |
+| baseline at another precision | quality not verified | never | never |
+| PASS | ranked, or untrusted | yes when trusted | as above |
+| REVIEW with the user's dated sign-off | ranked, or untrusted | yes when trusted | as above, with the sign-off |
+| REVIEW without a sign-off | quality not verified | never | never |
 | INCONCLUSIVE | quality not verified | never | never |
 | FAIL | quality gate failed | never | never |
 | none, quantized weights or FP8 KV cache | quality not verified | never | never |
@@ -606,15 +662,17 @@ exit 8. `samples.json` keeps the error, so `bench quality gate` decides the same
 
 **Noise floor.** Two healthy engines serving the same BF16 weights never agree bit for
 bit: kernels sum in different orders, and an engine's own numerics change with batch
-composition. Fixed limits would either let real damage through or block a healthy engine
-on kernel noise, so each run measures the noise and the gate scales its limits to it.
-After capturing the reference, the baseline's eval job (`divergence: capture_and_floor`)
+composition. Each run measures that noise and reports it next to every candidate's
+divergence, so a reader can see how much of a divergence kernel noise alone explains. It
+never moves a limit: from 5dc44a8 (2026-10-05) the gate widened its limits to 5x this
+floor, and since 2026-12-05 the limits are hard again (the user: "Old limits, and REVIEW
+blocks"). After capturing the reference, the baseline's eval job (`divergence: capture_and_floor`)
 scores the same endpoint against its own capture once more at the suite's
 `floor_concurrency` (1, against the job's 16 at capture: every request alone, so batch
 sizes, kernel tile choices and reduction orders differ). That self-divergence is pure
 numerical noise of this model on this engine and hardware; it is stored with the
 reference (`ReferenceLogprobs.self_divergence`), in the baseline's `samples.json`, and in
-the `reference_captured` event, and the gate calibrates every candidate's limits on it.
+the `reference_captured` event, and every gate decision reports it.
 It costs one more echo request per prompt (48) on the baseline only. It runs on the host
 inside the eval job, so it works the same on the mock, local and aws_ec2 providers.
 
@@ -703,8 +761,9 @@ expected call and the parameter that failed; json_schema the raw reply and the m
 violation. A low score can then be explained from the samples (a quoted `"250"` for a
 number parameter shows as such) without re-running the model. Each config's `samples.json` keeps its
 divergence (with the config hash of the reference it was scored on) or its self-divergence,
-so `bench quality gate` re-decides with the same calibrated limits; a divergence scored on
-another baseline's reference is not reused.
+so `bench quality gate` re-decides with the same divergence and the same reported floor; a
+divergence scored on another baseline's reference is not reused (the divergence check is
+then INCONCLUSIVE, naming both references).
 
 **Subsets.** A suite may name subsets of its tasks (`subsets: {phase0: [...]}`); an
 experiment picks one with `quality.subset`. Tasks in a subset keep their full pinned items,
@@ -778,10 +837,17 @@ INCONCLUSIVE (the ±3/n floor exceeds the 1-point margin), and 20 are INCONCLUSI
 
 Two more cases run the experiment path (`capture_and_floor` on the baseline, `score` on
 the candidate) with the mock's `logprob_jitter`, per-request logit noise that stands in for
-batch-variant kernels. A jittery baseline against a candidate with the same jitter plus a
-little static `logprob_noise` (another engine's kernels): its divergence is above the old
-fixed 0.05 nats and 95% top-1 but within 5x the measured floor, and it PASSes (gated on the
-absolute limits alone it would be REVIEW). A drifted candidate against a bit-exact baseline
-(zero floor) with unchanged answers is REVIEW, not blocked.
-`bench/tests/runner/test_quality_e2e.py` runs PASS, REVIEW and FAIL candidates through a
-mock experiment, `bench quality gate` (exit 0 for REVIEW, 7 for FAIL) and the report.
+batch-variant kernels. A jittery baseline against a candidate with the same jitter plus
+static `logprob_noise` (another engine's kernels) whose divergence is past 0.05 nats and
+95% top-1 while every task passes: it FAILs and is blocked, with the measured floor in the
+reason, and the same without the floor (the 5dc44a8 rule passed it within 5x the floor
+and REVIEWed it without one). A drifted candidate against a bit-exact baseline (zero
+floor) with unchanged answers FAILs too.
+`bench/tests/runner/test_quality_e2e.py` runs PASS ("noisy-kernels", inside the mock-scale
+limits) and two FAIL candidates ("drifted": every task passes and the divergence alone
+fails it; "broken") through a mock experiment, `bench quality gate` (exit 0 for the pass,
+7 for both fails) and the report (both fails listed "quality gate failed", unranked).
+`bench/tests/runner/test_stored_baseline.py` does the same against a baseline stored by an
+earlier experiment, and checks that `bench quality gate --suite` refuses a looser suite.
+`bench/tests/report/test_effective_gate.py` pins how decisions stored under the 5dc44a8
+rule stand today, and `bench/tests/quality/test_quality_signoffs.py` the sign-off record.
