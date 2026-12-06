@@ -402,7 +402,8 @@ def _within(value: str | None, start: dt.datetime, end: dt.datetime) -> bool:
 def check_laptop(
     doc: dict[str, Any], *, ip: str, serial: str, nb: dt.datetime, na: dt.datetime
 ) -> list[str]:
-    """The laptop's report (`external_probe`'s JSON) against the box's facts."""
+    """The other-IP host's report (`external_probe`'s JSON) against the box's facts: every
+    check of §4 C3's pass row, read as `is True` / `== value` (a missing field fails)."""
     f = Failures()
     f.check(doc.get("serial") == serial, f"laptop: certificate serial {doc.get('serial')}")
     f.check(doc.get("tcp_connected") is True, "laptop: TCP did not connect")
@@ -413,8 +414,10 @@ def check_laptop(
     f.check(doc.get("valid_at_probe") is True, "laptop: the certificate was not valid")
     f.check(_within(doc.get("probe_time"), nb, na), "laptop: probe time outside the validity")
     f.check(doc.get("key_deleted") is True, "laptop: the key file was not deleted")
+    f.check(doc.get("cert_deleted") is True, "laptop: the certificate file was not deleted")
+    f.check(doc.get("pass") is True, "laptop: its own probe did not pass")
     laptop_ip = doc.get("laptop_ip")
-    f.check(laptop_ip in (None, ip), f"laptop: its address {laptop_ip} is not --other-ip {ip}")
+    f.check(laptop_ip == ip, f"laptop: its address {laptop_ip} is not --other-ip {ip}")
     return f.messages
 
 
@@ -424,12 +427,14 @@ def c3(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
     id, then poll the proxy log (at most `ctx.manual_timeout_s`) for the laptop's probe.
     `ctx.other_ip` is the laptop's address.
 
-    Pass: the certificate chains to the pod CA in the trust bundle; the proxy logged
-    `refused connection from <laptop IP>: source address not allowed` within the
-    certificate's validity, and no other line about that address (no `TLS handshake
-    with`); and, when the operator handed the laptop's report to the box run, its checks
-    (zero bytes, no ServerHello, key matched, valid at the probe, key deleted). No refused
-    line within the wait: NOT RUN (a MANUAL step's timeout)."""
+    Pass (§4 C3, the whole pass row, §9 Q11): the certificate chains to the pod CA in the
+    trust bundle; the proxy logged `refused connection from <other IP>: source address not
+    allowed` within the certificate's validity, and no other line about that address (no
+    `TLS handshake with`), the log neither rotated nor the proxy restarted meanwhile; and
+    the other-IP host's report, handed to the box run (required), passes its checks (zero
+    bytes, no ServerHello, key matched, valid at the probe, key and certificate deleted,
+    its own pass, its address = --other-ip). No refused line or no report within the wait:
+    NOT RUN (a MANUAL step's timeout), which never passes the session."""
     ip, csr = ctx.other_ip, ctx.c3_csr
     if not ip or not csr:
         raise NotRun("C3 needs --other-ip and --c3-csr")
@@ -459,15 +464,20 @@ def c3(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
     path = ctx.manual_path("c3")
     with contextlib.suppress(FileNotFoundError):
         path.unlink()  # a stale laptop report never counts
-    prompt = f"on the laptop ({ip}), before {signed['not_after']}: {_laptop_command(row, signed)}"
+    prompt = (
+        f"on the other-IP host ({ip}: loom-m4-operator, or a laptop), before"
+        f" {signed['not_after']}: {_laptop_command(row, signed)}; then write its JSON report"
+        f" to {ctx.manual_path('c3')} (required)"
+    )
     entry: dict[str, Any] = {"name": "c3", "prompt": prompt, "answered": False}
     ctx.report.manual.append(entry)
     say(f"   MANUAL c3: the throwaway client certificate (public), serial {signed['serial']},")
     say(f"   valid {signed['not_before']} .. {signed['not_after']}; pod {row.pod_id}")
-    say(f"   at {row.public_ip}:{row.proxy_port}. On the laptop ({ip}) run:")
+    say(f"   at {row.public_ip}:{row.proxy_port}. On the other-IP host ({ip}) run:")
     say(f"     {_laptop_command(row, signed)}")
-    say(f"   then (optional) write its JSON report to {path}; waiting for its probe in the")
-    say(f"   proxy log up to {ctx.manual_timeout_s:.0f} s")
+    say(f"   then write its JSON report to {path} (required); waiting for its probe in the")
+    say(f"   proxy log and its report up to {ctx.manual_timeout_s:.0f} s")
+    pid0 = watch.pid
 
     t0 = ctx.clock.monotonic()
     laptop: dict[str, Any] | None = None
@@ -478,7 +488,7 @@ def c3(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
             if laptop is not None:
                 entry.update(answered=True, after_s=round(ctx.clock.monotonic() - t0, 1))
         seen = watch.counts["refused"] > 0
-        if seen and (laptop is not None or lead.done.is_set()):
+        if seen and laptop is not None:
             break
         if ctx.clock.monotonic() - t0 >= ctx.manual_timeout_s:
             break
@@ -492,9 +502,17 @@ def c3(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         "handshake": watch.counts["handshake"],
         "other_lines": watch.ip_other,
         "rotated": watch.rotated,
+        "pid_before": pid0,
+        "pid_after": watch.pid,
     }
     res.numbers["laptop"] = laptop
     fails = Failures()
+    # A rotated log or a restarted proxy may have lost a `TLS handshake with` line.
+    fails.check(not watch.rotated, "the proxy log rotated during C3: a line may be lost")
+    fails.check(
+        watch.pid == pid0 and watch.alive,
+        f"the pod proxy restarted or died during C3 (pid {pid0} -> {watch.pid})",
+    )
     fails.check(
         watch.counts["handshake"] == 0 and watch.ip_other == 0,
         f"the probe from {ip} got past the address check: {watch.counts['handshake']}"
@@ -510,12 +528,12 @@ def c3(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
             f"MANUAL c3: no probe from {ip} in the proxy log within {ctx.manual_timeout_s:.0f} s"
         )
     fails.check(in_window, f"no refused line from {ip} within the certificate's validity")
-    if laptop is None:
-        res.notes.append(
-            "the laptop's report was not handed to the box run: it goes into the results"
-            " note (spec §8)"
-        )
     fails.raise_any()
+    if laptop is None:
+        raise NotRun(
+            f"MANUAL c3: the other-IP host's report was not handed to the box run within"
+            f" {ctx.manual_timeout_s:.0f} s: C3's pass row is not complete"
+        )
 
 
 # ---------------------------------------------------------------------------- C17
@@ -895,8 +913,11 @@ def external_probe(args: argparse.Namespace, *, now: dt.datetime | None = None) 
             raise ValueError(f"no key at {key_path}: run --external --c3-prepare first")
         checked_at = now or dt.datetime.now(dt.UTC)
         report |= check_cert(cert, key_path, checked_at)
-        with contextlib.suppress(Exception):
+        try:
             report["laptop_ip"] = public_ipv4()
+        except Exception as e:  # the box checks laptop_ip == --other-ip: no address fails
+            report["laptop_ip"] = None
+            report["ip_error"] = f"{type(e).__name__}"[:100]
         code = 1
         usable = report["key_matches"] and report["client_auth"] and not report["is_ca"]
         if usable and report["valid_at_probe"]:
@@ -922,6 +943,7 @@ def external_probe(args: argparse.Namespace, *, now: dt.datetime | None = None) 
         and report.get("valid_at_probe") is True
         and report["key_deleted"]
         and report["cert_deleted"]
+        and report.get("laptop_ip") is not None
     )
     if report["pass"]:
         code = 0
@@ -930,7 +952,7 @@ def external_probe(args: argparse.Namespace, *, now: dt.datetime | None = None) 
         f" (TCP {report.get('tcp_connected')}, {report.get('bytes_received')} bytes back,"
         f" handshake {report.get('handshake_completed')}, key deleted {report['key_deleted']})"
     )
-    say("C3 laptop report: copy this line into the results note, and (optional) to")
-    say("/var/lib/loom/acceptance/manual/<phase>-c3.json on the box while it waits:")
+    say("C3 report: write this line to /var/lib/loom/acceptance/manual/<phase>-c3.json on")
+    say("the box while it waits (required: without it C3 is NOT RUN), and into the results:")
     print(json.dumps(report), flush=True)
     return code

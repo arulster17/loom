@@ -134,6 +134,28 @@ def test_probe_of_a_refusing_pod_passes_and_deletes_the_key(
     assert tls.check_laptop(report, ip=LAPTOP_IP, serial=str(signed["serial"]), nb=nb, na=na) == []
 
 
+def test_a_probe_without_its_public_ip_does_not_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The box checks the report's address against --other-ip: a probe that could not
+    read its own address does not pass (the old probe dropped the error)."""
+    pki = make_pod_ca(tmp_path / "pki")
+    d, csr, _ = prepare(tmp_path, capsys)
+    signed = sign(pki, csr)
+
+    def fail() -> str:
+        raise OSError("offline")
+
+    monkeypatch.setattr(tls, "public_ipv4", fail)
+    with running_proxy(pki, allow=("192.0.2.0/24",)) as (port, log):
+        code = tls.external_probe(probe_args(d, port, str(signed["cert_b64"])))
+        assert log.wait_for(ops.refused_line("127.0.0.1"))
+    report = last_json(capsys.readouterr().out)
+    assert code == 1 and report["pass"] is False
+    assert report["laptop_ip"] is None and report["ip_error"] == "OSError"
+    assert report["key_deleted"] is True
+
+
 def test_probe_that_completes_a_handshake_fails_and_still_deletes_the_key(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

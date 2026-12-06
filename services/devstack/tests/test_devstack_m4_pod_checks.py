@@ -305,3 +305,14 @@ def test_a_failed_lease_call_prints_its_code_never_the_account_id(
     with redirect_stdout(buf):
         pc.main([cmd])
     assert json.loads(buf.getvalue()) == {"available": True, "error": "OSError"}
+
+
+def test_the_clock_offset_is_the_tightest_rounds_interval() -> None:
+    """C15 (§9 Q11): theta = pod - box lies in [p - t2, p - t1]; the round with the
+    smallest t2 - t1 bounds it."""
+    rounds = [(100.0, 100.5, 102.2), (110.0, 110.02, 112.01), (120.0, 120.1, 122.05)]
+    got = pc.clock_offset(rounds)
+    assert got["measured"] is True and got["rounds"] == 3
+    assert got["theta_lo"] == pytest.approx(1.99) and got["theta_hi"] == pytest.approx(2.01)
+    assert got["rtt_ms"] == pytest.approx(20.0)
+    assert pc.clock_offset([]) == {"measured": False, "rounds": 0}

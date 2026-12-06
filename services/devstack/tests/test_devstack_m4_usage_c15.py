@@ -1,8 +1,11 @@
-"""C15 (docs/phase1-m4-spec.md §4): C6's replacement terminates itself at its lease while
-the poolmgr container is stopped; the driver sees it go by TCP connects (three rounds in a
-row refused), starts the container again on every exit path, and checks adoption (row
-terminated by runpod, lease record gone, no new pod). The failure path (still answering
-at epoch + 120 s) stops and terminates the pod. Offline, on `test_devstack_m4_usage_fakes`."""
+"""C15 (docs/phase1-m4-spec.md §4, §9 Q11): C6's replacement terminates itself at its lease
+while the poolmgr container is stopped; the driver measures the pod's clock against the
+box's first, sees the pod go by TCP connects (every 10 s, then every second from 30 s
+before the epoch; three rounds in a row refused), judges "at or after its epoch" in the
+pod's time conservatively, starts the container again on every exit path, and checks
+adoption (row terminated by runpod, lease record gone, no new pod). The failure path
+(still answering at epoch + 120 s) stops and terminates the pod. Offline, on
+`test_devstack_m4_usage_fakes`."""
 
 from __future__ import annotations
 
@@ -25,10 +28,19 @@ IP, SSH, PROXY = "198.51.100.8", 40022, 40443
 class Pod:
     """The replacement as the probes and the poolmgr container see it."""
 
-    def __init__(self, env: Env, *, dies_at: float | None, adopt: bool = True) -> None:
+    def __init__(
+        self,
+        env: Env,
+        *,
+        dies_at: float | None,
+        adopt: bool = True,
+        theta: tuple[float, float] = (-0.01, 0.01),
+    ) -> None:
         self.env = env
         self.dies_at = dies_at  # clock seconds; None: never
         self.adopt = adopt
+        self.theta = theta  # the pod's clock minus the box's, as pod-clock measures it
+        self.slow_at: float | None = None  # a probe round that takes 10 s at this time
         self.running = True  # the poolmgr container
         self.events: list[str] = []
         self.probes: list[tuple[str, int]] = []
@@ -38,6 +50,7 @@ class Pod:
         k.runner.scripts["lease-record"] = self.lease
         k.runner.scripts["list-pods"] = lambda args, stdin: json.dumps(self.listed)
         k.runner.scripts["terminate"] = self.terminate
+        k.runner.scripts["pod-clock"] = self.clock
         k.runner.cli_hooks.insert(0, lambda argv: self.events.append(f"cli {argv[0]}"))
         inner = k.runner
 
@@ -60,7 +73,19 @@ class Pod:
     def tcp(self, host: str, port: int, timeout_s: float = 5.0) -> bool:
         assert host == IP and port in (SSH, PROXY)
         self.probes.append((host, port))
-        return self.alive()
+        alive = self.alive()
+        clock = self.env.kit.clock
+        if self.slow_at is not None and clock.t >= self.slow_at:
+            self.slow_at = None
+            clock.t += 10  # this round hangs: the next one comes 10 s later
+        return alive
+
+    def clock(self, args: list[str], stdin: str) -> str:
+        assert args == ["pod-clock"] and self.running
+        lo, hi = self.theta
+        return json.dumps(
+            {"measured": True, "rounds": 6, "theta_lo": lo, "theta_hi": hi, "rtt_ms": 20.0}
+        )
 
     def adopted(self) -> None:
         if self.alive():
@@ -109,8 +134,15 @@ def test_c15_sees_the_pod_go_at_its_lease_and_checks_adoption(
     assert n["pod"] == "pod2"
     epoch = env.kit.clock.start + dt.timedelta(seconds=LEASE_IN_S)
     assert n["lease_epoch"] == epoch.isoformat()
-    assert n["gone_after_epoch_s"] == 10.0  # the first refused round after the death
-    assert n["probe_rounds"] == 34  # rounds at 0, 10, ..., 330: 31 answered, 3 refused
+    # Every 10 s up to 270 s (27 rounds), then every second from epoch - 30 s: answered up
+    # to 303 s, refused at 304, 305, 306.
+    assert (
+        n["gone_after_epoch_s"] == 4.0
+        and n["last_answer_at"] == (epoch + dt.timedelta(seconds=3)).isoformat()
+    )
+    assert n["probe_rounds"] == 27 + 37 and n["dense_rounds"] == 37
+    assert n["clock"]["theta_lo"] == -0.01 and n["clock"]["measured"] is True
+    assert n["pod_epoch"] == int(epoch.timestamp())
     assert n["row"] == {"terminated_by": "runpod", "failure": None}
     assert n["lease_record"] is False and n["rows_after"] == 0 and n["runpod_pods"] == 0
     assert pod.events[:2] == ["stop", "start"]  # nothing touched the container meanwhile
@@ -145,6 +177,83 @@ def test_c15_fails_on_a_pod_gone_before_its_lease(
     with pytest.raises(AcceptanceError, match="before its lease epoch"):
         usage.c15(env.ctx, ItemResult("c15", "C15"))
     assert pod.events[:2] == ["stop", "start"]
+
+
+@pytest.mark.parametrize(
+    ("dies_at", "theta", "slow_at", "why"),
+    [
+        # Gone 3 s before the epoch on the same clock: the old rule's 5 s allowance passed
+        # it; the pod ended early.
+        (LEASE_IN_S - 3, (0.0, 0.0), None, "ended early"),
+        # The pod's clock 1 s slow, gone at the epoch in box time: early in its own time.
+        (LEASE_IN_S, (-1.0, -0.99), None, "ended early"),
+        # A probe round that hung 10 s: gone_at after the epoch, but the last answer was
+        # 8 s before it (the old rule judged gone_at alone and passed).
+        (LEASE_IN_S - 7, (0.0, 0.0), LEASE_IN_S - 8, "ended early"),
+        # The pod's clock 10 s fast: early by the old rule's inequality too.
+        (LEASE_IN_S - 9.5, (10.0, 10.02), None, "before its lease epoch"),
+    ],
+)
+def test_c15_judges_the_epoch_in_the_pods_time_conservatively(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dies_at: float,
+    theta: tuple[float, float],
+    slow_at: float | None,
+    why: str,
+) -> None:
+    env = usage_ctx(tmp_path, monkeypatch)
+    pod = Pod(env, dies_at=dies_at, theta=theta)
+    pod.slow_at = slow_at
+    replacement(env, monkeypatch, pod)
+    res = ItemResult("c15", "C15")
+    with pytest.raises(AcceptanceError, match=why):
+        usage.c15(env.ctx, res)
+    assert res.numbers["clock"]["theta_lo"] == theta[0]
+
+
+def test_c15_passes_a_fast_pod_clock_within_its_measured_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pod's clock 2.00-2.03 s fast: it decides 2 s early in box time, and its last
+    answer (box 298 s) + 2.00 s is its epoch: on time by its own clock."""
+    env = usage_ctx(tmp_path, monkeypatch)
+    pod = Pod(env, dies_at=LEASE_IN_S - 1.5, theta=(2.0, 2.03))
+    replacement(env, monkeypatch, pod)
+    res = ItemResult("c15", "C15")
+    usage.c15(env.ctx, res)
+    assert res.numbers["gone_after_epoch_s"] == -1.0
+
+
+def test_c15_fails_when_the_pods_clock_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No measured offset, no verdict on the epoch: C15 fails before the poolmgr container
+    stops (there is no fixed allowance to fall back on)."""
+    env = usage_ctx(tmp_path, monkeypatch)
+    pod = Pod(env, dies_at=LEASE_IN_S + 4)
+    replacement(env, monkeypatch, pod)
+    env.kit.runner.scripts["pod-clock"] = lambda args, stdin: json.dumps(
+        {"measured": False, "rounds": 0, "error": "TimeoutError"}
+    )
+    with pytest.raises(AcceptanceError, match="clock was not read"):
+        usage.c15(env.ctx, ItemResult("c15", "C15"))
+    assert pod.events == [] and pod.running
+
+
+def test_c15_problems_need_a_measured_offset_and_both_times() -> None:
+    epoch = dt.datetime(2026, 12, 7, 12, 0, tzinfo=dt.UTC)
+    deadline = epoch + dt.timedelta(seconds=120)
+    at = epoch + dt.timedelta(seconds=1)
+    ok = {"measured": True, "theta_lo": 0.0, "theta_hi": 0.1}
+    args = {"epoch": epoch, "deadline": deadline, "pod": "p"}
+    assert usage.c15_problems(clock=ok, last_answer_at=at, gone_at=at, **args) == []
+    assert usage.c15_problems(clock={"measured": False}, last_answer_at=at, gone_at=at, **args)
+    assert usage.c15_problems(clock=ok, last_answer_at=None, gone_at=at, **args)
+    # Late in the pod's time although on time in the box's: fails.
+    late = epoch + dt.timedelta(seconds=119)
+    fast = {"measured": True, "theta_lo": 1.5, "theta_hi": 1.6}
+    assert usage.c15_problems(clock=fast, last_answer_at=late, gone_at=late, **args)
 
 
 def test_c15_fails_when_adoption_leaves_the_lease_record(

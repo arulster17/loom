@@ -31,8 +31,12 @@ Two choices made here that the spec's text does not spell out:
   before the detection would fail C6's own pass rule. The wake key is deleted and the
   trickle stopped before the kill, so nothing asks for a replacement meanwhile, and the
   stop is issued on every exit path.
-- C15 allows `CLOCK_SKEW_S` (5 s) between the pod's clock and the box's when it checks
-  that the pod was gone "at or after its lease epoch".
+- C15 judges "gone at or after its lease epoch" in the pod's own time, conservatively
+  (§9 Q11): the pod-versus-box clock offset is measured over SSH before the poolmgr
+  container stops (`m4_pod_checks pod-clock`, its interval as the uncertainty), the probe
+  turns dense (every second, both ports at once) from 30 s before the epoch, and the last
+  answer plus the offset's low end must be at or after the epoch the pod holds. The old
+  rule's 5 s inequality is kept as a necessary condition, never an allowance.
 """
 
 from __future__ import annotations
@@ -40,11 +44,13 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import re
 import socket
 import ssl
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -90,10 +96,18 @@ C6_STREAM_TIMEOUT_S = 660.0  # the gateway's upstream read timeout is 600 s
 GATEWAY_READ_TIMEOUT_S = 600.0  # request_timeout_s (routing.py:312-317)
 DETECT_SLACK_S = 60.0  # C6: how long past the 105 s window it still watches (to record)
 C15_PROBE_EVERY_S = 10.0
+# From this long before the lease epoch the probe rounds come every second, both ports at
+# once with a 1 s timeout, so the last answer is within about a second of the pod's end.
+C15_DENSE_FROM_S = 30.0
+C15_DENSE_EVERY_S = 1.0
+C15_DENSE_TIMEOUT_S = 1.0
 C15_GONE_STREAK = 3  # three rounds in a row refused or timed out
 C15_GRACE_S = 120.0  # still answering at lease epoch + 120 s: the failure path
 C15_PROBE_TIMEOUT_S = 5.0
-CLOCK_SKEW_S = 5.0  # the pod's clock against the box's (C15's "at or after the epoch")
+# The old rule's inequality (gone at or after the epoch - 5 s, box time), kept as a
+# necessary condition (§9 Q11): a pod clock more than 5 s fast still fails. Never an
+# allowance: the epoch is judged in the pod's time with the measured offset.
+OLD_RULE_SKEW_S = 5.0
 ROW_WAIT_S = 60.0  # a usage row from the billing worker
 IDLE_WAIT_S = 30.0  # the engine's num_requests_running back to 0
 POSTED_WAIT_S = 140.0  # the per-minute batch posts to the ledger (`wait_posted`)
@@ -1132,20 +1146,36 @@ def tcp_open(host: str, port: int, timeout_s: float = C15_PROBE_TIMEOUT_S) -> bo
 class _Probe:
     outcome: str = ""  # "gone" or "still_answering"
     rounds: int = 0
+    dense_rounds: int = 0
     last_answer_at: dt.datetime | None = None
     gone_at: dt.datetime | None = None
 
 
-def _probe_until_gone(ctx: SessionCtx, row: PodRow, deadline: dt.datetime) -> _Probe:
-    """TCP connects to the pod's public SSH and proxy ports every 10 s until three rounds
-    in a row get neither (gone), or a round still gets one at `deadline`."""
+def _round(host: str, ports: list[int], timeout_s: float) -> bool:
+    """Whether either port answers, both tried at once."""
+    with ThreadPoolExecutor(max_workers=len(ports)) as pool:
+        return any(pool.map(lambda port: tcp_open(host, port, timeout_s), ports))
+
+
+def _probe_until_gone(
+    ctx: SessionCtx, row: PodRow, deadline: dt.datetime, epoch: dt.datetime
+) -> _Probe:
+    """TCP connects to the pod's public SSH and proxy ports until three rounds in a row get
+    neither (gone), or a round still gets one at `deadline`: every 10 s, then every second
+    from `C15_DENSE_FROM_S` before `epoch` (both ports at once, 1 s timeout)."""
     assert row.public_ip is not None
     ports = [p for p in (row.ssh_port, row.proxy_port) if p]
+    dense_from = epoch - dt.timedelta(seconds=C15_DENSE_FROM_S)
     p = _Probe()
     streak = 0
     while True:
         now = ctx.clock.now()
-        answered = any(tcp_open(row.public_ip, port) for port in ports)
+        dense = now >= dense_from
+        if dense:
+            answered = _round(row.public_ip, ports, C15_DENSE_TIMEOUT_S)
+            p.dense_rounds += 1
+        else:
+            answered = any(tcp_open(row.public_ip, port) for port in ports)
         p.rounds += 1
         if answered:
             streak = 0
@@ -1161,7 +1191,69 @@ def _probe_until_gone(ctx: SessionCtx, row: PodRow, deadline: dt.datetime) -> _P
             if streak >= C15_GONE_STREAK:
                 p.outcome = "gone"
                 return p
-        ctx.sleep(C15_PROBE_EVERY_S)
+        if dense:
+            ctx.sleep(C15_DENSE_EVERY_S)
+        else:
+            # Never sleep past the dense start.
+            left = (dense_from - ctx.clock.now()).total_seconds()
+            ctx.sleep(max(min(C15_PROBE_EVERY_S, left), 0.0) or C15_DENSE_EVERY_S)
+
+
+def pod_clock(ctx: SessionCtx, row: PodRow) -> dict[str, Any]:
+    """The pod's clock against the box's (`m4_pod_checks pod-clock` over the manager's
+    pinned SSH, from the poolmgr container): {measured, theta_lo, theta_hi, rtt_ms}."""
+    out = ctx.poolmgr.module(
+        "m4_pod_checks",
+        "pod-clock",
+        data={"pod_id": row.pod_id, "host": row.public_ip, "port": row.ssh_port},
+        timeout=120,
+    )
+    doc: dict[str, Any] = _last_json(out)
+    return doc
+
+
+def c15_problems(
+    *,
+    epoch: dt.datetime,
+    deadline: dt.datetime,
+    clock: dict[str, Any],
+    last_answer_at: dt.datetime | None,
+    gone_at: dt.datetime | None,
+    pod: str,
+) -> list[str]:
+    """§4 C15, §9 Q11: gone at or after the lease epoch, judged in the pod's time and
+    conservatively. The pod holds the epoch as whole seconds (`serve_lease`: LEASE_EPOCH =
+    int), and decides on `date +%s`. With theta = pod clock - box clock in [lo, hi]:
+
+    - not early: the last answer (box time) + lo >= the pod's epoch: the pod was still
+      there at or after its epoch by its own clock, whatever the uncertainty;
+    - the old rule kept: gone (box time) >= epoch - 5 s;
+    - not late: gone (box time) < epoch + 120 s, and gone + hi < the pod's epoch + 120 s.
+
+    An unmeasured offset or no answer at all fails."""
+    out = []
+    if not clock.get("measured"):
+        return [f"C15: the pod's clock offset was not measured ({clock.get('error')})"]
+    if last_answer_at is None or gone_at is None:
+        return [f"C15: {pod} never answered a probe, or was never gone"]
+    lo, hi = float(clock["theta_lo"]), float(clock["theta_hi"])
+    pod_epoch = math.floor(epoch.timestamp())
+    if last_answer_at.timestamp() + lo < pod_epoch:
+        out.append(
+            f"C15: {pod} last answered at {last_answer_at.isoformat()}, {lo:+.3f} s on the"
+            f" pod's clock: before its lease epoch {pod_epoch} (it ended early)"
+        )
+    if gone_at < epoch - dt.timedelta(seconds=OLD_RULE_SKEW_S):
+        out.append(
+            f"C15: {pod} was gone at {gone_at.isoformat()}, before its lease epoch"
+            f" {epoch.isoformat()}"
+        )
+    if gone_at >= deadline or gone_at.timestamp() + hi >= pod_epoch + C15_GRACE_S:
+        out.append(
+            f"C15: {pod} was gone only at {gone_at.isoformat()} ({hi:+.3f} s on the pod's"
+            " clock), not before epoch + 120 s"
+        )
+    return out
 
 
 def c15(ctx: SessionCtx, res: ItemResult) -> None:
@@ -1183,6 +1275,14 @@ def c15(ctx: SessionCtx, res: ItemResult) -> None:
     )
     pod = str(row.pod_id)
     res.numbers["pod"] = pod
+    # The clock offset, before the poolmgr container stops (its SSH key and the pinned
+    # host key live there). Not measured: C15 fails (never a fixed allowance).
+    try:
+        clock = pod_clock(ctx, row)
+    except Exception as e:
+        clock = {"measured": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    res.numbers["clock"] = clock
+    check(clock.get("measured") is True, f"C15: the pod's clock was not read ({clock})")
     if ctx.trickle is not None:
         ctx.trickle.stop()
     ctx.platform.delete_wake(ctx.model)
@@ -1201,7 +1301,7 @@ def c15(ctx: SessionCtx, res: ItemResult) -> None:
         assert epoch is not None
         deadline = epoch + dt.timedelta(seconds=C15_GRACE_S)
         res.numbers["lease_epoch"] = epoch.isoformat()
-        probe = _probe_until_gone(ctx, row, deadline)
+        probe = _probe_until_gone(ctx, row, deadline, epoch)
         ctx.poolmgr.start()
         running = True
     finally:
@@ -1210,6 +1310,8 @@ def c15(ctx: SessionCtx, res: ItemResult) -> None:
     res.numbers.update(
         poolmgr_down_s=round(ctx.clock.monotonic() - stopped_m, 1),
         probe_rounds=probe.rounds,
+        dense_rounds=probe.dense_rounds,
+        pod_epoch=math.floor(epoch.timestamp()),
         last_answer_at=None if probe.last_answer_at is None else probe.last_answer_at.isoformat(),
         gone_at=None if probe.gone_at is None else probe.gone_at.isoformat(),
         gone_after_epoch_s=(
@@ -1227,17 +1329,15 @@ def c15(ctx: SessionCtx, res: ItemResult) -> None:
     pods = list_pods(ctx)
     listed = [p for p in pods if p.get("id") == pod]
     res.numbers["runpod_pods"] = len(pods)
-    check(probe.last_answer_at is not None, f"C15: {pod} never answered a probe")
-    assert probe.gone_at is not None
-    check(
-        probe.gone_at >= epoch - dt.timedelta(seconds=CLOCK_SKEW_S),
-        f"C15: {pod} was gone at {probe.gone_at.isoformat()}, before its lease epoch"
-        f" {epoch.isoformat()}",
+    problems = c15_problems(
+        epoch=epoch,
+        deadline=deadline,
+        clock=clock,
+        last_answer_at=probe.last_answer_at,
+        gone_at=probe.gone_at,
+        pod=pod,
     )
-    check(
-        probe.gone_at < deadline,
-        f"C15: {pod} was gone only at {probe.gone_at.isoformat()}, not before epoch + 120 s",
-    )
+    check(not problems, "; ".join(problems))
     check(
         all(p.get("desiredStatus") == "TERMINATED" for p in listed),
         f"C15: RunPod still lists {pod}: {listed}",
