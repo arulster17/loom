@@ -464,14 +464,18 @@ def test_overall_cap_refusal_uses_prior_spend_through_the_cli(db, tmp_path):
             git=GitInfo(),
             budget_micros=None,
         )
-        s.get(BenchExperiment, prior.id).spent_micros = load_budget().overall_cap - parse_usd(
-            "$0.001"
+        # The carried-over spend counts too, so this leaves $0.001: the refusal comes
+        # from the DB's prior spend, not from the carry alone.
+        budget = load_budget()
+        s.get(BenchExperiment, prior.id).spent_micros = (
+            budget.overall_cap - budget.carried_over_micros - parse_usd("$0.001")
         )
     doc = {**mock_experiment().model_dump(mode="json"), "name": "after"}
     path = write_yaml(tmp_path / "after.yaml", doc)
     result = invoke("run", path, "--db", db, "--out", tmp_path)
     assert result.exit_code == 3, result.output
-    assert "$0.00 already spent" not in result.output
+    assert "$0.00 in this DB" not in result.output
+    assert "$142.40 carried over" in result.output
     with session_scope(db) as s:
         assert (
             s.scalars(select(BenchExperiment).where(BenchExperiment.name == "after")).first()

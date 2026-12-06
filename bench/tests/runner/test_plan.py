@@ -31,9 +31,9 @@ from loom_bench.quality.divergence import load_prompts
 from loom_bench.quality.tasks import TASKS
 from loom_bench.quality.tasks.json_schema import load_items
 from loom_bench.registry import load_registry, read_yaml
-from loom_bench.runner import EXIT_REFUSED, plan_experiment
+from loom_bench.runner import EXIT_REFUSED, RunnerContext, plan_experiment
 from loom_bench.store import repo
-from loom_bench.store.db import session_scope
+from loom_bench.store.db import session_scope, upgrade
 from loom_bench.store.models import BenchExperiment
 
 from .conftest import (
@@ -70,10 +70,51 @@ def _plan(exp, overall_spent=0):
 
 
 def test_budget_yaml_caps():
-    # Properties, not exact values: overall_cap is lowered by hand for off-DB spend.
+    # overall_cap is the user's: $399.75 since 2026-12-05 ("count it but we can increase
+    # the budget by 150 to 400 to compensate and not lose bench quality"), with the lost
+    # Phase 0 DB's $142.40 carried over, so at most $257.35 is left on a fresh DB.
     assert isinstance(BUDGET, BudgetConfig)
     assert BUDGET.per_experiment_cap == CAP_50
-    assert 0 < BUDGET.per_experiment_cap <= BUDGET.overall_cap <= parse_usd("$250")
+    assert 0 < BUDGET.per_experiment_cap <= BUDGET.overall_cap <= parse_usd("$399.75")
+    assert BUDGET.carried_over_micros >= parse_usd("$142.40")
+    assert BUDGET.overall_cap - BUDGET.carried_over_micros <= parse_usd("$257.35")
+    assert any(c.amount == parse_usd("$142.40") for c in BUDGET.carried_over)
+
+
+def test_budget_config_carried_over_entries_are_dated_and_positive():
+    entry = {"amount": "$1", "date": "2026-12-04", "what": "a lost DB"}
+    doc = {"overall_cap": "$100", "per_experiment_cap": "$50"}
+    assert BudgetConfig.model_validate(doc).carried_over_micros == 0
+    assert BudgetConfig.model_validate({**doc, "carried_over": [entry]}).carried_over_micros == (
+        parse_usd("$1")
+    )
+    for bad in ({"amount": "$0"}, {"what": " "}, {"date": None}, {"extra": 1}):
+        with pytest.raises(ValueError):
+            BudgetConfig.model_validate({**doc, "carried_over": [{**entry, **bad}]})
+
+
+def test_plan_counts_carried_over_spend(tmp_path):
+    # $100 overall with $70 carried over: $30 left, so a $40 experiment is held to $30
+    # and its plan (TTL worst case above $30) is refused; without the carry it fits.
+    doc = {"overall_cap": "$100", "per_experiment_cap": "$50"}
+    carried = BudgetConfig.model_validate(
+        {**doc, "carried_over": [{"amount": "$70", "date": "2026-12-04", "what": "lost DB"}]}
+    )
+    plain = BudgetConfig.model_validate(doc)
+    exp = mock_experiment(
+        provider={"kind": "mock", "hourly_price": "$3600", "time_scale": 0.01},
+        budget={"max_spend": "$40", "ttl_minutes": 0.6},
+    )
+    for budget, ok in ((plain, True), (carried, False)):
+        db = f"sqlite:///{tmp_path / f'{ok}.db'}"
+        upgrade(db)
+        ctx = RunnerContext(
+            db_url=db, out_dir=tmp_path / "out", registry=REGISTRY, prices=PRICES, budget=budget
+        )
+        _, plan = plan_experiment(exp, ctx)
+        assert plan.ok is ok, plan.refusals
+        assert plan.caps.carried_over == budget.carried_over_micros
+        assert plan.caps.effective == (parse_usd("$40") if ok else parse_usd("$30"))
 
 
 @pytest.mark.parametrize("path", [QWEN, LLAMA], ids=lambda p: p.stem)
@@ -351,11 +392,15 @@ def test_overall_cap_counts_prior_billable_spend(ctx, db):
     _, plan = plan_experiment(exp, ctx)
     assert plan.ok and plan.caps.overall_spent == 0
 
-    prior = BUDGET.overall_cap - parse_usd("$3.75")  # leaves less than the $40 plan needs
+    # Leaves less than the $40 plan needs once the carried-over spend counts too; the
+    # refusal depends on the DB's prior spend, not on the carry alone.
+    carried = BUDGET.carried_over_micros
+    assert carried > 0 and BUDGET.overall_cap - carried > parse_usd("$40")
+    prior = BUDGET.overall_cap - carried - parse_usd("$3.75")
     _prior(db, "aws_ec2", prior)
     _, plan = plan_experiment(exp, ctx)
-    assert plan.caps.overall_spent == prior
-    assert plan.caps.effective == BUDGET.overall_cap - prior
+    assert plan.caps.overall_spent == prior and plan.caps.carried_over == carried
+    assert plan.caps.effective == BUDGET.overall_cap - carried - prior == parse_usd("$3.75")
     assert not plan.ok
 
 

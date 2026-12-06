@@ -1,15 +1,47 @@
 # Spend caps for the Benchmark Lab, enforced by loom_bench.budget.
 #
 # - per_experiment_cap: no experiment may set budget.max_spend above this.
-# - overall_cap: total billable spend across every experiment in the results DB.
-#   Simulated spend (provider kind `mock`) is recorded but never counts toward it.
+# - overall_cap: total billable spend across every experiment in the results DB, plus
+#   the spend listed under carried_over. Simulated spend (provider kind `mock`) is
+#   recorded but never counts toward it.
 #
 # `bench run` refuses to start when the plan's estimate, or the worst case of every
 # host living to its TTL, exceeds the effective cap:
-#   min(budget.max_spend, per_experiment_cap, overall_cap - billable spend so far).
+#   min(budget.max_spend, per_experiment_cap,
+#       overall_cap - billable spend in the results DB - carried_over).
+# The runtime guard counts carried_over the same way.
 #
-# Spend made outside the results DB (e.g. the 2026-10-06 RunPod spike, ~$0.07) is not
-# recorded in `bench_spend`, so overall_cap is lowered by hand to stay at or below the
-# real prepaid RunPod balance.
-overall_cap: "$249.75"
+# Rules:
+# - Billable spend the results DB does not hold (a lost DB, spend made outside it) is
+#   listed under carried_over, with its date and what it was, and counted as if
+#   recorded. It is never hidden by moving overall_cap.
+# - overall_cap moves only on the user's word, quoted below with its date.
+# - Switching results DBs: before the next billable plan against another DB, add the
+#   old DB's billable total (`bench_spend`) here. The DB in use since 2026-12-04 is the
+#   `loom-bench-postgres` container on the user's PC (docs/runpod-v2-migration-spec.md);
+#   it holds the 2026-12-04 v2 smoke's $3.904562 (3,904,562 micros). No Docker runs on
+#   that PC any more (CLAUDE.md, 2026-12-05), so the next billable run will likely use
+#   another DB and must carry that $3.904562 over first.
+# - RunPod spend is still bounded by the prepaid bench balance (about $139 after the
+#   2026-12-04 smoke; auto-pay off, docs/runbook-runpod.md). The cap is no longer held
+#   at or below that balance: that follows from the user's 2026-12-05 decision below,
+#   which set the cap above it. AWS bench spend has no prepaid limit, only these caps.
+#
+# Cap history: $150; $149.75 on 2026-10-06 (cut by $0.25 by hand for the ~$0.07 RunPod
+# spike that day, spend outside the results DB; it predates carried_over and stays a
+# cut, so it is counted once, not repeated below); $249.75 on 2026-11-02 (the user,
+# +$100); $399.75 on 2026-12-05, the user: "count it but we can increase the budget by
+# 150 to 400 to compensate and not lose bench quality" (+$150, with the lost Phase 0 DB's
+# spend counted below). Room on a fresh DB: $399.75 - $142.40 = $257.35, less whatever
+# the results DB in use holds.
+overall_cap: "$399.75"
 per_experiment_cap: "$50"
+carried_over:
+  # The user, 2026-12-05: "count it but we can increase the budget by 150 to 400 to
+  # compensate and not lose bench quality". The Phase 0 results DB (41 experiments) was
+  # found on neither machine and the user chose a fresh DB on 2026-12-04; $142.40 is its
+  # billable accrual as recorded in docs/runpod-v2-migration-spec.md (step 1). The DB is
+  # lost, so no finer figure exists.
+  - amount: "$142.40"
+    date: 2026-12-04
+    what: "Phase 0 results DB (41 experiments), lost; the user chose a fresh DB on 2026-12-04"

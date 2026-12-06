@@ -231,7 +231,9 @@ def render_plan(plan: Plan) -> None:
         "caps",
         f"experiment {format_usd(caps.max_spend, 2)}, per-experiment "
         f"{format_usd(caps.per_experiment, 2)}, overall {format_usd(caps.overall, 2)} "
-        f"({format_usd(caps.overall_spent, 2)} already spent)",
+        f"({format_usd(caps.overall_spent + caps.carried_over, 2)} already spent: "
+        f"{format_usd(caps.overall_spent, 2)} in this DB + "
+        f"{format_usd(caps.carried_over, 2)} carried over)",
     )
     summary.add_row("effective cap", f"[bold]{format_usd(caps.effective, 2)}")
     console.print(summary)

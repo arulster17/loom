@@ -1279,6 +1279,7 @@ async def _execute(
         experiment_id=experiment_id,
         cap_micros=plan.caps.effective,
         overall_cap_micros=plan.caps.overall,
+        carried_over_micros=plan.caps.carried_over,
         billable=is_billable(exp.provider.kind),
         interval_s=exp.budget.accrual_interval_s,
     )
