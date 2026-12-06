@@ -27,7 +27,8 @@ C19 (docs/phase1-m4-spec.md §4, §5, §9 Q10).
   runs (§9 Q11): 30 s of it before step 1 and after the last adoption must all succeed; a
   failed request passes only as a 503 `model_unavailable` inside its step's measured
   restart window (the recreated manager's StartedAt to the last pool read before the pod
-  showed up re-keyed, plus the gateway's 1 s pool cache). Also the manager's adoption after
+  showed up re-keyed, plus the gateway's 1 s pool cache) whose `Retry-After` is an integer
+  of seconds from 1 to 240 (user, 2026-12-06). Also the manager's adoption after
   each restart, the pod's certificate issuer before and after the switch, the trust-failure
   lines (B20's list) in every manager's log (read before the next apply) and the
   gateway's, its `upstream attempt failed` lines outside a window, and the pod proxy's
@@ -206,6 +207,11 @@ C19_STEADY_S = 30.0  # before step 1 and after the last adoption: every request 
 C19_MAX_IDLE_S = 30.0  # the loop never stalls longer (it would miss a restart window)
 C19_LOG_READS = 5  # a just-recreated container's log, read again (the same evidence)
 C19_LOG_EVERY_S = 2.0
+# User, 2026-12-06: each 503 `model_unavailable` inside a measured restart window carries
+# `Retry-After: <integer seconds>` with 1 <= value <= 240; missing, not an integer, 0 or
+# larger fails C19.
+C19_RETRY_AFTER_MIN_S = 1
+C19_RETRY_AFTER_MAX_S = 240
 # B20's trust-failure markers (phase1-m3-spec.md, B20): in the gateway's `upstream attempt
 # failed` lines and the manager's TLS lines. Counted in the logs, never printed.
 TRUST_MARKERS = (
@@ -2181,8 +2187,8 @@ class RequestLoop:
     """C19's light request loop: one short canaried request every `every_s`, sent from the
     clock's `sleep` while the MANUAL steps and the adoption waits run. Records every
     request with its step, its send and answer times (the box's clock, the one `docker
-    inspect` and the manager's pool use) and, for a failure, its status and error code
-    (never text)."""
+    inspect` and the manager's pool use) and, for a failure, its status, error code and
+    `Retry-After` header as sent (None when absent; never the body's text)."""
 
     def __init__(self, ctx: SessionCtx, every_s: float = C19_LOOP_EVERY_S) -> None:
         self.ctx = ctx
@@ -2237,6 +2243,9 @@ class RequestLoop:
         rec.update(answered_at=ctx.clock.now(), status=r.status_code, code=None)
         if r.status_code == 200:
             return
+        rec["retry_after"] = None  # unreadable headers count as a missing Retry-After
+        with contextlib.suppress(AttributeError, TypeError):
+            rec["retry_after"] = r.headers.get("Retry-After")
         with contextlib.suppress(ValueError, AttributeError, TypeError):
             rec["code"] = (r.json().get("error") or {}).get("code")
         rec["cause"] = f"HTTP {r.status_code} {rec['code']}"
@@ -2253,6 +2262,9 @@ class RequestLoop:
                 "ok": sum(1 for r in self.requests if r["step"] == s and r.get("status") == 200),
                 "failed": sum(1 for r in self.failures if r["step"] == s),
                 "causes": dict(Counter(f["cause"] for f in self.failures if f["step"] == s)),
+                "retry_after": dict(
+                    Counter(str(f.get("retry_after")) for f in self.failures if f["step"] == s)
+                ),
             }
             for s in steps
         }
@@ -2382,6 +2394,19 @@ def upstream_failures(text: str, model: str) -> list[dict[str, Any]]:
     return out
 
 
+def retry_after_problem(value: Any) -> str | None:
+    """Why a 503 `model_unavailable`'s `Retry-After` fails C19 (user, 2026-12-06), or
+    None: it must be an integer of seconds (ASCII digits only, RFC 9110's delay-seconds;
+    never an HTTP date) from `C19_RETRY_AFTER_MIN_S` to `C19_RETRY_AFTER_MAX_S`."""
+    if value is None:
+        return "no Retry-After"
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        return f"Retry-After {value!r} is not an integer of seconds"
+    if not C19_RETRY_AFTER_MIN_S <= int(value) <= C19_RETRY_AFTER_MAX_S:
+        return f"Retry-After {value!r} is outside {C19_RETRY_AFTER_MIN_S}-{C19_RETRY_AFTER_MAX_S} s"
+    return None
+
+
 def in_window(start: dt.datetime, end: dt.datetime, windows: dict[int, Any]) -> bool:
     return any(w is not None and w["start"] <= start and end <= w["end"] for w in windows.values())
 
@@ -2424,7 +2449,9 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
     only if it is a 503 `model_unavailable` sent and answered inside the measured restart
     window of its step, [S_n, E_n]: S_n the recreated poolmgr container's StartedAt (after
     the step's prompt, a new container), E_n the last pool read that did not yet show the
-    pod re-keyed plus the gateway's pool cache (`POOL_CACHE_TTL_S`, 1 s). Each window holds
+    pod re-keyed plus the gateway's pool cache (`POOL_CACHE_TTL_S`, 1 s), and its
+    `Retry-After` is an integer of seconds from 1 to 240 (`retry_after_problem`; user,
+    2026-12-06: missing, not an integer, 0 or over 240 fails). Each window holds
     a request, the loop never idles over `C19_MAX_IDLE_S`, each apply exits 0 with its gate
     passed, the pod is adopted (no new row), the pod's certificate switches to the new CA,
     the manager trusts one CA after the drop, no trust marker in any manager's or the
@@ -2613,6 +2640,14 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
             problems.append(
                 f"step {f['step']}: a request failed outside a measured restart window"
                 f" ({f.get('cause')}, sent {f['sent_at'].isoformat()})"
+            )
+            continue
+        why = retry_after_problem(f.get("retry_after"))
+        if why is not None:
+            problems.append(
+                f"step {f['step']}: a 503 model_unavailable inside the restart window had"
+                f" {why} (needs an integer {C19_RETRY_AFTER_MIN_S}-{C19_RETRY_AFTER_MAX_S}"
+                f" s; sent {f['sent_at'].isoformat()})"
             )
     for n, win in windows.items():
         if win is None:

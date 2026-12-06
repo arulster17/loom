@@ -8,7 +8,8 @@ gateway's log, the gateway's `upstream attempt failed` lines, and the pod proxy'
 A failed request passes only as a 503 `model_unavailable` sent and answered inside its
 step's measured restart window (the new container's start to the last pool read before
 the pod showed up re-keyed, plus the gateway's 1 s pool cache): never before step 1, never
-after the last adoption, never a 429 or an exception, never outside the window.
+after the last adoption, never a 429 or an exception, never outside the window, and
+never without a `Retry-After` of 1-240 integer seconds (user, 2026-12-06).
 """
 
 from __future__ import annotations
@@ -41,18 +42,22 @@ def data_of(stdin: str) -> Any:
 
 
 class Resp:
-    def __init__(self, status: int, code: str | None = None) -> None:
+    def __init__(
+        self, status: int, code: str | None = None, retry_after: str | None = None
+    ) -> None:
         self.status_code = status
         self._code = code
+        self.headers = {} if retry_after is None else {"Retry-After": retry_after}
 
     def json(self) -> dict[str, Any]:
         return {"error": {"code": self._code, "message": "x"}} if self._code else {}
 
 
 class FakeHttp:
-    """The public gateway: 503 `model_unavailable` while the pool is empty (a manager
-    restart), else 200, unless `force` says otherwise for the next requests. Keeps the
-    prompts it was sent. Each answer takes `latency` s of the box's clock (`latency_503`
+    """The public gateway: 503 `model_unavailable` with `Retry-After: retry_after` while
+    the pool is empty (a manager restart; the 8B's cold-start estimate, 240), else 200,
+    unless `force` says otherwise for the next requests. Keeps the prompts it was sent.
+    Each answer takes `latency` s of the box's clock (`latency_503`
     for a 503; the hooks run at the loop's next sleep), as a real request does."""
 
     def __init__(self, box: Rollover) -> None:
@@ -61,11 +66,12 @@ class FakeHttp:
         self.force: list[Any] = []  # a Resp or an exception, for each next request
         self.latency = 0.0
         self.latency_503 = 0.0
+        self.retry_after: str | None = "240"
 
     def post(self, path: str, json: dict[str, Any]) -> Resp:
         assert path == "/chat/completions" and json["max_tokens"] == 4
         self.prompts.append(json["messages"][0]["content"])
-        out: Any = Resp(503, "model_unavailable") if self.box.down else Resp(200)
+        out: Any = Resp(503, "model_unavailable", self.retry_after) if self.box.down else Resp(200)
         if self.force:
             out = self.force.pop(0)
         took = self.latency_503 if getattr(out, "status_code", 0) == 503 else self.latency
@@ -674,3 +680,94 @@ def test_c19_reads_each_managers_log_again_before_the_next_prompt(tmp_path: Path
     assert res.status == "FAIL"
     assert "manager 1: trust failures in the poolmgr log" in res.notes[-1]
     assert not any(res.numbers["trust_failures"]["poolmgr_steps"][0].values())
+
+
+# ---------------------------------------------------------------------------- Retry-After
+
+
+@pytest.mark.parametrize("value", ["1", "240", "60"])
+def test_c19_passes_a_retry_after_from_1_to_240(tmp_path: Path, value: str) -> None:
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.http.retry_after = value
+    res = run(ctx)
+    assert res.status == "PASS", res.notes
+    for step in ("1", "2", "3"):
+        reqs = res.numbers["requests"][step]
+        assert reqs["retry_after"] == {value: reqs["failed"]}
+    assert all(f["retry_after"] == value for f in res.numbers["failures"])
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        (None, "no Retry-After"),
+        ("0", "Retry-After '0' is outside 1-240 s"),
+        ("241", "Retry-After '241' is outside 1-240 s"),
+        ("450", "Retry-After '450' is outside 1-240 s"),  # the 70B's cold-start estimate
+        ("300", "Retry-After '300' is outside 1-240 s"),  # the `unavailable` default
+        ("2.5", "Retry-After '2.5' is not an integer of seconds"),
+        ("-5", "Retry-After '-5' is not an integer of seconds"),
+        ("", "Retry-After '' is not an integer of seconds"),
+        ("Sun, 06 Dec 2026 20:00:00 GMT", "is not an integer of seconds"),
+    ],
+)
+def test_c19_fails_a_bad_retry_after_inside_the_window(
+    tmp_path: Path, value: str | None, why: str
+) -> None:
+    """Every 503 is a `model_unavailable` sent and answered inside its measured window, so
+    the old rule passed; the Retry-After check fails it, naming the step and the value."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.http.retry_after = value
+    res = run(ctx)
+    assert res.status == "FAIL"
+    note = res.notes[-1]
+    assert "outside a measured restart window" not in note  # only the header fails it
+    for step in (1, 2, 3):
+        assert f"step {step}: a 503 model_unavailable inside the restart window had" in note
+    assert why in note and "needs an integer 1-240 s" in note
+
+
+def test_c19_fails_a_bad_retry_after_in_one_step_only(tmp_path: Path) -> None:
+    """A good value in steps 1 and 3 does not cover step 2's missing header."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    real = box.restart
+
+    def restart(n: int) -> None:
+        real(n)
+        box.http.retry_after = None if n == 2 else "30"
+
+    box.restart = restart  # type: ignore[method-assign]
+    res = run(ctx)
+    assert res.status == "FAIL"
+    note = res.notes[-1]
+    assert "step 2: a 503 model_unavailable inside the restart window had no Retry-After" in note
+    assert "step 1: a 503" not in note and "step 3: a 503" not in note
+
+
+def test_c19_records_no_retry_after_when_headers_are_unreadable(tmp_path: Path) -> None:
+    """An answer whose headers cannot be read counts as a missing Retry-After."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    real = box.http.post
+
+    def post(path: str, json: dict[str, Any]) -> Any:
+        out = real(path, json)
+        if out.status_code == 503:
+            del out.headers
+        return out
+
+    box.http.post = post  # type: ignore[method-assign]
+    res = run(ctx)
+    assert res.status == "FAIL" and "had no Retry-After" in res.notes[-1]
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [("1", True), ("240", True), ("0240", True), ("0", False), ("241", False),
+     (None, False), (" 5", False), ("5s", False), ("１", False), (5, False)],
+)  # fmt: skip
+def test_retry_after_problem(value: Any, ok: bool) -> None:
+    assert (load.retry_after_problem(value) is None) is ok

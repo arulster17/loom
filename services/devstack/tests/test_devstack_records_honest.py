@@ -260,8 +260,11 @@ def test_m3_stage_b_table_is_parsed_with_its_known_rows() -> None:
         assert PASS_CELL.match(results[item]), f"{item}: {results[item]!r}"
     # Corrected 2026-12-05: each names a check its pass rule needs that was not made. One
     # of these changes only with the measurement that closes it, in the same commit.
-    for item in ("B4", "B7", "B20", "m3-a"):
+    for item in ("B7", "B20", "m3-a"):
         assert results[item].lower().startswith("partly"), f"{item}: {results[item]!r}"
+    # B4, measured 2026-12-06: the RDS-managed master user secret is readable by the
+    # user's admin principal. It stays a FAIL until a re-check of all 15 secrets passes.
+    assert results["B4"].lower().startswith("fail"), f"B4: {results['B4']!r}"
 
 
 # ------------------------------------------------------ 2. the RunPod v2 migration record
