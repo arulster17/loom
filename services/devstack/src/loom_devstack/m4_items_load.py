@@ -9,9 +9,12 @@ C19 (docs/phase1-m4-spec.md §4, §5, §9 Q10).
   connections alive. Combined as the Lab combines them (bench's `log_mean_ci`) and judged
   by `m4_c10_judge`: the old rule of §9 Q3 on the gateway path (c), the direct path
   against the Lab with its raw RTT (a), the gateway path against the direct path + 10 ms
-  (b), connection reuse per pair (r). A run where a client or a container fell behind, or
-  the two paths are not like-for-like, is invalid, not failed. One re-run after an invalid
-  attempt, one after a miss. Both paths' preflights run first.
+  (b), connection reuse per pair (r). §9 Q11 ("A miss is a fail"): a product event (the
+  gateway CPU-bound, restarted, reloading its certificate or not answering its metrics,
+  the pod changed, gateway 5xx) or a rule missed on valid inputs is a miss and fails C10;
+  an attempt whose test client fell behind, whose `acceptance` container sat at its CPU
+  limit or that misses a measurement is invalid, and only that is re-run, once. Both
+  paths' preflights run first, each once.
 - C8 (§5 "RTT"): `loom_gateway_upstream_rtt_seconds` per replica over C10's gateway
   windows (C10 snapshots the histogram at each window's start and end and hands the deltas
   over in `ctx.shared["c10_rtt"]`), the direct path's raw min_rtt samples
@@ -44,12 +47,14 @@ import contextlib
 import csv
 import dataclasses
 import datetime as dt
+import itertools
 import json
 import math
 import os
 import re
 import secrets
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -136,6 +141,7 @@ C10_ORDER: tuple[tuple[str, str], ...] = (
     ("direct", "gateway"),
 )
 DIRECT_MODULE = "m4_c10_direct"
+DIRECT_CPU_SLICE_S = 5.0  # m4_c10_direct.CPU_SLICE_S (piped, not imported here)
 # The direct repetition starts this long after the driver starts the exec, so the program
 # text (the repetition's requests, up to a few MB) is read and compiled before its t0.
 DIRECT_START_LEAD_S = 20.0
@@ -159,8 +165,10 @@ CPU_LIMIT_PCT = 100.0
 CPU_AT_LIMIT = 0.95
 CPU_AT_LIMIT_RUN = 3
 STATS_EVERY_S = 5.0
+# §9 Q11 (the user, 2026-12-05: "A miss is a fail"): only an invalid attempt is re-run,
+# once; a miss is never re-run (it was re-run once under §9 Q3's first answer).
 INVALID_RERUNS = 1
-MISS_RERUNS = 1
+MISS_RERUNS = 0
 SUBSTRINGS = 20  # C12: 20 distinctive 40-character substrings of C10's prompts
 SUBSTRING_LEN = 40
 
@@ -601,6 +609,20 @@ class Hist:
             prev_le, prev_n = le, n
         return prev_le
 
+    def lower_edge(self, q: float) -> float | None:
+        """The lower bound of the bucket that holds rank q x count (0 for the first
+        bucket; the highest finite bound when it falls in +Inf): no value inside a bucket
+        is ever above it. None when empty."""
+        if self.count <= 0 or not self.buckets:
+            return None
+        rank = q * self.count
+        prev_le = 0.0
+        for le in sorted(self.buckets):
+            if self.buckets[le] >= rank:
+                return prev_le
+            prev_le = le
+        return prev_le
+
     def summary_ms(self) -> dict[str, Any]:
         def ms(v: float | None) -> float | None:
             return None if v is None else round(v * 1000, 3)
@@ -879,14 +901,42 @@ class Observation:
     start: dict[str, Any] = field(default_factory=dict)  # snapshot at the window's start
     end: dict[str, Any] = field(default_factory=dict)
     samples: list[dict[str, dict[str, Any]]] = field(default_factory=list)
+    sample_at: list[float] = field(default_factory=list)  # monotonic s of each sample
+    stats_errors: list[str] = field(default_factory=list)
+    planned_samples: int = 0
     mem_available_kb: list[int] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # The gateway did not answer its metrics page (a refused or timed-out connection, a
+    # broken answer): product behaviour, a miss; any other read error is the client's.
+    unanswered: list[str] = field(default_factory=list)
+
+
+# What the gateway not answering its metrics page looks like from the client (httpx).
+UNANSWERED = (
+    httpx.ConnectError,
+    httpx.TimeoutException,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+)
+
+
+def planned_samples(warmup_s: float, duration_s: float) -> int:
+    """The docker-stats samples `_observe` takes in a measured window: one at the window's
+    start and every `STATS_EVERY_S` after, before its end."""
+    n, offset = 0, warmup_s
+    while offset < duration_s:
+        n += 1
+        offset = min(offset + STATS_EVERY_S, duration_s)
+    return n
 
 
 def _snapshot(ctx: SessionCtx, rep: dict[str, Any] | None, obs: Observation) -> dict[str, Any]:
     snap: dict[str, Any] = {}
     try:
         snap["gateway"] = DEPS.metrics(ctx.args.gateway_metrics)
+    except UNANSWERED as e:
+        obs.unanswered.append(f"gateway metrics: {type(e).__name__}"[:200])
+        obs.errors.append(f"gateway metrics: {type(e).__name__}"[:200])
     except Exception as e:
         obs.errors.append(f"gateway metrics: {type(e).__name__}"[:200])
     if rep is not None:
@@ -900,7 +950,9 @@ def _snapshot(ctx: SessionCtx, rep: dict[str, Any] | None, obs: Observation) -> 
 def _sample(ctx: SessionCtx, obs: Observation) -> None:
     try:
         obs.samples.append(docker_stats(ctx))
+        obs.sample_at.append(time.monotonic())
     except Exception as e:
+        obs.stats_errors.append(f"docker stats: {type(e).__name__}"[:200])
         obs.errors.append(f"docker stats: {type(e).__name__}"[:200])
     mem = DEPS.meminfo()
     if mem and "MemAvailable" in mem:
@@ -917,6 +969,7 @@ async def _observe(
     async def until(offset: float) -> None:
         await DEPS.sleep(max(0.0, t0 + offset - loop.time()))
 
+    obs.planned_samples = planned_samples(rp.warmup_s, rp.duration_s)
     await until(rp.warmup_s)
     obs.start = await asyncio.to_thread(_snapshot, ctx, rep, obs)
     offset = rp.warmup_s
@@ -986,26 +1039,56 @@ def _rounded(v: float | None, nd: int = 3) -> float | None:
     return None if v is None else round(v, nd)
 
 
+def stats_missing(obs: Observation) -> list[str]:
+    """§9 Q11: a gateway repetition's docker-stats record is complete only when every
+    planned sample was taken (none errored), each holds both the `gateway` and the
+    `acceptance` container, and no two samples are more than 2 x `STATS_EVERY_S` apart.
+    Anything else is a missing measurement (the attempt is invalid, never a pass)."""
+    out = []
+    if obs.stats_errors:
+        out.append(f"missing stats sample: {len(obs.stats_errors)} docker stats call(s) failed")
+    if len(obs.samples) < obs.planned_samples:
+        out.append(
+            f"missing stats sample: {len(obs.samples)} of {obs.planned_samples} planned samples"
+        )
+    for i, sample in enumerate(obs.samples):
+        roles = {role_of(name) for name in sample}
+        lacking = sorted({"gateway", "acceptance"} - roles)
+        if lacking:
+            out.append(f"missing stats sample: sample {i} has no {', '.join(lacking)} container")
+            break
+    gaps = [b - a for a, b in itertools.pairwise(obs.sample_at)]
+    if gaps and max(gaps) > 2 * STATS_EVERY_S:
+        out.append(f"missing stats sample: {max(gaps):.1f} s between two samples")
+    return out
+
+
 def judge_outcome(
     ctx: SessionCtx,
     rp: RepPlan,
     *,
     summary: RunSummary,
-    lag_p99: float,
+    lag_p99: float | None,
     saturated: int,
     unsent: Any,
     failed: dict[str, int],
     obs: Observation,
     roles: Sequence[str],
     gateway: bool,
-) -> tuple[dict[str, Any], list[str], dict[str, Hist]]:
-    """A repetition's record and its invalid reasons by §5's rules (the client fell
-    behind; a container of `roles` sat at its CPU limit), on either path. `gateway`: the
-    repetition went through the gateway, so its RTT and overhead histograms are its own."""
+) -> tuple[dict[str, Any], list[str], list[str], dict[str, Hist]]:
+    """A repetition's record, its invalid reasons (the test client fell behind, the
+    `acceptance` container at its CPU limit, a missing measurement) and its product
+    events (the `gateway` container at its CPU limit: "gateway CPU-bound", a miss, §9
+    Q11), on either path. `roles` are the containers watched; `gateway`: the repetition
+    went through the gateway, so its RTT and overhead histograms are its own and its
+    docker-stats record must be complete."""
     invalid: list[str] = []
+    product: list[str] = []
     if saturated > 0:
         invalid.append(f"client_saturated_count {saturated} > 0")
-    if lag_p99 > SEND_LAG_P99_MS:
+    if lag_p99 is None:
+        invalid.append("no send-lag samples: whether the client fell behind is not measured")
+    elif lag_p99 > SEND_LAG_P99_MS:
         invalid.append(f"send lag p99 {lag_p99:.1f} ms > {SEND_LAG_P99_MS:.0f} ms")
     cpu: dict[str, dict[str, Any]] = {}
     by_name: dict[str, list[float]] = {}
@@ -1026,10 +1109,13 @@ def judge_outcome(
         }
         role = role_of(name)
         if role in roles and at_limit:
-            invalid.append(f"the {role} container sat at its CPU limit ({name})")
+            if role == "gateway":
+                product.append(f"gateway CPU-bound: it sat at its CPU limit ({name})")
+            else:
+                invalid.append(f"the {role} container sat at its CPU limit ({name})")
     notes = list(obs.errors)
-    if not obs.samples:
-        notes.append("no docker stats sample: the CPU rule could not be applied")
+    if gateway:
+        invalid += stats_missing(obs)
 
     def page(which: str, snap: dict[str, Any]) -> str:
         return str(snap.get(which) or "")
@@ -1065,7 +1151,7 @@ def judge_outcome(
         "output_tok_s": _rounded(summary.throughput.output_tok_s),
         "client_saturated_count": saturated,
         "unsent": unsent,
-        "send_lag_p99_ms": round(lag_p99, 3),
+        "send_lag_p99_ms": None if lag_p99 is None else round(lag_p99, 3),
         "cpu": cpu,
         "engine": engine,
         "cached_prompt_fraction": summary.cached_prompt_fraction,
@@ -1076,14 +1162,15 @@ def judge_outcome(
         doc["gateway_overhead"] = {k: h.summary_ms() for k, h in sorted(overhead.items())}
     if obs.mem_available_kb:
         doc["box_mem_available_min_kb"] = min(obs.mem_available_kb)
-    return doc, invalid, rtt
+    return doc, invalid, product, rtt
 
 
 def judge_rep(
     ctx: SessionCtx, rp: RepPlan, result: RunResult, obs: Observation, gpus: int
 ) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
-    """A gateway repetition's numbers, its invalid reasons (§5, unchanged: `invalid`)
-    and its RTT deltas by replica."""
+    """A gateway repetition's numbers, its invalid reasons (`invalid`: the test client
+    and missing measurements), its product events (`product`) and its RTT deltas by
+    replica."""
     summary = summarize_run(result.records, window_s=rp.duration_s - rp.warmup_s, gpus=gpus)
     measured = [r for r in result.records if not r.warmup]
     lags = [r.queue_delay_s * 1000 for r in measured if r.queue_delay_s is not None]
@@ -1092,11 +1179,11 @@ def judge_rep(
         for r in measured
         if r.status.value in ("error", "timeout")
     )
-    doc, invalid, rtt = judge_outcome(
+    doc, invalid, product, rtt = judge_outcome(
         ctx,
         rp,
         summary=summary,
-        lag_p99=percentile(lags, 99) if lags else 0.0,
+        lag_p99=percentile(lags, 99) if lags else None,
         saturated=result.client_saturated_count,
         unsent=result.meta.get("unsent"),
         failed=dict(failed),
@@ -1105,6 +1192,7 @@ def judge_rep(
         gateway=True,
     )
     doc["invalid"] = invalid
+    doc["product"] = product
     return summary, doc, rtt
 
 
@@ -1117,17 +1205,28 @@ def _gauge(text: str, name: str) -> float | None:
     return None
 
 
-def gateway_window(ctx: SessionCtx, obs: Observation) -> tuple[dict[str, Any], list[str]]:
+def gateway_window(
+    ctx: SessionCtx, obs: Observation
+) -> tuple[dict[str, Any], list[str], list[str]]:
     """The new gateway-to-pod TCP connections in a gateway repetition's window (the
     `tcp` count of `loom_gateway_upstream_connect_seconds`, every release since M4's
-    first), and the new-invalid reasons that make the count meaningless: a page not read
-    at an edge, a gateway restart (the counter went back), a TLS reload (the client
-    certificate in use changed: the gateway opens a new pool)."""
+    first), the invalid reasons for the count (its page not read for a client-side
+    reason) and the product events (§9 Q11, misses): the gateway did not answer its
+    metrics page, it restarted (the counter went back), it reloaded its client
+    certificate (the gateway opens a new pool)."""
     start, end = obs.start.get("gateway"), obs.end.get("gateway")
     if start is None or end is None:
-        return {"upstream_new_in_window": None}, [
-            "the gateway's metrics page was not read at a window edge: (r) cannot be counted"
-        ]
+        if obs.unanswered:
+            return (
+                {"upstream_new_in_window": None},
+                [],
+                [f"the gateway did not answer its metrics page ({obs.unanswered[0]})"],
+            )
+        return (
+            {"upstream_new_in_window": None},
+            ["the gateway's metrics page was not read at a window edge: (r) cannot be counted"],
+            [],
+        )
     match = {"model": ctx.model, "phase": "tcp"}
 
     def count(text: str) -> float:
@@ -1135,16 +1234,16 @@ def gateway_window(ctx: SessionCtx, obs: Observation) -> tuple[dict[str, Any], l
         return merged(list(hists.values())).count
 
     new = count(end) - count(start)
-    invalid = []
+    product = []
     if new < 0:
-        invalid.append("the gateway restarted in the window (its connection counter went back)")
+        product.append("the gateway restarted in the window (its connection counter went back)")
     exp0, exp1 = _gauge(start, CERT_EXPIRY_METRIC), _gauge(end, CERT_EXPIRY_METRIC)
     if exp0 is not None and exp1 is not None and exp1 > exp0:
-        invalid.append(
+        product.append(
             "the gateway's client certificate changed in the window (a TLS reload opens a new"
             " connection pool)"
         )
-    return {"upstream_new_in_window": int(new) if new >= 0 else None}, invalid
+    return {"upstream_new_in_window": int(new) if new >= 0 else None}, [], product
 
 
 def upstream_timing(
@@ -1153,16 +1252,24 @@ def upstream_timing(
     window: tuple[dt.datetime, dt.datetime],
     *,
     stream: bool,
+    rtt_sink: list[float] | None = None,
 ) -> dict[str, Any]:
     """The gateway's per-request split over a window (record only): exact figures from
     its request log (`m4_c10_judge.gateway_log_split`) and the exact means of its
-    upstream phase histogram. Either is "not available" on a release without it."""
+    upstream phase histogram. Either is "not available" on a release without it.
+    `rtt_sink` receives the log's raw `upstream_min_rtt_us` samples in ms (for (c)'s RTT
+    term). The log is read again once when the first read fails (the same evidence)."""
     out: dict[str, Any] = {}
-    lines = DEPS.gateway_logs(ctx, window[0], window[1] + dt.timedelta(seconds=LOG_SLACK_S))
+    until = window[1] + dt.timedelta(seconds=LOG_SLACK_S)
+    lines = DEPS.gateway_logs(ctx, window[0], until)
+    if lines is None:
+        lines = DEPS.gateway_logs(ctx, window[0], until)
     out["log"] = (
         judge.NOT_AVAILABLE
         if lines is None
-        else judge.gateway_log_split(lines, model=ctx.model, stream=stream, window=window)
+        else judge.gateway_log_split(
+            lines, model=ctx.model, stream=stream, window=window, rtt_sink=rtt_sink
+        )
     )
     means: dict[str, Any] = judge.NOT_AVAILABLE  # type: ignore[assignment]
     if obs is not None and obs.start.get("gateway") and obs.end.get("gateway"):
@@ -1188,19 +1295,28 @@ def gateway_rep(
     summary, doc, rtt = judge_rep(ctx, rp, result, obs, gpus)
     start = wall0 + dt.timedelta(seconds=rp.warmup_s)
     end = wall0 + dt.timedelta(seconds=rp.duration_s)
-    conn, invalid_new = gateway_window(ctx, obs)
+    conn, invalid_new, product = gateway_window(ctx, obs)
     conn.update(
         client=result.meta.get("connections"),
         requests_in_window=sum(1 for r in result.records if not r.warmup),
         peak_inflight_window=result.meta.get("peak_inflight_window"),
     )
+    raw_rtt: list[float] = []
     doc.update(
         path="gateway",
         window=[start.isoformat(), end.isoformat()],
         connections=conn,
         loop_lag_ms=result.meta.get("loop_lag_ms"),
         invalid_new=invalid_new,
-        upstream_timing=upstream_timing(ctx, obs, (start, end), stream=True),
+        product=[*doc.get("product", []), *product],
+        upstream_timing=upstream_timing(ctx, obs, (start, end), stream=True, rtt_sink=raw_rtt),
+    )
+    rtt_n = int(sum(h.count for h in rtt.values()))
+    # The log's raw RTT samples stand for the histogram's only when they are as many as
+    # it counted (the histogram observes every upstream attempt, the log one per request).
+    doc["rtt_log"] = {"n": len(raw_rtt), "hist_n": rtt_n, "complete": len(raw_rtt) == rtt_n}
+    ctx.shared.setdefault("c10_gateway_rtt_raw", []).append(
+        list(raw_rtt) if len(raw_rtt) == rtt_n and rtt_n else None
     )
     ctx.shared.setdefault("c10_windows", []).append((start, end))
     ctx.shared.setdefault("c10_rtt", []).append({"start": start, "end": end, "replicas": rtt})
@@ -1282,6 +1398,40 @@ def run_direct(
     return status, payload, obs
 
 
+# The direct script's figures a repetition needs (§9 Q11: a missing one makes the attempt
+# invalid, never a default value that passes), with their types.
+DIRECT_REQUIRED: dict[str, Any] = {
+    "client_saturated_count": int,
+    "send_lag_p99_ms": int | float,
+    "t0_unix": int | float,
+    "cpu_pct": list,
+    "cpu_t": list,
+    "requests_in_window": int,
+    "connections": dict,
+    "loop_lag_ms": dict,
+}
+
+
+def gen_cpu_missing(cpu: Sequence[float], cpu_t: Sequence[float], rp: RepPlan) -> list[str]:
+    """The direct generator's CPU slices cover the measured window: one per slice time,
+    the first within 2 slices of its start, the last within 2 slices of its end, none more
+    than 2 slices apart. Else its CPU rule was not applied: missing measurement."""
+    slice_s = DIRECT_CPU_SLICE_S
+    if not cpu or len(cpu) != len(cpu_t):
+        return [f"missing generator CPU slices ({len(cpu)} values, {len(cpu_t)} times)"]
+    gaps = [b - a for a, b in itertools.pairwise(cpu_t)]
+    if (
+        cpu_t[0] > rp.warmup_s + 2 * slice_s
+        or cpu_t[-1] < rp.duration_s - 2 * slice_s
+        or (gaps and max(gaps) > 2 * slice_s)
+    ):
+        return [
+            f"missing generator CPU slices: {cpu_t[0]:.1f}..{cpu_t[-1]:.1f} s do not cover"
+            f" the window {rp.warmup_s:g}..{rp.duration_s:g} s every {slice_s:g} s"
+        ]
+    return []
+
+
 def direct_rep(
     ctx: SessionCtx, rp: RepPlan, rep: dict[str, Any] | None, gpus: int
 ) -> tuple[RunSummary | None, dict[str, Any], dict[str, list[float]]]:
@@ -1290,7 +1440,8 @@ def direct_rep(
     raw: dict[str, list[float]] = {"per_request": [], "per_connection": []}
     doc: dict[str, Any] = {"rep": rp.rep, "seed": rp.seed, "path": "direct", "invalid": []}
     if rep is None:
-        doc["invalid_new"] = ["no ready replica for the direct path"]
+        doc["invalid_new"] = []
+        doc["product"] = ["no ready replica for the direct path"]
         return None, doc, raw
     wall0 = ctx.clock.now()
     start_at = wall0 + dt.timedelta(seconds=DIRECT_START_LEAD_S)
@@ -1325,12 +1476,15 @@ def direct_rep(
         doc["notes"] = list(obs.errors)
         return None, doc, raw
     summary = RunSummary.model_validate(parsed["summary"])
-    out, invalid, _ = judge_outcome(
+    missing = [k for k in DIRECT_REQUIRED if not isinstance(parsed.get(k), DIRECT_REQUIRED[k])]
+    lag = parsed.get("send_lag_p99_ms")
+    sat = parsed.get("client_saturated_count")
+    out, invalid, _, _ = judge_outcome(
         ctx,
         rp,
         summary=summary,
-        lag_p99=float(parsed.get("send_lag_p99_ms") or 0.0),
-        saturated=int(parsed.get("client_saturated_count") or 0),
+        lag_p99=float(lag) if isinstance(lag, int | float) else None,
+        saturated=int(sat) if isinstance(sat, int) else 0,
         unsent=parsed.get("unsent"),
         failed=dict(parsed.get("failed_by_status") or {}),
         obs=obs,
@@ -1338,10 +1492,16 @@ def direct_rep(
         gateway=False,
     )
     doc.update(out)
+    invalid += [f"the direct script printed no {k}: not measured" for k in missing]
     cpu = [float(v) for v in parsed.get("cpu_pct") or []]
+    cpu_t = [float(v) for v in parsed.get("cpu_t") or []]
+    invalid += gen_cpu_missing(cpu, cpu_t, rp)
     if judge.gen_cpu_at_limit(cpu):
         invalid.append("the direct generator sat at its CPU limit")
-    t0 = dt.datetime.fromtimestamp(float(parsed.get("t0_unix") or start_at.timestamp()), dt.UTC)
+    t0_unix = parsed.get("t0_unix")
+    t0 = dt.datetime.fromtimestamp(
+        float(t0_unix) if isinstance(t0_unix, int | float) else start_at.timestamp(), dt.UTC
+    )
     start = t0 + dt.timedelta(seconds=rp.warmup_s)
     end = t0 + dt.timedelta(seconds=rp.duration_s)
     raw = {
@@ -1464,14 +1624,14 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
     each must succeed on one connection (the direct path's own count; the gateway path's
     client and, on the gateway's metrics, its upstream), the direct path must read TCP_INFO
     and accept `cache_salt` (and, on a paid pod, report cached prompt tokens), and the
-    poolmgr image's bench must keep its connections. A path whose streams did not all
-    succeed (a 5xx, a transport error: transient) is tried once more, as a whole; every
-    other check is deterministic and fails C10 at once instead of after a load run."""
+    poolmgr image's bench must keep its connections. Every check fails C10 at once,
+    before a load run; none is tried again (§9 Q11: a 5xx or a transport error is
+    product behaviour, never forgiven by a second try)."""
     endpoint = first.requests[0].endpoint if first.requests else "chat"
     rep = ctx.ready_replica()
     check(rep is not None, f"{ctx.model} has no ready replica for C10's direct path")
     assert rep is not None
-    out: dict[str, Any] = {"retried": []}
+    out: dict[str, Any] = {}
     n = PREFLIGHT_STREAMS
     data = {
         "url": rep["url"],
@@ -1483,9 +1643,6 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         "request_timeout_s": PREFLIGHT_TIMEOUT_S,
     }
     raw = _direct_preflight(ctx, data)
-    if raw.get("cache_salt") != "refused" and raw.get("ok") != n:
-        out["retried"].append({"path": "direct", "first_statuses": raw.get("statuses")})
-        raw = _direct_preflight(ctx, data)
     out["direct"] = raw
     check(
         raw.get("bench_drains") is True and raw.get("bench_keepalive") is True,
@@ -1523,11 +1680,6 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         return all(r.status.value == "ok" for r in result.records) and len(statuses) == n
 
     result, before, after = _gateway_preflight(ctx, endpoint, key)
-    if not all_ok(result):
-        out["retried"].append(
-            {"path": "gateway", "first_statuses": [r.http_status for r in result.records]}
-        )
-        result, before, after = _gateway_preflight(ctx, endpoint, key)
     statuses = [r.http_status for r in result.records]
     client_new = (result.meta.get("connections") or {}).get("new_total")
     upstream_new = int(after - before)
@@ -1581,6 +1733,39 @@ def _means(direct_docs: Sequence[dict[str, Any]], raw_req: Sequence[float]) -> d
     }
 
 
+def c_rtt_term(hist: Hist, raw: Sequence[list[float] | None]) -> tuple[float, dict[str, Any]]:
+    """(c)'s RTT term R_c in ms (§9 Q11, audit 2.7): never a value placed inside a
+    histogram bucket above the samples. The smaller of the histogram's interpolated p95
+    (the old rule's) and: the exact p95 of the gateway log's raw `upstream_min_rtt_us`
+    when every gateway repetition's log holds as many samples as its histogram counted;
+    else the lower edge of the bucket that holds the p95. So R_c is never above the old
+    rule's term."""
+    interp = hist.quantile(0.95)
+    edge = hist.lower_edge(0.95)
+    pooled = [v for r in raw if r is not None for v in r]
+    complete = bool(raw) and all(r is not None for r in raw) and bool(pooled)
+    raw_p95 = judge.exact(pooled)["p95"] if complete else None
+    record: dict[str, Any] = {
+        "gateway_hist_p95_ms": None if interp is None else round(interp * 1000, 3),
+        "gateway_hist_interpolated": True,
+        "gateway_hist_bucket_lower_ms": None if edge is None else round(edge * 1000, 3),
+        "gateway_log_raw_p95_ms": raw_p95,
+        "gateway_log_raw_n": len(pooled) if complete else None,
+    }
+    if interp is None:
+        record.update(c_term_ms=0.0, c_term_source="none")
+        return 0.0, record
+    interp_ms = interp * 1000
+    if raw_p95 is not None:
+        term, source = min(interp_ms, raw_p95), "gateway log raw p95"
+    else:
+        term, source = min(interp_ms, (edge or 0.0) * 1000), "histogram bucket lower edge"
+    if term == interp_ms:
+        source = "histogram interpolated (not above the other)"
+    record.update(c_term_ms=round(term, 3), c_term_source=source)
+    return round(term, 3), record
+
+
 def run_attempt(
     ctx: SessionCtx,
     plans: list[RepPlan],
@@ -1596,6 +1781,7 @@ def run_attempt(
     rtts: list[Hist] = []
     raw_req: list[float] = []
     raw_conn: list[float] = []
+    gw_raw: list[list[float] | None] = []
     pods: list[str | None] = []
     for i, rp in enumerate(plans):
         for path in C10_ORDER[i % len(C10_ORDER)]:
@@ -1611,6 +1797,7 @@ def run_attempt(
                 summary, doc, rtt = gateway_rep(ctx, rp, key, rep, gpus)
                 g_sum.append(summary)
                 rtts.extend(rtt.values())
+                gw_raw.append(ctx.shared["c10_gateway_rtt_raw"][-1])
             else:
                 dsum, doc, raw = direct_rep(ctx, rp, rep, gpus)
                 if dsum is not None:
@@ -1619,20 +1806,15 @@ def run_attempt(
                 raw_conn += raw["per_connection"]
             attempt["reps"].append(doc)
     if None in pods or len(set(pods)) > 1:
-        attempt["invalid_attempt"] = [
+        attempt["product_events"] = [
             f"the ready pod changed within the attempt ({', '.join(str(p) for p in pods)})"
         ]
-    p95 = merged(rtts).quantile(0.95)
-    if p95 is None:
-        attempt.setdefault("notes", []).append("no RTT samples: the old rule (c) adds 0 ms of RTT")
-    rtt_hist_ms = round((p95 or 0.0) * 1000, 3)
+    rtt_hist_ms, rtt_record = c_rtt_term(merged(rtts), gw_raw)
+    if rtt_record["c_term_source"] == "none":
+        attempt.setdefault("notes", []).append("no RTT samples: (c) adds 0 ms of RTT")
     raw_rtt = judge.rtt_raw(raw_req, raw_conn)
     attempt["rtt_p95_ms"] = rtt_hist_ms
-    attempt["rtt"] = {
-        "gateway_hist_p95_ms": rtt_hist_ms,
-        "gateway_hist_interpolated": True,
-        "direct_raw": raw_rtt,
-    }
+    attempt["rtt"] = {**rtt_record, "direct_raw": raw_rtt}
     attempt["means"] = _means([d for d in attempt["reps"] if d["path"] == "direct"], raw_req)
     judge.judge_attempt(
         attempt,
@@ -1681,6 +1863,7 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     ctx.shared["c10_windows"] = []
     ctx.shared["c10_rtt"] = []
     ctx.shared["c10_direct_rtt"] = []
+    ctx.shared["c10_gateway_rtt_raw"] = []
     if len(substrings) < SUBSTRINGS:
         res.notes.append(f"only {len(substrings)} distinctive prompt substrings for C12")
     if lab is not None and not math.isclose(lab.rate_req_s, first.rate_req_s, rel_tol=1e-9):
@@ -1704,13 +1887,16 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     )
     res.notes.append(
         "histogram quantiles (the engine's, the gateway's overhead and RTT) are interpolated"
-        " inside their buckets and only their means are exact; none decides a verdict except"
-        " the old rule's RTT term (c), kept as it was"
+        " inside their buckets and only their means are exact; none decides a verdict: (c)'s"
+        " RTT term is at most the interpolated p95, and comes from the gateway log's raw"
+        " samples or the bucket's lower edge (§9 Q11)"
     )
     res.numbers["preflight"] = c10_preflight(ctx, first, ctx.tenant.key)
     attempts: list[dict[str, Any]] = []
     res.numbers["attempts"] = attempts
-    invalid_left, miss_left, reason = INVALID_RERUNS, MISS_RERUNS, "first"
+    # §9 Q11: a miss is a fail; only an invalid attempt is re-run (INVALID_RERUNS, once),
+    # and the verdict is the first valid attempt's (MISS_RERUNS = 0: never best of two).
+    invalid_left, reason = INVALID_RERUNS, "first"
     planned = attempt_planned_s(plans)
     while True:
         if attempts:
@@ -1720,10 +1906,6 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
         if attempt["verdict"] == "invalid" and invalid_left:
             invalid_left -= 1
             reason = "re-run after an invalid attempt"
-            continue
-        if attempt["verdict"] == "miss" and miss_left:
-            miss_left -= 1
-            reason = "re-run after a miss"
             continue
         break
     if ctx.rehearsal:
@@ -1736,7 +1918,7 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
             | {i for a in attempts for i in a.get("invalid_reasons") or []}
         )
         raise AcceptanceError(f"not measured: every attempt was invalid ({'; '.join(reasons)})")
-    final = valid[-1]
+    final = valid[0]  # the only valid attempt: a miss is never re-run
     res.numbers["verdict"] = final["verdict"]
     if ctx.rehearsal:
         res.notes.append(

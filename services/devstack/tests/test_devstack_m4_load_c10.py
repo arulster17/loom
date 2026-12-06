@@ -151,8 +151,15 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
         sum(i for i, p in enumerate(paths) if p == "gateway")
         == sum(i for i, p in enumerate(paths) if p == "direct") + 1
     )  # G 0+3+5 = 8, D 1+2+4 = 7: as D G | G D | D G (1+2+5, 0+3+4)
-    assert attempt["verdict"] == "pass" and attempt["rtt_p95_ms"] == pytest.approx(23.5)
-    assert attempt["bounds"]["ttft_p95_ms_max"] == pytest.approx(360.854 + 23.5 + 10)
+    # (c)'s RTT term (§9 Q11): the histogram interpolates 23.5 ms inside its (10, 50] ms
+    # bucket; without the gateway log's raw samples the term is the bucket's lower edge.
+    assert attempt["verdict"] == "pass" and attempt["rtt_p95_ms"] == pytest.approx(10.0)
+    assert attempt["rtt"]["gateway_hist_p95_ms"] == pytest.approx(23.5)
+    assert attempt["rtt"]["c_term_source"] == "histogram bucket lower edge"
+    assert attempt["bounds"]["ttft_p95_ms_max"] == pytest.approx(360.854 + 10.0 + 10)
+    assert attempt["product"] == [] and attempt["rules"] == dict.fromkeys(
+        ["c", "r", "a", "b"], "pass"
+    )
     est = attempt["estimates"]
     assert est["gateway"]["ttft_p95_ms"]["mean"] == pytest.approx(300.0)
     assert est["direct"]["ttft_p95_ms"]["mean"] == pytest.approx(295.0)
@@ -173,7 +180,7 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert gw[0]["upstream_timing"]["phase_means_ms"]["headers"]["mean_ms"] == pytest.approx(5.0)
     assert gw[0]["cpu"]["loom-gateway-1"]["max_pct"] == 20.0
     assert "other-web-1" not in gw[0]["cpu"]
-    assert gw[0]["invalid"] == [] and gw[0]["invalid_new"] == []
+    assert gw[0]["invalid"] == [] and gw[0]["invalid_new"] == [] and gw[0]["product"] == []
     assert gw[0]["box_mem_available_min_kb"] == 1_500_000
     # The poolmgr container at 99% (it runs the manager too) is recorded, never a rule.
     assert dr[0]["cpu"]["loom-poolmgr-1"]["max_pct"] == 99.0 and dr[0]["invalid_new"] == []
@@ -227,12 +234,18 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert any(s and TOKEN in s and "c10-direct" not in s for s in k.runner.stdins)
 
 
-def test_c10_keeps_the_old_rule_with_the_histograms_rtt(
+def test_c10_rtt_term_is_never_inside_a_bucket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """380 ms on the gateway path is above the Lab's high + 10 ms but within it + the
-    23.5 ms RTT p95 (c); the direct path at 375 ms keeps (a) and (b)."""
-    ctx, _, _, box = setup(tmp_path, monkeypatch, {"ttft": 0.380})
+    """385 ms on the gateway path passed the old rule (Lab high + 23.5 ms interpolated + 10
+    ms = 394.354) but not the bucket's lower edge (Lab high + 10 + 10 = 380.854): (c)
+    misses (§9 Q11, audit 2.7). 380 ms passes both."""
+    ctx, _, _, box = setup(tmp_path, monkeypatch, {"ttft": 0.385})
+    box.direct_profiles = [{"ttft": 0.380}]
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and len(res.numbers["attempts"]) == 1
+    assert res.numbers["attempts"][0]["misses"][0].startswith("TTFT p95 385.0 > 380.854")
+    ctx, _, _, box = setup(tmp_path / "ok", monkeypatch, {"ttft": 0.380})
     box.direct_profiles = [{"ttft": 0.375}]
     assert run_c10(ctx).status == "PASS"
     # Metrics gone after the preflight: no RTT samples, so (c) adds 0 ms and misses. A miss
@@ -247,35 +260,37 @@ def test_c10_keeps_the_old_rule_with_the_histograms_rtt(
     assert first["verdict"] == "miss" and first["invalid_reasons"]
 
 
-def test_c10_reruns_a_miss_once_after_the_budget_check(
+def test_c10_a_miss_is_a_fail_and_never_re_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """§9 Q11 ("A miss is a fail", the user, 2026-12-05): a missed attempt is not re-run,
+    even when the next one would have passed. The old rule re-ran it once and passed on
+    the second try (best of two)."""
     ctx, _, fake, box = setup(
         tmp_path, monkeypatch, {"ttft": 0.5}, {"ttft": 0.5}, {"ttft": 0.5}, {"ttft": 0.3}
     )
     res = run_c10(ctx)
-    assert res.status == "PASS", res.notes
-    first, second = res.numbers["attempts"]
-    assert first["verdict"] == "miss" and second["reason"] == "re-run after a miss"
+    assert res.status == "FAIL" and res.numbers["verdict"] == "miss"
+    (first,) = res.numbers["attempts"]
     assert first["misses"][0].startswith("TTFT p95 500.0 >")
     assert "likely_causes" not in first
     obs = " ".join(first["observations"])
     assert "(b): the gateway path's TTFT p95 is 205.0 ms over the direct path's" in obs
     assert "not measured causes" in obs
-    assert len(fake.calls) == 6 and len(box.direct_calls) == 6
-    assert [b["step"] for b in ctx.report.budget] == ["c10 re-run"]
-    assert ctx.report.budget[0]["ok"] is True
-    # The re-run's budget covers both paths: 3 x (2 x (10 + 2 + 30) + 20) s.
+    assert len(fake.calls) == 3 and len(box.direct_calls) == 3
+    assert [b["step"] for b in ctx.report.budget] == []  # no re-run, no re-run budget
+    assert load.MISS_RERUNS == 0 and load.INVALID_RERUNS == 1
+    # An (invalid) re-run's budget covers both paths: 3 x (2 x (10 + 2 + 30) + 20) s.
     assert load.attempt_planned_s(load.plan_reps(
         m4_requests.load_set(Path(ctx.args.requests_dir), "8b"), rehearsal=False
     )) == 3 * (2 * (10 + 2 + 30) + 20)  # fmt: skip
 
 
-def test_c10_fails_after_a_second_miss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_c10_fails_on_the_first_miss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx, _, fake, _ = setup(tmp_path, monkeypatch, {"tpot": 0.050})
     res = run_c10(ctx)
     assert res.status == "FAIL" and res.numbers["verdict"] == "miss"
-    assert len(res.numbers["attempts"]) == 2 and len(fake.calls) == 6
+    assert len(res.numbers["attempts"]) == 1 and len(fake.calls) == 3
     assert any("TPOT p95 50.0 > 42.681" in n for n in res.notes), res.notes
 
 
@@ -286,10 +301,10 @@ def test_c10_error_rate_over_one_percent_misses(
     res = run_c10(ctx)
     assert res.status == "FAIL"
     attempt = res.numbers["attempts"][0]
-    assert (
-        attempt["misses"][0].startswith("error rate")
-        and attempt["estimates"]["gateway"]["error_rate"] > 0.01
-    )
+    assert any(m.startswith("error rate") for m in attempt["misses"])
+    assert attempt["estimates"]["gateway"]["error_rate"] > 0.01
+    # The gateway's 5xx count as a product event whatever the client's state.
+    assert any(m.startswith("gateway 5xx rate") for m in attempt["product"])
     assert any("failed requests by status" in c for c in attempt["observations"])
 
 
@@ -306,7 +321,6 @@ def test_c10_direct_errors_miss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     [
         ({"saturated": 2}, None, "client_saturated_count 2 > 0"),
         ({"lag": 0.080}, None, "send lag p99 80.0 ms > 50 ms"),
-        ({}, ("99.5%", "30%"), "the gateway container sat at its CPU limit"),
         ({}, ("20%", "97%"), "the acceptance container sat at its CPU limit"),
     ],
 )
@@ -329,6 +343,96 @@ def test_c10_invalid_runs_are_rerun_once_then_not_measured(
     assert len(fake.calls) == 6
 
 
+def test_c10_a_cpu_bound_gateway_is_a_miss_not_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§9 Q11: the gateway is the thing under test; at its CPU limit it is a miss ("gateway
+    CPU-bound"), never re-run. The old rule called it invalid and re-ran it."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
+    write_set(Path(ctx.args.requests_dir), "8b", duration=20.0)
+    box.stats = [stats_lines("99.5%", "30%")]
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and res.numbers["verdict"] == "miss"
+    (first,) = res.numbers["attempts"]
+    assert any("gateway CPU-bound" in p for p in first["product"]), first["product"]
+    assert len(fake.calls) == 3
+
+
+def test_c10_a_cpu_bound_gateway_is_a_miss_even_with_a_lagging_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lagging client sends less load: a saturated gateway is then a stronger miss, not
+    a reason to re-run."""
+    ctx, _, _, box = setup(tmp_path, monkeypatch, {"saturated": 2})
+    write_set(Path(ctx.args.requests_dir), "8b", duration=20.0)
+    box.stats = [stats_lines("99.5%", "30%")]
+    res = run_c10(ctx)
+    assert res.numbers["verdict"] == "miss" and len(res.numbers["attempts"]) == 1
+
+
+def test_c10_a_docker_stats_error_makes_the_attempt_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing stats sample is a missing measurement (§9 Q11): invalid, re-run once,
+    then not measured. The old rule added a note and passed."""
+    ctx, _, _, _ = setup(tmp_path, monkeypatch)
+    inner = ctx.poolmgr.runner
+    seen = {"n": 0}
+
+    def runner(argv: Any, stdin: Any, timeout: float) -> tuple[int, str, str]:
+        if list(argv)[:2] == ["docker", "stats"]:
+            seen["n"] += 1
+            if seen["n"] % 3 == 0:  # every third call fails
+                return 1, "", "daemon busy"
+        return inner(argv, stdin, timeout)  # type: ignore[no-any-return]
+
+    ctx.poolmgr.runner = runner
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and res.numbers["verdict"] == "not measured"
+    assert [a["verdict"] for a in res.numbers["attempts"]] == ["invalid", "invalid"]
+    assert any("missing stats sample" in n for n in res.notes), res.notes
+
+
+def test_c10_a_sample_without_the_acceptance_container_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, _, _, box = setup(tmp_path, monkeypatch)
+    only_gw = "\n".join(ln for ln in stats_lines().splitlines() if "acceptance" not in ln)
+    box.stats = [only_gw + "\n"]
+    res = run_c10(ctx)
+    assert res.numbers["verdict"] == "not measured"
+    assert any("has no acceptance container" in n for n in res.notes), res.notes
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"send_lag_p99_ms": None}, "no send-lag samples"),
+        ({"cpu_t": []}, "missing generator CPU slices"),
+        ({"cpu_pct": [], "cpu_t": []}, "missing generator CPU slices"),
+        ({"client_saturated_count": None}, "printed no client_saturated_count"),
+        ({"t0_unix": None}, "printed no t0_unix"),
+    ],
+)
+def test_c10_a_missing_direct_figure_is_invalid_never_a_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any], reason: str
+) -> None:
+    """The old code read a missing send lag as 0.0, a missing saturation count as 0 and
+    a missing t0 as the planned start: a pass on data never measured."""
+    ctx, k, _, _ = setup(tmp_path, monkeypatch)
+    real = k.runner.scripts["c10-direct"]
+
+    def direct(args: list[str], stdin: str) -> str:
+        doc = json.loads(real(args, stdin))
+        doc.update(change)
+        return json.dumps(doc) + "\n"
+
+    k.runner.scripts["c10-direct"] = direct
+    res = run_c10(ctx)
+    assert res.numbers["verdict"] == "not measured", res.numbers["verdict"]
+    assert any(reason in n for n in res.notes), res.notes
+
+
 def test_c10_cpu_at_limit_needs_three_samples_in_a_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -349,21 +453,21 @@ def test_c10_invalid_then_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert len(ctx.shared["c10_windows"]) == 12
 
 
-def test_c10_miss_then_invalid_then_invalid_reports_the_miss(
+def test_c10_invalid_then_miss_fails_on_the_miss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    miss, invalid = {"ttft": 0.6}, {"saturated": 1}
-    ctx, _, fake, _ = setup(tmp_path, monkeypatch, miss, miss, miss, invalid)
+    invalid, miss = {"saturated": 1}, {"ttft": 0.6}
+    ctx, _, fake, _ = setup(tmp_path, monkeypatch, invalid, invalid, invalid, miss)
     res = run_c10(ctx)
-    assert [a["verdict"] for a in res.numbers["attempts"]] == ["miss", "invalid", "invalid"]
+    assert [a["verdict"] for a in res.numbers["attempts"]] == ["invalid", "miss"]
     assert res.status == "FAIL" and res.numbers["verdict"] == "miss"
-    assert len(fake.calls) == 9 and len(ctx.report.budget) == 2
+    assert len(fake.calls) == 6 and len(ctx.report.budget) == 1
 
 
 def test_c10_rerun_refused_by_the_budget_stops_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ctx, k, fake, _ = setup(tmp_path, monkeypatch, {"ttft": 0.6})
+    ctx, k, fake, _ = setup(tmp_path, monkeypatch, {"saturated": 1})  # invalid: a re-run
     k.platform.update("pod1", cost_per_hr_micros=100_000_000)  # $100/h
     with pytest.raises(SessionStop, match="budget"):
         load.c10(ctx, ItemResult("c10", ""))
@@ -433,37 +537,26 @@ def test_c10_direct_preflight_fails_before_any_load(
     assert fake.calls == [] and box.direct_calls == [] and "attempts" not in res.numbers
 
 
-def test_c10_preflight_tries_a_path_once_more_after_failed_streams(
+def test_c10_preflight_is_never_tried_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A 502 in a preflight (the pod proxy's keep-alive race, §5) is transient: each path
-    is tried once more as a whole, and the second try decides."""
-    ctx, k, fake, box = setup(tmp_path, monkeypatch)
-    flaky = {**box.preflight, "ok": 2, "statuses": [502, 200, 200], "cache_salt": "unknown"}
-    answers = [flaky, box.preflight]
-
-    def preflight(args: list[str], stdin: str) -> str:
-        box.preflight_calls.append({"args": args})
-        return json.dumps(answers[min(len(box.preflight_calls), 2) - 1]) + "\n"
-
-    k.runner.scripts["c10-direct-preflight"] = preflight
-    box.closed.statuses = [[200, 502, 200], [200, 200, 200]]
-    box.connect_step = 1  # per scrape after the 2nd: the retry's reads see 1 new
+    """A 502 in either path's preflight is product behaviour: C10 fails at once, before
+    any load (§9 Q11). The old rule tried each path once more and let the second try
+    decide."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
+    box.preflight.update(ok=2, statuses=[502, 200, 200], cache_salt="unknown")
     res = run_c10(ctx)
-    assert res.status == "PASS", res.notes
-    assert len(box.preflight_calls) == 2 and len(box.closed.calls) == 2
-    retried = res.numbers["preflight"]["retried"]
-    assert [r["path"] for r in retried] == ["direct", "gateway"]
-    assert retried[1]["first_statuses"] == [200, 502, 200]
-    # Failing twice fails C10 before any load.
+    assert res.status == "FAIL" and any("direct path is unavailable" in n for n in res.notes)
+    assert len(box.preflight_calls) == 1 and fake.calls == []
     ctx, _, fake, box = setup(tmp_path / "b", monkeypatch)
-    box.closed.statuses = [[502, 200, 200]]
+    box.closed.statuses = [[200, 502, 200], [200, 200, 200]]
     res = run_c10(ctx)
-    assert res.status == "FAIL" and any("preflight failed: HTTP [502" in n for n in res.notes)
-    assert len(box.closed.calls) == 2 and fake.calls == []
+    assert res.status == "FAIL"
+    assert any("preflight failed: HTTP [200, 502" in n for n in res.notes), res.notes
+    assert len(box.closed.calls) == 1 and fake.calls == []
 
 
-def test_c10_direct_preflight_retries_only_status_failures(
+def test_c10_direct_preflight_is_asked_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A deterministic failure (more than one connection) is not retried; a refused salt
@@ -558,7 +651,7 @@ def test_c10_a_gateway_that_does_not_reuse_under_load_misses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """(r): 30 new upstream connections in a gateway window against the direct path's 2
-    is a miss (re-run once), then C10 fails."""
+    is a miss: C10 fails without a re-run."""
     ctx, _, _, box = setup(tmp_path, monkeypatch)
     box.connect_step = 30
     res = run_c10(ctx)
@@ -566,25 +659,26 @@ def test_c10_a_gateway_that_does_not_reuse_under_load_misses(
     first = res.numbers["attempts"][0]
     assert first["gates"]["r"]["pass"] is False
     assert any(m.startswith("connection reuse (rep 0)") for m in first["misses"])
-    assert len(res.numbers["attempts"]) == 2
+    assert len(res.numbers["attempts"]) == 1
 
 
-def test_c10_a_gateway_restart_or_tls_reload_makes_the_window_invalid(
+def test_c10_a_gateway_tls_reload_in_a_window_is_a_miss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The certificate's expiry jumping up (a reload: a new pool) makes the window
-    invalid, not a reuse miss."""
+    """The certificate's expiry jumping up (a reload: a new pool) is the gateway's own
+    behaviour under load: a product event, a miss (§9 Q11). PR #73's first rule called it
+    invalid and re-ran it."""
     ctx, _, _, box = setup(tmp_path, monkeypatch)
     # Scrapes: 2 preflight, then the first gateway window (3, 4).
     box.cert_expiry = [86400.0 - i for i in range(3)] + [200000.0] * 100
     box.connect_step = 30
     res = run_c10(ctx)
-    first = res.numbers["attempts"][0]
-    assert first["verdict"] == "invalid"
-    assert any("client certificate changed" in r for r in first["invalid_reasons"])
+    (first,) = res.numbers["attempts"]
+    assert first["verdict"] == "miss" and res.status == "FAIL"
+    assert any("client certificate changed" in r for r in first["product"])
 
 
-def test_c10_pod_changed_within_the_attempt_is_invalid(
+def test_c10_pod_changed_within_the_attempt_is_a_miss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx, k, _, box = setup(tmp_path, monkeypatch)
@@ -597,9 +691,32 @@ def test_c10_pod_changed_within_the_attempt_is_invalid(
 
     box.direct_hook = swap
     res = run_c10(ctx)
-    first = res.numbers["attempts"][0]
-    assert first["verdict"] == "invalid"
-    assert any("the ready pod changed" in r for r in first["invalid_reasons"])
+    (first,) = res.numbers["attempts"]
+    assert first["verdict"] == "miss"
+    assert any("the ready pod changed" in r for r in first["product"])
+
+
+def test_c10_a_gateway_that_does_not_answer_its_metrics_page_is_a_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused connection to the gateway's metrics page is the gateway not answering:
+    a miss; a client-side read error (OSError in the kit) is invalid instead."""
+    import httpx
+
+    ctx, _, _, box = setup(tmp_path, monkeypatch)
+    real = load.DEPS.metrics
+
+    def metrics(url: str) -> str:
+        if box.scrapes >= 2:
+            box.scrapes += 1
+            raise httpx.ConnectError("refused")
+        return real(url)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(load.DEPS, "metrics", metrics)
+    res = run_c10(ctx)
+    (first,) = res.numbers["attempts"]
+    assert first["verdict"] == "miss"
+    assert any("did not answer its metrics page" in p for p in first["product"])
 
 
 def test_c10_a_failed_direct_script_is_invalid_and_reports_no_secret(

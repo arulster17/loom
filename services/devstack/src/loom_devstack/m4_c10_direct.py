@@ -398,7 +398,9 @@ def outcome(
         "summary": summary.model_dump(mode="json"),
         "client_saturated_count": result.client_saturated_count,
         "unsent": result.meta.get("unsent"),
-        "send_lag_p99_ms": round(percentile(lags, 99), 3) if lags else 0.0,
+        # None, never 0.0, without samples: the driver treats it as not measured.
+        "send_lag_p99_ms": round(percentile(lags, 99), 3) if lags else None,
+        "send_lag_samples": len(lags),
         "failed_by_status": dict(sorted(failed.items())),
         "connections": result.meta.get("connections"),
         "new_connection_requests_in_window": len(new_req),
@@ -406,6 +408,7 @@ def outcome(
         "peak_inflight_window": result.meta.get("peak_inflight_window"),
         "loop_lag_ms": result.meta.get("loop_lag_ms"),
         "cpu_pct": [round(p, 1) for t, p in cpu if warmup <= t < duration],
+        "cpu_t": [round(t, 3) for t, p in cpu if warmup <= t < duration],
         "cached_prompt_fraction": summary.cached_prompt_fraction,
         "errors": _errors(measured),
         **lists,

@@ -234,7 +234,10 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c10", 600),
     ),
 }
-C10_RERUNS = 2  # §4 C10 / §6: at most one invalid and one missed attempt re-run
+# §6: the plan and the time boxes keep two C10 re-runs (the box caps the plan's length),
+# so §9 Q11's change ("A miss is a fail": at most one re-run, after an invalid attempt)
+# lowers no money check: it only makes the plan more conservative.
+C10_PLAN_RERUNS = 2
 
 
 class UsageError(ValueError):
@@ -411,7 +414,7 @@ def plan_verdict(
     `start` records, and none is held out any more."""
     steps = session_steps(phase, selected)
     planned = sum(s.planned_s for s in steps)
-    planned += C10_RERUNS * sum(s.planned_s for s in steps if s.key == "c10")
+    planned += C10_PLAN_RERUNS * sum(s.planned_s for s in steps if s.key == "c10")
     session_s = min(planned, TIME_BOX_S[phase])
     price = usd_micros(PRICE_CEILING_USD_PER_H[phase])
     estimate = int(

@@ -216,6 +216,11 @@ def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Pa
     assert all(f >= h for h, f in zip(out["headers_ms"], out["first_byte_ms"], strict=True))
     assert out["loop_lag_ms"]["n"] > 0 and out["start_late_s"] < 2
     assert out["cached_prompt_fraction"] == 0.0
+    # §9 Q11: what the driver needs to tell "measured" from "missing": the send lag (None
+    # without samples, never 0.0) with its sample count, and each CPU slice's time.
+    assert out["send_lag_samples"] == out["requests_in_window"]
+    assert isinstance(out["send_lag_p99_ms"], float)
+    assert len(out["cpu_t"]) == len(out["cpu_pct"])
     # The pod's token and server name on every request, the gateway's body with the salt.
     assert all(h["x-loom-pod-token"] == TOKEN and h["x-loom-request-id"] for h in srv.headers)
     assert all(b["cache_salt"] == "0123456789abcdef" for b in srv.bodies)

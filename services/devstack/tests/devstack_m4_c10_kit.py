@@ -278,6 +278,9 @@ def direct_output(data: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
         recs, window_s=data["duration_s"] - data["warmup_s"], gpus=int(data["gpus"])
     )
     measured = [r for r in recs if not r.warmup]
+    # One CPU slice every 5 s over the measured window (the profile's values repeated).
+    n = max(len(p["cpu"]), int((data["duration_s"] - data["warmup_s"]) // 5.0) + 1)
+    cpu = (list(p["cpu"]) * n)[:n] if p["cpu"] and "cpu_t" not in p else list(p["cpu"])
     failed: dict[str, int] = {}
     for r in measured:
         if r.status.value in ("error", "timeout"):
@@ -293,7 +296,8 @@ def direct_output(data: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
         "requests_in_window": len(measured),
         "peak_inflight_window": 4,
         "loop_lag_ms": {"n": 100, "p50": 0.5, "p99": p["loop_lag_p99"], "max": 5.0},
-        "cpu_pct": p["cpu"],
+        "cpu_pct": cpu,
+        "cpu_t": p.get("cpu_t", [data["warmup_s"] + 5.0 * i for i in range(len(cpu))]),
         "cached_prompt_fraction": summary.cached_prompt_fraction,
         "rtt_per_request_ms": p["rtt_ms"],
         "rtt_per_connection_ms": p["rtt_ms"][:2],
