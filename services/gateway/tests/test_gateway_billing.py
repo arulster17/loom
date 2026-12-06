@@ -85,7 +85,10 @@ async def test_client_abort_bills_the_tokens_the_engine_sent(stack):
     # Billed at least what the client read; unbilled at most the token the engine had
     # yielded and the gateway had not yet received when it closed the upstream.
     assert received <= event.completion_tokens <= generated <= event.completion_tokens + 1
-    assert generated < 50
+    # Promptness (this test's bound before PR #35, `generated in (4, 5)`; gate audit 2.16):
+    # the gateway closes the upstream within one token time (0.25 s) of the hang-up, so
+    # the engine generated at most the one token it was making when the client left.
+    assert generated <= received + 1
 
 
 async def test_client_abort_without_engine_usage_is_flagged(stack):
