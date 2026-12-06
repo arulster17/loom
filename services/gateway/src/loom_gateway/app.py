@@ -211,6 +211,9 @@ class Gateway:
             self._listener.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._listener
+        # Upstream bodies still being read after a [DONE]: cancelled, each closing its
+        # connection, before the client's pool closes under them.
+        await self.proxy.close_drains()
         await self.client.aclose()
         await self.pg.close()
         await self.redis.aclose()

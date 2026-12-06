@@ -156,9 +156,10 @@ How it works:
    mapping; listings carry no ports), verifies the server certificate
    against the CA **and** that its name is the expected pod id, and keeps pooled
    HTTP/1.1 keep-alive connections (the proxy offers only `http/1.1`): one per concurrent
-   request, closed after httpx's default 5 s idle, so a request after an idle gap pays a
-   new TCP connect and TLS handshake. Keeping them longer (under the proxy's 75 s idle
-   timeout) is an open decision; `loom_gateway_upstream_connect_seconds` shows the cost.
+   request, kept 60 s idle, under the proxy's 75 s idle timeout (decided 2026-12-05 with
+   the fix for streams, which until then opened a new connection each: contracts §9
+   "Transport"). A request after a longer idle gap pays a new TCP connect and TLS
+   handshake; `loom_gateway_upstream_connect_seconds` shows the cost.
 
 The gateway also adds a random per-pod request token header that the proxy checks.
 It costs nothing and keeps a mis-issued client certificate from being enough on its own.

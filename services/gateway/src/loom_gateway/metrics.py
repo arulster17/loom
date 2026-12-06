@@ -19,6 +19,13 @@ _NET = (
     *(0.0005, 0.001, 0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05, 0.065, 0.08, 0.1),
     *(0.15, 0.25, 0.5, 1, 2),
 )
+# Per-request upstream phases: fine around RunPod round trips (5-100 ms), then up to the
+# request timeout (a stream's first token can wait for a busy engine).
+_UPSTREAM = (
+    *(0.0005, 0.001, 0.002, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.05),
+    *(0.065, 0.08, 0.1, 0.125, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2, 4, 8, 15),
+    *(30, 60, 120, 300, 600),
+)
 
 
 class _ClientCertExpiry(Collector):
@@ -154,6 +161,32 @@ class GatewayMetrics:
             "plus handshake crypto on both ends)",
             ["model", "replica", "phase"],
             buckets=_NET,
+            registry=r,
+        )
+        self.upstream_new_connections = Counter(
+            "loom_gateway_upstream_new_connections",
+            "New upstream TCP connections, by model (not labelled by replica, so it survives "
+            "pool changes): the `tcp` count of loom_gateway_upstream_connect_seconds",
+            ["model"],
+            registry=r,
+        )
+        self.upstream_phase = Histogram(
+            "loom_gateway_upstream_phase_seconds",
+            "Per-request upstream times, of the attempt whose response was used: wait = "
+            "sent to the HTTP client until written on a connection (pool wait, plus TCP "
+            "and TLS of a new connection); headers, first_byte, first_token = from written "
+            "to the response headers, the first body bytes, a stream's first event with "
+            "content. For dashboards: gated figures come from the request log's raw fields",
+            ["model", "stream", "phase"],
+            buckets=_UPSTREAM,
+            registry=r,
+        )
+        self.upstream_drains = Counter(
+            "loom_gateway_upstream_drains",
+            "Streams whose upstream body was read to its end after the engine's [DONE], by "
+            "result: complete (connection back in the pool), timeout, overflow, error, "
+            "cancelled (gateway stop); all but complete close the connection",
+            ["model", "result"],
             registry=r,
         )
         self.upstream_retries = Counter(

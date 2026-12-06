@@ -15,6 +15,11 @@ the reservation, charges the engine-reported tokens and appends the usage event:
 
 A failure before the first byte reaches the client (connect error, TLS failure, 5xx,
 stream closed before its first event) is retried once on another replica of the model.
+
+Once a stream's `[DONE]` has been read, the engine's request is finished: the rest of the
+upstream body (the HTTP/1.1 end of body) is read in the background, bounded, so the pod
+connection goes back to the pool (`_drain`). Every other end of a stream closes the
+upstream at once, which aborts the engine's request.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -51,7 +56,13 @@ from loom_gateway.sse import (
     sse_payloads,
     token_counts,
 )
-from loom_gateway.upstream_timing import connect_trace, min_rtt_s
+from loom_gateway.upstream_timing import (
+    FirstByteStream,
+    UpstreamTiming,
+    connect_trace,
+    local_port,
+    min_rtt_s,
+)
 from loom_platform import errors
 from loom_platform.auth import AuthRecord
 from loom_platform.errors import ApiError
@@ -69,6 +80,11 @@ _BACKGROUND: set[asyncio.Task[Any]] = set()
 SHUTDOWN_SETTLE_S = 5.0
 # The trailing writes of a stream that ended early (backlog, error chunk, [DONE]).
 STREAM_FLUSH_S = 5.0
+# After a stream's [DONE]: how long, and how many bytes, the gateway reads the rest of the
+# upstream body (normally just the chunked terminator, sent right after [DONE]) before it
+# gives up and closes the connection instead of returning it to the pool. Read at call time.
+STREAM_DRAIN_S = 1.0
+STREAM_DRAIN_BYTES = 65536
 
 
 async def shielded[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -117,6 +133,11 @@ class RequestCtx:
     # The request deadline's timer, so it can be switched off once the engine's answer is
     # in hand and only the settle remains (`_complete`).
     deadline: asyncio.Timeout | None = None
+    # Upstream timing (the request log line): the latest `_send` attempt, which is the one
+    # whose response was used (failed attempts come first, a context-fit resend last), and
+    # every attempt, the context fit's `/tokenize` included, for the connects they made.
+    timing: UpstreamTiming | None = None
+    attempts: list[UpstreamTiming] = field(default_factory=list)
 
     @property
     def model_id(self) -> str:
@@ -167,6 +188,61 @@ class Proxy:
         # Open streams, so shutdown can cut and settle them (abort_streams).
         self.live: set[StreamResponse] = set()
         self.shutting_down = False
+        # Upstream bodies read to their end after a stream's [DONE] (`_drain`), each with
+        # the upstream it owns.
+        self.drains: dict[asyncio.Task[None], httpx.Response] = {}
+        self._drains_closed = False
+
+    def start_drain(
+        self,
+        upstream: httpx.Response,
+        body: AsyncIterator[bytes],
+        payloads: AsyncIterator[bytes],
+        *,
+        model: str,
+        request_id: str,
+        replica_id: str,
+    ) -> asyncio.Task[None] | None:
+        """Read the rest of a finished stream's upstream body in the background (`_drain`).
+        None once `close_drains` has run: the caller then closes the upstream itself."""
+        if self._drains_closed:
+            return None
+        task = asyncio.create_task(
+            _drain(
+                self.metrics,
+                upstream,
+                body,
+                payloads,
+                model=model,
+                request_id=request_id,
+                replica_id=replica_id,
+            )
+        )
+        self.drains[task] = upstream
+        task.add_done_callback(lambda t: self.drains.pop(t, None))
+        return task
+
+    async def close_drains(self) -> None:
+        """Gateway stop, before the upstream client closes: cancel the drains still
+        running (each closes its connection) and start no more.
+
+        A task cancelled before its first step never enters its coroutine, so its
+        `finally` (the close, the count, the log line) would not run: one yield first
+        lets every drain already created start, and the upstreams of drains that ended
+        cancelled are closed here too (closing a closed response does nothing)."""
+        self._drains_closed = True
+        if not self.drains:
+            return
+        await asyncio.sleep(0)
+        running = list(self.drains.items())
+        for task, _ in running:
+            task.cancel()
+        await asyncio.gather(*(task for task, _ in running), return_exceptions=True)
+        for task, upstream in running:
+            if task.cancelled():
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(STREAM_DRAIN_S):
+                        await upstream.aclose()
 
     async def abort_streams(self, timeout_s: float = SHUTDOWN_SETTLE_S) -> int:
         """Shutdown: cut every open stream (error chunk and [DONE] to the client, the
@@ -258,6 +334,15 @@ class Proxy:
         self.metrics.tokens.labels(m, "cached_prompt").inc(cached)
         self.metrics.cost.labels(m).inc(cost)
         self.metrics.duration.labels(ctx.prep.endpoint, m).observe(time.perf_counter() - ctx.t0)
+        try:  # observability only: never fails a settle that has been recorded
+            upstream = self._upstream_fields(ctx, ttft_s)
+        except Exception:
+            # The fields are then absent from the line (contracts §9 "Network timing").
+            log.exception(
+                "upstream timing fields failed",
+                extra={"fields": {"request_id": str(ctx.request_id)}},
+            )
+            upstream = {}
         log.info(
             "request",
             extra={
@@ -277,10 +362,46 @@ class Proxy:
                     "latency_ms": event.latency_ms,
                     "ttft_ms": event.ttft_ms,
                     **({"estimated": True} if estimated else {}),
+                    **upstream,
                 }
             },
         )
         return cost
+
+    def _upstream_fields(self, ctx: RequestCtx, ttft_s: float | None) -> dict[str, Any]:
+        """The request log line's upstream timing (contracts §9 "Network timing"), once the
+        request was dispatched; and the phase histogram. Milliseconds as floats to the µs:
+        C11-sized differences need it. A value not known is null. Measurements only."""
+        t = ctx.timing
+        if ctx.t_dispatch is None or t is None:
+            return {}
+
+        def ms(end: float | None, start: float | None) -> float | None:
+            if end is None or start is None:
+                return None
+            return round((end - start) * 1000, 3)
+
+        phases = {
+            "wait": (t.wire_at, t.sent_at),
+            "headers": (t.headers_at, t.wire_at),
+            "first_byte": (t.first_byte_at, t.wire_at),
+            "first_token": (t.first_token_at, t.wire_at),
+        }
+        stream = "true" if ctx.prep.stream else "false"
+        for phase, (end, start) in phases.items():
+            if end is not None and start is not None:
+                self.metrics.upstream_phase.labels(ctx.model_id, stream, phase).observe(end - start)
+        return {
+            "pre_dispatch_ms": ms(ctx.t_dispatch, ctx.t0),
+            "upstream_sent_ms": ms(t.sent_at, ctx.t0),
+            **{f"upstream_{phase}_ms": ms(end, start) for phase, (end, start) in phases.items()},
+            "first_token_sent_ms": None if ttft_s is None else round(ttft_s * 1000, 3),
+            "upstream_connect_ms": None if t.connect_s is None else round(t.connect_s * 1000, 3),
+            "upstream_new_connection": t.connects > 0,
+            "upstream_connects": sum(a.connects for a in ctx.attempts),
+            "upstream_min_rtt_us": None if t.min_rtt_s is None else round(t.min_rtt_s * 1e6),
+            "upstream_local_port": t.local_port,
+        }
 
     async def _spool(self, event: UsageEvent, error: Exception) -> None:
         """Redis refused the settle: keep it on disk for replay (loom_gateway.spool)."""
@@ -301,6 +422,8 @@ class Proxy:
         if ctx.t_dispatch is None:
             ctx.t_dispatch = time.perf_counter()
             self.metrics.overhead.labels("pre_dispatch").observe(ctx.t_dispatch - ctx.t0)
+        timing = ctx.timing = UpstreamTiming(sent_at=time.perf_counter())
+        ctx.attempts.append(timing)
         request = self.client.build_request(
             "POST",
             replica.url.rstrip("/") + ctx.path,
@@ -311,12 +434,16 @@ class Proxy:
                 "X-Loom-Pod-Token": replica.token,
                 "X-Loom-Request-Id": str(ctx.request_id),
             },
-            extensions=self._upstream_extensions(ctx, replica),
+            extensions=self._upstream_extensions(ctx, replica, timing),
         )
         resp = await self.client.send(request, stream=True)
+        timing.headers_at = time.perf_counter()
+        if isinstance(resp.stream, httpx.AsyncByteStream):  # always, on an async client
+            resp.stream = FirstByteStream(resp.stream, timing)
         # Before the body: a response with `connection: close` (the pod proxy's own 502,
         # 503 and 403) closes its connection once the body is read.
-        rtt = min_rtt_s(resp)
+        rtt = timing.min_rtt_s = min_rtt_s(resp)
+        timing.local_port = local_port(resp)
         if rtt is not None:
             self.metrics.upstream_rtt.labels(ctx.model_id, replica.id).observe(rtt)
         if not stream:
@@ -327,12 +454,15 @@ class Proxy:
                 raise
         return resp
 
-    def _upstream_extensions(self, ctx: RequestCtx, replica: Replica) -> dict[str, Any]:
+    def _upstream_extensions(
+        self, ctx: RequestCtx, replica: Replica, timing: UpstreamTiming
+    ) -> dict[str, Any]:
         """Per upstream request: the server name to check, and the trace that times a
-        new connection's TCP connect and TLS handshake (loom_gateway.upstream_timing)."""
+        new connection's TCP connect and TLS handshake and stamps `timing`
+        (loom_gateway.upstream_timing)."""
         return {
             "sni_hostname": replica.server_name,
-            "trace": connect_trace(self.metrics, ctx.model_id, replica.id),
+            "trace": connect_trace(self.metrics, ctx.model_id, replica.id, timing=timing),
         }
 
     async def _send_fitting(
@@ -362,6 +492,8 @@ class Proxy:
         """min(current max_tokens, context - prompt tokens), or None if the prompt alone
         fills the context or the count is unavailable (the engine's 400 then stands)."""
         sent = json.loads(ctx.prep.upstream_body)
+        timing = UpstreamTiming(sent_at=time.perf_counter())  # its connects count for ctx
+        ctx.attempts.append(timing)
         keep = (
             "model",
             "messages",
@@ -376,7 +508,7 @@ class Proxy:
             replica.url.rstrip("/") + "/tokenize",
             json={k: sent[k] for k in keep if k in sent},
             headers={"X-Loom-Pod-Token": replica.token, "Accept": "application/json"},
-            extensions=self._upstream_extensions(ctx, replica),
+            extensions=self._upstream_extensions(ctx, replica, timing),
         )
         try:
             r = await self.client.send(req)
@@ -556,16 +688,22 @@ class Proxy:
                     return await self._fail_request(ctx, _engine_error(resp.status_code, body))
                 self._failed(ctx, replica, f"status {resp.status_code}")
                 continue
-            payloads = sse_payloads(resp.aiter_bytes())
+            # The body's bytes and the events parsed from them: the drain after [DONE]
+            # reads the rest of `raw_body` past the parser.
+            raw_body = resp.aiter_bytes()
+            payloads = sse_payloads(raw_body)
             try:
                 first = await anext(payloads)
             except (httpx.HTTPError, StopAsyncIteration) as e:
                 await resp.aclose()
                 self._failed(ctx, replica, type(e).__name__)
                 continue
+            first_at = time.perf_counter()
             # The stream response owns the replica and the upstream from here.
             ctx.held = ctx.upstream = None
-            return StreamResponse(self, ctx, replica, resp, payloads, first)
+            return StreamResponse(
+                self, ctx, replica, resp, payloads, first, raw_body=raw_body, first_at=first_at
+            )
         return await self._fail_request(ctx, errors.upstream_lost())
 
 
@@ -590,7 +728,12 @@ class StreamResponse(Response):
     writes, so a send cancelled while waiting wrote nothing: the writer drops an event
     from the queue only once its send has returned, and the trailing writes resend it.
     It notices a client disconnect while waiting (uvicorn's `send` silently drops data
-    after one) and always settles."""
+    after one) and always settles.
+
+    `raw_body` is the upstream's byte iterator that `payloads` parses. Once the reader
+    has read [DONE], the rest of `raw_body` (the end of the HTTP/1.1 body) is read in the
+    background (`Proxy.start_drain`), so the pod connection goes back to the pool;
+    `first_at` is when `first` was read."""
 
     media_type = "text/event-stream"
 
@@ -602,6 +745,9 @@ class StreamResponse(Response):
         upstream: httpx.Response,
         payloads: AsyncIterator[bytes],
         first: bytes,
+        *,
+        raw_body: AsyncIterator[bytes],
+        first_at: float | None = None,
     ) -> None:
         self.status_code = 200
         self.background = None
@@ -610,7 +756,11 @@ class StreamResponse(Response):
         self.replica = replica
         self.upstream = upstream
         self.payloads = payloads
+        self.raw_body = raw_body
         self.first = first
+        self.first_at = time.perf_counter() if first_at is None else first_at
+        # The drain that owns the upstream once [DONE] was read; None: `_finish` closes it.
+        self.drain: asyncio.Task[None] | None = None
         prep = ctx.prep
         self.rewriter = ChunkRewriter(
             include_usage=prep.client_include_usage,
@@ -642,6 +792,8 @@ class StreamResponse(Response):
         # Exported at 0 from a model's first stream, so a rise is visible from the start.
         proxy.metrics.aborts.labels(ctx.model_id, "client_too_slow")
         proxy.metrics.unforwarded.labels(ctx.model_id)
+        for result in ("complete", "timeout"):
+            proxy.metrics.upstream_drains.labels(ctx.model_id, result)
         # Registered from creation: it owns the replica and the upstream from here on.
         proxy.live.add(self)
         if proxy.shutting_down:
@@ -727,16 +879,20 @@ class StreamResponse(Response):
     async def _read(self) -> None:
         """Read the engine's events until [DONE], the end of the upstream or the cut."""
         limit = self.proxy.settings.stream_backlog_bytes
-        payload = self.first
+        timing = self.ctx.timing
+        payload, read_at = self.first, self.first_at
         try:
             while True:
                 p = self.rewriter.process(payload)
+                if p.content and timing is not None and timing.first_token_at is None:
+                    timing.first_token_at = read_at
                 self.received.add(p)
                 if p.error:
                     self.engine_error = True
                 self._queue(p)
                 if p.done:
                     self.done_received = True
+                    self._start_drain()
                     return
                 if self.backlog_bytes > limit:
                     # Events read in one burst (one network read holds several) are not
@@ -750,8 +906,31 @@ class StreamResponse(Response):
                     self._log_cut()
                     return
                 payload = await anext(self.payloads)
+                read_at = time.perf_counter()
         except (StopAsyncIteration, httpx.HTTPError):
             self._end("upstream_lost")
+
+    def _start_drain(self) -> None:
+        """[DONE] was read: the engine's request is finished, so nothing is left to abort.
+        Hand the upstream to a drain that reads the rest of its body (bounded), so the
+        connection goes back to the pool. Whatever happens to the client or the stream
+        from here, the drain owns the upstream. If no drain starts (the gateway is
+        stopping, or creating it failed), `_finish` closes the upstream as before."""
+        try:
+            self.drain = self.proxy.start_drain(
+                self.upstream,
+                self.raw_body,
+                self.payloads,
+                model=self.ctx.model_id,
+                request_id=str(self.ctx.request_id),
+                replica_id=self.replica.id,
+            )
+        except Exception:
+            log.exception(
+                "could not start the upstream drain; closing the connection",
+                extra={"fields": {"request_id": str(self.ctx.request_id)}},
+            )
+            self.drain = None
 
     async def _write(self, send: Send) -> None:
         """Send the queued events to the client, up to and including [DONE]."""
@@ -870,10 +1049,12 @@ class StreamResponse(Response):
         self._finished = True
         proxy, ctx, m = self.proxy, self.ctx, self.ctx.model_id
         try:
-            # Closing the upstream makes the pod proxy close the engine connection, and
-            # the engine aborts the request (no drain).
-            with contextlib.suppress(Exception):
-                await self.upstream.aclose()
+            if self.drain is None:
+                # The engine's [DONE] was not read (or no drain could start): closing the
+                # upstream makes the pod proxy close the engine connection, and the engine
+                # aborts the request. After [DONE] the drain owns the upstream instead.
+                with contextlib.suppress(Exception):
+                    await self.upstream.aclose()
             proxy.router.release(self.replica, failed=self.lost == "upstream_lost")
             await self._settle()
         finally:
@@ -909,3 +1090,69 @@ async def _wait_disconnect(receive: Receive) -> None:
         message = await receive()
         if message["type"] == "http.disconnect":
             return
+
+
+async def _drain(
+    metrics: GatewayMetrics,
+    upstream: httpx.Response,
+    body: AsyncIterator[bytes],
+    payloads: AsyncIterator[bytes],
+    *,
+    model: str,
+    request_id: str,
+    replica_id: str,
+) -> None:
+    """Read the rest of a stream's upstream body after the engine's [DONE] (contracts §9
+    "Stream reading", End of body). httpcore returns an HTTP/1.1 connection to the pool
+    only once its response was read to the end; the pod proxy sends that end (the chunked
+    terminator) once the engine's own response has ended, right after [DONE].
+
+    Bounded by STREAM_DRAIN_S and STREAM_DRAIN_BYTES; then the upstream is closed, which
+    is a no-op when the body ended (the connection is already back in the pool) and
+    closes the connection otherwise. Never raises (a cancel is re-raised), and touches
+    nothing of the request: billing, status and the replica's health were settled from
+    the events. `body` is the byte iterator under `payloads`, whose parser is suspended
+    at its last event, so reading `body` directly is safe and the byte cap holds even
+    for data without event separators."""
+    started = time.perf_counter()
+    result, read = "error", 0
+    try:
+        async with asyncio.timeout(STREAM_DRAIN_S):
+            async for chunk in body:
+                read += len(chunk)
+                if read > STREAM_DRAIN_BYTES:
+                    result = "overflow"
+                    break
+            else:
+                result = "complete"
+    except TimeoutError:
+        result = "timeout"
+    except asyncio.CancelledError:
+        result = "cancelled"
+        raise
+    except Exception:
+        result = "error"
+    finally:
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(STREAM_DRAIN_S):
+                await upstream.aclose()
+                for it in (payloads, body):  # finalize the suspended async generators
+                    aclose = getattr(it, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
+        with contextlib.suppress(Exception):
+            metrics.upstream_drains.labels(model, result).inc()
+            if result != "complete":
+                log.info(
+                    "upstream body did not end after [DONE]",
+                    extra={
+                        "fields": {
+                            "request_id": request_id,
+                            "model": model,
+                            "replica": replica_id,
+                            "result": result,
+                            "bytes": read,
+                            "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                        }
+                    },
+                )

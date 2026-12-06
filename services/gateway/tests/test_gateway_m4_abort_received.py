@@ -4,8 +4,14 @@
 
 `StreamResponse` without a stack: a fake ASGI `send` that can block (as uvicorn's does
 for a client that stopped reading), a fake `receive` that reports a disconnect on
-command, an upstream fed from a queue the test controls, and the settle captured from a
+command, an upstream whose raw body bytes are fed from a queue the test controls (parsed
+by the gateway's own `sse_payloads`, as in production), and the settle captured from a
 fake limiter. Every wait is on an event or a queue, bounded by `WAIT_S`; no sleeps.
+
+Also the end of body (contracts §9 "Stream reading", End of body): once the engine's
+[DONE] was read, the rest of the upstream body is read in the background (`_drain`,
+bounded by STREAM_DRAIN_S and STREAM_DRAIN_BYTES) so the pod connection can go back to the
+pool; every other end closes the upstream at once.
 """
 
 from __future__ import annotations
@@ -18,15 +24,18 @@ import time
 import tracemalloc
 import uuid
 from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 import pytest
 
+from loom_gateway import proxy as proxy_module
 from loom_gateway.metrics import GatewayMetrics
 from loom_gateway.proxy import STREAM_FLUSH_S, Proxy, RequestCtx, StreamResponse
 from loom_gateway.request_body import prepare
 from loom_gateway.settings import GatewaySettings
+from loom_gateway.sse import sse_payloads
 from loom_platform import errors
 from loom_platform.auth import AuthRecord
 from loom_platform.pool import PoolState, Replica
@@ -61,22 +70,33 @@ class FakeRouter:
         self.released.append((replica.id, failed))
 
 
+@dataclass(frozen=True)
+class Raw:
+    """Bytes the engine side sends as they are, not framed as an SSE event."""
+
+    data: bytes
+
+
+Item = bytes | Raw | BaseException | None
+
+
 class Upstream:
-    """The engine side: `payloads` yields what the test puts on the queue (bytes; an
-    exception instance is raised instead; None ends the stream). `taken` counts the
-    items the gateway has pulled."""
+    """The engine side: `body` yields the upstream's raw bytes from what the test puts on
+    the queue: bytes as one SSE event (`data: <bytes>` and a blank line), `Raw` as it is;
+    an exception instance is raised instead; None ends the body (the HTTP end of body).
+    `taken` counts the items the gateway has pulled."""
 
     def __init__(self) -> None:
-        self.queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+        self.queue: asyncio.Queue[Item] = asyncio.Queue()
         self.taken = 0
         self.closed = asyncio.Event()
         self._changed = asyncio.Event()
 
-    def feed(self, *items: bytes | BaseException | None) -> None:
+    def feed(self, *items: Item) -> None:
         for item in items:
             self.queue.put_nowait(item)
 
-    async def payloads(self) -> Any:
+    async def body(self) -> Any:
         while True:
             item = await self.queue.get()
             self.taken += 1
@@ -85,7 +105,7 @@ class Upstream:
                 return
             if isinstance(item, BaseException):
                 raise item
-            yield item
+            yield item.data if isinstance(item, Raw) else b"data: " + item + b"\n\n"
 
     async def wait_taken(self, n: int) -> None:
         async with asyncio.timeout(WAIT_S):
@@ -232,13 +252,15 @@ class Harness:
         self.resp: StreamResponse | None = None
 
     def start(self, first: bytes) -> StreamResponse:
+        body = self.upstream.body()
         self.resp = StreamResponse(
             self.proxy,
             self.ctx,
             self.replica,
             self.upstream,  # type: ignore[arg-type]
-            self.upstream.payloads(),
+            sse_payloads(body),
             first,
+            raw_body=body,
         )
         scope = {"type": "http"}
         self.task = asyncio.create_task(self.resp(scope, self.client.receive, self.client.send))
@@ -254,6 +276,32 @@ class Harness:
         assert self.task is not None
         async with asyncio.timeout(timeout_s):
             await self.task
+
+    async def drained(self) -> None:
+        """Wait for the drain after [DONE] to end."""
+        assert self.resp is not None and self.resp.drain is not None
+        async with asyncio.timeout(WAIT_S):
+            await asyncio.wait({self.resp.drain})
+
+    async def close(self) -> None:
+        """What `Gateway.stop` does: cancel the drains still running."""
+        await self.proxy.close_drains()
+
+    def drains(self, result: str | None = None) -> float:
+        """Drains ended with `result` (all results when None)."""
+        if result is not None:
+            return self.sample("loom_gateway_upstream_drains_total", result=result)
+        return sum(
+            self.sample("loom_gateway_upstream_drains_total", result=r)
+            for r in ("complete", "timeout", "overflow", "error", "cancelled")
+        )
+
+    def assert_closed_at_once(self) -> None:
+        """A cut stream: the upstream was closed by the stream itself, never drained."""
+        assert self.upstream.closed.is_set()
+        assert self.resp is not None and self.resp.drain is None
+        assert not self.proxy.drains
+        assert self.drains() == 0
 
     def sample(self, name: str, **labels: str) -> float:
         v = self.metrics.registry.get_sample_value(name, {"model": MODEL, **labels})
@@ -293,7 +341,7 @@ async def test_slow_reader_then_hang_up_bills_every_chunk_received() -> None:
     await h.ended()
     assert event.status == "aborted"
     assert counts(event) == (PROMPT, 30, 0)
-    assert h.upstream.closed.is_set()
+    h.assert_closed_at_once()
     assert len(h.client.bodies) == 1  # one chunk forwarded
     assert h.unforwarded == 29
     assert h.aborts("client_gone") == 1
@@ -322,7 +370,7 @@ async def test_backlog_over_the_limit_cuts_the_stream(caplog: pytest.LogCaptureF
     fields = cut.fields  # type: ignore[attr-defined]
     assert fields["received_bytes"] == fields["backlog_bytes"] == crossing * size
     assert fields["completion_tokens_received"] == crossing
-    assert h.upstream.closed.is_set()
+    h.assert_closed_at_once()
     assert h.upstream.taken == crossing - 1  # `first` is not taken from the iterator
     assert h.upstream.queue.qsize() == 20 - crossing  # the next event was never read
     assert h.aborts("client_too_slow") == 1
@@ -355,6 +403,8 @@ async def test_a_burst_to_a_client_that_reads_is_not_cut() -> None:
     assert counts(event) == (PROMPT, 20, 0)
     assert h.aborts("client_too_slow") == 0
     assert h.client.events()[-1] == "[DONE]"
+    await h.drained()
+    assert h.drains("complete") == 1
 
 
 async def test_done_received_but_not_delivered_bills_the_final_usage() -> None:
@@ -362,7 +412,7 @@ async def test_done_received_but_not_delivered_bills_the_final_usage() -> None:
     was not reading; the client hangs up. Billed the engine's final usage, `aborted`."""
     h = Harness(budget=1)
     h.start(chunk(1))
-    h.upstream.feed(*(chunk(i) for i in range(2, 6)), final_usage(5, 3), b"[DONE]")
+    h.upstream.feed(*(chunk(i) for i in range(2, 6)), final_usage(5, 3), b"[DONE]", None)
     await h.upstream.wait_taken(6)
     async with asyncio.timeout(WAIT_S):
         await h.client.blocked.wait()
@@ -372,6 +422,10 @@ async def test_done_received_but_not_delivered_bills_the_final_usage() -> None:
     assert event.status == "aborted"
     assert counts(event) == (PROMPT, 5, 3)
     assert h.aborts("client_gone") == 1
+    # The engine had finished: its body is read to the end, whatever the client did.
+    await h.drained()
+    assert h.drains("complete") == 1
+    assert h.upstream.closed.is_set()
 
 
 async def test_upstream_lost_behind_a_slow_reader() -> None:
@@ -387,6 +441,7 @@ async def test_upstream_lost_behind_a_slow_reader() -> None:
     assert len(h.client.bodies) == 1  # settled before the trailing writes
     assert h.aborts("upstream_lost") == 1
     assert h.router.released == [("r1", True)]
+    h.assert_closed_at_once()
 
     h.client.gate.set()
     await h.ended()
@@ -425,7 +480,7 @@ async def test_shutdown_with_a_slow_reader_bills_what_was_received() -> None:
     event = await h.settled()
     assert event.status == "aborted"
     assert counts(event) == (PROMPT, 8, 0)
-    assert h.upstream.closed.is_set()
+    h.assert_closed_at_once()
     assert h.aborts("shutdown") == 1
     h.client.gate.set()
     await h.ended()
@@ -444,7 +499,7 @@ async def test_request_deadline_with_a_slow_reader_bills_what_was_received() -> 
     event = await h.settled()
     assert event.status == "aborted"
     assert counts(event) == (PROMPT, 6, 0)
-    assert h.upstream.closed.is_set()
+    h.assert_closed_at_once()
     assert h.aborts("timeout") == 1
     h.client.gate.set()
     await h.ended()
@@ -458,7 +513,8 @@ async def test_a_finished_engine_backlog_is_held_until_the_deadline() -> None:
     ([DONE] read), the backlog of a client that is not reading stays queued, and the
     stream keeps its replica slot and stays unsettled (its concurrency slot held), until
     the client reads, leaves or the request deadline passes (contracts §9 "Stream
-    reading", Memory)."""
+    reading", Memory). The upstream itself is not held: its body is read to the end and
+    closed at once (End of body), so the pod connection is free for other requests."""
     # The deadline (2 s from now) leaves room for the reads below on a loaded runner.
     h = Harness(budget=0, backlog=4096, timeout_s=2)
     payloads = [chunk(i, text="x" * 900) for i in range(1, 4)]  # under the limit
@@ -470,9 +526,12 @@ async def test_a_finished_engine_backlog_is_held_until_the_deadline() -> None:
     assert h.resp.done_received
     assert h.resp.backlog_bytes > 0
     assert h.backlog_gauge == h.resp.backlog_bytes
+    await h.drained()
+    assert h.drains("complete") == 1
+    assert h.upstream.closed.is_set()
+    assert h.upstream.taken == 5  # the end of body (None) was read
     assert not h.limiter.settled.is_set()
     assert h.router.released == []
-    assert not h.upstream.closed.is_set()
     event = await h.settled()  # the deadline
     assert event.status == "aborted"
     assert counts(event) == (PROMPT, 3, 0)
@@ -552,6 +611,170 @@ async def test_fast_reader_bytes_are_unchanged() -> None:
     assert h.unforwarded == 0
     assert h.backlog_gauge == 0
     assert sum(h.aborts(r) for r in ("client_gone", "client_too_slow", "upstream_lost")) == 0
+    await h.drained()
+    assert h.drains("complete") == 1
+
+
+# ------------------------------------------------------------------ end of body
+
+
+async def test_after_done_the_upstream_is_read_to_its_end_then_closed() -> None:
+    """U1: after [DONE] the rest of the upstream body is read up to its end (the None
+    here, the chunked terminator on a real connection), so httpcore can pool the
+    connection; then the upstream is closed (a no-op on a real response that ended)."""
+    h = Harness(budget=None)
+    h.start(chunk(1))
+    h.upstream.feed(chunk(2), final_usage(2, 0), b"[DONE]", None)
+    await h.ended()
+    event = await h.settled()
+    await h.drained()
+    assert event.status == "ok"
+    assert h.upstream.taken == 4  # the end of body was read
+    assert h.upstream.closed.is_set()
+    assert h.drains("complete") == 1 and h.drains() == 1
+    assert h.router.released == [("r1", False)]
+    assert not h.proxy.drains
+
+
+async def test_a_late_end_of_body_does_not_delay_the_end_or_the_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """U2: the end of body does not come. The client's response still ends and the
+    request settles `ok` at once; only the drain waits, and the gateway's stop cancels
+    it, which closes the upstream."""
+    monkeypatch.setattr(proxy_module, "STREAM_DRAIN_S", 30.0)
+    h = Harness(budget=None)
+    h.start(chunk(1))
+    h.upstream.feed(final_usage(1, 0), b"[DONE]")
+    await h.ended()
+    event = await h.settled()
+    assert event.status == "ok"
+    assert h.client.ended
+    assert h.router.released == [("r1", False)]
+    assert h.resp is not None and h.resp.drain is not None
+    assert not h.resp.drain.done()
+    assert not h.upstream.closed.is_set()
+    await h.close()
+    assert h.upstream.closed.is_set()
+    assert h.drains("cancelled") == 1 and h.drains() == 1
+    assert not h.proxy.drains
+
+
+async def test_a_hung_body_is_closed_at_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U3: no end of body within STREAM_DRAIN_S: the drain gives up and closes the
+    upstream (httpcore then closes the connection instead of pooling it)."""
+    monkeypatch.setattr(proxy_module, "STREAM_DRAIN_S", 0.2)
+    h = Harness(budget=None)
+    begun = time.perf_counter()
+    h.start(chunk(1))
+    h.upstream.feed(final_usage(1, 0), b"[DONE]")
+    await h.ended()
+    await h.drained()
+    assert time.perf_counter() - begun >= 0.19  # a lower bound only
+    assert h.drains("timeout") == 1 and h.drains() == 1
+    assert h.upstream.closed.is_set()
+    assert (await h.settled()).status == "ok"
+
+
+async def test_data_after_done_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U4: more than STREAM_DRAIN_BYTES after [DONE] (no event separators, so the SSE
+    parser would buffer it all): the drain stops reading and closes the upstream. The
+    client got exactly the events up to [DONE]."""
+    monkeypatch.setattr(proxy_module, "STREAM_DRAIN_BYTES", 100)
+    h = Harness(budget=None)
+    h.start(chunk(1))
+    h.upstream.feed(b"[DONE]", *(Raw(b"x" * 50) for _ in range(10)))
+    await h.ended()
+    await h.drained()
+    assert h.drains("overflow") == 1 and h.drains() == 1
+    assert h.upstream.closed.is_set()
+    assert h.upstream.taken == 4  # [DONE], then 50 + 50 + 50 bytes: over 100, stopped
+    assert h.upstream.queue.qsize() == 7
+    assert h.client.events()[-1] == "[DONE]"
+    assert len(h.client.events()) == 2
+    assert (await h.settled()).status == "ok"
+
+
+async def test_an_error_after_done_changes_nothing() -> None:
+    """U5: the connection fails after [DONE]: the drain ends `error` and closes the
+    upstream; the request stays `ok`, no abort, and the replica is not penalised."""
+    h = Harness(budget=None)
+    h.start(chunk(1))
+    h.upstream.feed(final_usage(1, 0), b"[DONE]", httpx.ReadError("reset"))
+    await h.ended()
+    await h.drained()
+    event = await h.settled()
+    assert h.drains("error") == 1 and h.drains() == 1
+    assert h.upstream.closed.is_set()
+    assert event.status == "ok"
+    assert h.aborts("upstream_lost") == 0
+    assert h.router.released == [("r1", False)]
+
+
+async def test_a_drain_that_cannot_start_closes_at_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Creating the drain fails: the completed stream is not turned into a failure (no
+    `stream task failed`, no abort, no penalty); the upstream is closed at once, as
+    before the drain existed."""
+    h = Harness(budget=None)
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("no drain")
+
+    monkeypatch.setattr(h.proxy, "start_drain", broken)
+    h.start(chunk(1))
+    h.upstream.feed(final_usage(1, 0), b"[DONE]", None)
+    await h.ended()
+    event = await h.settled()
+    assert event.status == "ok"
+    assert h.upstream.closed.is_set()
+    assert h.resp is not None and h.resp.drain is None
+    assert h.aborts("upstream_lost") == 0
+    assert h.router.released == [("r1", False)]
+    assert not [r for r in caplog.records if r.getMessage() == "stream task failed"]
+
+
+async def test_after_the_gateway_stop_no_drain_starts() -> None:
+    """A stream that reads [DONE] after `close_drains` (the gateway is stopping) closes
+    its upstream at once: no drain is left behind the closing client."""
+    h = Harness(budget=None)
+    await h.close()
+    h.start(chunk(1))
+    h.upstream.feed(final_usage(1, 0), b"[DONE]")
+    await h.ended()
+    assert (await h.settled()).status == "ok"
+    h.assert_closed_at_once()
+
+
+async def test_a_drain_stopped_before_its_first_step_still_closes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`close_drains` right after a drain was created, before the task ran at all.
+    Cancelling a task before its first step never enters its coroutine (its `finally`
+    would not run); the stop still closes the upstream, counts `cancelled` and logs."""
+    h = Harness(budget=None)
+    body = h.upstream.body()
+    task = h.proxy.start_drain(
+        h.upstream,  # type: ignore[arg-type]
+        body,
+        sse_payloads(body),
+        model=MODEL,
+        request_id="r",
+        replica_id="r1",
+    )
+    assert task is not None and h.proxy.drains
+    with caplog.at_level(logging.INFO, logger="loom_gateway"):
+        async with asyncio.timeout(WAIT_S):
+            await h.close()
+    assert task.cancelled()
+    assert h.upstream.closed.is_set()
+    assert h.drains("cancelled") == 1 and h.drains() == 1
+    assert not h.proxy.drains
+    [line] = [
+        r for r in caplog.records if r.getMessage() == "upstream body did not end after [DONE]"
+    ]
+    assert line.fields["result"] == "cancelled"  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("limit", [4095, 0])

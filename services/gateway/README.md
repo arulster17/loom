@@ -41,7 +41,10 @@ other than compose's, and it never dispatches to an `http://` replica.
    releases the reservation (`release.lua`: tpm refunded, the rpm token stays spent, no
    usage event), so only a request with the balance and rate limit to run can wake a GPU.
 5. Dispatch over mTLS (client certificate, pod CA, server name = pod id, TLS 1.3,
-   `X-Loom-Pod-Token`) to the replica with the fewest open requests; a replica that just
+   `X-Loom-Pod-Token`) on pooled HTTP/1.1 connections, kept 60 s idle (below the pod
+   proxy's 75 s), with TCP keep-alive and a 20 s `TCP_USER_TIMEOUT` on Linux so a pod
+   that vanishes silently fails its connections in about 20 s rather than at the request
+   deadline, to the replica with the fewest open requests; a replica that just
    failed goes last. Retry once on another replica, only before the first byte reaches the
    client.
 6. One `settle.lua` call when the response ends, which appends the usage event. Streams
@@ -51,7 +54,10 @@ other than compose's, and it never dispatches to an `http://` replica.
    upstream is read independently of the client: a client that stops reading cannot make
    the engine run ahead of what is billed, and one more than `LOOM_STREAM_BACKLOG_BYTES`
    (256 KiB) behind is cut with a `client_too_slow` error chunk, which stops the engine
-   (contracts §9 "Stream reading"; the user's M4 decision Q4).
+   (contracts §9 "Stream reading"; the user's M4 decision Q4). Once the engine's `[DONE]`
+   is read, the rest of the upstream body is read in the background (at most 1 s and
+   64 KiB) so the pod connection goes back to the pool; every other end of a stream
+   closes the upstream at once, which aborts the engine's request.
 
 A chat request without `max_tokens` is sent the cap; if the engine refuses that for the
 context (a long prompt), it is resent once with `max_tokens = context - prompt tokens`
@@ -71,7 +77,13 @@ admitted response; `X-Loom-Cost-Micros` / `X-Loom-Cost-USD` on non-streaming one
 `usage.cost_micros` in the response body and in a stream's final usage chunk.
 
 Logs are JSON lines with ids, model, status, tokens, cost and timings. Prompts,
-completions, keys and headers are never logged.
+completions, keys and headers are never logged. Each dispatched request's `request` line
+also has the upstream timing (contracts §9 "Network timing"): `pre_dispatch_ms`,
+`upstream_sent_ms`, `upstream_wait_ms`, `upstream_headers_ms`, `upstream_first_byte_ms`,
+`upstream_first_token_ms`, `first_token_sent_ms`, `upstream_connect_ms`,
+`upstream_new_connection`, `upstream_connects`, `upstream_min_rtt_us` and
+`upstream_local_port` (which connection carried it); gated figures are computed from
+these, not from the matching histograms.
 
 ## Tests
 

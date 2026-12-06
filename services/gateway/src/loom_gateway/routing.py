@@ -15,7 +15,9 @@ import calendar
 import logging
 import os
 import re
+import socket
 import ssl
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
@@ -31,6 +33,47 @@ from loom_platform.pool import PoolState, Replica, get_pool, request_wake
 from loom_platform.serving import load_serving, serving_path
 
 log = logging.getLogger("loom_gateway.routing")
+
+# The upstream pool (contracts §9 "Transport"). An idle pod connection is kept 60 s, below
+# the pod proxy's 75 s (`loom_podproxy.proxy.ProxyConfig.idle_timeout_s`), so the gateway
+# always drops an idle connection before the pod proxy closes it: never a request written
+# to a connection the other end is closing. httpx's default would be 5 s.
+UPSTREAM_KEEPALIVE_S = 60.0
+# Idle connections kept: the same as the connection cap. httpcore 1.0.9 counts every
+# connection, not only idle ones, against `max_keepalive_connections`
+# (`connection_pool.py`, `_assign_requests_to_connections`), so a lower value would close
+# every idle connection whenever more than that many are open.
+UPSTREAM_MAX_CONNECTIONS = 2048
+# A pod that vanishes without a FIN or a reset (its host or network dies, a terminated
+# pod's address blackholes). Reuse would otherwise leave a request written to such a
+# pooled connection waiting for its read timeout (`LOOM_REQUEST_TIMEOUT_S`, 600 s), and
+# an idle one undetected until it expires. On Linux, TCP keep-alive probes an idle
+# connection after 5 s, every 5 s, and gives up after 3 unanswered probes; and data the
+# gateway sent that stays unacknowledged for 20 s (`TCP_USER_TIMEOUT`, which also bounds
+# the keep-alive probes) fails the connection. A dead idle connection then reads as
+# closed, so httpcore drops it when it takes it from the pool; a request written to a dead
+# pod fails before its first byte (retried on another replica, else 502 `upstream_lost`);
+# a stream in progress ends `upstream_lost`. A healthy pod acknowledges both at once
+# (its kernel does, whatever the engine is doing), so a long stream or a slow first token
+# is not affected. Off Linux: none (the dev box only).
+UPSTREAM_TCP_KEEPIDLE_S = 5
+UPSTREAM_TCP_KEEPINTVL_S = 5
+UPSTREAM_TCP_KEEPCNT = 3
+UPSTREAM_TCP_USER_TIMEOUT_MS = 20_000
+
+
+def upstream_socket_options() -> list[tuple[int, int, int]]:
+    """The upstream connections' socket options (above): dead-peer detection on Linux."""
+    if sys.platform != "linux":
+        return []
+    return [
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, UPSTREAM_TCP_KEEPIDLE_S),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, UPSTREAM_TCP_KEEPINTVL_S),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, UPSTREAM_TCP_KEEPCNT),
+        (socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, UPSTREAM_TCP_USER_TIMEOUT_MS),
+    ]
+
 
 _PEM_CERT = re.compile(rb"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", re.S)
 
@@ -247,7 +290,18 @@ class ReloadingTransport(httpx.AsyncBaseTransport):
             return _Generation(version, None)
         return _Generation(
             version,
-            httpx.AsyncHTTPTransport(verify=ctx, http2=True, limits=self._limits, trust_env=False),
+            # HTTP/1.1 only: the pod proxy offers only `http/1.1`. With http2=True httpcore
+            # treats a connection still in its handshake as able to take more requests
+            # (it might become HTTP/2), so requests queue behind another request's
+            # handshake and then all but one are moved to the next new connection: one
+            # slow handshake would delay every request that arrived during it.
+            httpx.AsyncHTTPTransport(
+                verify=ctx,
+                http2=False,
+                limits=self._limits,
+                trust_env=False,
+                socket_options=upstream_socket_options(),
+            ),
         )
 
     def _close_later(self, gen: _Generation) -> None:
@@ -301,13 +355,19 @@ class ReloadingTransport(httpx.AsyncBaseTransport):
 
 
 def upstream_client(s: GatewaySettings) -> httpx.AsyncClient:
-    """One pooled client for every pod: TLS 1.3, client certificate, pod CA, HTTP/2 where
-    the proxy offers it. The server name is checked per request (`sni_hostname`). The
-    TLS context follows the files on disk (`TlsSource`): new connections use the newest,
-    open streams keep theirs."""
+    """One pooled client for every pod: TLS 1.3, client certificate, pod CA, HTTP/1.1
+    keep-alive (idle connections kept `UPSTREAM_KEEPALIVE_S`; dead peers detected by
+    `upstream_socket_options`). The server name is checked
+    per request (`sni_hostname`). The TLS context follows the files on disk
+    (`TlsSource`): new connections use the newest, open streams keep theirs."""
     return httpx.AsyncClient(
         transport=ReloadingTransport(
-            tls_source(s), httpx.Limits(max_connections=2048, max_keepalive_connections=512)
+            tls_source(s),
+            httpx.Limits(
+                max_connections=UPSTREAM_MAX_CONNECTIONS,
+                max_keepalive_connections=UPSTREAM_MAX_CONNECTIONS,
+                keepalive_expiry=UPSTREAM_KEEPALIVE_S,
+            ),
         ),
         timeout=httpx.Timeout(
             connect=s.upstream_connect_timeout_s,
