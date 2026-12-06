@@ -379,9 +379,16 @@ seconds. Now (contracts §10 "Restart gap"): while no manager runs, the hash lef
 still routes to the running pod; from the new manager's first publish until the pod is
 adopted the model is `warming` with reason `adopting` and `Retry-After: 15` on both
 models, ahead of any hold; the model is published `ready` as soon as its own pod is
-adopted. A failed adoption fails C19 anyway (the pod is not adopted); the model then
-says `cold` with the cold-start estimate. Not yet measured on a real pod: the next M4
-session's C19 is the measurement.
+adopted. One adoption has 120 s in all (`ADOPTION_DEADLINE_S`), so clients hear 15 s for
+at most about that long; a pod not adopted by then is failed. A failed adoption fails C19
+anyway (the pod is not adopted); the model then says `cold` with the cold-start estimate.
+Why 15 s: the 8B's three C19 restarts on release 9cf1e8d (2026-12-05) took 3.8, 3.4 and
+3.1 s from the new manager's first log line to its `adopted pod` line (the manager's log
+in CloudWatch). The manager now logs each adoption's time (`adopted pod <id> (<model>) in
+<s> s`) and C19 records it per step as `adoption_s` (information; no pass rule reads it).
+The 15 s answer itself is not yet measured live: it is on no release yet, and the first
+session on a release built from it (an `images` build with the user's yes, then a deploy)
+measures it in C19.
 
 ## 5. Measurements
 
@@ -1188,19 +1195,25 @@ user's own decisions, not questions). Answer 3 was changed by decision 11.
       HTTP date included), 0, or a value over 240 fails C19; the failure names the step
       and the value (§4 C19; `m4_items_load.retry_after_problem`). The request loop
       records each failure's header as sent.
-    - **What the gateway sends today** (read from the code on 2026-12-06, not measured):
-      during a restart window the new manager publishes the pool as `cold` (the pod is
-      not yet routable, nothing is creating, no hold), with `retry_after_s` = the model's
-      `cold_start_estimate_s` (`manager.py`, `_pool_state`), and the gateway sends that
-      value (`routing.py`, `check_routable`). In the M4 serving files that is 240 for the
-      8B (`deploy/serving.m4-8b.yaml`), inside the limit, and **450 for the 70B**
-      (`deploy/serving.m4-70b.yaml`), over it: as the product stands, C19 fails on the
-      70B. A hold (`unavailable`, 300 s) would fail it on either model. The fix is a
-      product change for the user to choose (for example, a short `Retry-After` while
-      the manager adopts its pods); the limit is not raised. Lowering the 70B's
-      `cold_start_estimate_s` is not a fix: a real 70B cold start takes 5-13.5 min
-      ([phase1-runpod-plan.md](phase1-runpod-plan.md) §11), so a cold wake would then
-      be told to retry too soon.
+    - **What the gateway sends** (read from the code on 2026-12-06). On release
+      9cf1e8d, the one on the box, during a restart window the new manager publishes the
+      pool as `cold` (the pod is not yet routable, nothing is creating, no hold), with
+      `retry_after_s` = the model's `cold_start_estimate_s` (`manager.py`,
+      `_pool_state`), and the gateway sends that value (`routing.py`,
+      `check_routable`). In the M4 serving files that is 240 for the 8B
+      (`deploy/serving.m4-8b.yaml`), inside the limit, and **450 for the 70B**
+      (`deploy/serving.m4-70b.yaml`), over it: on that release C19 fails on the 70B. A
+      hold (`unavailable`, 300 s) would fail it on either model. The product fix is PR
+      #84 (§4, "C19's restart windows"): while a restarted manager adopts a `ready` pod
+      the pool says `warming` with reason `adopting` and `Retry-After: 15` on both
+      models, for at most the 120 s adoption deadline; a failed adoption or a true cold
+      pool keeps the cold-start estimate. The limit is not raised. The fix is on no
+      release yet: it reaches the box only with an `images` build of a release that
+      contains it (the user's yes) and a deploy, and it is not yet measured live. Until
+      then a 70B session (on 9cf1e8d or any release without the fix) still fails C19.
+      Lowering the 70B's `cold_start_estimate_s` is not a fix: a real 70B cold start
+      takes 5-13.5 min ([phase1-runpod-plan.md](phase1-runpod-plan.md) §11), so a cold
+      wake would then be told to retry too soon.
 
 The questions as first asked:
 

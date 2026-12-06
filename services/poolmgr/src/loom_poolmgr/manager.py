@@ -58,9 +58,13 @@ while no manager runs the gateway keeps routing to the running pods on their old
 The new manager's first publish takes the replicas out; until a model's first pod is
 adopted (re-keyed, lease renewed, health-checked, probed; then its model is published at
 once) the model says `warming` with reason `adopting` and `ADOPTING_RETRY_AFTER_S`, before
-any hold: the gateway's 503s tell clients 15 s, not the cold-start estimate. A pod whose
-adoption fails is failed; with no other pod adopting, its model is `cold` (the cold-start
-estimate, which is then true) or whatever else applies.
+any hold: the gateway's 503s tell clients 15 s, not the cold-start estimate. Every pod to
+adopt is marked before any other row is acted on, so a failed or terminated row of the same
+model never publishes `cold` while its `ready` pod waits. One adoption has
+`ADOPTION_DEADLINE_S` (120 s) in all; a pod whose adoption fails or runs past it is failed,
+and with no other pod adopting its model is `cold` (the cold-start estimate, which is then
+true) or whatever else applies. Each adoption's time is logged (`adopted pod <id> (<model>)
+in <s> s`) and observed in `loom_poolmgr_adoption_seconds{model,result}`.
 
 **Refused pods** (docs/runpod-v2-migration-spec.md D5, D9, D10). A pod RunPod made but the
 provider refuses (`PodInfo.refusal`) gets its id and cost on the row first, so its spend
@@ -193,13 +197,21 @@ WARMING_FLOOR_S = 15
 # Retry-After while a restarted manager adopts a model's running pods (`warming`, reason
 # `adopting`; docs/phase1-contracts.md §10). Adopting a pod is one SSH serve_bootstrap (the
 # certificate, key, token and the ~1 MB proxy bundle; the proxy reloads), one SSH
-# serve_lease, a proxy /health and a one-token probe: seconds when it works, pods in
-# parallel, and each pod is published as soon as its own adoption ends. 15 s (warming's
-# floor) covers that, so a client that waits it out usually finds the pod serving. It
-# cannot count down (no tick runs while `start()` adopts); a slow adoption (its calls time
-# out after 600 + 60 + 5 + 60 s at most) only tells the next client 15 s again, and a
-# failed one fails the pod, after which the pool says `cold` with the cold-start estimate.
+# serve_lease, a proxy /health and a one-token probe, pods in parallel, each pod published
+# as soon as its own adoption ends. Measured: the 8B's three C19 restarts on release
+# 9cf1e8d (2026-12-05, a real RunPod pod) took 3.8, 3.4 and 3.1 s from the new manager's
+# first log line to its `adopted pod` line (reads, re-key, lease, health and probe all in).
+# 15 s (warming's floor) is about 4x that, so a client that waits it out finds the pod
+# serving. It cannot count down (no tick runs while `start()` adopts): a slow adoption tells
+# each new client 15 s again, for at most ADOPTION_DEADLINE_S.
 ADOPTING_RETRY_AFTER_S = 15
+# One pod's adoption in all (real seconds), so the short Retry-After above has a real upper
+# bound: its calls alone could take 600 + 60 + 5 + 60 s (BOOTSTRAP_CALL_TIMEOUT_S,
+# LEASE_CALL_TIMEOUT_S, HEALTH_TIMEOUT_S, PROBE_TIMEOUT_S). 120 s is about 30x the measured
+# 3-4 s, more than any one of the lease and probe timeouts, and half of the 240 s ceiling M4
+# C19 allows a Retry-After. A pod not adopted by then is failed like any failed adoption
+# (then replaced: a real cold start, and the pool says `cold` with the estimate).
+ADOPTION_DEADLINE_S = 120.0
 # One pool-hash write (real seconds): a hung Redis must not hold the model's publish lock,
 # which every create and bootstrap task of the model waits on.
 PUBLISH_TIMEOUT_S = 10.0
@@ -1803,9 +1815,21 @@ class PoolManager:
                 # terminate the pod (docs/runpod-v2-migration-spec.md D4).
                 info = await self.provider.get(info.pod_id)
             found.append((row, info, listed_id))
+        # Every pod first, each one to adopt marked `adopting`, before any row is acted on:
+        # failing or terminating a row publishes its model, which must then already say
+        # `warming`/`adopting` if a `ready` pod of that model waits (not `cold`).
+        built: list[tuple[_Pod, PodRow, PodInfo | None, str | None]] = []
         for row, info, listed_id in found:
             pod = _Pod(row, watch_seq=self._listing_seq)
             self._pods[row.id] = pod
+            pod.adopting = (
+                info is not None
+                and not info.gone
+                and row.state == "ready"
+                and row.model_id in self.config.models
+            )
+            built.append((pod, row, info, listed_id))
+        for pod, row, info, listed_id in built:
             known_id = info.pod_id if info is not None else listed_id
             if known_id is not None:
                 matched.add(known_id)
@@ -1822,8 +1846,7 @@ class PoolManager:
                 continue
             if row.pod_id is None:
                 await self._update(pod, pod_id=info.pod_id)
-            if row.state == "ready" and row.model_id in self.config.models:
-                pod.adopting = True
+            if pod.adopting:
                 adopt.append((pod, info))
             elif row.state == "draining":
                 await self._terminate(pod, by="manager")
@@ -1916,25 +1939,40 @@ class PoolManager:
             pod.adopting = False
 
     async def _adopt_pod(self, pod: _Pod, info: PodInfo) -> None:
+        t0 = time.perf_counter()
+        deadline = asyncio.timeout(ADOPTION_DEADLINE_S)
         try:
-            endpoints = self._adoption_endpoints(pod, info)
-            pod.endpoints = endpoints
-            await self._rekey(pod, new_token=True)
-            await self._renew_lease(pod, self.clock(), strict=True)
-            replica = pod.replica()
-            assert replica is not None and self.http is not None
-            if not await health.proxy_health(self.http, replica, timeout_s=HEALTH_TIMEOUT_S):
-                raise RuntimeError("proxy health check failed")
-            dep = self.deployments.get(pod.model)
-            served_model = pod.model if dep is None else bootstrap.engine_launch(dep).served_model
-            await health.probe(self.http, replica, served_model, timeout_s=PROBE_TIMEOUT_S)
+            async with deadline:
+                endpoints = self._adoption_endpoints(pod, info)
+                pod.endpoints = endpoints
+                await self._rekey(pod, new_token=True)
+                await self._renew_lease(pod, self.clock(), strict=True)
+                replica = pod.replica()
+                assert replica is not None and self.http is not None
+                if not await health.proxy_health(self.http, replica, timeout_s=HEALTH_TIMEOUT_S):
+                    raise RuntimeError("proxy health check failed")
+                dep = self.deployments.get(pod.model)
+                served_model = (
+                    pod.model if dep is None else bootstrap.engine_launch(dep).served_model
+                )
+                await health.probe(self.http, replica, served_model, timeout_s=PROBE_TIMEOUT_S)
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.error("adopting pod %s (%s) failed: %s", pod.pod_id, pod.model, _describe(e))
+            took = time.perf_counter() - t0
+            why = (
+                f"not done within {ADOPTION_DEADLINE_S:g} s"
+                if isinstance(e, TimeoutError) and deadline.expired()
+                else _describe(e)
+            )
+            log.error(
+                "adopting pod %s (%s) failed after %.1f s: %s", pod.pod_id, pod.model, took, why
+            )
+            self.metrics.adoption.labels(pod.model, "failed").observe(took)
             pod.adopting = False  # before `_fail` publishes the model
-            await self._fail(pod, f"adoption: {_describe(e)}", now=self.clock())
+            await self._fail(pod, f"adoption: {why}", now=self.clock())
             return
+        took = time.perf_counter() - t0
         now = self.clock()
         await self._update(
             pod,
@@ -1948,7 +1986,8 @@ class PoolManager:
         pod.last_progress = now
         # §11: an adopted pod counts as demand now (no idle drain on the first tick).
         self._last_demand[pod.model] = now
-        log.info("adopted pod %s (%s)", pod.pod_id, pod.model)
+        log.info("adopted pod %s (%s) in %.1f s", pod.pod_id, pod.model, took)
+        self.metrics.adoption.labels(pod.model, "ok").observe(took)
         await self._publish(pod.model, now)
 
     async def _load_holds(self, now: float) -> None:

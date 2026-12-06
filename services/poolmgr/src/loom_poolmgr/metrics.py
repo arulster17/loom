@@ -18,6 +18,11 @@ and, from M3 (docs/phase1-m3-spec.md §5.3, §6.8, §7):
     loom_poolmgr_pool_reason{model,reason}          1 for each model's current pool reason, 0 for
                                                     the others (alarm P2b)
     loom_poolmgr_mock_backend                       1 with LOOM_POOLMGR_MOCK_BACKEND, else 0
+
+and, from M4 (docs/phase1-contracts.md §10, "Restart gap"):
+
+    loom_poolmgr_adoption_seconds{model,result}     one pod's adoption after a restart, ok |
+                                                    failed (the deadline is 120 s)
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ CREATE_RESULTS = ("ok", "no_capacity", "price_too_high", "spend_cap", "error")
 POOL_REASONS = ("crash_loop", "spend_cap", "price_too_high", "not_configured", "no_capacity")
 
 _COLD_START = (15, 30, 60, 120, 180, 240, 300, 450, 600, 900, 1200, 1800)
+# Adoption: seconds when it works (3-4 s measured), up to its 120 s deadline.
+_ADOPTION = (1, 2, 3, 5, 7.5, 10, 15, 20, 30, 60, 120)
 _TICK = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60)
 
 
@@ -71,6 +78,13 @@ class PoolmgrMetrics:
         self.spend_cap = Gauge("loom_poolmgr_spend_cap_micros", "Monthly serving cap", registry=r)
         self.reconcile = Histogram(
             "loom_poolmgr_reconcile_seconds", "One reconcile tick", buckets=_TICK, registry=r
+        )
+        self.adoption = Histogram(
+            "loom_poolmgr_adoption_seconds",
+            "One pod's adoption by a restarted manager (re-key to probe), by result",
+            ["model", "result"],
+            buckets=_ADOPTION,
+            registry=r,
         )
         self.orphans = Counter(
             "loom_poolmgr_orphans_terminated",

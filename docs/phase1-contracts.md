@@ -1348,13 +1348,21 @@ processes of the manager's container and stop with it). The new manager's first 
 before any re-key, takes every replica out; a model with a pod to adopt then says
 `warming` / `adopting` / 15 s, ahead of any hold (the pod will be routed whatever the hold
 says), until its first pod is adopted (re-key, lease, `/health`, one-token probe) and the
-model is published `ready` at once. 15 s is the warming floor: an adoption that works
-takes seconds (two SSH calls, one carrying the ~1 MB proxy bundle, then the two HTTPS
-checks; pods in parallel), and the value cannot count down because no tick runs during
-adoption. A pod whose adoption fails is failed and terminated, and its model falls to the
-rows below (`cold` with the cold-start estimate, which is then true, and the next request
-wakes it). `warming` asks for no wake: a 503 during adoption starts no pod. Before M4 the model said `cold` with
-`cold_start_estimate_s` (8B 240 s, 70B 450 s) through adoption.
+model is published `ready` at once. Every pod to adopt is marked before the manager fails
+or terminates any other row, so such a row never publishes its model `cold` while a `ready`
+pod of it waits. 15 s is the warming floor, about 4x the adoption time measured: the 8B's
+three C19 restarts on release 9cf1e8d (2026-12-05, a real pod) took 3.8, 3.4 and 3.1 s from
+the new manager's first log line to its `adopted pod` line (two SSH calls, one carrying the
+~1 MB proxy bundle, then the two HTTPS checks; pods in parallel). The value cannot count
+down because no tick runs during adoption, so a slow adoption tells each new client 15 s
+again; one pod's adoption has 120 s in all (`ADOPTION_DEADLINE_S`; its calls' own timeouts
+add up to 725 s), so clients hear 15 s for at most about 120 s. A pod whose adoption fails
+or runs past 120 s is failed and terminated, and its model falls to the rows below (`cold`
+with the cold-start estimate, which is then true, and the next request wakes it). `warming`
+asks for no wake: a 503 during adoption starts no pod. The manager logs each adoption's
+time (`adopted pod <id> (<model>) in <s> s`) and observes it in
+`loom_poolmgr_adoption_seconds{model,result}` (`ok`, `failed`). Before M4 the model said
+`cold` with `cold_start_estimate_s` (8B 240 s, 70B 450 s) through adoption.
 Demand is a live wake key, or a ready model with a request within its `idle_stop_s`:
 one in flight on a pod (`vllm:num_requests_running` > 0 on a tick), or one settled, seen
 as a change in `loom:pool:<model>:last_request` between two ticks (`settle.lua` stamps it,
@@ -1376,7 +1384,9 @@ Gauges *(M3)*: `loom_poolmgr_ca_expiry_seconds` (seconds until the pod CA's `not
 set at start and each tick; alarm P3 at 30 days; the refusal at
 `server_cert_renew_before_s` stays); `loom_poolmgr_pool_reason{model,reason}`, 1 for each
 model's current `reason` and 0 for the others, rewritten each tick (alarm P2b on
-`spend_cap`); `loom_poolmgr_mock_backend`, 1 with the flag.
+`spend_cap`); `loom_poolmgr_mock_backend`, 1 with the flag. Histogram *(M4)*:
+`loom_poolmgr_adoption_seconds{model,result}`, one pod's adoption by a restarted manager
+(`ok` or `failed`; "Restart gap" above); no alarm reads it.
 
 **M1 simulation** (`poolsim`, now a test tool under the compose profile `poolsim`; never
 run it against the manager's Redis): seeds every servable model as `ready` with the one mock
