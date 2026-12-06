@@ -113,7 +113,8 @@ async def test_no_capacity_backs_off_while_woken(env: FakeServing, how: str) -> 
     await run_ticks(env, manager, model, 41, wake=True)
     assert len(await env.rows(model)) >= 5
 
-    gpu_types = {t for body in env.runpod.creates() for t in body["gpuTypeIds"]}
+    # v2's create body names its one GPU type in `gpu.id` (v1's was the list `gpuTypeIds`).
+    gpu_types = {body["gpu"]["id"] for body in env.runpod.creates()}
     assert gpu_types <= {"NVIDIA L40S"}
     if how == "stock":
         assert env.runpod.creates() == []
