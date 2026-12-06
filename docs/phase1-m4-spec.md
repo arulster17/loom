@@ -11,8 +11,11 @@ switch; PR #34) and the deploy side of P6-P10 with the serving modes and P8's bu
 CSVs in the image, and P13's `loom-m4-requests` (PR #38). With PR #39 (branch
 `m4-driver`): P12's driver, `loom-m4-acceptance` (§7), and its local rehearsal on the dev
 stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it after M2's).
-Done since: P1 (M3 Stage B; every item passed by 2026-12-03, B22 keep,
-[phase1-m3-acceptance.md](phase1-m3-acceptance.md)), P5 (the serving account: funded with
+P1 (M3 Stage B) is not met: recorded done on 2026-12-03, it was reopened by the
+corrections of 2026-12-05 (B7, B20 and m3-a partly) and 2026-12-06 (B4 FAIL: the RDS
+master user secret is readable by `loom-admin`;
+[phase1-m3-acceptance.md](phase1-m3-acceptance.md)); m3-a passed on 2026-12-06 (P1a's,
+P1b's and H2's ALARM mails arrived), so B4, B7 and B20 remain. Done since: P5 (the serving account: funded with
 $50 by the user, 2026-12-04, §9 Q8; auto-pay and auto-reload off, confirmed by the user
 2026-12-04), P16 (the RunPod REST v2 migration, added 2026-12-03: merged as PR #53; v2
 paths exercised one by one, no end-to-end smoke pass yet; the US-pinned runpod-smoke-fp8
@@ -77,7 +80,7 @@ all of them hold (C0 checks the ones it can see).
 
 | # | Prerequisite | Where it is tracked |
 |---|---|---|
-| P1 | M3 Stage B done: the box up on a release of `main`, B1-B26 passed | Done (2026-12-03); [phase1-m3-acceptance.md](phase1-m3-acceptance.md), Stage B table |
+| P1 | M3 Stage B done: the box up on a release of `main`, B1-B26 passed | Not met: recorded done 2026-12-03, corrected 2026-12-05 (B7, B20, m3-a partly) and 2026-12-06 (B4 FAIL: the RDS master user secret is readable by `loom-admin`); m3-a passed on 2026-12-06, so B4 (FAIL), B7 and B20 (partly) remain; [phase1-m3-acceptance.md](phase1-m3-acceptance.md), Stage B table |
 | P2 | M4-1, the pod CA rollover | Done (PR #27); plan §13, "M4 prerequisites from M3" |
 | P3 | `openssh-client` in the poolmgr image (`OpenSshExec` runs `ssh`, `cli.py:209`) | Done (PR #30; `services/poolmgr/Dockerfile:17`) |
 | P4 | The gateway-to-pod RTT metric in the gateway's Prometheus endpoint | Done (PR #31; `loom_gateway_upstream_rtt_seconds`, `loom_gateway/metrics.py:129-130`) |
@@ -335,7 +338,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 | C16 | Metric names and GPU fields (README 5), per model | `/metrics` through the proxy; `nvidia-smi` over SSH | `vllm:num_requests_running`, `vllm:generation_tokens_total`, `vllm:prompt_tokens_total`, `vllm:num_requests_waiting`, `vllm:time_to_first_token_seconds`, `vllm:e2e_request_latency_seconds` exist; GPU name, count, driver and CUDA version parse and match the pod's `gpu_type_id` and count. The manager checks `engine_isolation` and drops the other `loom-sys` lines (`start_engine` in `bootstrap.py`), so the driver reads gpus, driver and CUDA version itself | KV-cache and prefix-cache metric names present (for M5) |
 | C17 | SIGHUP during a stream (README 6), per model | Over SSH read `/opt/loom/proxy-venv.pid` (`serve_bootstrap.sh:132`). A stream with `min_tokens` = `max_tokens` = 2000 (about 50-60 s; the manager pops the command on its next 15 s tick, then delivers over SSH); after 5 chunks `loom-poolmgr rekey --model <m>`. Read the pid file again after `[DONE]` | The stream reaches `[DONE]` with no error, row `ok`; the pid is unchanged and the process alive; `/opt/loom/proxy-venv.log` has `reloaded certificate, key, client CA, token and allowlist` (`proxy.py:545-548`) timed between the stream's first chunk and its `[DONE]`; the manager logs `admin rekey: new server certificate on pod <id>` (`manager.py:1004`; it does not log the proxy's pid: `deliver` in `bootstrap.py`); a fresh TLS connection sees a new serial and `notBefore`; a new request returns 200 | Serials, first chunk, reload and `[DONE]` times |
 | C18 | Teardown verified, after each session | `loom-poolmgr stop`, then from the poolmgr container `list_pods()`; `serving_pods`; the lease prefix. After the last session, mode `m3` deployed (§3 step 5). **Manual**: the operator checks network volumes in the RunPod console (`RunpodApi` lists none), invokes the serving reaper with `{"dry_run": true}`, checks P1a/P1b, and gives the RunPod balance now and the billing line items | Pods `[]` and volumes none (the account is serving only); every row terminated with `terminated_by` and `terminated_at`; no record under `serving/leases/`; the reaper run has no error and 0 targets; the driver computes the balance drop (from this session's C0 balance; for the teardown from M4's start, `m4-start.json`'s baseline, with M4's spend since then: the balance the first paid C0 recorded; when M4 started before a C0 recorded one, as the box's 8B of 2026-12-04 did, the next paid C0 takes the balance the C0 of the session that set `started_at` recorded in its report, moved-aside reports included, else asks the operator for it from RunPod's billing history, between today's balance and $50, and dates it at `started_at`, so the teardown's window always covers all of M4) and \|drop − spend − line items\| ≤ max($0.05, 2%), else C18 fails and the accrual is fixed (§9 Q11). Line items are typed: only `earlier_session_lag` (an earlier session's report, a positive amount, in all at most the shortfall that session's own passed C18 recorded, less what every other session report on the box claimed from it, moved-aside and `--only` ones included, whatever their verdict: a late charge posts once); none in the teardown; no data-transfer line (plan §3, "to verify in M4"); after the last session the poolmgr runs the mock backend | Spend per session, balance drop, shortfall, line items, gap |
-| C19 | One pod CA rollover against a real pod, per model (§9 Q5: both models; the user approved $5 more for it, §6) | **Manual**: step 0 of [runbook-pod-ca.md](runbook-pod-ca.md) (make the new CA) is done before each session, free and off the clock: one new CA for the 8B's rollover and another for the 70B's, which starts from the CA the 8B's left in use. Steps 1-3 run in the session, after C10 (§3), while the driver keeps a light canaried request loop running; each `loom-deploy apply` in them passes the session's `--serving m4-<phase>` (P10) | A failed request passes only if it is a 503 `model_unavailable` sent and answered inside its step's measured restart window [S_n, E_n] (§9 Q11; it holds under either M4-1 option, the user has not chosen between A and B): S_n the recreated poolmgr container's `StartedAt` (after the step's prompt, a new container), E_n the last pool read before the pod showed up under a new token, plus the gateway's 1 s pool cache (the pool is read every 0.25 s through C19). Anything else fails C19: a failure before step 1 or after the last adoption, a 429, an exception, another code, a 503 outside its window, a step whose window was not measured. 30 s of the loop before step 1 and after the last adoption, every request 200, each stretch running on until it also holds 15 requests (slow answers space the sends out: at 0.45 s a send lands every 2.25 s, 14 in 30 s), and failing on its count after 90 s; each window holds a request; the loop never idles over 30 s. Each apply exits 0 with its gate true; the manager adopts the running pod after each restart (no new `serving_pods` row); the pod is re-keyed by the new CA; after the drop the manager trusts one CA (an unread trust fails). B20's logs: no trust marker in any manager's log or the gateway's: each manager's log is read after its step's adoption and again, from its step's prompt, just before the next step's prompt (the first manager's from C19's start), and the last manager's again after the final steady 30 s; a read that fails fails C19 (lines a manager writes between the next prompt and its recreation are not read: compose removes the old container); no gateway `upstream attempt failed` line for the model outside a window (it counts failed attempts, not their TLS reason, until the gateway logs the reason: a follow-up); no `TLS handshake with <EIP> failed` or `reload failed` line in the pod proxy's log, which neither rotated nor restarted | Requests and failures per step with send and answer times, each window, step times, log counts |
+| C19 | One pod CA rollover against a real pod, per model (§9 Q5: both models; the user approved $5 more for it, §6) | **Manual**: step 0 of [runbook-pod-ca.md](runbook-pod-ca.md) (make the new CA) is done before each session, free and off the clock: one new CA for the 8B's rollover and another for the 70B's, which starts from the CA the 8B's left in use. Steps 1-3 run in the session, after C10 (§3), while the driver keeps a light canaried request loop running; each `loom-deploy apply` in them passes the session's `--serving m4-<phase>` (P10) | A failed request passes only if it is a 503 `model_unavailable` sent and answered inside its step's measured restart window [S_n, E_n] (§9 Q11; the user chose M4-1's option A on 2026-12-06, §9 Q12) and carrying a `Retry-After` header whose value is an integer of seconds from 1 to 240 (the user, 2026-12-06, §9 Q12: a missing header, a value that is not an integer, 0 or over 240 fails C19, and the failure names the step and the value): S_n the recreated poolmgr container's `StartedAt` (after the step's prompt, a new container), E_n the last pool read before the pod showed up under a new token, plus the gateway's 1 s pool cache (the pool is read every 0.25 s through C19). Anything else fails C19: a failure before step 1 or after the last adoption, a 429, an exception, another code, a 503 outside its window, a 503 inside its window without a valid `Retry-After`, a step whose window was not measured. 30 s of the loop before step 1 and after the last adoption, every request 200, each stretch running on until it also holds 15 requests (slow answers space the sends out: at 0.45 s a send lands every 2.25 s, 14 in 30 s), and failing on its count after 90 s; each window holds a request; the loop never idles over 30 s. Each apply exits 0 with its gate true; the manager adopts the running pod after each restart (no new `serving_pods` row); the pod is re-keyed by the new CA; after the drop the manager trusts one CA (an unread trust fails). B20's logs: no trust marker in any manager's log or the gateway's: each manager's log is read after its step's adoption and again, from its step's prompt, just before the next step's prompt (the first manager's from C19's start), and the last manager's again after the final steady 30 s; a read that fails fails C19 (lines a manager writes between the next prompt and its recreation are not read: compose removes the old container); no gateway `upstream attempt failed` line for the model outside a window (it counts failed attempts, not their TLS reason, until the gateway logs the reason: a follow-up); no `TLS handshake with <EIP> failed` or `reload failed` line in the pod proxy's log, which neither rotated nor restarted | Requests and failures per step with send and answer times and each failure's `Retry-After`, each window, step times, log counts |
 
 **C3's throwaway certificate (§9 Q6).** No private key that the platform trusts beyond
 the probe moves, and nothing secret is printed:
@@ -1140,10 +1143,11 @@ user's own decisions, not questions). Answer 3 was changed by decision 11.
       code fix still stops for the user to merge and build. Decision 8 (the manager's own
       creates may overrun up to the $50 balance) stands as given; both decisions are
       quoted, neither reinterprets the other.
-    - **C19 (M4-1's option A, restart gaps, or B, zero downtime): not chosen.** The user
-      has not chosen. The tightening that holds under both: a C19 client failure passes
-      only if it is a 503 `model_unavailable` inside a measured manager-restart window
-      (manager start to adoption done, §4 C19); anything else fails C19.
+    - **C19 (M4-1's option A, restart gaps, or B, zero downtime): not chosen** that day
+      (decided 2026-12-06: A, Q12 below). The tightening that holds under both: a C19
+      client failure passes only if it is a 503 `model_unavailable` inside a measured
+      manager-restart window (manager start to adoption done, §4 C19); anything else
+      fails C19.
 
     How each gate changed, every one at least as strict on the same data (the PR's tests
     fail on the old code for each):
@@ -1168,6 +1172,35 @@ user's own decisions, not questions). Answer 3 was changed by decision 11.
     Follow-up, not in this change (it needs `services/gateway`): put the TLS reason into
     the gateway's `upstream attempt failed` line; until it lands, C19 counts the failed
     attempts outside a window, not their reasons.
+12. **Decided 2026-12-06: M4-1 option A, B scheduled; C19 checks `Retry-After`.**
+    - **Option A.** The user's words: "A but add this to a later phase/milestone so it
+      happens (B)". M4 runs the rollover with A's three manager-restart gaps, and C19's
+      floor stays as Q11 wrote it: a failed request passes only as a 503
+      `model_unavailable` inside a measured restart window. B (`loom-poolmgr
+      reload-pki`, [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md), "Decision for
+      the user") is planned for M5 ([PLAN.md](PLAN.md), Decisions, "C19 / M4-1 option
+      (2026-12-06)"; [issue #80](https://github.com/arulster17/loom/issues/80)); once it
+      ships, the rollover check allows no failed request.
+    - **A stricter C19 (approved by the user the same day).** Each 503
+      `model_unavailable` inside a measured restart window must carry `Retry-After` with
+      an integer of seconds, 1 ≤ value ≤ 240 (`Retry-After` tells a client how long to
+      wait before it tries again). A missing header, a value that is not an integer (an
+      HTTP date included), 0, or a value over 240 fails C19; the failure names the step
+      and the value (§4 C19; `m4_items_load.retry_after_problem`). The request loop
+      records each failure's header as sent.
+    - **What the gateway sends today** (read from the code on 2026-12-06, not measured):
+      during a restart window the new manager publishes the pool as `cold` (the pod is
+      not yet routable, nothing is creating, no hold), with `retry_after_s` = the model's
+      `cold_start_estimate_s` (`manager.py`, `_pool_state`), and the gateway sends that
+      value (`routing.py`, `check_routable`). In the M4 serving files that is 240 for the
+      8B (`deploy/serving.m4-8b.yaml`), inside the limit, and **450 for the 70B**
+      (`deploy/serving.m4-70b.yaml`), over it: as the product stands, C19 fails on the
+      70B. A hold (`unavailable`, 300 s) would fail it on either model. The fix is a
+      product change for the user to choose (for example, a short `Retry-After` while
+      the manager adopts its pods); the limit is not raised. Lowering the 70B's
+      `cold_start_estimate_s` is not a fix: a real 70B cold start takes 5-13.5 min
+      ([phase1-runpod-plan.md](phase1-runpod-plan.md) §11), so a cold wake would then
+      be told to retry too soon.
 
 The questions as first asked:
 
