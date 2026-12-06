@@ -6,7 +6,19 @@
   },
   "stacks": {
     "infra/aws/platform": {
-      "targets": [],
+      "targets": [
+        ".",
+        "alarms.tf",
+        "ec2.tf",
+        "ecr.tf",
+        "iam.tf",
+        "network.tf",
+        "rds.tf",
+        "reaper_serving.tf",
+        "s3.tf",
+        "secrets.tf",
+        "tests/fixtures/source_scan"
+      ],
       "findings": [
         {
           "id": "AWS-0017",
@@ -233,7 +245,10 @@
       ]
     },
     "infra/aws/state": {
-      "targets": [],
+      "targets": [
+        ".",
+        "main.tf"
+      ],
       "findings": [
         {
           "id": "AWS-0089",
