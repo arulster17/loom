@@ -964,8 +964,14 @@ other-IP host's report) or is missing (an `--only` run). Exit 4 never passes: ru
 session again. C3 needs the other-IP host's JSON report (the operator EC2 instance
 `loom-m4-operator`, or a laptop) written to `/var/lib/loom/acceptance/manual/<phase>-c3.json`
 while the box run waits. C18 asks for the RunPod balance now, not the drop; line items are
-typed (`earlier_session_lag`) and only in a session. `teardown` in an m4 mode exits 1 by
-design (it checks the mode m3): switch, then run it again. M4 passes only when `loom_deploy
+typed (`earlier_session_lag`) and only in a session. The next paid C0 after M4 started
+with no balance baseline recorded (the 8B of 2026-12-04) takes the balance at M4's start
+from the report of the session that set it, moved-aside ones included; when none holds it,
+its MANUAL answer also needs `m4_start_balance_usd` (the serving balance at
+`m4-start.json`'s `started_at`, from RunPod's billing history). `teardown` in an m4 mode
+exits 1 by design (it checks the mode m3): switch, then run it again. Run the last
+`teardown` after the 70B: `verdict` takes only a teardown whose C18 came after both
+sessions' and whose window starts at M4's baseline. M4 passes only when `loom_deploy
 acceptance --driver m4 -- verdict` exits 0 (any mode; report `m4-verdict.json`).
 
 **After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
