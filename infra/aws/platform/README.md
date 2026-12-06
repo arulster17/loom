@@ -57,7 +57,9 @@ terraform test          # mock providers, tests/*.tftest.hcl
 
 CI (`terraform` job) also runs tflint (AWS ruleset) and `trivy config`; the configs are in
 `.github/terraform/`. Inline ignore comments are not allowed; accepted trivy findings are
-listed in `.github/terraform/trivyignore.yaml` and in "Accepted findings" below.
+listed in `.github/terraform/trivyignore.yaml` and in "Accepted findings" below, and each
+one per resource in `.github/terraform/trivy-findings.json` (CI runs trivy without the
+ignore file too, and a finding on a resource the pin does not list fails it).
 
 `terraform test` builds the Lambda zip into `.build/` (gitignored).
 
@@ -259,8 +261,30 @@ step passes. Spend and the spec's own choices drive most of them.
 | AWS-0017 | LOW | `aws_cloudwatch_log_group.platform`, `.prometheus`, `.serving_reaper` | Log groups use the default encryption, not a customer-managed key |
 | AWS-0027 | LOW | `aws_ebs_volume.data` | Encrypted with the AWS-managed key, not a customer-managed one |
 | AWS-0033 | LOW | `aws_ecr_repository.loom` (six) | Same, for the repositories |
-| AWS-0098 | LOW | `aws_secretsmanager_secret.platform` (fourteen) | Secrets use the AWS-managed key; a customer-managed key would add cost and a second policy to every reader |
-| AWS-0143 | LOW | `aws_iam_user.ses_smtp`, `aws_iam_user.poolmgr_lease_writer` | Each user holds its one policy directly: the SES SMTP user (spec §5.2, and a test reads `aws_iam_user_policy.ses_smtp`) and the M4 lease writer (`docs/phase1-m4-spec.md` §9 Q2 (b), the user's choice of 2026-12-01; its policy is the lease prefix only) |
+| AWS-0098 | LOW | `aws_secretsmanager_secret.platform` (ten: `stripe`, `auth`, `internal-token`, `app-db-password`, `redis`, `pod-ca`, `poolmgr-client`, `ses-smtp`, `grafana`, `serving-runpod-key`) | Secrets use the AWS-managed key; a customer-managed key would add cost and a second policy to every reader |
+| AWS-0143 | LOW | `aws_iam_user.ses_smtp` | The SES SMTP user holds its policy directly (spec §5.2, and a test reads `aws_iam_user_policy.ses_smtp`) |
+
+The table above is what the user accepted for M3 on 2026-11-19, test mode only (trivy on
+this stack at 2a52a13; LM11 reviews it before live mode). CI labels each pinned finding
+from that tree: `user-2026-11-19` only if trivy reports the same finding there.
+
+### Muted since M4, NOT reviewed by the user (LM11)
+
+The ignore entries match a check ID and a file, so these resources, added after the
+acceptance in files it covers, were muted with no review (gate audit 2.18, 2026-12-05).
+They are pinned as `pending-LM11` in `.github/terraform/trivy-findings.json`: CI passes
+with them, which is not an acceptance. **For the user's review, by name:**
+
+| ID | Severity | Resource | Added | Why it is muted today |
+|---|---|---|---|---|
+| AWS-0098 | LOW | `aws_secretsmanager_secret.platform["pod-ca-next"]` | 1b27f47 (M4-1, 2026-11-30) | AWS-managed key, as for the ten accepted secrets |
+| AWS-0098 | LOW | `aws_secretsmanager_secret.platform["poolmgr-runpod-key"]` | 80dc7c0 (M4, 2026-12-01) | Same |
+| AWS-0098 | LOW | `aws_secretsmanager_secret.platform["poolmgr-ssh"]` | 80dc7c0 (M4, 2026-12-01) | Same |
+| AWS-0098 | LOW | `aws_secretsmanager_secret.platform["poolmgr-lease-writer"]` | 80dc7c0 (M4, 2026-12-01) | Same |
+| AWS-0143 | LOW | `aws_iam_user.poolmgr_lease_writer` | 80dc7c0 (M4, 2026-12-01) | The user holds its one inline policy (the lease prefix only) directly. The design is the user's choice in `docs/phase1-m4-spec.md` §9 Q2 (b); that choice is not a review of this finding |
+
+The resource names follow trivy's report; the pin is checked against trivy's actual output
+in CI, and any name trivy reports differently is corrected there, not here.
 | AWS-0133 | LOW | `aws_db_instance.platform` | Performance Insights is off: the spec does not ask for it, and support on `db.t4g.micro` is unverified without AWS access |
 | AWS-0066 | LOW | `aws_lambda_function.serving_reaper` | No X-Ray tracing: its role is an exact allowlist (spec §5.6, A6) with no tracing permission |
 

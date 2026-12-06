@@ -394,7 +394,8 @@ jobs:
   # agents' image (hashicorp/terraform:1.16.7@sha256:c9c77f5b9820832cbc7b88d16df406ac6e75fee5a9077e5437db0c54e5ff33e3);
   # tflint and trivy (its embedded checks, no update) as images by version and digest; the
   # AWS ruleset by version (.github/terraform/tflint.hcl; tflint checks its signature).
-  # Accepted trivy findings: .github/terraform/trivyignore.yaml only; inline ignore
+  # Accepted trivy findings: .github/terraform/trivyignore.yaml only, and each one per
+  # resource in .github/terraform/trivy-findings.json (gate audit 2.18); inline ignore
   # comments fail the job (A11). Each stack's .terraform.lock.hcl must hold the hashes of
   # every platform (`terraform providers lock -platform=linux_amd64 -platform=linux_arm64
   # -platform=windows_amd64 -platform=darwin_arm64`): with a lock made on one machine only,
@@ -453,6 +454,28 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" "$TRIVY_IMAGE" config
           --skip-check-update --skip-dirs '**/.terraform' --exit-code 1
           --ignorefile /repo/.github/terraform/trivyignore.yaml "/repo/$STACK"
+      # Gate audit 2.18: an ignore entry matches a check ID and a file, so a new resource in
+      # an accepted file was muted with no review. Without the ignore file, trivy's FAIL
+      # findings per resource must equal .github/terraform/trivy-findings.json, the files it
+      # scanned must equal the pinned ones, and a finding labelled as the user's acceptance
+      # must be one trivy reports on the tree the user accepted (2a52a13, 2026-11-19).
+      # `--exit-code 0`: findings do not fail trivy here (the pin judges them); an error does.
+      - name: trivy findings per resource against the pin (no ignore file)
+        run: |
+          accepted=2a52a13b44466b7db4595a25b8ec3aad6f0cfb71
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth 1 origin "$accepted"
+          mkdir -p "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/trivy"
+          git -C "$GITHUB_WORKSPACE" archive "$accepted" "$STACK" | tar -x -C "$RUNNER_TEMP/accepted"
+          scan() {
+            docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP:/runner" "$TRIVY_IMAGE" config \
+              --skip-check-update --skip-dirs '**/.terraform' --include-non-failures \
+              --format json --output "/runner/trivy/$2.json" --exit-code 0 "$1"
+          }
+          scan "/repo/$STACK" head
+          scan "/runner/accepted/$STACK" accepted
+          python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK" \
+            --pins "$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json" \
+            --accepted "$RUNNER_TEMP/trivy/accepted.json" "$RUNNER_TEMP/trivy/head.json"
 
   # A15 (docs/phase1-m3-spec.md §13): the production compose stack (deploy/compose.prod.yml
   # with local images, a TLS Postgres standing in for RDS, a throwaway CA) comes up in

@@ -15,6 +15,16 @@
 # The 13 below were accepted for M3 by the user on 2026-11-19, all of them for test mode
 # only: reviewing them is live-mode prerequisite LM11 (spec §8.13). `main.tf` is the state
 # stack's file (its bucket); the platform stack's main.tf holds no bucket.
+#
+# An entry here no longer passes CI alone (gate audit 2.18, 2026-12-05): an entry mutes a
+# check in a whole file, so it also muted resources added later that nobody reviewed. CI
+# also runs trivy without this file, and every finding it reports must be pinned per
+# resource in .github/terraform/trivy-findings.json, labelled either as accepted by the
+# user on 2026-11-19 (CI checks trivy reports it on the accepted tree, 2a52a13) or as
+# pending: NOT reviewed by the user. Pending today (muted since M4, listed for the user's
+# review in infra/aws/platform/README.md, LM11): AWS-0098 on the secrets pod-ca-next,
+# poolmgr-runpod-key, poolmgr-ssh and poolmgr-lease-writer, and AWS-0143 on the IAM user
+# poolmgr_lease_writer.
 misconfigurations:
   # Platform stack (infra/aws/platform).
   - id: AWS-0017
@@ -56,8 +66,10 @@ misconfigurations:
   - id: AWS-0098
     paths: ["secrets.tf"]
     statement: >-
-      The fourteen secrets (eleven from M3, three added for M4) use the AWS-managed key; a
-      customer-managed key would add cost and a second policy to every reader.
+      The ten secrets use the AWS-managed key; a customer-managed key would add cost and a
+      second policy to every reader. (Accepted for the ten M3 secrets. The four added
+      since, pod-ca-next for M4-1 and three for M4, are muted by this entry without the
+      user's review: pending, LM11.)
   - id: AWS-0104
     paths: ["network.tf"]
     statement: >-
@@ -77,10 +89,12 @@ misconfigurations:
   - id: AWS-0143
     paths: ["iam.tf"]
     statement: >-
-      The two IAM users hold their policies directly: the SES SMTP user (spec §5.2; a test
-      reads aws_iam_user_policy.ses_smtp) and, for M4, the pool manager's lease writer
-      loom-poolmgr-lease-writer (docs/phase1-m4-spec.md §9 Q2 (b), the user's choice of
-      2026-12-01: one user, one inline policy limited to the lease prefix).
+      The SES SMTP user holds its policy directly (spec §5.2; a test reads
+      aws_iam_user_policy.ses_smtp). (Accepted for that user. The M4 lease writer
+      loom-poolmgr-lease-writer is muted by this entry without a review of this finding:
+      pending, LM11. Its design, one user with one inline policy limited to the lease
+      prefix, is the user's choice in docs/phase1-m4-spec.md §9 Q2 (b); that choice is not
+      an acceptance of the finding.)
   - id: AWS-0178
     paths: ["network.tf"]
     statement: >-

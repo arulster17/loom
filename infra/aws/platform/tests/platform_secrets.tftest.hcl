@@ -50,13 +50,15 @@ override_resource {
 run "every_secret_of_5_2_exists" {
   command = plan
 
+  # Exactly these: a new secret is also a new trivy finding (AWS-0098) that needs the
+  # user's review in .github/terraform/trivy-findings.json (gate audit 2.18).
   assert {
-    condition = length(setsubtract(toset([
+    condition = toset(keys(aws_secretsmanager_secret.platform)) == toset([
       "stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca",
       "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key",
       "poolmgr-runpod-key", "poolmgr-ssh", "poolmgr-lease-writer",
-    ]), toset(keys(aws_secretsmanager_secret.platform)))) == 0
-    error_message = "Missing secrets (keys of aws_secretsmanager_secret.platform): ${jsonencode(setsubtract(toset(["stripe", "auth", "internal-token", "app-db-password", "redis", "pod-ca", "poolmgr-client", "pod-ca-next", "ses-smtp", "grafana", "serving-runpod-key", "poolmgr-runpod-key", "poolmgr-ssh", "poolmgr-lease-writer"]), toset(keys(aws_secretsmanager_secret.platform))))}."
+    ])
+    error_message = "The keys of aws_secretsmanager_secret.platform are not exactly the 14 expected: ${jsonencode(sort(keys(aws_secretsmanager_secret.platform)))}."
   }
 
   assert {
