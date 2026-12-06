@@ -7,15 +7,15 @@ direct baseline uses the same client certificate). Everything runs in one uvloop
 loop, as the gateway does in production, so the number includes the extra HTTP hop and
 both Redis calls (reserve, settle) but no network latency.
 
-Run alone for a clean number:
-    uv run pytest services/gateway/tests/test_gateway_overhead.py -s
+One measurement, one assert, no retries: a miss is a fail. The test runs alone (marker
+`perf`, deselected by default), so other tests' CPU load is not a reason to measure
+again: CI runs it in one process after the suite (job bench, `pytest -n 0 -m perf`) and,
+when a PR changes it, 20 times in flake-check's quiet perf runs. Until 2026-12-05 it ran
+inside the parallel suite and passed on the best of three measurements; that was
+withdrawn under the user's rule of 2026-12-05: "i am very against having explained misses
+if the test is not good." The bound stays absolute (10 ms, the brief's number).
 
-Noisy runners: CI runs this next to the rest of the suite (`pytest -n auto`) on shared
-cores, where CPU contention can only ever add latency, never remove it. So the test
-measures up to ATTEMPTS times and passes on the first attempt under the target: one clean
-median shows the gateway meets it. A real regression raises every attempt and still
-fails; the bound stays absolute (10 ms, the brief's number) rather than relative to a
-baseline that a slow machine would inflate as well.
+    uv run pytest -n 0 -m perf services/gateway/tests/test_gateway_overhead.py -s
 """
 
 from __future__ import annotations
@@ -47,12 +47,11 @@ from loom_gateway.app import create_app
 from loom_gateway.settings import GatewaySettings
 from loom_platform.testing import DEFAULT_REDIS, REDIS_ENV
 
-pytestmark = [pytest.mark.postgres, pytest.mark.redis, pytest.mark.slow]
+pytestmark = [pytest.mark.postgres, pytest.mark.redis, pytest.mark.slow, pytest.mark.perf]
 
 WARMUP = 50
 PAIRS = 400
 TARGET_P50_MS = 10.0
-ATTEMPTS = 3
 
 
 def _redis_url() -> str:
@@ -148,23 +147,15 @@ async def _bench(pg_url: str, redis_url: str, certs: Certs, registry: Registry) 
 
 def test_gateway_p50_overhead(pg_url, certs, test_registry, record_property):
     redis_url = _redis_url()
-    attempts: list[float] = []
-    for attempt in range(1, ATTEMPTS + 1):
-        result = uvloop.run(_bench(pg_url, redis_url, certs, test_registry))
-        attempts.append(result["overhead_p50_ms"])
-        print(
-            "\ngateway overhead (attempt {n}): p50 {overhead_p50_ms:.2f} ms, "
-            "p90 {overhead_p90_ms:.2f} ms "
-            "(direct p50 {direct_p50_ms:.2f} ms, through the gateway {gateway_p50_ms:.2f} ms; "
-            "in the gateway: pre-dispatch {pre_dispatch_mean_ms:.2f} ms, "
-            "settle {settle_mean_ms:.2f} ms mean)".format(n=attempt, **result)
-        )
-        if result["overhead_p50_ms"] < TARGET_P50_MS:
-            break
+    result = uvloop.run(_bench(pg_url, redis_url, certs, test_registry))
+    print(
+        "\ngateway overhead: p50 {overhead_p50_ms:.2f} ms, p90 {overhead_p90_ms:.2f} ms "
+        "(direct p50 {direct_p50_ms:.2f} ms, through the gateway {gateway_p50_ms:.2f} ms; "
+        "in the gateway: pre-dispatch {pre_dispatch_mean_ms:.2f} ms, "
+        "settle {settle_mean_ms:.2f} ms mean)".format(**result)
+    )
     for k, v in result.items():
         record_property(k, round(v, 3))
-    record_property("attempts_overhead_p50_ms", [round(a, 3) for a in attempts])
-    assert min(attempts) < TARGET_P50_MS, (
-        f"p50 overhead {', '.join(f'{a:.2f}' for a in attempts)} ms in {len(attempts)} "
-        f"attempts, all above {TARGET_P50_MS} ms"
+    assert result["overhead_p50_ms"] < TARGET_P50_MS, (
+        f"p50 overhead {result['overhead_p50_ms']:.2f} ms, not under {TARGET_P50_MS} ms"
     )

@@ -420,6 +420,14 @@ only add latency, so one clean median shows the gateway meets the target; a real
 regression raises every attempt and still fails. The bound stays absolute (10 ms) rather
 than relative to a baseline that a slow runner inflates too.
 
+**Withdrawn 2026-12-05.** The best of three is withdrawn under the user's rule of
+2026-12-05: "i am very against having explained misses if the test is not good." (gate
+audit 2.15). The test measures once and asserts p50 overhead < 10 ms once, with no
+retries. So that CPU contention is not the reason for a miss, it runs alone: marker
+`perf` (deselected by default), its own step after the suite in CI job `bench`
+(`pytest -n 0 -m perf`, which fails if the test skips or is not selected), and, when a PR
+changes it, 20 single measurements in flake-check's quiet perf runs.
+
 ## CI
 
 `.github/workflows/ci.yml` gained a `web` job: `npm ci`, `npm run lint`,
