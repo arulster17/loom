@@ -127,7 +127,14 @@ async def test_no_capacity_backs_off_while_woken(env: FakeServing, how: str) -> 
 # must be the state after both, or a stale `warming` stays until the next tick (15 s in
 # production).
 
-HOLD_S = 3.0  # how long a held write waits for the write it is held behind (real seconds)
+# Real seconds. The held write first waits for the failed create's publish to start (the
+# create task calling `_publish`: the worker thread and the row's update are behind it, so
+# this wait is long and its length is not what the test measures), then HOLD_S for that
+# publish's write: on the old code that is one Redis write, well inside HOLD_S under any
+# load, so the race shows however slow the create; with the fix it never comes while the
+# hold lasts.
+CREATE_PUBLISH_S = 60.0
+HOLD_S = 3.0
 
 SetPool = Callable[[Redis, PoolState], Awaitable[None]]
 
@@ -159,10 +166,11 @@ async def test_pool_hash_is_current_after_a_settled_attempt(
     env: FakeServing, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
     """The tick's `warming` (computed while the create is in flight) is held in `set_pool`
-    until the failed create's `no_capacity` has been written, or `HOLD_S`. Before the fix
-    the create's write went through and the held `warming` landed after it; now the
-    create's publish waits for the tick's, so the hold times out, `warming` is written,
-    and then `no_capacity`: the hash is the settled attempt's."""
+    until the failed create's task has called `_publish`, then until its `no_capacity` has
+    been written, or `HOLD_S`. Before the fix the create's write went through and the held
+    `warming` landed after it; now the create's publish waits for the tick's, so the hold
+    times out, `warming` is written, and then `no_capacity`: the hash is the settled
+    attempt's."""
     model = unique_model_id()
     gate = gate_the_attempt(env, how, monkeypatch)
     manager = env.manager(serving_config([model]))
@@ -170,18 +178,33 @@ async def test_pool_hash_is_current_after_a_settled_attempt(
     no_capacity(env, how)
 
     real_set_pool: SetPool = manager_module.set_pool
+    real_publish = manager._publish
     writes: list[tuple[str, str | None, int]] = []
-    held, no_capacity_written = asyncio.Event(), asyncio.Event()
+    held, create_publishing = asyncio.Event(), asyncio.Event()
+    no_capacity_written = asyncio.Event()
     hold: list[str] = []
+    tick_task: list[asyncio.Future[None]] = []
+
+    async def publish(m: str, now: float | None = None) -> None:
+        # The create task's publish (the tick's own run in `tick_task`): no create task
+        # publishes before its create has answered (`_create_and_bootstrap_inner`).
+        if m == model and held.is_set() and asyncio.current_task() not in tick_task:
+            create_publishing.set()
+        await real_publish(m, now)
 
     async def set_pool(redis: Redis, state: PoolState) -> None:
         if state.model_id == model and state.state == "warming" and not held.is_set():
             held.set()
             try:
-                await asyncio.wait_for(no_capacity_written.wait(), HOLD_S)
-                hold.append("released by the no_capacity write")
+                await asyncio.wait_for(create_publishing.wait(), CREATE_PUBLISH_S)
             except TimeoutError:
-                hold.append("timed out")
+                hold.append("the create task never published")
+            else:
+                try:
+                    await asyncio.wait_for(no_capacity_written.wait(), HOLD_S)
+                    hold.append("released by the no_capacity write")
+                except TimeoutError:
+                    hold.append("timed out")
         await real_set_pool(redis, state)
         if state.model_id == model:
             writes.append((state.state, state.reason, state.retry_after_s))
@@ -189,8 +212,10 @@ async def test_pool_hash_is_current_after_a_settled_attempt(
                 no_capacity_written.set()
 
     monkeypatch.setattr(manager_module, "set_pool", set_pool)
+    monkeypatch.setattr(manager, "_publish", publish)
     await env.wake(model)
     ticking = asyncio.ensure_future(manager.reconcile_once())
+    tick_task.append(ticking)
     try:
         await wait_until(held.is_set)
         gate.set()  # the attempt fails for capacity while the tick's `warming` is held
