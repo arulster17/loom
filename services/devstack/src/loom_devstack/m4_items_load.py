@@ -2262,8 +2262,14 @@ class RequestLoop:
                 "ok": sum(1 for r in self.requests if r["step"] == s and r.get("status") == 200),
                 "failed": sum(1 for r in self.failures if r["step"] == s),
                 "causes": dict(Counter(f["cause"] for f in self.failures if f["step"] == s)),
+                # Per header value; "None" is an HTTP answer without the header, and a
+                # failure with no HTTP answer at all (an exception) is "no answer".
                 "retry_after": dict(
-                    Counter(str(f.get("retry_after")) for f in self.failures if f["step"] == s)
+                    Counter(
+                        "no answer" if f.get("status") is None else str(f.get("retry_after"))
+                        for f in self.failures
+                        if f["step"] == s
+                    )
                 ),
             }
             for s in steps
@@ -2444,7 +2450,7 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
     """C19: one pod CA rollover (MANUAL runbook steps 1-3 via `ctx.manual`) with a light
     canaried request loop (`ctx.canary()`).
 
-    Pass (§4 C19, §9 Q11; holds under either M4-1 option): every request before step 1
+    Pass (§4 C19, §9 Q11 and Q12; M4-1 option A, chosen 2026-12-06): every request before step 1
     (`C19_STEADY_S` of them) and after the last adoption succeeds; a failed request passes
     only if it is a 503 `model_unavailable` sent and answered inside the measured restart
     window of its step, [S_n, E_n]: S_n the recreated poolmgr container's StartedAt (after

@@ -277,6 +277,17 @@ def test_c19_fails_on_any_failure_before_the_rollover(tmp_path: Path, force: Any
     assert res.status == "FAIL" and "step 0: a request failed outside" in res.notes[-1]
 
 
+def test_c19_summary_tells_no_header_from_no_answer(tmp_path: Path) -> None:
+    """The per-step Retry-After counts keep an HTTP answer without the header ("None")
+    apart from a failure with no HTTP answer at all ("no answer")."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.http.force = [Resp(200), ConnectionError("reset"), Resp(503, "model_unavailable")]
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert res.numbers["requests"]["0"]["retry_after"] == {"no answer": 1, "None": 1}
+
+
 def test_c19_fails_on_a_503_after_the_last_adoption(tmp_path: Path) -> None:
     ctx, k = ready(tmp_path)
     box = Rollover(ctx, k)
