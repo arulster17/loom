@@ -31,6 +31,9 @@ from loom_poolmgr.store import POD_STATES
 # The values of `loom_poolmgr_creates_total{result}` and of a pool hash's `reason`
 # (contracts §10); every series an alarm reads exists at 0 before it first changes.
 CREATE_RESULTS = ("ok", "no_capacity", "price_too_high", "spend_cap", "error")
+# The `unavailable` reasons. `adopting` (a `warming` pool's, while a restarted manager adopts
+# running pods) is not one of them: every gauge reads 0 then, so the series the CloudWatch
+# agent ships (alarm P2b) stay the same. The gateway counts it by its own label.
 POOL_REASONS = ("crash_loop", "spend_cap", "price_too_high", "not_configured", "no_capacity")
 
 _COLD_START = (15, 30, 60, 120, 180, 240, 300, 450, 600, 900, 1200, 1800)

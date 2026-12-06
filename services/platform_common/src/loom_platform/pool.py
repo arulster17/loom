@@ -1,10 +1,11 @@
 """Model pool state shared by the pool manager (writer) and the gateway (reader).
 
 `loom:pool:<model_id>` is a hash: state, retry_after_s, replicas (JSON), updated_at_ms,
-and from M2 an optional reason (why a pool is `unavailable`; only logged and counted by
-the gateway). In M1 a pool simulator (or a seed command) writes it; from M2 the pool
-manager does. A model with no hash is treated as cold; a hash without `reason` (written
-by M1 code) has none.
+and from M2 an optional reason (why a pool is `unavailable`, or, from M4, `adopting` on
+a `warming` pool: a restarted manager is re-keying the model's running pods; only logged
+and counted by the gateway). In M1 a pool simulator (or a seed command) writes it; from M2
+the pool manager does. A model with no hash is treated as cold; a hash without `reason`
+(written by M1 code) has none.
 
 `loom:pool:<model_id>:last_request` (from M2) is the Redis time in ms when the gateway last
 settled a request for the model, stamped inside `settle.lua` (`loom_platform.limiter`). The
@@ -26,6 +27,10 @@ from redis.typing import EncodableT, FieldT
 PoolStateName = Literal["ready", "warming", "cold", "unavailable"]
 WAKE_CHANNEL = "loom:pool:wake"
 WAKE_TTL_S = 600
+# The reason on a `warming` pool while a restarted pool manager adopts the model's running
+# pods (re-key, lease, health check, probe): they serve again within seconds, so
+# `retry_after_s` is short, never the cold-start estimate (docs/phase1-contracts.md §10).
+REASON_ADOPTING = "adopting"
 
 
 def pool_key(model_id: str) -> str:
@@ -52,13 +57,14 @@ class Replica:
 class PoolState:
     model_id: str
     state: PoolStateName
-    # For 503s: how long until the model is likely ready (cold start estimate) or
-    # worth retrying (no capacity).
+    # For 503s: how long until the model is likely ready (cold start estimate; a short
+    # wait while a restarted manager adopts running pods) or worth retrying (no capacity).
     retry_after_s: int
     replicas: tuple[Replica, ...] = field(default_factory=tuple)
     updated_at_ms: int = 0
     # Why the pool is `unavailable` (crash_loop, spend_cap, price_too_high,
-    # not_configured, no_capacity); None otherwise.
+    # not_configured, no_capacity), or REASON_ADOPTING on `warming` while a restarted
+    # manager adopts running pods; None otherwise.
     reason: str | None = None
 
     @property

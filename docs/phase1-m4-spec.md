@@ -366,6 +366,20 @@ the probe moves, and nothing secret is printed:
   real certificate adds to a cert-less probe is that the refused client held a credential
   a pod accepts from an allowed address, so the refusal is by address alone.
 
+**C19's restart windows: what the 503s say (2026-12-06, after PR #82's review).** C19
+(with PR #82) needs each 503 `model_unavailable` inside a restart window to carry
+`Retry-After` with an integer from 1 to 240 s; the check is unchanged here, the product
+changed. Before, the recreated manager published the model as `cold` with its
+`cold_start_estimate_s` until adoption ended: `Retry-After: 240` on the 8B and 450 on the
+70B, which fails C19 on the 70B and tells a client to wait 7.5 minutes for a pod back in
+seconds. Now (contracts §10 "Restart gap"): while no manager runs, the hash left behind
+still routes to the running pod; from the new manager's first publish until the pod is
+adopted the model is `warming` with reason `adopting` and `Retry-After: 15` on both
+models, ahead of any hold; the model is published `ready` as soon as its own pod is
+adopted. A failed adoption fails C19 anyway (the pod is not adopted); the model then
+says `cold` with the cold-start estimate. Not yet measured on a real pod: the next M4
+session's C19 is the measurement.
+
 ## 5. Measurements
 
 **Cold start (C7).** Two numbers per pod: create to first token (`stages['first_token']`,

@@ -28,7 +28,11 @@ to 40 s locally: `LOOM_POOLMGR_LOCAL_COLD_START_S`, 20 s, plus the bootstrap). A
 without demand for its `idle_stop_s` (compose: `LOOM_POOLMGR_IDLE_STOP_S`, 600 s) is
 drained back to cold. Demand is a wake key, a request in flight, or a change in
 `loom:pool:<model>:last_request`, which the gateway stamps whenever it settles a request
-for the model (not the usage stream: billing trims it too soon).
+for the model (not the usage stream: billing trims it too soon). A restarted manager
+adopts running pods (RunPod; the local backend's pods die with the container): until a
+model's pod is re-keyed and probed the model says `warming` with reason `adopting` and a
+15 s `Retry-After`, never its cold-start estimate (docs/phase1-contracts.md §10, "Restart
+gap").
 
 Outside compose: `uv run loom-poolmgr run` with `LOOM_ENV=dev`, `LOOM_DATABASE_URL`
 (migrated with `uv run loom-migrate`) and `LOOM_REDIS_URL`. In dev without a CA, SSH key

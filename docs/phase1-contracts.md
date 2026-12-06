@@ -1303,7 +1303,7 @@ available there is no fallback. A request to a model with no ready replica retur
 | `state` | Gateway | Retry-After |
 |---|---|---|
 | `ready` with replicas | Route (least in-flight) | |
-| `warming` | 503 "starting up" | `retry_after_s` (remaining cold-start estimate) |
+| `warming` | 503 "starting up" | `retry_after_s` (remaining cold-start estimate; with reason `adopting`, a restarted manager re-keying running pods: 15 s) |
 | `cold` or no hash | `request_wake(model)`, then 503 "starting up" | `retry_after_s`, else the model's cold-start estimate: `cold_start_estimate_s` in `config/serving.yaml` (8B 240 s, 70B 450 s from the measured cold starts), 300 s for a model not there or with no file (`LOOM_SERVING_YAML`, §2). A file that exists but fails validation is a config error: the gateway refuses to start (fail fast), it never falls back |
 | `unavailable` | `request_wake(model)`, then 503 "no GPU capacity" | `retry_after_s` (default 300) |
 
@@ -1311,8 +1311,10 @@ available there is no fallback. A request to a model with no ready replica retur
 per request (or caches it for at most 1 s).
 
 `reason` (from M2; `PoolState.reason`) says why a pool is `unavailable`: `crash_loop`,
-`spend_cap`, `price_too_high`, `not_configured` or `no_capacity`. It is absent otherwise,
-and a hash written without it (M1 code, poolsim) has none. `set_pool` writes the whole
+`spend_cap`, `price_too_high`, `not_configured` or `no_capacity`. *(M4, 2026-12-06)* A
+`warming` pool carries `adopting` (`loom_platform.pool.REASON_ADOPTING`) while a restarted
+manager adopts the model's running pods (below). It is absent otherwise, and a hash
+written without it (M1 code, poolsim) has none. `set_pool` writes the whole
 hash, so a rewrite without a reason clears an old one. The gateway only logs it (the
 `pool_state` and `pool_reason` fields of the `rejected` line of a 503) and counts it:
 `loom_gateway_model_unavailable_total{model,state,reason}` (`reason="none"` when the pool
@@ -1331,12 +1333,28 @@ model's hash from its pod records, evaluating in this order:
 | Condition | `state` | `retry_after_s` | `reason` |
 |---|---|---|---|
 | >= 1 `ready` pod | `ready`, replicas = the ready pods | 0 | |
+| *(M4)* a `ready` pod being adopted after a restart | `warming` | 15 (`ADOPTING_RETRY_AFTER_S`) | `adopting` |
 | crash loop, spend cap, price too high, not configured | `unavailable` | `capacity.unavailable_retry_after_s` (300) | `crash_loop` / `spend_cap` / `price_too_high` / `not_configured` |
 | last create answered no capacity, nothing in flight | `unavailable` | the next `capacity.backoff_s` step | `no_capacity` |
 | a pod is `creating` or `bootstrapping` | `warming` | `max(15, cold_start_estimate_s - elapsed)` | |
 | otherwise | `cold` | `cold_start_estimate_s` | |
 
 A servable model missing from `serving.yaml` is written `unavailable` / `not_configured`.
+
+**Restart gap** *(M4, 2026-12-06)*. A stopping manager writes nothing: while no manager
+runs, each hash keeps its last state, and the gateway keeps routing a `ready` model to its
+pods, which keep running with their old tokens (on the mock backend the pods are
+processes of the manager's container and stop with it). The new manager's first publish,
+before any re-key, takes every replica out; a model with a pod to adopt then says
+`warming` / `adopting` / 15 s, ahead of any hold (the pod will be routed whatever the hold
+says), until its first pod is adopted (re-key, lease, `/health`, one-token probe) and the
+model is published `ready` at once. 15 s is the warming floor: an adoption that works
+takes seconds (two SSH calls, one carrying the ~1 MB proxy bundle, then the two HTTPS
+checks; pods in parallel), and the value cannot count down because no tick runs during
+adoption. A pod whose adoption fails is failed and terminated, and its model falls to the
+rows below (`cold` with the cold-start estimate, which is then true, and the next request
+wakes it). `warming` asks for no wake: a 503 during adoption starts no pod. Before M4 the model said `cold` with
+`cold_start_estimate_s` (8B 240 s, 70B 450 s) through adoption.
 Demand is a live wake key, or a ready model with a request within its `idle_stop_s`:
 one in flight on a pod (`vllm:num_requests_running` > 0 on a tick), or one settled, seen
 as a change in `loom:pool:<model>:last_request` between two ticks (`settle.lua` stamps it,

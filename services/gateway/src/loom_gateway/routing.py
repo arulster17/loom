@@ -448,6 +448,8 @@ class Router:
             return
         state = "cold" if pool.state == "ready" else pool.state
         self.metrics.model_unavailable.labels(pool.model_id, state, pool.reason or "none").inc()
+        # `warming`: a pod is starting, or (reason `adopting`) a restarted manager is
+        # re-keying running pods with a short retry_after_s; either way no wake.
         if pool.state == "warming":
             raise errors.model_unavailable(
                 pool.model_id,

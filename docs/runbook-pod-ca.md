@@ -49,7 +49,10 @@ three deploys (add, switch, drop) with secret puts between them, and **no handsh
 in any step**: every party trusts both CAs while either is in use. What remains is the gap
 of any manager deploy: each of the three applies recreates the manager, and a recreated
 manager publishes no replica until adoption has re-keyed its pod, so models answer 503
-`model_unavailable` for seconds per pod (pods in parallel), three times. No step recreates
+`model_unavailable` for seconds per pod (pods in parallel), three times. With real pods
+those 503s say "starting up" with `Retry-After: 15` (the pool is `warming` with reason
+`adopting`; contracts §10 "Restart gap"); on the mock the pods stop with the manager (below),
+so there is nothing to adopt and the model is `cold`. No step recreates
 the gateway (it reloads the bundle from its file). Roll over at low traffic all the same.
 
 `loom-deploy apply` keeps the order. It records in `release.json` (`pod_ca`) the CAs the

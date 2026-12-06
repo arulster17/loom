@@ -373,8 +373,16 @@ Existing docstrings that cite runbook step numbers are updated with the runbook
 
 - **The restart gap of any manager deploy** (see "Decision for the user"). A recreated
   manager publishes no routable replica until adoption has re-keyed each pod
-  (`manager.py:1657-1667`, M2 spec §5): models answer 503 `model_unavailable` for that
-  time (seconds per pod, pods in parallel). This is true of every release deploy.
+  (`manager.py`, `_adopt_all`; M2 spec §5): models answer 503 `model_unavailable` for that
+  time (seconds per pod, pods in parallel). This is true of every release deploy. What
+  the 503s say (2026-12-06, after PR #82's review; contracts §10 "Restart gap"): while the
+  old manager is gone the hash it left still routes to the running pods; from the new
+  manager's first publish until a model's pod is adopted the model is `warming` with
+  reason `adopting` and `Retry-After: 15` (8B and 70B alike), and each model is published
+  `ready` as soon as its own pod is adopted. Before, the model said `cold` with its
+  `cold_start_estimate_s`, `Retry-After: 240` for the 8B and 450 for the 70B, which
+  failed M4 C19's 1-240 s check on the 70B. A pod whose adoption fails is failed; its model
+  then says `cold` with the cold-start estimate, true then.
 - A gateway recreate for other reasons (a new image, a changed env or Redis CA) is not
   made seamless here.
 - No automatic or scheduled rollover; no change to the pod proxy or its pinned bundle.
