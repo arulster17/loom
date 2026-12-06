@@ -71,20 +71,26 @@ def run_report(
     outcomes: dict[int, Outcome] | None = None,
     extra_ids: tuple[str, ...] = (),
     excluded: tuple[str, ...] = (),
+    tests: tuple[str, ...] = TESTS,
+    perf: tuple[str, ...] = PERF,
+    ids_of: dict[int, tuple[str, ...]] | None = None,
 ) -> tuple[int, str, str]:
     """Run the step in tmp_path with `sessions` sessions' files; `outcomes[i]` changes
-    session i's results. Returns (rc, output, summary)."""
+    session i's results, `ids_of[i]` its list of selected tests. Returns (rc, output,
+    summary)."""
     script = report_step()
     (tmp_path / "scripts").mkdir()
     shutil.copy(ROOT / "scripts" / "flaky_report.py", tmp_path / "scripts" / "flaky_report.py")
     junit = tmp_path / "junit"
     junit.mkdir()
-    ids = [f"services/x/tests/test_x.py::{t}" for t in (*TESTS, *PERF, *extra_ids)]
     for i in range(1, sessions + 1):
         outcome = (outcomes or {}).get(i, {})
-        junit_file(junit / f"flake-{i}.xml", TESTS, outcome)
-        junit_file(junit / f"flake-perf-{i}.xml", PERF, outcome)
-        (junit / f"flake-ids-{i}.txt").write_text("\n".join(ids) + "\n")
+        junit_file(junit / f"flake-{i}.xml", tests, outcome)
+        junit_file(junit / f"flake-perf-{i}.xml", perf, outcome)
+        selected = (ids_of or {}).get(i, (*tests, *perf, *extra_ids))
+        (junit / f"flake-ids-{i}.txt").write_text(
+            "".join(f"services/x/tests/test_x.py::{t}\n" for t in selected)
+        )
         (junit / f"flake-excluded-{i}.txt").write_text(
             "".join(f"services/x/tests/test_n.py::{t}\n" for t in excluded)
         )
@@ -167,6 +173,28 @@ def test_out_of_scope_tests_are_named_not_checked(tmp_path: Path) -> None:
     assert rc == 0, out
     assert "NOT flake-checked (scope exclusion" in summary
     assert "`services.x.tests.test_n::test_downloads`" in summary
+
+
+def test_only_out_of_scope_tests_is_not_a_pass(tmp_path: Path) -> None:
+    """Every changed test is network or acceptance: nothing was flake-checked, so the check
+    cannot pass (the tests are named, and the check fails)."""
+    rc, out, summary = run_report(tmp_path, 10, excluded=("test_downloads",), tests=(), perf=())
+    assert rc == 3, out
+    assert "No test in scope ran (the changed tests are all out of scope" in summary
+    assert "`services.x.tests.test_n::test_downloads`" in summary
+
+
+def test_id_lists_that_differ_or_miss_tests_fail(tmp_path: Path) -> None:
+    """A session's list differing from the others', or lists missing a test that ran
+    (empty lists, if `--collect-only`'s output changed), cannot show the selection."""
+    rc, out, summary = run_report(tmp_path, 10, ids_of={6: ("test_a",)})
+    assert rc == 3, out
+    assert "the sessions' selected-test lists differ" in summary
+    empty = {i: () for i in range(1, 11)}
+    (tmp_path / "empty").mkdir()
+    rc, out, summary = run_report(tmp_path / "empty", 10, ids_of=empty)
+    assert rc == 3, out
+    assert f"{len(TESTS) + len(PERF)} tests in the JUnit files are in no selected-test" in summary
 
 
 def test_a_copy_failing_in_one_session_is_flaky(tmp_path: Path) -> None:

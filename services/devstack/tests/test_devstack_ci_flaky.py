@@ -153,19 +153,54 @@ def test_a_selected_test_no_junit_file_holds_ran_zero_times(
 def test_excluded_tests_are_listed_and_nothing_to_run_is_judged(
     report: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Network and acceptance tests are named as not flake-checked. With nothing run and
-    nothing excluded there is no evidence at all: exit 3."""
+    """Network and acceptance tests are named as not flake-checked. With no test in scope
+    run there is no evidence at all, whether or not some were excluded: exit 3 (a check
+    that checked nothing is not a pass)."""
     empty = tmp_path / "e.xml"
     empty.write_text('<testsuites><testsuite name="pytest"></testsuite></testsuites>')
     excluded = tmp_path / "x.txt"
     excluded.write_text("pkg/tests/test_n.py::test_downloads\n")
     args = ["--repeat-count", "2", "--expect-runs", "20", "--require-pass"]
-    assert report.main([*args, "--excluded", str(excluded), str(empty)]) == 0
+    assert report.main([*args, "--excluded", str(excluded), str(empty)]) == 3
     out = capsys.readouterr().out
     assert "### NOT flake-checked (scope exclusion" in out
     assert "- `pkg.tests.test_n::test_downloads`" in out
+    assert "No test in scope ran (the changed tests are all out of scope" in out
+    assert "Not a pass." in out
     assert report.main([*args, str(empty)]) == 3
-    assert "No test ran and none is excluded" in capsys.readouterr().out
+    assert "No test in scope ran (none is excluded)" in capsys.readouterr().out
+    # A test in scope that ran 20 times passes, with the exclusions listed beside it.
+    ran = junit(tmp_path / "r.xml", [(f"t[{i}-20]", "pass") for i in range(1, 21)])
+    args = ["--repeat-count", "20", "--expect-runs", "20", "--require-pass"]
+    assert report.main([*args, "--excluded", str(excluded), str(ran)]) == 0
+    assert "- `pkg.tests.test_n::test_downloads`" in capsys.readouterr().out
+
+
+def test_id_lists_that_cannot_show_the_selection_fail(
+    report: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The id lists are how a test that never ran is found. Lists read wrong (empty, say,
+    if pytest's output changed) or differing between sessions would hide one: exit 3."""
+    f = junit(tmp_path / "f.xml", [("test_a[1-1]", "pass"), ("test_b[1-1]", "pass")])
+    good = tmp_path / "good.txt"
+    good.write_text("m.py::test_a\nm.py::test_b\n")
+    args = ["--repeat-count", "1", "--expect-runs", "1", "--require-pass"]
+    assert report.main([*args, "--expect-ids", str(good), "--expect-ids", str(good), str(f)]) == 0
+    capsys.readouterr()
+    empty = tmp_path / "empty.txt"
+    empty.write_text("2 tests collected in 0.01s\n")
+    assert report.main([*args, "--expect-ids", str(empty), str(f)]) == 3
+    assert "2 tests in the JUnit files are in no selected-test list" in capsys.readouterr().out
+    short = tmp_path / "short.txt"
+    short.write_text("m.py::test_a\n")
+    assert report.main([*args, "--expect-ids", str(good), "--expect-ids", str(short), str(f)]) == 3
+    assert "the sessions' selected-test lists differ (sizes [1, 2])" in capsys.readouterr().out
+    x1, x2 = tmp_path / "x1.txt", tmp_path / "x2.txt"
+    x1.write_text("n.py::test_net\n")
+    x2.write_text("")
+    lists = ["--expect-ids", str(good), "--excluded", str(x1), "--excluded", str(x2)]
+    assert report.main([*args, *lists, str(f)]) == 3
+    assert "the sessions' excluded-test lists differ" in capsys.readouterr().out
 
 
 def uses_step(job: dict[str, Any], action: str) -> dict[str, Any]:
@@ -265,6 +300,37 @@ def test_the_flake_gate_fails_where_it_used_to_warn() -> None:
     assert "--expect-ids" in rep and "--excluded" in rep
 
 
+def test_the_id_lists_select_exactly_what_the_runs_select() -> None:
+    """flake-check judges the runs by the lists: the selected list's marker expression
+    must select exactly the tests the main run or the perf run selects (no test in
+    both), and the excluded list's exactly the rest. Checked over every combination of
+    the markers the expressions name, as pytest evaluates them."""
+    from _pytest.mark.expression import Expression
+
+    cmd = runs(load("ci.yml")["jobs"]["flake-session"])
+
+    def expr(pattern: str) -> Expression:
+        (found,) = re.findall(pattern, cmd)
+        return Expression.compile(found)
+
+    selected = expr(r"collect \"flake-ids-\$SESSION\.txt\" '([^']+)'")
+    excluded = expr(r"collect \"flake-excluded-\$SESSION\.txt\" '([^']+)'")
+    main = expr(r"-m '([^']+)' --junitxml=\"flake-\$SESSION\.xml\"")
+    perf = expr(r"-m '([^']+)' --junitxml=\"flake-perf-\$SESSION\.xml\"")
+    markers = ("network", "acceptance", "perf", "podroot", "postgres")
+    for bits in range(2 ** len(markers)):
+        have = {m for i, m in enumerate(markers) if bits >> i & 1}
+
+        def has(name: str, **_: object) -> bool:
+            return name in have  # noqa: B023 (used at once, in this iteration)
+
+        in_main, in_perf = main.evaluate(has), perf.evaluate(has)
+        assert not (in_main and in_perf), have
+        assert selected.evaluate(has) == (in_main or in_perf), have
+        assert excluded.evaluate(has) == (not selected.evaluate(has)), have
+    assert len(re.findall(r"^\s*collect \"", cmd, re.M)) == 2, "one collection per list"
+
+
 def test_perf_tests_run_alone() -> None:
     """Timing benchmarks (marker `perf`) never share the CPU with the parallel suite and
     measure once (audit 2.15): deselected by default, run in their own step after the
@@ -289,7 +355,7 @@ def test_perf_tests_run_alone() -> None:
     hunt = runs(load("flake-hunt.yml")["jobs"]["suite"])
     assert "pytest -q -n 0 -m perf --junitxml=junit-perf.xml" in hunt
     report_job = runs(load("flake-hunt.yml")["jobs"]["report"])
-    assert "--expect-runs 3" in report_job and "junit-perf.xml" in report_job
+    assert "--expect-runs 3 --require-pass" in report_job and "junit-perf.xml" in report_job
     overhead = (ROOT / "services/gateway/tests/test_gateway_overhead.py").read_text()
     assert "pytest.mark.perf" in overhead
     assert "ATTEMPTS" not in overhead and "min(" not in overhead

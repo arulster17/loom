@@ -119,9 +119,11 @@ jobs:
           if [ "$status" -eq 0 ] && { [ ${#files[@]} -ne 3 ] || [ ${#perf[@]} -ne 3 ]; }; then
             status=2
           fi
-          # Every perf test ran (passed or failed; a skip is not a run) in all three runs.
+          # Every perf test ran (a skip is not a run) and passed in all three runs: a perf
+          # test failing every run is not a flake, but it is not a pass either (exit 1, and
+          # the issue lists it under "Failed every run").
           if [ "$status" -eq 0 ]; then
-            python3 scripts/flaky_report.py --expect-runs 3 --title "Perf tests, run alone" \
+            python3 scripts/flaky_report.py --expect-runs 3 --require-pass --title "Perf tests, run alone" \
               "${perf[@]}" >> mixed.md || status=$?
           fi
           {

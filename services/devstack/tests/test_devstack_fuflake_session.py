@@ -177,10 +177,11 @@ def test_pytest_gets_the_session_command_lines(tmp_path: Path) -> None:
         rest = iter(args)
         missing = [word for word in expected if word not in rest]
         assert not missing, f"missing or out of order: {missing}; got {args}"
-    # The lists flake-check judges by: the tests both runs select (each must run 20
-    # times), and the ones out of scope.
+    # The lists flake-check judges by, one collection each: the tests the two runs select
+    # (each must run 20 times), and the ones out of scope. (That their marker expressions
+    # match the runs' is test_devstack_ci_flaky.py's.)
     ids = (tmp_path / "flake-ids-3.txt").read_text().splitlines()
-    assert ids == ["tests/test_x.py::test_a"] * 2, ids
+    assert ids == ["tests/test_x.py::test_a"], ids
     excluded = (tmp_path / "flake-excluded-3.txt").read_text().splitlines()
     assert excluded == ["tests/test_x.py::test_a"], excluded
 

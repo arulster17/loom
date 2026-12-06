@@ -115,9 +115,11 @@ jobs:
       # 20 runs per test: 10 pytest sessions of `--count 2`, one per job, in parallel.
       # Separate sessions, because pytest-repeat's copies share one module-scoped fixture
       # (an e2e module's whole bench run): each session samples it again.
-      # First the lists flake-check judges by: every test the two runs select (each must
-      # run 20 times; one missing from every JUnit file ran 0 times) and the ones out of
-      # scope (network, acceptance: named in the report as not flake-checked).
+      # First the lists flake-check judges by, one collection each: every test the two runs
+      # select (`not network and not acceptance`, exactly the main run's selection plus the
+      # perf run's; each must run 20 times; one missing from every JUnit file ran 0 times)
+      # and the ones out of scope (network, acceptance: named in the report as not
+      # flake-checked).
       # Then the main run: one busy loop per CPU next to `-n auto`'s workers gives each
       # test about half the CPU it would get alone. Then the `perf` run (timing benchmarks,
       # deselected from the main run): alone, one process, no load. `-m` selects `podroot`
@@ -139,8 +141,7 @@ jobs:
           }
           : > "flake-ids-$SESSION.txt"
           : > "flake-excluded-$SESSION.txt"
-          collect "flake-ids-$SESSION.txt" 'not network and not acceptance and not perf'
-          collect "flake-ids-$SESSION.txt" 'perf and not network and not acceptance'
+          collect "flake-ids-$SESSION.txt" 'not network and not acceptance'
           collect "flake-excluded-$SESSION.txt" 'network or acceptance'
           for _ in $(seq "$(nproc)"); do sh -c 'while :; do :; done' & done
           hogs=$(jobs -p)
