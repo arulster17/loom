@@ -90,7 +90,7 @@ these, not from the matching histograms.
 ```
 docker compose up -d postgres redis
 uv run pytest services/gateway/tests
-uv run pytest services/gateway/tests/test_gateway_overhead.py -s   # prints the overhead
+uv run pytest -n 0 -m perf services/gateway/tests/test_gateway_overhead.py -s   # prints the overhead
 ```
 
 The fake engine (`tests/gateway_testkit.py`) is vLLM-shaped, serves mTLS with test

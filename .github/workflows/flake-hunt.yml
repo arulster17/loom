@@ -1,6 +1,8 @@
 # Weekly flake hunt (plan R15): the full suite 3 times in parallel, each in a different
-# shuffled order (pytest-randomly), then one report of the tests with mixed results,
-# kept in a single open GitHub issue labelled `flaky-tests` (opened or updated).
+# shuffled order (pytest-randomly), and after it the `perf` tests alone (not shuffled, one
+# process: the suite deselects them), then one report of the tests with mixed results,
+# kept in the one open issue titled "Flaky tests (weekly flake hunt)" (opened or updated;
+# found by its exact title, so another issue labelled `flaky-tests` is never overwritten).
 #
 # pytest-randomly is added with `uv run --with` here only: it is not a dev dependency,
 # since once installed it shuffles every pytest run. Reproduce a run's order with its
@@ -60,12 +62,26 @@ jobs:
             0|1) ;;
             *) echo "pytest exited $status"; exit $status ;;
           esac
+      # The timing benchmarks, alone in one process after the suite (as in ci.yml's bench
+      # job). Exit 5 (nothing selected: the marker lost) fails; a skip is caught by the
+      # report, which needs every perf test to have run in all three runs.
+      - name: Perf tests alone
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          uv run --frozen pytest -q -n 0 -m perf --junitxml=junit-perf.xml
+          status=$?
+          case $status in
+            0|1) ;;
+            *) echo "pytest exited $status"; exit $status ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: flake-hunt-${{ matrix.run }}
           path: |
             junit.xml
+            junit-perf.xml
             seed.txt
           if-no-files-found: ignore
 
@@ -91,15 +107,25 @@ jobs:
         run: |
           shopt -s nullglob
           files=(runs/*/junit.xml)
+          perf=(runs/*/junit-perf.xml)
           status=0
           if [ ${#files[@]} -gt 0 ]; then
             python3 scripts/flaky_report.py --title "Tests with mixed results" \
-              "${files[@]}" > mixed.md || status=$?
+              "${files[@]}" "${perf[@]}" > mixed.md || status=$?
           else
             echo "No run produced results." > mixed.md
           fi
           # A missing run is an error unless the runs that did report found flakes.
-          if [ "$status" -eq 0 ] && [ ${#files[@]} -ne 3 ]; then status=2; fi
+          if [ "$status" -eq 0 ] && { [ ${#files[@]} -ne 3 ] || [ ${#perf[@]} -ne 3 ]; }; then
+            status=2
+          fi
+          # Every perf test ran (a skip is not a run) and passed in all three runs: a perf
+          # test failing every run is not a flake, but it is not a pass either (exit 1, and
+          # the issue lists it under "Failed every run").
+          if [ "$status" -eq 0 ]; then
+            python3 scripts/flaky_report.py --expect-runs 3 --require-pass --title "Perf tests, run alone" \
+              "${perf[@]}" >> mixed.md || status=$?
+          fi
           {
             echo "Weekly flake hunt [run]($RUN_URL) on \`${GITHUB_SHA::12}\`:" \
               "${#files[@]} of 3 shuffled full-suite runs reported."
@@ -118,15 +144,17 @@ jobs:
 
           gh label create flaky-tests --color B60205 \
             --description "Tests with mixed results (flake-hunt workflow)" --force
-          issue=$(gh issue list --label flaky-tests --state open --limit 1 \
-            --json number --jq '.[0].number // empty')
+          # The hunt's own issue, by its exact title: other open issues carry the label too
+          # (picking the newest labelled one overwrote whichever that was).
+          title="Flaky tests (weekly flake hunt)"
+          issue=$(gh issue list --label flaky-tests --state open --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ "$status" -eq 1 ]; then
             if [ -n "$issue" ]; then
               gh issue edit "$issue" --body-file issue.md
               gh issue comment "$issue" --body "Updated by $RUN_URL."
             else
-              gh issue create --title "Flaky tests (weekly flake hunt)" \
-                --label flaky-tests --body-file issue.md
+              gh issue create --title "$title" --label flaky-tests --body-file issue.md
             fi
           elif [ -n "$issue" ]; then
             gh issue comment "$issue" --body-file issue.md

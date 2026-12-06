@@ -1,5 +1,6 @@
 """Flake detection in CI (plan R15): `scripts/flaky_report.py`, the PR job `flake-check`,
-the weekly `flake-hunt` workflow, and the acceptance job's shorter idle stop."""
+the weekly `flake-hunt` workflow, the `perf` tests run alone, and the acceptance job's
+shorter idle stop."""
 
 from __future__ import annotations
 
@@ -73,7 +74,7 @@ def test_mixed_results_are_flaky_and_exit_1(
     )
     assert report.main(["--repeat-count", "3", "--expect-runs", "3", str(f)]) == 1
     out = capsys.readouterr().out
-    assert "`m::t`: 1 passed, 1 failed" in out
+    assert "`m::t`: 1 passed, 1 failed, 1 skipped" in out
     assert "**1 flaky**" in out and "1 failed every run" in out
     assert "ran fewer than 3 times" in out
 
@@ -84,6 +85,122 @@ def test_across_runs_without_repeat(report: ModuleType, tmp_path: Path) -> None:
     assert report.main([str(a), str(b)]) == 1
     assert report.main([str(a), str(a)]) == 0
     assert report.main([str(a), str(tmp_path / "missing.xml")]) == 2
+    # The flake hunt passes no gate option: a test failing every run is not flaky there.
+    c = junit(tmp_path / "c.xml", [("u", "fail")])
+    assert report.main([str(c), str(c)]) == 0
+
+
+def test_a_test_short_of_the_expected_runs_fails(
+    report: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Exit 3, the short test named with its counts. A skip is not a run: a test that
+    skipped in one copy, or in all of them, is short too."""
+    full = [("a[1-2]", "pass"), ("a[2-2]", "pass")]
+    f = junit(tmp_path / "f.xml", full)
+    g = junit(tmp_path / "g.xml", [("a[1-2]", "pass")])
+    args = ["--repeat-count", "2", "--expect-runs", "4"]
+    assert report.main([*args, str(f), str(f)]) == 0
+    capsys.readouterr()
+    assert report.main([*args, str(f), str(g)]) == 3
+    out = capsys.readouterr().out
+    assert "### Ran fewer than 4 times" in out and "`m::a`: 3 passed, 0 failed, 0 skipped" in out
+    s = junit(tmp_path / "s.xml", [("a[1-2]", "pass"), ("a[2-2]", "skip")])
+    assert report.main([*args, str(f), str(s)]) == 3
+    assert "`m::a`: 3 passed, 0 failed, 1 skipped" in capsys.readouterr().out
+    only_skips = junit(tmp_path / "o.xml", [("a[1-2]", "skip"), ("a[2-2]", "skip")])
+    assert report.main([*args, str(only_skips), str(only_skips)]) == 3
+    assert "`m::a`: 0 passed, 0 failed, 4 skipped" in capsys.readouterr().out
+
+
+def test_require_pass_fails_a_test_that_failed_every_run(
+    report: ModuleType, tmp_path: Path
+) -> None:
+    f = junit(tmp_path / "f.xml", [("a[1-2]", "fail"), ("a[2-2]", "fail"), ("b[1-2]", "pass")])
+    assert report.main(["--repeat-count", "2", str(f)]) == 0
+    assert report.main(["--repeat-count", "2", "--require-pass", str(f)]) == 1
+    assert report.main(["--repeat-count", "2", "--expect-runs", "2", "--require-pass", str(f)]) == 1
+
+
+def test_a_selected_test_no_junit_file_holds_ran_zero_times(
+    report: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--expect-ids` (`pytest --collect-only -q` output) names what the sessions selected:
+    a test none of the JUnit files holds ran 0 times. Ids map to JUnit keys the way
+    pytest's junitxml builds them (class, parameters, pytest-repeat's suffix)."""
+    f = tmp_path / "f.xml"
+    f.write_text(
+        "<testsuites><testsuite>"
+        '<testcase classname="pkg.tests.test_x.TestC" name="test_b[1-1]" time="0"/>'
+        '<testcase classname="pkg.tests.test_x" name="test_p[p q-1-1]" time="0"/>'
+        '<testcase classname="pkg.tests.test_x" name="test_s[1-1]@grp" time="0"/>'
+        "</testsuite></testsuites>"
+    )
+    ids = tmp_path / "ids.txt"
+    ids.write_text(
+        "pkg/tests/test_x.py::TestC::test_b\n"
+        "pkg/tests/test_x.py::test_p[p q]\n"
+        "pkg/tests/test_x.py::test_s\n"
+        "\n3 tests collected in 0.01s\n"
+    )
+    args = ["--repeat-count", "1", "--expect-runs", "1", "--expect-ids", str(ids), str(f)]
+    assert report.main(args) == 0, capsys.readouterr().out
+    ids.write_text(ids.read_text() + "pkg/tests/test_x.py::test_gone\n")
+    assert report.main(args) == 3
+    assert "`pkg.tests.test_x::test_gone`: 0 passed, 0 failed, 0 skipped" in capsys.readouterr().out
+    assert report.nodeid_key("a/b/test_x.py::C::t[x::y]") == "a.b.test_x.C::t[x::y]"
+
+
+def test_excluded_tests_are_listed_and_nothing_to_run_is_judged(
+    report: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Network and acceptance tests are named as not flake-checked. With no test in scope
+    run there is no evidence at all, whether or not some were excluded: exit 3 (a check
+    that checked nothing is not a pass)."""
+    empty = tmp_path / "e.xml"
+    empty.write_text('<testsuites><testsuite name="pytest"></testsuite></testsuites>')
+    excluded = tmp_path / "x.txt"
+    excluded.write_text("pkg/tests/test_n.py::test_downloads\n")
+    args = ["--repeat-count", "2", "--expect-runs", "20", "--require-pass"]
+    assert report.main([*args, "--excluded", str(excluded), str(empty)]) == 3
+    out = capsys.readouterr().out
+    assert "### NOT flake-checked (scope exclusion" in out
+    assert "- `pkg.tests.test_n::test_downloads`" in out
+    assert "No test in scope ran (the changed tests are all out of scope" in out
+    assert "Not a pass." in out
+    assert report.main([*args, str(empty)]) == 3
+    assert "No test in scope ran (none is excluded)" in capsys.readouterr().out
+    # A test in scope that ran 20 times passes, with the exclusions listed beside it.
+    ran = junit(tmp_path / "r.xml", [(f"t[{i}-20]", "pass") for i in range(1, 21)])
+    args = ["--repeat-count", "20", "--expect-runs", "20", "--require-pass"]
+    assert report.main([*args, "--excluded", str(excluded), str(ran)]) == 0
+    assert "- `pkg.tests.test_n::test_downloads`" in capsys.readouterr().out
+
+
+def test_id_lists_that_cannot_show_the_selection_fail(
+    report: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The id lists are how a test that never ran is found. Lists read wrong (empty, say,
+    if pytest's output changed) or differing between sessions would hide one: exit 3."""
+    f = junit(tmp_path / "f.xml", [("test_a[1-1]", "pass"), ("test_b[1-1]", "pass")])
+    good = tmp_path / "good.txt"
+    good.write_text("m.py::test_a\nm.py::test_b\n")
+    args = ["--repeat-count", "1", "--expect-runs", "1", "--require-pass"]
+    assert report.main([*args, "--expect-ids", str(good), "--expect-ids", str(good), str(f)]) == 0
+    capsys.readouterr()
+    empty = tmp_path / "empty.txt"
+    empty.write_text("2 tests collected in 0.01s\n")
+    assert report.main([*args, "--expect-ids", str(empty), str(f)]) == 3
+    assert "2 tests in the JUnit files are in no selected-test list" in capsys.readouterr().out
+    short = tmp_path / "short.txt"
+    short.write_text("m.py::test_a\n")
+    assert report.main([*args, "--expect-ids", str(good), "--expect-ids", str(short), str(f)]) == 3
+    assert "the sessions' selected-test lists differ (sizes [1, 2])" in capsys.readouterr().out
+    x1, x2 = tmp_path / "x1.txt", tmp_path / "x2.txt"
+    x1.write_text("n.py::test_net\n")
+    x2.write_text("")
+    lists = ["--expect-ids", str(good), "--excluded", str(x1), "--excluded", str(x2)]
+    assert report.main([*args, *lists, str(f)]) == 3
+    assert "the sessions' excluded-test lists differ" in capsys.readouterr().out
 
 
 def uses_step(job: dict[str, Any], action: str) -> dict[str, Any]:
@@ -111,14 +228,16 @@ def test_flake_sessions_run_one_session_per_job() -> None:
     assert session["strategy"]["matrix"]["session"] == list(range(1, 11))
     assert session["strategy"]["fail-fast"] is False
     assert session["env"]["SESSION"] == "${{ matrix.session }}"
-    assert session["timeout-minutes"] <= 12
+    # Set-up, the main run (420 s + 60 s to stop) and the perf run (240 s + 30 s) fit: a
+    # job cancelled at its limit uploads nothing.
+    assert 2 * 60 + 420 + 60 + 240 + 30 <= session["timeout-minutes"] * 60 <= 18 * 60
     cmd = runs(session)
     assert "for i in" not in cmd, "a session job runs one pytest session, not a loop"
     assert '--count 2 --repeat-scope session"' in cmd
     assert "-n auto $repeat" in cmd and "$FLAKE_FILES" in cmd
     # Changed `podroot` files are repeated too (pytest.ini deselects them by default), and
     # a missing Docker fails them instead of skipping them.
-    assert "-m 'not network and not acceptance'" in cmd
+    assert "-m 'not network and not acceptance and not perf'" in cmd
     assert session["env"]["LOOM_TEST_REQUIRE_DOCKER"] == "1"
     assert '--junitxml="flake-$SESSION.xml"' in cmd
     assert "timeout -k 60 -s INT 420 " in cmd
@@ -126,7 +245,12 @@ def test_flake_sessions_run_one_session_per_job() -> None:
     upload = uses_step(session, "actions/upload-artifact")
     assert upload["if"] == "${{ !cancelled() }}"
     assert upload["with"]["name"] == "flake-session-${{ matrix.session }}"
-    assert upload["with"]["path"] == "flake-${{ matrix.session }}.xml"
+    assert upload["with"]["path"].splitlines() == [
+        "flake-${{ matrix.session }}.xml",
+        "flake-perf-${{ matrix.session }}.xml",
+        "flake-ids-${{ matrix.session }}.txt",
+        "flake-excluded-${{ matrix.session }}.txt",
+    ]
 
 
 def test_pod_scripts_job_runs_the_podroot_test_and_requires_docker() -> None:
@@ -147,12 +271,94 @@ def test_flake_check_reports_over_all_sessions() -> None:
     assert download["with"]["merge-multiple"] is True
     assert download["with"]["path"] == "junit"
     rep = runs(check)
-    assert 'args="--repeat-count 2 --expect-runs 20"' in rep
-    assert "flaky_report.py $args" in rep and "junit/flake-*.xml" in rep
+    assert 'args="--repeat-count 2 --expect-runs 20 --require-pass"' in rep
+    assert "flaky_report.py $args" in rep and "junit/flake-[0-9]*.xml" in rep
+    assert "junit/flake-perf-*.xml" in rep and "junit/flake-ids-*.txt" in rep
     assert '[ "$SESSIONS" != success ]' in rep
     reporting = [s for s in check["steps"] if "flaky_report.py" in str(s.get("run") or "")]
     assert len(reporting) == 1
     assert (reporting[0].get("env") or {}).get("SESSIONS") == "${{ needs.flake-session.result }}"
+
+
+def test_the_flake_gate_fails_where_it_used_to_warn() -> None:
+    """A run short of 20 is a failure, never a warning (audit 2.14, 2026-12-05): a session
+    at its time limit fails its job, fewer than 10 sessions' files fail the check, and the
+    report fails short tests and any failed run. 10 sessions x `--count 2` is the 20."""
+    jobs = load("ci.yml")["jobs"]
+    session, check = jobs["flake-session"], jobs["flake-check"]
+    for job in (session, check):
+        assert "::warning::" not in runs(job)
+    cmd = runs(session)
+    assert '124|137) echo "::error::' in cmd and "failed=1" in cmd and "exit $failed" in cmd
+    sessions = len(session["strategy"]["matrix"]["session"])
+    count = int(re.search(r"--count (\d+) ", cmd).group(1))  # type: ignore[union-attr]
+    rep = runs(check)
+    expect = int(re.search(r"--expect-runs (\d+)", rep).group(1))  # type: ignore[union-attr]
+    assert sessions * count == expect == 20
+    for files in ("sessions", "perf", "ids"):
+        assert f"[ ${{#{files}[@]}} -lt {sessions} ]" in rep
+    assert "--expect-ids" in rep and "--excluded" in rep
+
+
+def test_the_id_lists_select_exactly_what_the_runs_select() -> None:
+    """flake-check judges the runs by the lists: the selected list's marker expression
+    must select exactly the tests the main run or the perf run selects (no test in
+    both), and the excluded list's exactly the rest. Checked over every combination of
+    the markers the expressions name, as pytest evaluates them."""
+    from _pytest.mark.expression import Expression
+
+    cmd = runs(load("ci.yml")["jobs"]["flake-session"])
+
+    def expr(pattern: str) -> Expression:
+        (found,) = re.findall(pattern, cmd)
+        return Expression.compile(found)
+
+    selected = expr(r"collect \"flake-ids-\$SESSION\.txt\" '([^']+)'")
+    excluded = expr(r"collect \"flake-excluded-\$SESSION\.txt\" '([^']+)'")
+    main = expr(r"-m '([^']+)' --junitxml=\"flake-\$SESSION\.xml\"")
+    perf = expr(r"-m '([^']+)' --junitxml=\"flake-perf-\$SESSION\.xml\"")
+    markers = ("network", "acceptance", "perf", "podroot", "postgres")
+    for bits in range(2 ** len(markers)):
+        have = {m for i, m in enumerate(markers) if bits >> i & 1}
+
+        def has(name: str, **_: object) -> bool:
+            return name in have  # noqa: B023 (used at once, in this iteration)
+
+        in_main, in_perf = main.evaluate(has), perf.evaluate(has)
+        assert not (in_main and in_perf), have
+        assert selected.evaluate(has) == (in_main or in_perf), have
+        assert excluded.evaluate(has) == (not selected.evaluate(has)), have
+    assert len(re.findall(r"^\s*collect \"", cmd, re.M)) == 2, "one collection per list"
+
+
+def test_perf_tests_run_alone() -> None:
+    """Timing benchmarks (marker `perf`) never share the CPU with the parallel suite and
+    measure once (audit 2.15): deselected by default, run in their own step after the
+    suite, in flake-check after the CPU load stops, and in the flake hunt; a skip or an
+    empty selection is not a pass."""
+    ini = (ROOT / "pytest.ini").read_text()
+    deselect = "-m 'not network and not acceptance and not podroot and not perf'"
+    assert f"addopts = --dist loadgroup {deselect}" in ini
+    assert re.search(r"^    perf: ", ini, re.M), "marker `perf` is not registered"
+    bench = load("ci.yml")["jobs"]["bench"]
+    steps = [str(s.get("run") or "") for s in bench["steps"]]
+    suite = steps.index("uv run pytest -q -n auto")
+    (perf,) = [i for i, r in enumerate(steps) if "-m perf" in r]
+    assert perf > suite
+    assert "uv run pytest -q -n 0 -m perf --junitxml=perf.xml" in steps[perf]
+    assert "flaky_report.py --expect-runs 1 --require-pass" in steps[perf]
+    cmd = runs(load("ci.yml")["jobs"]["flake-session"])
+    perf_run = cmd.index("-m 'perf and not network and not acceptance'")
+    assert cmd.index("kill $hogs") < cmd.index("wait\n") < perf_run
+    assert "-n 0 $repeat" in cmd[perf_run - 200 : perf_run]
+    assert '--junitxml="flake-perf-$SESSION.xml"' in cmd
+    hunt = runs(load("flake-hunt.yml")["jobs"]["suite"])
+    assert "pytest -q -n 0 -m perf --junitxml=junit-perf.xml" in hunt
+    report_job = runs(load("flake-hunt.yml")["jobs"]["report"])
+    assert "--expect-runs 3 --require-pass" in report_job and "junit-perf.xml" in report_job
+    overhead = (ROOT / "services/gateway/tests/test_gateway_overhead.py").read_text()
+    assert "pytest.mark.perf" in overhead
+    assert "ATTEMPTS" not in overhead and "min(" not in overhead
 
 
 def test_flake_jobs_pin_actions_by_commit() -> None:
@@ -182,6 +388,11 @@ def test_pytest_randomly_only_in_the_flake_hunt() -> None:
     report_job = hunt["jobs"]["report"]
     assert report_job["permissions"]["issues"] == "write"
     assert "gh issue create" in runs(report_job) and "gh issue edit" in runs(report_job)
+    # The hunt's issue is found by its exact title, not as the newest `flaky-tests` issue
+    # (other issues carry the label; the hunt would overwrite one's body).
+    assert "--limit 1 \\" not in runs(report_job)
+    assert 'title="Flaky tests (weekly flake hunt)"' in runs(report_job)
+    assert "select(.title ==" in runs(report_job)
 
 
 def test_acceptance_idle_stop_outlasts_m1s_longest_request_gap() -> None:

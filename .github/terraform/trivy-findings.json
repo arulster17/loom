@@ -1,0 +1,268 @@
+{
+  "about": "trivy config FAIL findings per resource, without the ignore file (gate audit 2.18; CI job terraform, scripts/trivy_pin.py). Every entry also needs its check ID and file in .github/terraform/trivyignore.yaml. A finding not listed here fails CI until the user has reviewed it by name.",
+  "reviews": {
+    "user-2026-11-19": "Accepted for M3, test mode only, by the user on 2026-11-19: recorded in 8e45933 ('trivy: the 13 findings accepted in .github/terraform/trivyignore.yaml') and docs/phase1-m3-acceptance.md (trivy on infra 2a52a13). CI checks the label: trivy must report the same finding on 2a52a13's tree. To review again before live mode: LM11.",
+    "pending-LM11": "NOT reviewed by the user: muted since M4 by the file-scoped ignore entries (1b27f47, 80dc7c0). Listed for the user's review in infra/aws/platform/README.md (LM11). Passing CI is not an acceptance."
+  },
+  "stacks": {
+    "infra/aws/platform": {
+      "targets": [
+        ".",
+        "alarms.tf",
+        "ec2.tf",
+        "ecr.tf",
+        "iam.tf",
+        "network.tf",
+        "rds.tf",
+        "reaper_serving.tf",
+        "s3.tf",
+        "secrets.tf",
+        "tests/fixtures/source_scan"
+      ],
+      "findings": [
+        {
+          "id": "AWS-0017",
+          "target": "ec2.tf",
+          "resource": "aws_cloudwatch_log_group.platform",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0017",
+          "target": "ec2.tf",
+          "resource": "aws_cloudwatch_log_group.prometheus",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0017",
+          "target": "reaper_serving.tf",
+          "resource": "aws_cloudwatch_log_group.serving_reaper",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0027",
+          "target": "ec2.tf",
+          "resource": "aws_ebs_volume.data",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0033",
+          "target": "ecr.tf",
+          "resource": "aws_ecr_repository.loom[\"gateway\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0033",
+          "target": "ecr.tf",
+          "resource": "aws_ecr_repository.loom[\"billing\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0033",
+          "target": "ecr.tf",
+          "resource": "aws_ecr_repository.loom[\"web\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0033",
+          "target": "ecr.tf",
+          "resource": "aws_ecr_repository.loom[\"poolmgr\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0033",
+          "target": "ecr.tf",
+          "resource": "aws_ecr_repository.loom[\"devstack\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0033",
+          "target": "ecr.tf",
+          "resource": "aws_ecr_repository.loom[\"caddy\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0066",
+          "target": "reaper_serving.tf",
+          "resource": "aws_lambda_function.serving_reaper",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0089",
+          "target": "s3.tf",
+          "resource": "aws_s3_bucket.leases",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0089",
+          "target": "s3.tf",
+          "resource": "aws_s3_bucket.releases",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0090",
+          "target": "s3.tf",
+          "resource": "aws_s3_bucket.leases",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0090",
+          "target": "s3.tf",
+          "resource": "aws_s3_bucket.releases",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0095",
+          "target": "alarms.tf",
+          "resource": "aws_sns_topic.alerts",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"stripe\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"auth\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"internal-token\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"app-db-password\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"redis\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"pod-ca\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"poolmgr-client\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"ses-smtp\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"grafana\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"serving-runpod-key\"]",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"pod-ca-next\"]",
+          "review": "pending-LM11"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"poolmgr-runpod-key\"]",
+          "review": "pending-LM11"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"poolmgr-ssh\"]",
+          "review": "pending-LM11"
+        },
+        {
+          "id": "AWS-0098",
+          "target": "secrets.tf",
+          "resource": "aws_secretsmanager_secret.platform[\"poolmgr-lease-writer\"]",
+          "review": "pending-LM11"
+        },
+        {
+          "id": "AWS-0104",
+          "target": "network.tf",
+          "resource": "aws_security_group.instance",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0132",
+          "target": "s3.tf",
+          "resource": "aws_s3_bucket_server_side_encryption_configuration.leases",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0132",
+          "target": "s3.tf",
+          "resource": "aws_s3_bucket_server_side_encryption_configuration.releases",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0133",
+          "target": "rds.tf",
+          "resource": "aws_db_instance.platform",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0143",
+          "target": "iam.tf",
+          "resource": "aws_iam_user.ses_smtp",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0143",
+          "target": "iam.tf",
+          "resource": "aws_iam_user.poolmgr_lease_writer",
+          "review": "pending-LM11"
+        },
+        {
+          "id": "AWS-0178",
+          "target": "network.tf",
+          "resource": "aws_vpc.platform",
+          "review": "user-2026-11-19"
+        }
+      ]
+    },
+    "infra/aws/state": {
+      "targets": [
+        ".",
+        "main.tf"
+      ],
+      "findings": [
+        {
+          "id": "AWS-0089",
+          "target": "main.tf",
+          "resource": "aws_s3_bucket.state",
+          "review": "user-2026-11-19"
+        },
+        {
+          "id": "AWS-0132",
+          "target": "main.tf",
+          "resource": "aws_s3_bucket_server_side_encryption_configuration.state",
+          "review": "user-2026-11-19"
+        }
+      ]
+    }
+  }
+}

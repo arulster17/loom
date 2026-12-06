@@ -38,12 +38,21 @@ jobs:
       - run: uv run mypy services/platform_common/src services/podproxy/src services/devstack/src
       - run: uv run mypy services/platform_common/src services/poolmgr/src
       - run: uv run pytest -q -n auto
+      # Timing benchmarks (marker `perf`, deselected by default) run alone after the suite,
+      # in one process: one measurement each, no retries, no other tests sharing the CPU.
+      # The report fails unless every selected test ran and passed (a skip is not a pass);
+      # an empty selection (the marker lost) is pytest's exit 5 and fails the step too.
+      - name: Perf tests alone
+        run: |
+          uv run pytest -q -n 0 -m perf --junitxml=perf.xml
+          python3 scripts/flaky_report.py --expect-runs 1 --require-pass --title "Perf tests" perf.xml
 
   # Flake check (plan R15): the test files a PR adds or changes, each test repeated 20
-  # times (pytest-repeat) under deliberate CPU load; fails if any test both passed and
-  # failed. `flake-files` finds them; `flake-session` runs the 20 runs as 10 parallel
-  # jobs of one pytest session each, and `flake-check` reports over all their JUnit
-  # files. Both are skipped when there are none.
+  # times (pytest-repeat) under deliberate CPU load, `perf` tests 20 times alone; fails if
+  # any test failed a run, or ran (passed or failed; a skip is not a run) fewer than 20
+  # times. `flake-files` finds them; `flake-session` runs the 20 runs as 10 parallel jobs
+  # of one pytest session each, and `flake-check` reports over all their JUnit files. Both
+  # are skipped when there are none.
   flake-files:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -67,7 +76,9 @@ jobs:
     needs: flake-files
     if: needs.flake-files.outputs.files != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    # Set-up (~2 min), the main run (7 min + 1 min to stop), the perf run (4 min + 30 s):
+    # a job cancelled at this limit uploads nothing, so it must stay above their sum.
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
@@ -103,40 +114,74 @@ jobs:
       - run: uv sync --frozen
       # 20 runs per test: 10 pytest sessions of `--count 2`, one per job, in parallel.
       # Separate sessions, because pytest-repeat's copies share one module-scoped fixture
-      # (an e2e module's whole bench run): each session samples it again. One busy loop
-      # per CPU next to `-n auto`'s workers gives each test about half the CPU it would
-      # get alone. A session stops at the 7-minute limit (SIGINT; what its JUnit file
-      # holds still counts, and the report warns about tests short of 20 runs). A failing
-      # test does not fail this job: flake-check judges. `-m` selects `podroot` tests too
-      # (pytest.ini deselects them by default), so a changed pod-scripts container test is
-      # repeated like any other. Exit 5: every changed test is network/acceptance, nothing
-      # to repeat.
-      - name: Changed tests x2 under CPU load
+      # (an e2e module's whole bench run): each session samples it again.
+      # First the lists flake-check judges by, one collection each: every test the two runs
+      # select (`not network and not acceptance`, exactly the main run's selection plus the
+      # perf run's; each must run 20 times; one missing from every JUnit file ran 0 times)
+      # and the ones out of scope (network, acceptance: named in the report as not
+      # flake-checked).
+      # Then the main run: one busy loop per CPU next to `-n auto`'s workers gives each
+      # test about half the CPU it would get alone. Then the `perf` run (timing benchmarks,
+      # deselected from the main run): alone, one process, no load. `-m` selects `podroot`
+      # tests too (pytest.ini deselects them by default), so a changed pod-scripts
+      # container test is repeated like any other. A failing test does not fail this job
+      # (flake-check judges); a run that hits its time limit does, after both runs and the
+      # upload: its tests ran fewer than 20 times, and the fix is to split the PR or add
+      # sessions, never fewer runs. Exit 5: that run selected nothing.
+      - name: Changed tests x2 under CPU load, then perf tests x2 alone
         run: |
+          set +e
+          collect() {
+            .venv/bin/python -m pytest -q --collect-only -m "$2" $FLAKE_FILES > "$1.log"
+            status=$?
+            case $status in
+              0|5) grep -E '^[^[:space:]:]+\.py::' "$1.log" >> "$1" ;;
+              *) cat "$1.log"; echo "::error::session $SESSION: pytest --collect-only exited $status"; exit 1 ;;
+            esac
+          }
+          : > "flake-ids-$SESSION.txt"
+          : > "flake-excluded-$SESSION.txt"
+          collect "flake-ids-$SESSION.txt" 'not network and not acceptance'
+          collect "flake-excluded-$SESSION.txt" 'network or acceptance'
           for _ in $(seq "$(nproc)"); do sh -c 'while :; do :; done' & done
           hogs=$(jobs -p)
-          set +e
           repeat="--count 2 --repeat-scope session"
-          timeout -k 60 -s INT 420 .venv/bin/python -m pytest -q -n auto $repeat -m 'not network and not acceptance' --junitxml="flake-$SESSION.xml" $FLAKE_FILES
-          status=$?
+          timeout -k 60 -s INT 420 .venv/bin/python -m pytest -q -n auto $repeat -m 'not network and not acceptance and not perf' --junitxml="flake-$SESSION.xml" $FLAKE_FILES
+          main=$?
           kill $hogs
-          case $status in
-            0|1|5) ;;
-            124|137) echo "::warning::7-minute limit hit in session $SESSION; see the flake-check report" ;;
-            *) echo "pytest exited $status"; exit $status ;;
-          esac
+          wait
+          timeout -k 30 -s INT 240 .venv/bin/python -m pytest -q -n 0 $repeat -m 'perf and not network and not acceptance' --junitxml="flake-perf-$SESSION.xml" $FLAKE_FILES
+          perf=$?
+          failed=0
+          judge() {
+            case $2 in
+              0|1|5) ;;
+              124|137) echo "::error::session $SESSION: the $1 run hit its $3 limit, so its tests ran fewer than 20 times: split the PR or add sessions (never fewer runs)"; failed=1 ;;
+              *) echo "::error::session $SESSION: pytest exited $2 ($1 run)"; failed=1 ;;
+            esac
+          }
+          judge main "$main" 7-minute
+          judge perf "$perf" 4-minute
+          exit $failed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: flake-session-${{ matrix.session }}
-          path: flake-${{ matrix.session }}.xml
+          path: |
+            flake-${{ matrix.session }}.xml
+            flake-perf-${{ matrix.session }}.xml
+            flake-ids-${{ matrix.session }}.txt
+            flake-excluded-${{ matrix.session }}.txt
           if-no-files-found: ignore
           retention-days: 7
           overwrite: true
 
-  # The PR's verdict. Runs after failed or timed-out sessions too (their JUnit files
-  # still count), not when the run is cancelled. Fails on a flaky test, on a failed
-  # session job, or when no session wrote a JUnit file.
+  # The PR's verdict. Runs after failed or timed-out sessions too (their files still go
+  # into the report), not when the run is cancelled. Fails on any failed run of a test
+  # (flaky or failing every time), on a test that ran fewer than 20 times (skips do not
+  # count; a selected test no JUnit file holds ran 0 times), on fewer than 10 sessions'
+  # files, on a failed session job (a time limit hit), or when no session wrote a JUnit
+  # file. Tests out of scope (network, acceptance) are listed as not flake-checked.
   flake-check:
     needs: [flake-files, flake-session]
     if: ${{ !cancelled() && needs.flake-files.outputs.files != '' }}
@@ -149,19 +194,28 @@ jobs:
           pattern: flake-session-*
           merge-multiple: true
           path: junit
-      - name: Report tests that both passed and failed
+      - name: Report tests that failed a run or ran fewer than 20 times
         env:
           SESSIONS: ${{ needs.flake-session.result }}
         run: |
           shopt -s nullglob
-          files=(junit/flake-*.xml)
-          echo "${#files[@]} of 10 sessions wrote a JUnit file; flake-session: $SESSIONS"
-          if [ ${#files[@]} -eq 0 ]; then echo "::error::no JUnit file: every session was killed or failed"; exit 1; fi
-          if [ ${#files[@]} -lt 10 ]; then echo "::warning::only ${#files[@]} of 10 sessions wrote a JUnit file; see the report"; fi
-          args="--repeat-count 2 --expect-runs 20"
+          sessions=(junit/flake-[0-9]*.xml)
+          perf=(junit/flake-perf-*.xml)
+          ids=(junit/flake-ids-*.txt)
+          excluded=(junit/flake-excluded-*.txt)
+          echo "${#sessions[@]} of 10 sessions wrote a JUnit file (${#perf[@]} perf runs, ${#ids[@]} test lists); flake-session: $SESSIONS"
+          if [ ${#sessions[@]} -eq 0 ]; then echo "::error::no JUnit file: every session was killed or failed"; exit 1; fi
+          lists=()
+          for f in "${ids[@]}"; do lists+=(--expect-ids "$f"); done
+          for f in "${excluded[@]}"; do lists+=(--excluded "$f"); done
+          args="--repeat-count 2 --expect-runs 20 --require-pass"
           title="Flake check: changed tests x20"
-          python3 scripts/flaky_report.py $args --title "$title" "${files[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/flaky_report.py $args --title "$title" "${lists[@]}" "${sessions[@]}" "${perf[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
           status=${PIPESTATUS[0]}
+          if [ ${#sessions[@]} -lt 10 ] || [ ${#perf[@]} -lt 10 ] || [ ${#ids[@]} -lt 10 ]; then
+            echo "::error::every session must report: only ${#sessions[@]} of 10 JUnit files, ${#perf[@]} of 10 perf JUnit files, ${#ids[@]} of 10 test lists"
+            exit 1
+          fi
           if [ "$SESSIONS" != success ]; then echo "::error::a flake-session job failed: see its log"; exit 1; fi
           exit "$status"
 
@@ -341,7 +395,8 @@ jobs:
   # agents' image (hashicorp/terraform:1.16.7@sha256:c9c77f5b9820832cbc7b88d16df406ac6e75fee5a9077e5437db0c54e5ff33e3);
   # tflint and trivy (its embedded checks, no update) as images by version and digest; the
   # AWS ruleset by version (.github/terraform/tflint.hcl; tflint checks its signature).
-  # Accepted trivy findings: .github/terraform/trivyignore.yaml only; inline ignore
+  # Accepted trivy findings: .github/terraform/trivyignore.yaml only, and each one per
+  # resource in .github/terraform/trivy-findings.json (gate audit 2.18); inline ignore
   # comments fail the job (A11). Each stack's .terraform.lock.hcl must hold the hashes of
   # every platform (`terraform providers lock -platform=linux_amd64 -platform=linux_arm64
   # -platform=windows_amd64 -platform=darwin_arm64`): with a lock made on one machine only,
@@ -400,6 +455,27 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" "$TRIVY_IMAGE" config
           --skip-check-update --skip-dirs '**/.terraform' --exit-code 1
           --ignorefile /repo/.github/terraform/trivyignore.yaml "/repo/$STACK"
+      # Gate audit 2.18: an ignore entry matches a check ID and a file, so a new resource in
+      # an accepted file was muted with no review. Without the ignore file, trivy's FAIL
+      # findings per resource must equal .github/terraform/trivy-findings.json, the files it
+      # scanned must equal the pinned ones, and a finding labelled as the user's acceptance
+      # must be one trivy reports on the tree the user accepted (2a52a13, 2026-11-19), in a
+      # check ID and file that tree's ignore file names (the 13 entries the user accepted).
+      # `--exit-code 0`: findings do not fail trivy here (the pin judges them); an error does.
+      - name: trivy findings per resource against the pin (no ignore file)
+        run: |
+          accepted=2a52a13b44466b7db4595a25b8ec3aad6f0cfb71
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth 1 origin "$accepted"
+          mkdir -p "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/trivy"
+          git -C "$GITHUB_WORKSPACE" archive "$accepted" "$STACK" | tar -x -C "$RUNNER_TEMP/accepted"
+          scan() {
+            docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP:/runner" "$TRIVY_IMAGE" config --skip-check-update --skip-dirs '**/.terraform' --include-non-failures --format json --exit-code 0 --output "/runner/trivy/$2.json" "$1"
+          }
+          scan "/repo/$STACK" head
+          scan "/runner/accepted/$STACK" accepted
+          git -C "$GITHUB_WORKSPACE" show "$accepted:.github/terraform/trivyignore.yaml" > "$RUNNER_TEMP/trivy/accepted-trivyignore.yaml"
+          pins="$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json"
+          python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK" --pins "$pins" --accepted "$RUNNER_TEMP/trivy/accepted.json" --accepted-ignore "$RUNNER_TEMP/trivy/accepted-trivyignore.yaml" "$RUNNER_TEMP/trivy/head.json"
 
   # A15 (docs/phase1-m3-spec.md §13): the production compose stack (deploy/compose.prod.yml
   # with local images, a TLS Postgres standing in for RDS, a throwaway CA) comes up in

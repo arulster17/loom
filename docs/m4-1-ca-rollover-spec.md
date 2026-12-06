@@ -245,6 +245,10 @@ Rendering and recreate:
   `loom/platform/*`; no IAM edit. `platform_strength.tftest.hcl` iterates all keys.
 - Wording: README.md:16 and `.github/terraform/trivyignore.yaml:59` ten become eleven;
   M3 spec §14 Secrets Manager 12 secrets $4.80 becomes 13, $5.20 (+$0.40 a month).
+  (Gate audit 2.18, 2026-12-05: "ten become eleven" widened the user's acceptance of
+  AWS-0098 to `pod-ca-next` with no review by the user. It is pending, LM11: listed in
+  `infra/aws/platform/README.md` "Muted since M4" and pinned `pending-LM11` in
+  `.github/terraform/trivy-findings.json`.)
 
 ## Contract changes (`docs/phase1-contracts.md`)
 

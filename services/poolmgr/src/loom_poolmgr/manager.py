@@ -69,6 +69,14 @@ retried while demand lasts, `capacity.backoff_s[n]` after the n-th consecutive r
 (the last step repeats); the pool says `unavailable` / `no_capacity` with that step as
 `retry_after_s` while nothing is in flight.
 
+**Publishing the pool hash.** Every change to a model's pods, holds or capacity is followed
+by a publish of its hash, and the publishes for one model are serialized: each computes the
+state once it holds the model's lock and writes it before letting the next one in. So a
+state computed earlier (a tick's `warming` while a create was in flight) can never land
+after a later one (that create's `no_capacity`, or a pod's `ready`); after the last write
+the hash is the in-memory state. A write that fails or takes longer than
+`PUBLISH_TIMEOUT_S` is logged and left to the next publish (the next tick at the latest).
+
 **Admin commands** (`loom-poolmgr drain|stop|reset`, another process) are pushed as JSON
 onto the Redis list `admin_queue` (default `ADMIN_QUEUE`; `{"op": "drain", "pod_id":
 ...}`, `{"op": "stop", "model": ...}`, `{"op": "reset", "model": ...}`, and the dev-only
@@ -172,6 +180,9 @@ HEALTH_TIMEOUT_S = 5.0
 PROBE_TIMEOUT_S = 60.0
 # Warming's Retry-After floor (§7).
 WARMING_FLOOR_S = 15
+# One pool-hash write (real seconds): a hung Redis must not hold the model's publish lock,
+# which every create and bootstrap task of the model waits on.
+PUBLISH_TIMEOUT_S = 10.0
 CRASH_WINDOW_S = 3600.0
 # serving_pods.failure values that are not a pod failing (they never count toward the
 # crash loop).
@@ -491,6 +502,8 @@ class PoolManager:
         self._own_http = http is None
         self._pods: dict[uuid.UUID, _Pod] = {}
         self._holds: dict[str, str] = {}
+        # One per model: pool-hash writes for a model are serialized (see `_publish`).
+        self._publish_locks: dict[str, asyncio.Lock] = {}
         self._failures: dict[str, list[float]] = {}
         self._capacity: dict[str, _Capacity] = {}
         self._last_demand: dict[str, float] = {}
@@ -1205,12 +1218,24 @@ class PoolManager:
         return PoolState(model, "cold", served.cold_start_estimate_s)
 
     async def _publish(self, model: str, now: float | None = None) -> None:
-        state = self._pool_state(model, self.clock() if now is None else now)
-        self.metrics.set_pool_reason(model, state.reason)
-        try:
-            await set_pool(self.redis, state)
-        except Exception as e:
-            log.error("writing the pool hash of %s failed: %s", model, _describe(e))
+        """Write the model's pool hash. The state is computed only once this call holds
+        the model's lock, and written before the lock is released: a tick's publish and a
+        task's (a create failing for capacity, a pod becoming ready) each write the state
+        as it is when they write, in turn, so the last write is the current state. Without
+        the lock, a state computed before a change could be written after the change's
+        own publish and stay until the next tick (CI run 44883606259: `warming` 60 after
+        a 4th refused create)."""
+        lock = self._publish_locks.get(model)
+        if lock is None:
+            lock = self._publish_locks[model] = asyncio.Lock()
+        async with lock:
+            at = self.clock() if now is None else max(now, self.clock())
+            state = self._pool_state(model, at)
+            self.metrics.set_pool_reason(model, state.reason)
+            try:
+                await asyncio.wait_for(set_pool(self.redis, state), PUBLISH_TIMEOUT_S)
+            except Exception as e:
+                log.error("writing the pool hash of %s failed: %s", model, _describe(e))
 
     def _published_models(self) -> list[str]:
         models = list(self.config.models)
