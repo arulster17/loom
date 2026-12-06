@@ -24,9 +24,14 @@ C19 (docs/phase1-m4-spec.md §4, §5, §9 Q10).
   token travel on stdin (`M4_DATA`), never in argv (§7 "Secrets"; item d passes
   `--api-key` in argv, which M4 refuses).
 - C19: runbook-pod-ca.md steps 1-3 as MANUAL steps while a light canaried request loop
-  runs; failures per step with cause, the manager's adoption after each restart, the pod's
-  certificate issuer before and after the switch, and the trust-failure lines (B20's list)
-  in the gateway's and the manager's logs, counted, never printed.
+  runs (§9 Q11): 30 s of it before step 1 and after the last adoption must all succeed; a
+  failed request passes only as a 503 `model_unavailable` inside its step's measured
+  restart window (the recreated manager's StartedAt to the last pool read before the pod
+  showed up re-keyed, plus the gateway's 1 s pool cache). Also the manager's adoption after
+  each restart, the pod's certificate issuer before and after the switch, the trust-failure
+  lines (B20's list) in every manager's log (read before the next apply) and the
+  gateway's, its `upstream attempt failed` lines outside a window, and the pod proxy's
+  `TLS handshake with <EIP>` and `reload failed` lines: counted, never printed.
 
 The prepared request sets (P13) are read with `loom_devstack.m4_requests.load_set`, the
 reader of the layout `loom-m4-requests build` writes: it verifies `manifest.json` (a flat
@@ -47,6 +52,7 @@ import contextlib
 import csv
 import dataclasses
 import datetime as dt
+import hashlib
 import itertools
 import json
 import math
@@ -71,7 +77,7 @@ from loom_bench.loadgen.base import RunResult
 from loom_bench.metrics.summary import RunSummary, summarize_run
 from loom_bench.stats import percentile
 from loom_devstack import m4_c10_judge as judge
-from loom_devstack import m4_lab
+from loom_devstack import m4_items_tls, m4_lab
 from loom_devstack.acceptance import AcceptanceError, ItemResult, check, say
 from loom_devstack.m4_requests import RequestSet, RequestSetError, load_set
 from loom_devstack.m4_session import (
@@ -191,6 +197,15 @@ C11_ROTATE_EVERY = 20  # §9 Q10: new connections on both paths every 20 pairs (
 
 C19_LOOP_EVERY_S = 2.0  # the light request loop: one short canaried request every 2 s
 ADOPT_WAIT_S = 180.0  # after each step: the recreated manager re-keys and publishes the pod
+# §9 Q11: C19's measured restart windows. The pool is read every 0.25 s all through C19,
+# so a window's end (the last read before the pod showed up re-keyed, plus the gateway's
+# pool cache) is known to a quarter second.
+C19_ADOPT_POLL_S = 0.25
+POOL_CACHE_TTL_S = 1.0  # the gateway's pool cache (loom_poolmgr.manager.POOL_CACHE_TTL_S)
+C19_STEADY_S = 30.0  # before step 1 and after the last adoption: every request succeeds
+C19_MAX_IDLE_S = 30.0  # the loop never stalls longer (it would miss a restart window)
+C19_LOG_READS = 5  # a just-recreated container's log, read again (the same evidence)
+C19_LOG_EVERY_S = 2.0
 # B20's trust-failure markers (phase1-m3-spec.md, B20): in the gateway's `upstream attempt
 # failed` lines and the manager's TLS lines. Counted in the logs, never printed.
 TRUST_MARKERS = (
@@ -2112,28 +2127,49 @@ def c11(ctx: SessionCtx, res: ItemResult) -> None:
 
 class RequestLoop:
     """C19's light request loop: one short canaried request every `every_s`, sent from the
-    clock's `sleep` while the MANUAL steps wait. Records per step what was sent and each
-    failure with its cause (status and error code, never text)."""
+    clock's `sleep` while the MANUAL steps and the adoption waits run. Records every
+    request with its step, its send and answer times (the box's clock, the one `docker
+    inspect` and the manager's pool use) and, for a failure, its status and error code
+    (never text)."""
 
     def __init__(self, ctx: SessionCtx, every_s: float = C19_LOOP_EVERY_S) -> None:
         self.ctx = ctx
         self.every_s = every_s
         self.step = 0
         self.last = -math.inf
-        self.sent: Counter[int] = Counter()
-        self.ok: Counter[int] = Counter()
-        self.failures: list[dict[str, Any]] = []
+        self.requests: list[dict[str, Any]] = []
+        # The pool as the gateway reads it, every tick: (time, replica id, token hash).
+        self.pool_obs: list[tuple[dt.datetime, str | None, str | None]] = []
+
+    def observe(self) -> None:
+        rep = self.ctx.ready_replica()
+        self.pool_obs.append(
+            (self.ctx.clock.now(), None if rep is None else rep.get("id"), token_hash(rep))
+        )
 
     def tick(self) -> None:
+        self.observe()
         if self.ctx.clock.monotonic() - self.last >= self.every_s:
             self.send()
+
+    def adopted_at(
+        self, after: dt.datetime, pod_id: str | None, old: str | None
+    ) -> tuple[dt.datetime, dt.datetime] | None:
+        """(the last read before the pod showed up re-keyed, the first read that showed
+        it), both after `after`; None when it never showed up."""
+        for i, (at, rid, h) in enumerate(self.pool_obs):
+            if at >= after and rid == pod_id and h is not None and h != old:
+                if i == 0 or self.pool_obs[i - 1][0] < after:
+                    return None  # no read between the prompt and the adoption
+                return self.pool_obs[i - 1][0], at
+        return None
 
     def send(self) -> None:
         ctx = self.ctx
         self.last = ctx.clock.monotonic()
-        self.sent[self.step] += 1
-        at = ctx.clock.now().isoformat()
         prompt = f"{ctx.canary()} Reply with ok."
+        rec: dict[str, Any] = {"step": self.step, "sent_at": ctx.clock.now()}
+        self.requests.append(rec)
         try:
             r = ctx.http.post(
                 "/chat/completions",
@@ -2144,33 +2180,39 @@ class RequestLoop:
                 },
             )
         except Exception as e:
-            self.failures.append(
-                {"step": self.step, "at": at, "status": None, "cause": type(e).__name__}
-            )
+            rec.update(answered_at=ctx.clock.now(), status=None, code=None, cause=type(e).__name__)
             return
+        rec.update(answered_at=ctx.clock.now(), status=r.status_code, code=None)
         if r.status_code == 200:
-            self.ok[self.step] += 1
             return
-        code = None
         with contextlib.suppress(ValueError, AttributeError, TypeError):
-            code = (r.json().get("error") or {}).get("code")
-        if r.status_code == 503 and code == "model_unavailable":
-            cause = "manager restart gap (503 model_unavailable)"
-        else:
-            cause = f"HTTP {r.status_code} {code}"
-        self.failures.append({"step": self.step, "at": at, "status": r.status_code, "cause": cause})
+            rec["code"] = (r.json().get("error") or {}).get("code")
+        rec["cause"] = f"HTTP {r.status_code} {rec['code']}"
+
+    @property
+    def failures(self) -> list[dict[str, Any]]:
+        return [r for r in self.requests if r.get("status") != 200]
 
     def summary(self) -> dict[str, Any]:
-        steps = sorted(set(self.sent) | {f["step"] for f in self.failures})
+        steps = sorted({r["step"] for r in self.requests})
         return {
             str(s): {
-                "sent": self.sent[s],
-                "ok": self.ok[s],
-                "failed": sum(1 for f in self.failures if f["step"] == s),
+                "sent": sum(1 for r in self.requests if r["step"] == s),
+                "ok": sum(1 for r in self.requests if r["step"] == s and r.get("status") == 200),
+                "failed": sum(1 for r in self.failures if r["step"] == s),
                 "causes": dict(Counter(f["cause"] for f in self.failures if f["step"] == s)),
             }
             for s in steps
         }
+
+    def max_idle_s(self) -> float:
+        """The longest stretch with no request in flight or due (an answer to the next
+        send), seconds: a stalled loop would cover no restart window."""
+        gaps = [
+            (b["sent_at"] - a["answered_at"]).total_seconds()
+            for a, b in itertools.pairwise(self.requests)
+        ]
+        return round(max(gaps, default=0.0), 3)
 
 
 class _LoopClock:
@@ -2188,30 +2230,66 @@ class _LoopClock:
         return float(self.inner.monotonic())
 
     def sleep(self, seconds: float) -> None:
-        self.inner.sleep(seconds)
-        self.tick()
+        """In steps of `C19_ADOPT_POLL_S`, the loop ticking after each: the pool is read
+        four times a second all through C19, so a restart window's end is known to that."""
+        left = seconds
+        while left > 0:
+            step = min(C19_ADOPT_POLL_S, left)
+            self.inner.sleep(step)
+            left -= step
+            self.tick()
 
 
-def wait_adopted(ctx: SessionCtx, pod_id: str | None) -> float | None:
-    """Seconds until the model's ready replica is `pod_id` again (the recreated manager
-    adopted and re-keyed it), or None after `ADOPT_WAIT_S`."""
+def token_hash(rep: dict[str, Any] | None) -> str | None:
+    """A hash of the replica's pod token, held in memory to tell a re-keyed replica from
+    the old one; the token itself is never recorded."""
+    if rep is None or not rep.get("token"):
+        return None
+    return hashlib.sha256(str(rep["token"]).encode()).hexdigest()
+
+
+def wait_adopted(ctx: SessionCtx, pod_id: str | None, old_token: str | None) -> float | None:
+    """Seconds until the model's ready replica is `pod_id` again under a new pod token (the
+    recreated manager adopted and re-keyed it: the old entry, which stays in the hash until
+    the new manager's first publish, never counts), or None after `ADOPT_WAIT_S`."""
     t0 = ctx.clock.monotonic()
     while True:
         rep = ctx.ready_replica()
-        if rep is not None and rep.get("id") == pod_id:
-            return round(ctx.clock.monotonic() - t0, 1)
+        if rep is not None and rep.get("id") == pod_id and token_hash(rep) not in (None, old_token):
+            return round(ctx.clock.monotonic() - t0, 2)
         if ctx.clock.monotonic() - t0 >= ADOPT_WAIT_S:
             return None
-        ctx.sleep(2.0)
+        ctx.sleep(C19_ADOPT_POLL_S)
 
 
-def trust_failures(ctx: SessionCtx, since: dt.datetime) -> dict[str, Any]:
-    """B20's trust markers in the gateway's and the (current) manager's logs since
-    `since`: counts per marker, never a line."""
-    out: dict[str, Any] = {}
-    stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+def parse_docker_time(value: str) -> dt.datetime:
+    """`docker inspect`'s RFC 3339 time (nanoseconds, `Z`) as an aware datetime."""
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$", value)
+    if not m:
+        raise ValueError(f"not a docker time: {value!r}")
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    return dt.datetime.fromisoformat(f"{m.group(1)}.{frac}{zone}")
+
+
+def poolmgr_started(ctx: SessionCtx) -> dict[str, Any]:
+    """The poolmgr container's id and `.State.StartedAt` (box clock)."""
+    cid = ctx.poolmgr.container()
+    out, _ = DEPS.docker(ctx, "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", cid)
+    full, started = out.split()
+    return {"id": full, "started_at": parse_docker_time(started)}
+
+
+def scan_logs(ctx: SessionCtx, service: str, since: dt.datetime) -> str:
+    """The `service` container's log since `since`, read again (the same evidence) up to
+    `C19_LOG_READS` times when a read fails (a container just recreated). Raises when no
+    read succeeds."""
+    stamp = since.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     project = ctx.poolmgr.project
-    for service in ("gateway", "poolmgr"):
+    last: Exception | None = None
+    for n in range(C19_LOG_READS):
+        if n:
+            ctx.sleep(C19_LOG_EVERY_S)
         try:
             ids, _ = DEPS.docker(
                 ctx, "ps", "-q",
@@ -2221,11 +2299,39 @@ def trust_failures(ctx: SessionCtx, since: dt.datetime) -> dict[str, Any]:
             cids = ids.split()
             check(len(cids) == 1, f"{len(cids)} {service} containers")
             stdout, stderr = DEPS.docker(ctx, "logs", "--since", stamp, cids[0], timeout=120)
-            text = stdout + "\n" + stderr
-            out[service] = {m: text.count(m) for m in TRUST_MARKERS}
+            return stdout + "\n" + stderr
         except Exception as e:
-            out[service] = {"error": f"{type(e).__name__}: {e}"[:200]}
+            last = e
+    raise AcceptanceError(f"{service} logs not read: {type(last).__name__}: {last}"[:300])
+
+
+def trust_counts(text: str) -> dict[str, int]:
+    return {m: text.count(m) for m in TRUST_MARKERS}
+
+
+def upstream_failures(text: str, model: str) -> list[dict[str, Any]]:
+    """The gateway's `upstream attempt failed` lines for `model`: their times and replicas
+    (never the line or its error text)."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict) or doc.get("msg") != "upstream attempt failed":
+            continue
+        if doc.get("model") != model:
+            continue
+        ts = judge._ts(doc.get("ts"))
+        out.append({"at": ts, "request_id": doc.get("request_id"), "replica": doc.get("replica")})
     return out
+
+
+def in_window(start: dt.datetime, end: dt.datetime, windows: dict[int, Any]) -> bool:
+    return any(w is not None and w["start"] <= start and end <= w["end"] for w in windows.values())
 
 
 def _prompt(ctx: SessionCtx, n: int, name: str, what: str) -> str:
@@ -2239,14 +2345,41 @@ def _prompt(ctx: SessionCtx, n: int, name: str, what: str) -> str:
     )
 
 
+def _steady(ctx: SessionCtx, loop: RequestLoop, step: int) -> None:
+    """`C19_STEADY_S` of the loop with nothing changing (before step 1, after the last
+    adoption): every request must succeed."""
+    loop.step = step
+    t0 = ctx.clock.monotonic()
+    loop.send()
+    while ctx.clock.monotonic() - t0 < C19_STEADY_S:
+        ctx.sleep(C19_LOOP_EVERY_S)
+
+
 def c19(ctx: SessionCtx, res: ItemResult) -> None:
     """C19: one pod CA rollover (MANUAL runbook steps 1-3 via `ctx.manual`) with a light
-    canaried request loop (`ctx.canary()`)."""
+    canaried request loop (`ctx.canary()`).
+
+    Pass (§4 C19, §9 Q11; holds under either M4-1 option): every request before step 1
+    (`C19_STEADY_S` of them) and after the last adoption succeeds; a failed request passes
+    only if it is a 503 `model_unavailable` sent and answered inside the measured restart
+    window of its step, [S_n, E_n]: S_n the recreated poolmgr container's StartedAt (after
+    the step's prompt, a new container), E_n the last pool read that did not yet show the
+    pod re-keyed plus the gateway's pool cache (`POOL_CACHE_TTL_S`, 1 s). Each window holds
+    a request, the loop never idles over `C19_MAX_IDLE_S`, each apply exits 0 with its gate
+    passed, the pod is adopted (no new row), the pod's certificate switches to the new CA,
+    the manager trusts one CA after the drop, no trust marker in any manager's or the
+    gateway's log, no gateway `upstream attempt failed` line for the model outside a window,
+    and no `TLS handshake with <EIP> failed` or `reload failed` line in the pod proxy's log
+    (B20). A timeout mid-rollover is NOT RUN (the session does not pass)."""
     check(ctx.http is not None, "no public client")
     pod = ctx.ready_pod()
     rows_before = {r.id for r in ctx.rows(ctx.model)}
     since = ctx.clock.now()
     res.numbers["pod_id"] = pod.pod_id
+    problems: list[str] = []
+    eip = getattr(ctx.args, "elastic_ip", None)
+    if not eip:
+        problems.append("no --elastic-ip: the pod proxy's handshake lines cannot be matched")
     # Read before step 1; a failure here is recorded and the rollover still runs (the
     # switch check then rests on the signer alone).
     try:
@@ -2254,23 +2387,39 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
     except Exception as e:
         baseline = {"error": f"{type(e).__name__}: {e}"[:200]}
     res.numbers["baseline_cert"] = baseline
+    watch: Any = None
+    try:
+        watch = m4_items_tls.LogWatch(
+            ctx,
+            pod,
+            {"handshake": f"TLS handshake with {eip} ", "reload_failed": "reload failed"},
+        )
+    except Exception as e:
+        problems.append(f"the pod proxy's log not read before step 1: {type(e).__name__}")
+    pid0 = None if watch is None else watch.pid
+    try:
+        start = poolmgr_started(ctx)
+    except Exception as e:
+        start = None
+        problems.append(f"the poolmgr container's start not read: {type(e).__name__}")
     steps: list[dict[str, Any]] = []
     res.numbers["steps"] = steps
+    windows: dict[int, dict[str, Any] | None] = {}
+    proxy_reads: list[str] = []
     loop = RequestLoop(ctx)
     inner = ctx.clock
     ctx.clock = _LoopClock(inner, loop.tick)
-    problems: list[str] = []
     not_run: str | None = None
+    completed = False
+    previous = start
     try:
-        loop.send()  # step 0: before the rollover
+        _steady(ctx, loop, 0)  # step 0: before the rollover
         for n, name, what in C19_STEPS:
             loop.step = n
-            entry: dict[str, Any] = {
-                "step": n,
-                "name": name,
-                "started_at": ctx.clock.now().isoformat(),
-            }
+            prompted = ctx.clock.now()
+            entry: dict[str, Any] = {"step": n, "name": name, "started_at": prompted.isoformat()}
             steps.append(entry)
+            old_token = token_hash(ctx.ready_replica())
             try:
                 answer = ctx.manual(f"c19-step{n}", _prompt(ctx, n, name, what))
             except NotRun as e:
@@ -2283,45 +2432,151 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
             }
             # The apply recreated the manager's container: look it up again.
             ctx.poolmgr.forget()
-            entry["adopted_after_s"] = adopted = wait_adopted(ctx, pod.pod_id)
+            adopted = wait_adopted(ctx, pod.pod_id, old_token)
+            entry["adopted_after_s"] = adopted
+            seen = loop.adopted_at(prompted, pod.pod_id, old_token)
+            windows[n] = None
+            try:
+                now_start = poolmgr_started(ctx)
+            except Exception as e:
+                now_start = None
+                entry["poolmgr"] = {"error": type(e).__name__}
+                problems.append(
+                    f"step {n}: the manager's start not read: restart window not measured"
+                )
+            if now_start is not None:
+                entry["poolmgr_started_at"] = now_start["started_at"].isoformat()
+                recreated = now_start["started_at"] > prompted and (
+                    previous is None or now_start["id"] != previous["id"]
+                )
+                entry["poolmgr_recreated"] = recreated
+                if not recreated:
+                    problems.append(f"step {n}: the apply did not recreate the manager")
+                elif seen is None:
+                    if adopted is not None:
+                        problems.append(
+                            f"step {n}: the adoption's time not read: window not measured"
+                        )
+                else:
+                    last_absent, _ = seen
+                    windows[n] = w = {
+                        "start": now_start["started_at"],
+                        "end": last_absent + dt.timedelta(seconds=POOL_CACHE_TTL_S),
+                    }
+                    entry["window"] = {k: v.isoformat() for k, v in w.items()}
+                previous = now_start
             new_rows = [r.pod_id or r.id for r in ctx.rows(ctx.model) if r.id not in rows_before]
             entry["new_rows"] = len(new_rows)
             try:
                 entry["cert"] = pod_cert(ctx, pod)
             except Exception as e:
                 entry["cert"] = {"error": f"{type(e).__name__}: {e}"[:200]}
-            if answer.get("done") is not True or answer.get("apply_exit") not in (0, None):
+            # This manager's log, before the next apply recreates it (B20's markers).
+            try:
+                entry["poolmgr_trust"] = trust_counts(scan_logs(ctx, "poolmgr", prompted))
+            except AcceptanceError as e:
+                entry["poolmgr_trust"] = {"error": str(e)}
+            if watch is not None:
+                proxy_reads.append(_poll_watch(ctx, watch))
+            if answer.get("done") is not True or answer.get("apply_exit") != 0:
                 problems.append(
                     f"step {n} ({name}): not done (apply exit {answer.get('apply_exit')})"
                 )
                 break
-            if answer.get("gate") is False:
-                problems.append(f"step {n} ({name}): the operator's gate failed")
+            if answer.get("gate") is not True:
+                problems.append(f"step {n} ({name}): the operator's gate is {answer.get('gate')}")
             if adopted is None:
                 problems.append(
                     f"step {n}: the pod was not ready again within {ADOPT_WAIT_S:.0f} s"
                 )
             if new_rows:
                 problems.append(f"step {n}: new serving_pods rows {new_rows} (no adoption)")
-        loop.step = 4  # after step 3
-        loop.send()
+        else:  # every step answered and applied
+            completed = True
+            ctx.sleep(POOL_CACHE_TTL_S)  # the gateway's pool cache, after the last publish
+            _steady(ctx, loop, 4)  # after step 3
     finally:
         ctx.clock = inner
     res.numbers["requests"] = loop.summary()
-    res.numbers["failures"] = loop.failures[:100]
-    res.numbers["trust_failures"] = trust = trust_failures(ctx, since)
-    res.notes.append(
-        "requests: per step (0 before step 1, 4 after step 3); failures in the manager-restart"
-        " gaps are recorded with step and cause, as B20"
-    )
-    if not_run is not None:
-        raise NotRun(not_run)
-    for service, counts in trust.items():
+    res.numbers["failures"] = [
+        {k: (v.isoformat() if isinstance(v, dt.datetime) else v) for k, v in f.items()}
+        for f in loop.failures[:100]
+    ]
+    res.numbers["max_idle_s"] = idle = loop.max_idle_s()
+    try:
+        gw_text = scan_logs(ctx, "gateway", since)
+    except AcceptanceError as e:
+        gw_text = None
+        problems.append(str(e))
+    if watch is not None:
+        proxy_reads.append(_poll_watch(ctx, watch))
+        res.numbers["proxy_log"] = {
+            "counts": dict(watch.counts),
+            "rotated": watch.rotated,
+            "pid_before": pid0,
+            "pid_after": watch.pid,
+            "read_errors": [r for r in proxy_reads if r],
+        }
+    # Requests: a failure passes only inside its step's measured window.
+    for f in loop.failures:
+        win = windows.get(f["step"])
+        ok = (
+            f["step"] in (1, 2, 3)
+            and f.get("status") == 503
+            and f.get("code") == "model_unavailable"
+            and win is not None
+            and win["start"] <= f["sent_at"]
+            and f["answered_at"] <= win["end"]
+        )
+        if not ok:
+            problems.append(
+                f"step {f['step']}: a request failed outside a measured restart window"
+                f" ({f.get('cause')}, sent {f['sent_at'].isoformat()})"
+            )
+    for n, win in windows.items():
+        if win is None:
+            continue
+        if not any(win["start"] <= r["sent_at"] <= win["end"] for r in loop.requests):
+            problems.append(f"step {n}: no request inside the restart window: not measured")
+    if idle > C19_MAX_IDLE_S:
+        problems.append(f"the request loop idled {idle:.0f} s (> {C19_MAX_IDLE_S:.0f} s)")
+    for step in (0, 4) if completed else (0,):
+        sent = [r for r in loop.requests if r["step"] == step]
+        if len(sent) < C19_STEADY_S / C19_LOOP_EVERY_S:
+            problems.append(
+                f"step {step}: {len(sent)} requests, not the steady {C19_STEADY_S:.0f} s"
+            )
+    # Logs (B20): counts only.
+    trust: dict[str, Any] = {"poolmgr_steps": [s.get("poolmgr_trust") for s in steps]}
+    for s in steps:
+        counts = s.get("poolmgr_trust") or {}
         if "error" in counts:
-            problems.append(f"{service} logs not scanned: {counts['error']}")
+            problems.append(f"step {s['step']}: the manager's log not scanned ({counts['error']})")
         elif any(counts.values()):
-            problems.append(f"trust failures in the {service} log: {counts}")
-    by_step = {s["step"]: s for s in steps}
+            problems.append(f"step {s['step']}: trust failures in the poolmgr log: {counts}")
+    if gw_text is not None:
+        trust["gateway"] = gw = trust_counts(gw_text)
+        if any(gw.values()):
+            problems.append(f"trust failures in the gateway log: {gw}")
+        failed = upstream_failures(gw_text, ctx.model)
+        outside = [u for u in failed if u["at"] is None or not in_window(u["at"], u["at"], windows)]
+        trust["gateway_upstream_failures"] = {"total": len(failed), "outside": len(outside)}
+        if outside:
+            problems.append(
+                f"{len(outside)} gateway `upstream attempt failed` line(s) for {ctx.model}"
+                " outside a measured restart window"
+            )
+    res.numbers["trust_failures"] = trust
+    if watch is not None:
+        if any(proxy_reads):
+            problems.append(f"the pod proxy's log not read: {[r for r in proxy_reads if r][-1]}")
+        if watch.rotated or watch.pid != pid0:
+            problems.append(
+                f"the pod proxy's log rotated or the proxy restarted (pid {pid0} -> {watch.pid})"
+            )
+        if watch.counts["handshake"] or watch.counts["reload_failed"]:
+            problems.append(f"the pod proxy logged {dict(watch.counts)} during the rollover (B20)")
+    by_step = {s["step"]: s for s in steps if "answered_at" in s}  # the steps applied
     switched = (by_step.get(2) or {}).get("cert") or {}
     if "error" in baseline:
         problems.append(f"the pod's certificate before step 1 unread ({baseline['error']})")
@@ -2332,7 +2587,30 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
             problems.append("after the switch the pod's certificate is not from the signing CA")
     elif 2 in by_step:
         problems.append(f"after the switch: pod certificate unread ({switched.get('error')})")
-    dropped = (by_step.get(3) or {}).get("cert") or {}
-    if "trusted" in dropped and len(dropped["trusted"]) != 1:
-        problems.append(f"after the drop the manager trusts {len(dropped['trusted'])} CAs, not 1")
+    if 3 in by_step:
+        dropped = by_step[3].get("cert") or {}
+        if "trusted" not in dropped:
+            problems.append(f"after the drop: the manager's trust unread ({dropped.get('error')})")
+        elif len(dropped["trusted"]) != 1:
+            problems.append(
+                f"after the drop the manager trusts {len(dropped['trusted'])} CAs, not 1"
+            )
     check(not problems, "; ".join(problems))
+    if not_run is not None:  # nothing failed so far, but the rollover did not finish
+        raise NotRun(not_run)
+
+
+def _poll_watch(ctx: SessionCtx, watch: Any) -> str:
+    """One read of the pod proxy's log from where the last stopped, retried while the
+    recreated poolmgr container comes up (its offset kept: no line lost). Returns "" or
+    the last error."""
+    err = ""
+    for n in range(C19_LOG_READS):
+        if n:
+            ctx.sleep(C19_LOG_EVERY_S)
+        try:
+            watch.poll()
+            return ""
+        except Exception as e:
+            err = f"{type(e).__name__}"
+    return err
