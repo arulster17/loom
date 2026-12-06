@@ -980,6 +980,12 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         if start.started_at is None:
             start.started_at = now  # before the first create: every M4 row counts
             changed = True
+        if paid and start.balance_baseline_usd is None:
+            # §4 C18: the teardown reconciles M4's spend from here on against the
+            # balance's drop from this value (never an assumed $50).
+            start.balance_baseline_usd = Decimal(str(res.numbers["balance_usd"]))
+            start.balance_baseline_at = now
+            changed = True
         ctx.start = start
         if changed:
             ctx.start.save(ctx.acceptance_dir / START_FILE)

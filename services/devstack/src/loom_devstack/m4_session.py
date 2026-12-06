@@ -429,6 +429,10 @@ class M4Start:
     started_at: dt.datetime | None = None
     fp8_smoke_runs: list[SmokeRun] = field(default_factory=list)
     fp8_smoke_passed: bool = False
+    # The RunPod serving balance the first paid C0 recorded, and when (§4 C18: the
+    # teardown reconciles M4's spend since then against the balance's drop since then).
+    balance_baseline_usd: Decimal | None = None
+    balance_baseline_at: dt.datetime | None = None
 
     @property
     def smoke_micros(self) -> int:
@@ -447,7 +451,13 @@ class M4Start:
         one), and `passed` (the 70B's C0: the smoke passed, §3 step 3)."""
         ids = {r.run_id for r in given}
         runs = [r for r in self.fp8_smoke_runs if r.run_id not in ids] + list(given)
-        return M4Start(self.started_at, runs, self.fp8_smoke_passed or passed)
+        return M4Start(
+            self.started_at,
+            runs,
+            self.fp8_smoke_passed or passed,
+            self.balance_baseline_usd,
+            self.balance_baseline_at,
+        )
 
     @classmethod
     def load(cls, path: Path) -> M4Start:
@@ -458,12 +468,15 @@ class M4Start:
         if isinstance(smoke, dict):  # the first layout: one run
             smoke = [smoke]
         started = doc.get("started_at")
+        base = doc.get("balance_baseline") or {}
         return cls(
             started_at=dt.datetime.fromisoformat(started) if started else None,
             fp8_smoke_runs=[
                 SmokeRun(str(r["run_id"]), Decimal(str(r["usd"]))) for r in smoke if "usd" in r
             ],
             fp8_smoke_passed=bool(doc.get("fp8_smoke_passed")),
+            balance_baseline_usd=Decimal(str(base["usd"])) if base.get("usd") else None,
+            balance_baseline_at=dt.datetime.fromisoformat(base["at"]) if base.get("at") else None,
         )
 
     def save(self, path: Path) -> None:
@@ -472,6 +485,11 @@ class M4Start:
             "fp8_smoke": [{"run_id": r.run_id, "usd": str(r.usd)} for r in self.fp8_smoke_runs],
             "fp8_smoke_passed": self.fp8_smoke_passed,
         }
+        if self.balance_baseline_usd is not None and self.balance_baseline_at is not None:
+            doc["balance_baseline"] = {
+                "usd": str(self.balance_baseline_usd),
+                "at": self.balance_baseline_at.isoformat(),
+            }
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, indent=2) + "\n")

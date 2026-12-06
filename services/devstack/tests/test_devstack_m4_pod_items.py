@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import re
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -692,14 +693,17 @@ GOOD_MANUAL = {
     "reaper_targets": 0,
     "p1a_ok": True,
     "p1b_ok": True,
-    "balance_drop_usd": "1.17",
+    "balance_usd": "18.83",  # $20.00 at C0: a $1.17 drop
     "data_transfer_line": False,
 }
+BALANCE_AT_C0 = "20.00"
 
 
 def stopped(ctx: SessionCtx, k: Kit, *, run_s: float = 3600) -> None:
-    """A session that ran `run_s` from its C0 at T0, then the driver's stop."""
+    """A session that ran `run_s` from its C0 at T0 (which recorded the balance), then
+    the driver's stop."""
     ctx.windows["c0"] = (T0, T0)
+    ctx.results["c0"] = ItemResult("c0", "c0", numbers={"balance_usd": BALANCE_AT_C0})
     k.clock.sleep(run_s)
     ctx.report.stopping = ctx.stop_and_wait("end")
 
@@ -720,6 +724,8 @@ def test_c18_after_a_session_waits_for_runpod_and_asks_the_manual_half(tmp_path:
     assert n["lease_keys"] == []
     assert n["live_rows"] == [] and n["rows_without_termination"] == []
     assert n["balance_minus_spend_usd"] == "0.0100"
+    assert n["balance_drop_usd"] == "1.1700" and n["balance_at_c0_usd"] == "20.0000"
+    assert n["gap_usd"] == "0.0100" and n["shortfall_usd"] == "0.0000"
     assert n["serving_mode"] == "m4"
     assert ctx.report.manual[-1]["answered"] is True
     assert "$1.1600" in ctx.report.manual[-1]["prompt"]
@@ -737,9 +743,93 @@ def test_c18_fails_on_left_pods_records_and_a_balance_gap(tmp_path: Path) -> Non
     ctx2, k2, _ = setup(tmp_path / "gap")
     ready_pod(k2, created_at=at(-10))
     stopped(ctx2, k2)
-    answer_manual(ctx2, k2.clock, "c18", {**GOOD_MANUAL, "balance_drop_usd": "2.00"}, at=k2.clock.t)
-    with pytest.raises(AcceptanceError, match="no line items listed"):
+    answer_manual(ctx2, k2.clock, "c18", {**GOOD_MANUAL, "balance_usd": "18.00"}, at=k2.clock.t)
+    with pytest.raises(AcceptanceError, match="the accrual does not match"):
         pod.c18(ctx2, ItemResult("c18", "t"))
+
+
+def earlier_session(ctx: SessionCtx, name: str, shortfall: str, *, status: str = "PASS") -> None:
+    doc = {
+        "items": [
+            {
+                "item": "c18",
+                "status": status,
+                "numbers": {"shortfall_usd": shortfall, "manual": {"line_items": []}},
+            }
+        ]
+    }
+    ctx.acceptance_dir.mkdir(parents=True, exist_ok=True)
+    (ctx.acceptance_dir / name).write_text(json.dumps(doc))
+
+
+def lag(report: str, usd: str) -> dict[str, str]:
+    return {"kind": pod.LINE_ITEM_KIND, "report": report, "usd": usd}
+
+
+@pytest.mark.parametrize(
+    ("items", "why"),
+    [
+        # The audit's example: an $8 drop against $3 of spend passed with any free-text item.
+        (["an earlier pod 5.00"], "unknown kind"),
+        ([lag("m4-70b.json", "5.00")], "not an earlier session's report"),  # this session
+        ([lag("m4-8b.json", "5.00")], "more than its recorded shortfall"),
+        ([lag("m4-8b.json", "-1")], "not positive"),
+        ([lag("m4-8b.json", "lots")], "not a number"),
+    ],
+)
+def test_c18_line_items_must_be_typed_priced_and_bounded(
+    tmp_path: Path, items: list[Any], why: str
+) -> None:
+    ctx, k, _ = setup(tmp_path, phase="70b")
+    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
+    stopped(ctx, k, run_s=1282)  # about $3.00 at $8.42/h
+    earlier_session(ctx, "m4-8b.json", "0.04")
+    ctx.results["c0"].numbers["balance_usd"] = "40.00"
+    answer = {**GOOD_MANUAL, "balance_usd": "32.00", "line_items": items}  # an $8 drop
+    answer_manual(ctx, k.clock, "c18", answer, at=k.clock.t)
+    with pytest.raises(AcceptanceError, match=why):
+        pod.c18(ctx, ItemResult("c18", "t"))
+
+
+def test_c18_a_typed_line_item_within_the_earlier_shortfall_closes_the_gap(
+    tmp_path: Path,
+) -> None:
+    """The 8B's C18 passed with its balance $0.04 short of its spend (RunPod posted late);
+    those charges land in the 70B's window, which may claim them, and only them."""
+    ctx, k, _ = setup(tmp_path, phase="70b")
+    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
+    stopped(ctx, k, run_s=1282)
+    earlier_session(ctx, "m4-8b.json", "0.0400")
+    res0 = ItemResult("c18", "t")
+    spend = Decimal(pod.usd(pod.spend_micros(ctx.rows(), T0, k.clock.now())))
+    ctx.results["c0"].numbers["balance_usd"] = "40.00"
+    balance = (
+        Decimal("40.00") - spend - Decimal("0.04") - Decimal("0.03")
+    )  # $0.03 left: within tolerance
+    answer = {**GOOD_MANUAL, "balance_usd": str(balance), "line_items": [lag("m4-8b.json", "0.04")]}
+    answer_manual(ctx, k.clock, "c18", answer, at=k.clock.t)
+    pod.c18(ctx, res0)
+    assert res0.status == "PASS"
+    assert res0.numbers["line_items_usd"] == "0.0400" and res0.numbers["gap_usd"] == "0.0300"
+    # The same claim with the shortfall already claimed by another report: refused.
+    ctx2, k2, _ = setup(tmp_path / "twice", phase="70b")
+    ready_pod(k2, model=M70, price=PRICE_70B, created_at=at(-10))
+    stopped(ctx2, k2, run_s=1282)
+    earlier_session(ctx2, "m4-8b.json", "0.0400", status="FAIL")
+    ctx2.results["c0"].numbers["balance_usd"] = "40.00"
+    answer_manual(ctx2, k2.clock, "c18", answer, at=k2.clock.t)
+    with pytest.raises(AcceptanceError, match="no passed C18 with a recorded shortfall"):
+        pod.c18(ctx2, ItemResult("c18", "t"))
+
+
+def test_c18_without_the_c0_balance_fails(tmp_path: Path) -> None:
+    ctx, k, _ = setup(tmp_path)
+    ready_pod(k, created_at=at(-10))
+    stopped(ctx, k)
+    ctx.results["c0"].numbers.pop("balance_usd")
+    answer_manual(ctx, k.clock, "c18", GOOD_MANUAL, at=k.clock.t)
+    with pytest.raises(AcceptanceError, match="no balance recorded at this session's C0"):
+        pod.c18(ctx, ItemResult("c18", "t"))
 
 
 def test_c18_manual_timeout_is_not_run_with_the_automated_numbers(tmp_path: Path) -> None:
@@ -787,7 +877,10 @@ def write_c18_report(ctx: SessionCtx, name: str, checked: dt.datetime) -> None:
 
 
 def test_teardown_in_mode_m3_uses_the_last_c18_that_listed_runpod(tmp_path: Path) -> None:
-    ctx, k, box = setup(tmp_path, phase="teardown", start=M4Start(started_at=at(-7200)))
+    base = M4Start(
+        started_at=at(-7200), balance_baseline_usd=Decimal("20"), balance_baseline_at=at(-7200)
+    )
+    ctx, k, box = setup(tmp_path, phase="teardown", start=base)
     ready_pod(k, created_at=at(-10))
     box.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
     stopped(ctx, k)
@@ -797,7 +890,7 @@ def test_teardown_in_mode_m3_uses_the_last_c18_that_listed_runpod(tmp_path: Path
     with pytest.raises(AcceptanceError, match="no earlier C18"):
         pod.c18(ctx, ItemResult("c18", "t"))
     write_c18_report(ctx, "m4-teardown.json", at(3700))
-    answer_manual(ctx, k.clock, "c18", {**GOOD_MANUAL, "balance_drop_usd": "1.17"}, at=k.clock.t)
+    answer_manual(ctx, k.clock, "c18", GOOD_MANUAL, at=k.clock.t)
     res = ItemResult("c18", "t")
     pod.c18(ctx, res)
     assert res.status == "PASS"
@@ -805,9 +898,39 @@ def test_teardown_in_mode_m3_uses_the_last_c18_that_listed_runpod(tmp_path: Path
         "file": "m4-teardown.json",
         "checked_at": at(3700).isoformat(),
     }
-    assert res.numbers["session_spend_usd"] == "1.1632"  # M4-to-date: the row's 3610 s
+    # M4's spend since the balance recorded at its first paid C0: the row's 3610 s.
+    assert res.numbers["session_spend_usd"] == "1.1632"
+    assert res.numbers["balance_baseline_usd"] == "20"
     assert box.calls("list-pods") == 0
-    assert "since M4's funding" in ctx.report.manual[-1]["prompt"]
+    assert "since M4's first paid C0" in ctx.report.manual[-1]["prompt"]
+
+
+def test_teardown_takes_no_line_items_and_needs_the_baseline(tmp_path: Path) -> None:
+    """The teardown's window holds M4's whole spend since the first paid C0's balance:
+    nothing can be explained away by a line item; without that balance it fails (never
+    an assumed $50)."""
+    base = M4Start(
+        started_at=at(-7200), balance_baseline_usd=Decimal("20"), balance_baseline_at=at(-7200)
+    )
+    ctx, k, box = setup(tmp_path, phase="teardown", start=base)
+    ready_pod(k, created_at=at(-10))
+    box.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
+    stopped(ctx, k)
+    write_c18_report(ctx, "m4-teardown.json", at(3700))
+    items = {**GOOD_MANUAL, "line_items": [lag("m4-8b.json", "0.01")]}
+    answer_manual(ctx, k.clock, "c18", items, at=k.clock.t)
+    with pytest.raises(AcceptanceError, match="line items in the teardown"):
+        pod.c18(ctx, ItemResult("c18", "t"))
+    ctx2, k2, box2 = setup(
+        tmp_path / "nobase", phase="teardown", start=M4Start(started_at=at(-7200))
+    )
+    ready_pod(k2, created_at=at(-10))
+    box2.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
+    stopped(ctx2, k2)
+    write_c18_report(ctx2, "m4-teardown.json", at(3700))
+    answer_manual(ctx2, k2.clock, "c18", GOOD_MANUAL, at=k2.clock.t)
+    with pytest.raises(AcceptanceError, match="no balance recorded at M4's first paid C0"):
+        pod.c18(ctx2, ItemResult("c18", "t"))
 
 
 def test_c18_in_a_paid_session_needs_the_runpod_key(tmp_path: Path) -> None:
@@ -854,12 +977,12 @@ def test_the_pod_items_run_in_the_drivers_session(tmp_path: Path) -> None:
     def operator(t: float) -> None:  # answers once C18 asks (an earlier file is stale)
         if any(m["name"] == "c18" for m in ctx.report.manual):
             answer.parent.mkdir(parents=True, exist_ok=True)
-            answer.write_text(json.dumps({**GOOD_MANUAL, "balance_drop_usd": "0.04"}))
+            answer.write_text(json.dumps({**GOOD_MANUAL, "balance_usd": "19.96"}))
             k.clock.on_sleep.remove(operator)
 
     k.clock.on_sleep.append(operator)
     table = m4.default_table()
-    table.items["c0"] = lambda ctx, res: None
+    table.items["c0"] = lambda ctx, res: res.numbers.update(balance_usd=BALANCE_AT_C0)
     m4.run_session(ctx, m4.select_items("8b", "c13,c14,c16"), table)
     got = {i.item: i for i in ctx.report.items}
     assert list(got) == ["c0", "c7", "c13", "c14", "c16", m4.RENEWAL, "c18"]

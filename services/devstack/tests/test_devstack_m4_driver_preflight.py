@@ -430,6 +430,8 @@ def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.Mon
     assert res.numbers["lease_writer"]["caller"] == "user/loom-poolmgr-lease-writer"
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
     assert start.started_at == T0  # before the first create
+    # §4 C18: the first paid C0's balance is the teardown's baseline (kept once set).
+    assert start.balance_baseline_usd == Decimal("23.5") and start.balance_baseline_at == T0
     # Nothing secret went into an argv: every exec is the script name or a CLI word.
     for call in k.runner.calls:
         assert "sk-" not in " ".join(call)
