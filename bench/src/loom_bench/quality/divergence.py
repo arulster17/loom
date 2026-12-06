@@ -412,8 +412,8 @@ class ReferenceLogprobs(BaseModel):
     `config_hash` and `provenance` identify the reference config; the runner fills them in
     when it stores the capture. `self_divergence` is the reference engine scored against
     this capture a second time under different batching (an eval job's
-    `capture_and_floor`): its numerical noise floor, which the gate calibrates its
-    divergence limits on. None when it was not measured.
+    `capture_and_floor`): its numerical noise floor, which the gate reports with each
+    decision (it never sets a limit). None when it was not measured.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

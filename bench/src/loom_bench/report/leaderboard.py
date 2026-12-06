@@ -185,15 +185,22 @@ def quality_blocks(r: ConfigResult) -> bool:
     """Whether quality keeps a config out of the ranking: a candidate ranks only on a gate
     pass against its reference (docs/PLAN.md, quality standard).
 
-    Ranked: the gate's reference, a pass, and needs review (every task passed; the
-    divergence asks a person to look and does not block, docs/quality-gate.md). Not
-    ranked: fail, inconclusive, and a config at another precision (quantized weights or
-    an FP8 KV cache) that no gate has checked. A reference-precision config with no gate
-    decision has nothing to be checked against and ranks with "not evaluated".
+    Ranked: the gate's reference at reference precision (BF16 weights and KV cache), a
+    pass, and a review the user has signed off by name with a date
+    (bench/quality-signoffs.yaml). Not ranked: fail, inconclusive, a review without the
+    user's sign-off ("Old limits, and REVIEW blocks", the user, 2026-12-05), a reference
+    at another precision (nothing checked it), and a config at another precision that
+    no gate has checked. A reference-precision config with no gate decision has nothing
+    to be checked against and ranks with "not evaluated".
     """
-    gate = r.quality.gate if r.quality is not None else None
-    if gate in ("baseline", "pass", "review"):
+    q = r.quality
+    gate = q.gate if q is not None else None
+    if gate == "baseline":
+        return not reference_precision(r)
+    if gate == "pass":
         return False
+    if gate == "review":
+        return q is None or q.signoff is None
     if gate in ("fail", "inconclusive"):
         return True
     return not reference_precision(r)
@@ -240,6 +247,17 @@ def unranked_reason(r: ConfigResult, names: Mapping[str, str] | None = None) -> 
                 f"quality gate inconclusive vs {baseline_name(r, names)}, so its quality is "
                 "not shown to match; a candidate ranks only on a gate pass"
             )
+        elif q is not None and q.gate == "review":
+            why = f" ({q.divergence.text()})" if q.divergence else ""
+            text = (
+                f"quality needs review vs {baseline_name(r, names)}{why}; not ranked or "
+                "quoted until the user signs it off (bench/quality-signoffs.yaml)"
+            )
+        elif q is not None and q.gate == "baseline":
+            text = (
+                f"the gate's reference at {r.label.precision}, not BF16, so nothing checked "
+                "its quality; a reference ranks only at BF16"
+            )
         else:
             text = (
                 f"{r.label.precision} not gated against a BF16 reference; a candidate ranks "
@@ -282,7 +300,16 @@ def _quality_clause(r: ConfigResult, names: Mapping[str, str]) -> str:
         return f"passed the quality gate vs {base}"
     if q.gate == "review":
         why = f" ({q.divergence.text()})" if q.divergence else ""
-        return f"quality needs review vs {base}: tasks pass but logprob divergence{why}"
+        if q.signoff is None:
+            return (
+                f"quality needs review vs {base}{why}; not ranked or quoted until the user "
+                "signs it off"
+            )
+        so = q.signoff
+        return (
+            f"quality needs review vs {base}{why}, signed off by the user on "
+            f'{so.date.isoformat()}: "{so.user_words}"'
+        )
     worst = q.worst()
     detail = f" (worst: {worst.task} {worst.delta:+.3f})" if worst and worst.delta else ""
     if q.gate == "fail":
@@ -379,8 +406,12 @@ def rank(
 
 
 def quality_verified(r: ConfigResult) -> bool:
-    """The gate's reference, or a gate pass against it: quality shown equal to BF16."""
-    return r.quality is not None and r.quality.gate in ("baseline", "pass")
+    """The gate's reference at BF16, or a gate pass against it: quality shown equal to
+    BF16. A review the user signed off ranks but is not shown equal."""
+    q = r.quality
+    if q is None:
+        return False
+    return q.gate == "pass" or (q.gate == "baseline" and reference_precision(r))
 
 
 def headline_row(rows: Sequence[LeaderboardRow]) -> LeaderboardRow | None:
@@ -388,9 +419,10 @@ def headline_row(rows: Sequence[LeaderboardRow]) -> LeaderboardRow | None:
     pages, the summary and the competitiveness view alike: one rule everywhere.
 
     Rank 1 when any config is ranked. Otherwise the cheapest untrusted config whose
-    quality is not in question (the gate's reference, or a pass): quoted as a comparison
-    point with its untrusted reason, never as the best config. A config whose quality
-    gate failed or is inconclusive is never quoted.
+    quality does not keep it out (the gate's BF16 reference, a pass, or a review the
+    user signed off): quoted as a comparison point with its untrusted reason, never as
+    the best config. A config whose quality gate failed, is inconclusive or needs a
+    review the user has not signed off is never quoted.
     """
     for status in (RowStatus.RANKED, RowStatus.UNTRUSTED):
         found = next((row for row in rows if row.status is status), None)
@@ -422,6 +454,10 @@ def no_headline_reason(rows: Sequence[LeaderboardRow]) -> str:
                 verdict = f"failed the quality gate vs {baseline_name(r)}"
             elif gate == "inconclusive":
                 verdict = f"quality gate inconclusive vs {baseline_name(r)}"
+            elif gate == "review":
+                verdict = f"quality needs review vs {baseline_name(r)}, not signed off by the user"
+            elif gate == "baseline":
+                verdict = "the gate's reference, not at BF16"
             else:
                 verdict = "not gated against a BF16 reference"
             groups[verdict].append(r.name)

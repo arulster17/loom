@@ -74,7 +74,7 @@
 <td class="num">{{ point(r.goodput_output_tok_s_per_gpu, 1, ci=true) }}</td>
 <td class="num">{{ point(r.ttft_p95_ms, 0, 'ms', ci=true) }}</td>
 <td class="num">{{ point(r.tpot_p95_ms, 1, 'ms', ci=true) }}</td>
-<td class="gate">{{ gate_badge(r, ref=true) }}{% if r.quality and r.quality.gate %}{% set worst = r.quality.worst() %}{% if worst %}<span class="sub">worst Δ {{ '%+.3f'|format(worst.delta) }} ({{ worst.task }})</span>{% endif %}{% if r.quality.gate == 'review' %}<span class="sub"><a href="#{{ c.anchor }}-quality">divergence above limit</a></span>{% endif %}{% elif r.quality and r.quality.tasks %}<span class="sub">{% for t in r.quality.tasks %}{{ t.task }} {{ '%.3f'|format(t.score) }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</td>
+<td class="gate">{{ gate_badge(r, ref=true) }}{% if r.quality and r.quality.gate %}{% set worst = r.quality.worst() %}{% if worst %}<span class="sub">worst Δ {{ '%+.3f'|format(worst.delta) }} ({{ worst.task }})</span>{% endif %}{% if r.quality.gate == 'review' %}<span class="sub"><a href="#{{ c.anchor }}-quality">{% if r.quality.signoff %}signed off {{ r.quality.signoff.date.isoformat() }}{% else %}not ranked until signed off{% endif %}</a></span>{% endif %}{% elif r.quality and r.quality.tasks %}<span class="sub">{% for t in r.quality.tasks %}{{ t.task }} {{ '%.3f'|format(t.score) }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</td>
 </tr>
 {% endfor %}
 </tbody>
@@ -148,7 +148,7 @@
 </table>
 {% endcall %}
 {% if r.quality.divergence %}
-<p class="section-note">Logprob divergence from the baseline{% if r.quality.gate == 'review' %} (needs review: every task passed, but the divergence is above its limit){% endif %}: {{ r.quality.divergence.text() }}. <a href="{{ root }}methodology.html#quality">How the limits are set</a></p>
+<p class="section-note">Logprob divergence from the baseline{% if r.quality.gate == 'review' %} (needs review{% if r.quality.signoff %}, signed off by us on {{ r.quality.signoff.date.isoformat() }}: &ldquo;{{ r.quality.signoff.user_words }}&rdquo;{% else %}; not ranked or quoted until we sign it off{% endif %}){% endif %}: {{ r.quality.divergence.text() }}. <a href="{{ root }}methodology.html#quality">How the limits are set</a></p>
 {% endif %}
 {% endif %}
 <h4 id="{{ c.anchor }}-points">Load sweep</h4>

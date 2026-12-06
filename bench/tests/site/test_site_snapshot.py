@@ -35,6 +35,7 @@ def test_export_round_trips(populated, tmp_path):
             ),
             s.query(BenchEvalRun).all(),
             s.query(BenchGateDecision).all(),
+            signoffs=[],
         )
         stored = {str(r.id): r.provenance for r in runs}
 

@@ -8,8 +8,9 @@ over HTTP through the real client, tasks, divergence measurement and gate.
 Healthy engines are not bit-identical: `logprob_jitter` gives the mock
 per-request logit noise (batch-variant kernels), which the baseline's noise
 floor measures, and a little `logprob_noise` on top stands in for another
-engine's kernels. Such a candidate diverges by more than the old fixed 0.05
-nats yet passes against the measured floor.
+engine's kernels. The divergence limits are hard (KL 0.05 nats, top-1 95%; "Old
+limits, and REVIEW blocks", the user, 2026-12-05): a candidate past them FAILs
+however noisy the baseline's own floor, and the floor is only reported.
 """
 
 import asyncio
@@ -44,7 +45,7 @@ BROKEN = {"time_scale": 0.001, "degrade": 0.3, "logprob_noise": 3.0}
 # Same weights with batch-variant numerics; the candidate's other kernels add a little more.
 JITTERY = {"time_scale": 0.001, "logprob_jitter": 0.25}
 OTHER_KERNELS = {**JITTERY, "logprob_noise": 0.3}
-# Drifted further than a bit-exact baseline's (zero) noise floor allows, answers unchanged.
+# Logits drifted, answers unchanged.
 DRIFTED = {"time_scale": 0.001, "logprob_noise": 0.4}
 
 
@@ -139,7 +140,7 @@ def test_gate_blocks_over_aggressive_quantization(broken_gate):
     assert by_task["json_schema"].regressed > 0 and by_task["json_schema"].improved == 0
     assert div.kl.point > 0.05 and div.top1.point < 0.95
     assert decision.divergence.verdict is Verdict.FAIL
-    assert "hard ceiling" in decision.divergence.reason
+    assert "nats exceeds 0.0500" in decision.divergence.reason
     assert decision.decision is Verdict.FAIL
     assert decision.blocked
 
@@ -156,31 +157,31 @@ async def test_identical_config_passes(baseline_url, same_url, tmp_path):
     assert not decision.blocked
 
 
-async def test_engine_noise_passes_against_the_measured_floor():
+async def test_engine_noise_over_the_hard_limits_fails_and_names_the_floor():
     s = suite(400)
     with serve(**JITTERY) as base_url, serve(**OTHER_KERNELS) as cand_url:
         base, cand, floor, div = await _job_gate(s, base_url, cand_url)
     decision = gate_against_baseline(base, cand, s, div, self_divergence=floor)
 
     assert floor is not None and floor.kl.point > 0.01 and floor.top1.point < 1.0
-    # Beyond the old fixed limits (0.05 nats, 95% top-1) ...
+    # Past the hard limits (0.05 nats, 95% top-1) while every task passes: the 5dc44a8
+    # rule passed this against 5x the floor, and REVIEWed it without one.
     assert div is not None and div.kl.point > 0.05 and div.top1.point < 0.95
-    # ... but within 5x the baseline's own noise, and every task passes.
-    limits = decision.divergence.limits
-    assert limits is not None and limits.calibrated
-    assert limits.max_kl > div.kl.point and limits.min_top1 < div.top1.point
     assert [t.verdict for t in decision.tasks] == [Verdict.PASS, Verdict.PASS]
-    assert decision.divergence.verdict is Verdict.PASS
-    assert decision.decision is Verdict.PASS and not decision.blocked
+    limits = decision.divergence.limits
+    assert limits is not None and limits.floor_measured
+    assert (limits.max_kl, limits.min_top1) == (0.05, 0.95)
+    assert decision.divergence.verdict is Verdict.FAIL
+    assert decision.decision is Verdict.FAIL and decision.blocked
+    assert "noise floor (reported, not a limit)" in decision.divergence.reason
 
-    # Gated on the absolute limits alone, the same candidate is flagged for review,
-    # never failed, because its tasks pass.
-    uncalibrated = gate_against_baseline(base, cand, s, div)
-    assert uncalibrated.decision is Verdict.REVIEW and not uncalibrated.blocked
-    assert "uncalibrated" in uncalibrated.divergence.reason
+    # Without the floor the verdict is the same: the floor never moves a limit.
+    no_floor = gate_against_baseline(base, cand, s, div)
+    assert no_floor.decision is Verdict.FAIL and no_floor.blocked
+    assert "noise floor not measured" in no_floor.divergence.reason
 
 
-async def test_drift_beyond_a_bit_exact_floor_needs_review():
+async def test_drift_against_a_bit_exact_floor_fails():
     s = suite(400)
     with serve(**CLEAN) as base_url, serve(**DRIFTED) as cand_url:
         base, cand, floor, div = await _job_gate(s, base_url, cand_url)
@@ -189,9 +190,9 @@ async def test_drift_beyond_a_bit_exact_floor_needs_review():
     assert floor is not None and floor.kl.point == pytest.approx(0.0, abs=1e-9)
     assert div is not None and 0.80 < div.top1.point < 0.95
     assert [t.verdict for t in decision.tasks] == [Verdict.PASS, Verdict.PASS]
-    assert decision.divergence.verdict is Verdict.REVIEW
-    assert decision.decision is Verdict.REVIEW and not decision.blocked
-    assert "needs review" in decision.divergence.reason
+    assert decision.divergence.verdict is Verdict.FAIL
+    assert decision.decision is Verdict.FAIL and decision.blocked
+    assert "is below 95.00%" in decision.divergence.reason
     assert "self top-1 >= 100.00%" in decision.divergence.reason
 
 

@@ -1,0 +1,25 @@
+# The user's sign-offs on quality gate decisions that need review (REVIEW).
+#
+# The user, 2026-12-05: "Old limits, and REVIEW blocks". A REVIEW decision blocks, and
+# the report neither ranks nor quotes its config, until the user signs that decision off
+# by name with a date (docs/quality-gate.md, "Sign-offs"). Each entry pins one decision
+# (its bench_gate_decisions id, both config hashes and the divergence the user saw),
+# quotes the user's own words and links where they can be read (their GitHub comment or
+# commit). Only the user's words add an entry; an agent never adds one on its own.
+#
+# Empty: since 2026-12-05 the gate never decides REVIEW (hard divergence limits), and
+# every REVIEW stored before then was past those limits, so the report re-derives it as
+# a FAIL; no decision on record can be signed off. Adding an entry also changes the pin
+# in bench/tests/quality/test_quality_signoffs.py, so it shows in review.
+#
+# Entry shape:
+#   - config: fp8-kv8                 # the name the user signed off
+#     config_hash: <64 hex>
+#     baseline_config_hash: <64 hex>
+#     gate_decision: <uuid>           # bench_gate_decisions.id
+#     kl: 0.0612                      # mean KL (nats) and top-1 the user saw
+#     top1: 0.9431
+#     date: 2026-12-31                # on or after 2026-12-05
+#     user_words: "..."               # quoted
+#     source: https://github.com/...  # where the words can be read
+signoffs: []

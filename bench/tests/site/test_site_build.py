@@ -31,7 +31,17 @@ def empty_site(empty_db, tmp_path) -> Path:
 
 @pytest.fixture(scope="module")
 def full_site(populated, tmp_path_factory) -> Path:
+    """The populated store with the user's sign-off on sglang-bf16's review: ranked."""
     root = tmp_path_factory.mktemp("full")
+    export(populated.url, root / "data", signoffs=populated.signoffs)
+    build_site(root / "data", root / "out", SiteConfig())
+    return root / "out"
+
+
+@pytest.fixture(scope="module")
+def unsigned_site(populated, tmp_path_factory) -> Path:
+    """The populated store as the repository's (empty) sign-off file leaves it."""
+    root = tmp_path_factory.mktemp("unsigned")
     export(populated.url, root / "data")
     build_site(root / "data", root / "out", SiteConfig())
     return root / "out"
@@ -151,7 +161,11 @@ def test_populated_snapshot_renders_results(full_site, populated):
     assert "quality gate failed" in model
     assert '<span class="badge review">needs review</span>' in model
     assert REVIEW_DIVERGENCE.replace("'", "&#39;") in model
+    assert "needs review, signed off by us on 2026-12-05: &ldquo;ok to rank sglang-bf16&rdquo;" in (
+        model
+    )
     assert '<span class="badge review">needs review</span>' in index
+    assert "needs review, signed off" in index
     assert "100 s (median of 1)" in model
     assert "$0.8503 – $0.8936" in model  # on-demand cost CI, storage included
     assert "$/1M out at SLO, spot" in model and "$/1M out at SLO, as run" in model
@@ -177,9 +191,25 @@ def test_populated_snapshot_renders_results(full_site, populated):
     assert "TTFT p95 ≤ 600 ms" in methodology
     assert "data/experiments/" in methodology
     assert "needs review" in methodology and "noise floor" in methodology
+    assert "The limits are hard: a mean KL above 0.05 nats or top-1 agreement below 95%" in (
+        methodology
+    )
+    assert "five times" not in methodology and "is ranked and carries that flag" not in methodology
     assert "<code>tool_calling_strict</code> sends each tool with <code>strict: true</code>" in (
         methodology
     )
+
+
+def test_a_review_without_the_users_signoff_is_not_ranked_or_quoted(unsigned_site):
+    _check_site(unsigned_site)
+    index = _text(unsigned_site, "index.html")
+    assert "<strong>sglang-bf16</strong>" not in index  # never quoted
+    assert "<strong>vllm-bf16</strong>" in index  # the BF16 reference ranks
+    model = _text(unsigned_site, "models/qwen3-8b.html")
+    assert "not ranked until signed off" in model
+    assert "not ranked or quoted until we sign it off" in model
+    assert "Not ranked: quality needs review vs BF16" in model
+    assert "signed off by us" not in model
 
 
 @pytest.mark.parametrize("site", ["empty_site", "full_site"])

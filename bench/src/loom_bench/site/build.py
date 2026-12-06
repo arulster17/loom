@@ -384,9 +384,11 @@ class BoardView:
         for row in self.board.rows:
             if row.status in (RowStatus.GATE_FAILED, RowStatus.QUALITY_UNVERIFIED):
                 gate = row.result.quality.gate if row.result.quality else None
-                verdict = {"fail": "failed", "inconclusive": "inconclusive"}.get(
-                    gate or "", "not gated"
-                )
+                verdict = {
+                    "fail": "failed",
+                    "inconclusive": "inconclusive",
+                    "review": "needs review (no sign-off)",
+                }.get(gate or "", "not gated")
                 blocked[verdict].add(row.result.name)
         if not blocked:
             return sentence(self.basis)
@@ -500,8 +502,8 @@ def _quality_summary(m: ModelView) -> tuple[str, str, str | None]:
             return "BF16 reference", "baseline", None
         if gates == ["pass"]:
             return "passed vs BF16", "pass", None
-        if "review" in gates:
-            return "needs review", "review", None
+        if "review" in gates:  # only a review the user signed off is quoted
+            return "needs review, signed off", "review", None
         if gates == [None]:
             return "not evaluated", "pending", None
         return ", ".join(gate_label(g) if g else "not evaluated" for g in gates), "pending", None
@@ -511,7 +513,11 @@ def _quality_summary(m: ModelView) -> tuple[str, str, str | None]:
             for row in b.board.rows:
                 q = row.result.quality
                 if row.status in (RowStatus.GATE_FAILED, RowStatus.QUALITY_UNVERIFIED):
-                    verdict = {"fail": "failed", "inconclusive": "inconclusive"}
+                    verdict = {
+                        "fail": "failed",
+                        "inconclusive": "inconclusive",
+                        "review": "needs review (no sign-off)",
+                    }
                     blocked[verdict.get(q.gate if q and q.gate else "", "not gated")].add(
                         row.result.name
                     )

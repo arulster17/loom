@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 
 from loom_bench.provenance import GitInfo
+from loom_bench.quality.signoff import QualitySignoff
 from loom_bench.site import export_snapshot
 from loom_bench.store.db import session_scope, upgrade
 from loom_bench.store.models import BenchExperiment
@@ -26,9 +27,10 @@ from report.factories import (  # noqa: E402
     TTFT_SGLANG,
     make_runs,
     review_details,
+    signoff_for,
 )
 
-__all__ = ["REVIEW_DIVERGENCE", "SLO", "TTFT_SGLANG", "make_runs", "review_details"]
+__all__ = ["REVIEW_DIVERGENCE", "SLO", "TTFT_SGLANG", "make_runs", "review_details", "signoff_for"]
 
 EXPORT_GIT = GitInfo(sha="fedcba9876543210fedcba9876543210fedcba98", dirty=False, branch="main")
 GENERATED_AT = datetime(2026, 10, 4, 12, 0, tzinfo=UTC)
@@ -41,6 +43,8 @@ class Store:
     url: str
     experiment_id: uuid.UUID
     hashes: dict[str, str]  # cell key -> config hash
+    # The user's sign-off on sglang-bf16's review; exports leave it out unless given it.
+    signoffs: tuple[QualitySignoff, ...] = ()
 
 
 def store_runs(session, experiment_id, runs) -> dict[str, str]:

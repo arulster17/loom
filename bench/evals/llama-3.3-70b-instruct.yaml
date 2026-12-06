@@ -29,7 +29,9 @@ gate:
   confidence: 0.95
   n_boot: 10000
   inconclusive_blocks: true
-  review_blocks: false     # REVIEW is reported, not blocking
+  # REVIEW blocks and is never ranked or quoted without the user's dated sign-off
+  # (bench/quality-signoffs.yaml). The user, 2026-12-05: "Old limits, and REVIEW blocks".
+  review_blocks: true
 
 tasks:
   # MMLU-Pro: 150 docs per subject x 14 = 2100 items. d=5% -> ±0.96 pts.
@@ -130,8 +132,9 @@ tasks:
     min_samples: 250
 
 # Teacher-forced divergence vs the BF16 reference: 48 pinned prompts x 64 tokens, top-5.
-# Limits calibrated on the baseline's own noise floor, measured each run at
-# floor_concurrency 1; the reasoning behind each value is in qwen3-8b.yaml.
+# Hard limits, KL 0.05 nats and top-1 95% ("Old limits, and REVIEW blocks", the user,
+# 2026-12-05); the baseline's noise floor, measured each run at floor_concurrency 1, is
+# reported only. The reasoning is in qwen3-8b.yaml.
 #
 # hard_prompts: Llama 3's 128k byte-level vocabulary keeps " √" and common CJK whole (they
 # split under Qwen3) but splits " ∛", " ∑", " ∫", " ÷" and a word-initial " ß" or " ñ"
@@ -148,11 +151,8 @@ divergence:
   max_new_tokens: 64
   hard_prompts: [16, 2, 40]
   floor_concurrency: 1
-  noise_multiple: 5.0
   max_kl: 0.05
   min_top1: 0.95
-  ceiling_kl: 0.5
-  ceiling_top1: 0.80
 
 sanity_limits:
   max_empty: 0.01

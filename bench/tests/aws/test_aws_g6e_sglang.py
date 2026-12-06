@@ -4,11 +4,13 @@ aws_ec2 path, and no AWS host has switched engine image.
 
 - The run serves 95cde129's vLLM bf16 cell again (the same variant and config hash) and
   then SGLang v0.5.21 BF16 (RunPod 565b8d3f's launch) on the same host, with 95cde129's
-  provider block, chat workload, windows, search, seed, repetitions, SLO and quality
-  subset and passes; SGLang is gated against the in-run vLLM BF16. At a vLLM-like knee
-  the search visits vLLM's loads exactly, so the engines meet at equal load.
+  provider block, chat workload, windows, seed, repetitions, SLO and quality subset and
+  passes, and its search cut from 5 points to 4 (2026-12-05, to fit the TTL margin);
+  SGLang is gated against the in-run vLLM BF16. Both engines in the run use the same
+  search, so they meet at equal loads, and every load it visits is one of 95cde129's.
 - The smoke mirrors it except scale.
-- Both plan under their caps even to their TTLs.
+- Both plan under their caps even to their TTLs, with the plan's host time at most 90% of
+  the TTL (as test_aws_g6e).
 - End to end on the aws_ec2 provider (moto EC2 and S3, HostSim behind SSM), after a
   test-scale 95cde129 is recorded: one on-demand host, vLLM's cold start, then a warm
   restart that switches image (the engine stopped, SGLang's image started with
@@ -74,8 +76,20 @@ def test_the_run_is_95cde129s_bf16_cell_and_sglang_on_one_host():
     assert sg.model == vl.model == "qwen3-8b"
     assert sg.provider == vl.provider
     assert sg.provider.kind == "aws_ec2" and sg.provider.market == "on_demand"
-    # Same workload entry: profile, windows, drain and search, so equal loads meet.
-    assert sg.workloads == vl.workloads
+    # 95cde129's workload entry (profile, windows, drain, search) with only the search cut
+    # from 5 points to 4 (2026-12-05: the plan's host time within 90% of the TTL).
+    (w,), (vw,) = sg.workloads, vl.workloads
+    assert w.load.search is not None and vw.load.search is not None
+    assert (w.load.search.max_points, vw.load.search.max_points) == (4, 5)
+    assert sg.workloads == [
+        vw.model_copy(
+            update={
+                "load": vw.load.model_copy(
+                    update={"search": vw.load.search.model_copy(update={"max_points": 4})}
+                )
+            }
+        )
+    ]
     assert sg.repetitions == vl.repetitions == 3
     assert sg.slo == vl.slo
     assert sg.cost_allocation == vl.cost_allocation
@@ -153,11 +167,21 @@ def test_both_plan_under_their_caps_even_to_ttl(path, cap):
     assert plan.ttl_worst_micros <= plan.caps.effective
     (host,) = plan.hosts
     assert host.market == "on_demand" and host.hourly_micros == ON_DEMAND_ACCRUAL
-    assert host.seconds < host.ttl_s
+    assert host.seconds < 0.9 * host.ttl_s  # the TTL margin test_aws_g6e holds too
     kinds = [s.kind for s in host.steps]
     assert kinds[:3] == ["cold_start", "eval_setup", "dataset"]
     assert kinds.count("warm_start") == 1  # the engine switch, no second cold start
     assert plan.n_cells == 2
+
+
+def test_every_load_the_run_visits_is_one_95cde129_visited_at_the_same_knee():
+    # 4 points instead of 95cde129's 5: the same search cut short, so for any knee its
+    # loads are the first four of 95cde129's and the in-run engines meet at equal load.
+    (w,), (vw,) = load_experiment(REAL).workloads, load_experiment(VLLM_REAL).workloads
+    for knee in (0.5, 1.0, 1.4, 2.0, 2.2, 2.3, 2.5, 3.0, 3.5, 4.5, 6.0, 9.0, 16.0):
+        mine, theirs = _trajectory(w.load, knee), _trajectory(vw.load, knee)
+        assert len(mine) <= 4 and mine == theirs[: len(mine)], knee
+        assert len(theirs) - len(mine) <= 1, knee
 
 
 def test_the_smoke_search_runs_every_failure_branch_whatever_the_knee():
@@ -176,10 +200,12 @@ def test_the_smoke_search_runs_every_failure_branch_whatever_the_knee():
 
 def test_at_a_vllm_like_knee_the_search_visits_vllms_loads():
     # 95cde129's bf16 search visited RunPod 7a8237d0's loads exactly; a knee in the same
-    # bracket repeats them, so both engines (and 95cde129) meet at every load.
+    # bracket repeats the first four of them (this run's search has 4 points), so both
+    # engines meet at every load and each is one 95cde129 measured.
     (w,) = load_experiment(REAL).workloads
     points = [round(x, 3) for x, _ in _trajectory(w.load, 2.3)]
-    assert points == RUNPOD_CHAT_POINTS["bf16"]
+    assert len(RUNPOD_CHAT_POINTS["bf16"]) == 5
+    assert points == RUNPOD_CHAT_POINTS["bf16"][:4]
 
 
 # --- end to end on the aws_ec2 provider ---------------------------------------------------

@@ -1,10 +1,10 @@
 {
-  "schema_version": 3,
-  "generated_at": "2026-11-21T03:26:24.008178Z",
+  "schema_version": 4,
+  "generated_at": "2026-12-06T03:18:43.514859Z",
   "git": {
-    "sha": "b0523d0c01f722018b9aab0006d8a13a186f0c16",
+    "sha": "ed1412c570c5de5f99a43ff16866db860fc31754",
     "dirty": false,
-    "branch": "fu-readme-trtllm"
+    "branch": "bench-gate-strict"
   },
   "bench_version": "0.1.0",
   "experiment_ids": [],

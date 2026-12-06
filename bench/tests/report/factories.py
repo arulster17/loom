@@ -18,6 +18,7 @@ req/s output throughput is 100·L tok/s (within the per-repetition window jitter
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 import uuid
 from datetime import UTC, datetime
@@ -40,6 +41,8 @@ from loom_bench.provenance import (
 )
 from loom_bench.quality.divergence import DivergenceResult
 from loom_bench.quality.gate import GatePolicy, evaluate_gate
+from loom_bench.quality.sanity import SanityResult
+from loom_bench.quality.signoff import QualitySignoff
 from loom_bench.quality.tasks.base import ItemResult
 from loom_bench.records import LoadMode, Market, RequestRecord, RequestStatus
 from loom_bench.slo import Slo
@@ -259,41 +262,157 @@ def gate_row(
     )
 
 
+# A sanity check as a gate decision stores it once measured: 400 outputs, none flagged.
+SANITY_PASS: dict[str, Any] = {
+    "verdict": "pass",
+    "reason": "400 outputs: empty 0.00%",
+    "result": {"n": 400, "counts": {"empty": 0}, "rates": {"empty": 0.0}},
+}
+
+
+def measured_details(tasks: dict[str, str]) -> dict[str, Any]:
+    """`details` of a decision on `tasks` (task -> verdict) with sanity measured and a
+    suite without divergence limits: what the report needs to let a pass stand."""
+    return {
+        "tasks": [{"task": t, "verdict": v} for t, v in tasks.items()],
+        "sanity": SANITY_PASS,
+        "policy": {"max_kl": None, "min_top1": None},
+    }
+
+
+def _iv(point: float, lo: float, hi: float) -> dict[str, Any]:
+    return Interval(
+        point=point, lo=lo, hi=hi, n=48, confidence=0.95, n_boot=100, seed=0
+    ).model_dump(mode="json")
+
+
+def _div(kl: float, top1: float, kl_hi: float, top1_lo: float) -> dict[str, Any]:
+    return DivergenceResult(
+        n_prompts=48,
+        n_positions=3000,
+        n_skipped=0,
+        top_k=5,
+        kl=Interval.model_validate(_iv(kl, 0.0, kl_hi)),
+        top1=Interval.model_validate(_iv(top1, top1_lo, 1.0)),
+    ).model_dump(mode="json")
+
+
+def legacy_details(
+    decision: str, kl: float, top1: float, *, floor: tuple[float, float] = (0.02, 0.98)
+) -> dict[str, Any]:
+    """`details` as the 5dc44a8 gate stored them (2026-10-05 to 2026-12-05): limits
+    widened to 5x the noise floor (`calibrated`, `noise_multiple`, a hard ceiling), the
+    absolute 0.05 / 95% in `policy`, one passing gsm8k task. `decision` is what that
+    rule decided for (kl, top1); the caller states it."""
+    self_kl, self_top1 = floor
+    max_kl = max(0.05, 5 * self_kl)
+    min_top1 = 1 - max(0.05, 5 * (1 - self_top1))
+    return {
+        "decision": decision,
+        "blocked": False,
+        "method": "paired-bootstrap-over-items/replicate-means/v2",
+        "tasks": [
+            {
+                "task": "gsm8k",
+                "verdict": "pass",
+                "n": 400,
+                "reason": "delta +0.00 pts [-0.75 pts, +0.75 pts], n=400: non-inferior",
+            }
+        ],
+        "divergence": {
+            "verdict": decision,
+            "reason": f"{'needs review: ' if decision == 'review' else ''}KL {kl:.4f} nats",
+            "result": _div(kl, top1, kl, top1),
+            "limits": {
+                "calibrated": True,
+                "noise_multiple": 5.0,
+                "self_kl": self_kl,
+                "self_top1": self_top1,
+                "max_kl": max_kl,
+                "min_top1": min_top1,
+                "ceiling_kl": 0.5,
+                "ceiling_top1": 0.8,
+            },
+            "self_divergence": _div(self_kl / 2, (1 + self_top1) / 2, self_kl, self_top1),
+        },
+        "sanity": {
+            "verdict": "pass",
+            "reason": "400 outputs",
+            "result": {"n": 400, "counts": {"empty": 0}, "rates": {"empty": 0.0}},
+        },
+        "policy": {
+            "threshold": 0.01,
+            "min_samples": 300,
+            "max_kl": 0.05,
+            "min_top1": 0.95,
+            "noise_multiple": 5.0,
+            "ceiling_kl": 0.5,
+            "ceiling_top1": 0.8,
+            "review_blocks": False,
+        },
+    }
+
+
+def legacy_review_details() -> dict[str, Any]:
+    """A REVIEW the 5dc44a8 rule stored: KL 0.2 past 5 x a 0.02 floor while every task
+    passed. Past the hard 0.05 limit, so it stands as a fail today."""
+    return legacy_details("review", 0.2, 0.93)
+
+
+def legacy_pass_over_absolute_details() -> dict[str, Any]:
+    """A PASS the 5dc44a8 rule stored: KL 0.08 inside 5 x a 0.02 floor (0.10), past the
+    hard 0.05 limit, so it stands as a fail today."""
+    return legacy_details("pass", 0.08, 0.96)
+
+
 # How the report describes `review_details()`'s divergence.
 REVIEW_DIVERGENCE = (
-    "KL 0.2000 nats (limit 0.1000), top-1 93.0% (limit 90.0%); limits 5x the "
-    "baseline's noise floor of KL 0.0200, top-1 98.0%, or the absolute ones"
+    "KL 0.0200 nats (limit 0.0500), top-1 97.0% (limit 95.0%); noise floor (reported, "
+    "not a limit): self-KL 0.0100, self top-1 99.0%"
 )
 
 
 def review_details() -> dict[str, Any]:
-    """`details` of a real REVIEW decision: divergence beyond 5x a measured noise floor
-    (KL 0.2 vs 5 x 0.02) while every task passes."""
-
-    def iv(point: float, lo: float, hi: float) -> Interval:
-        return Interval(point=point, lo=lo, hi=hi, n=48, confidence=0.95, n_boot=100, seed=0)
-
-    def div(kl: float, top1: float, kl_hi: float, top1_lo: float) -> DivergenceResult:
-        return DivergenceResult(
-            n_prompts=48,
-            n_positions=3000,
-            n_skipped=0,
-            top_k=5,
-            kl=iv(kl, 0.0, kl_hi),
-            top1=iv(top1, top1_lo, 1.0),
-        )
-
+    """`details` of a REVIEW the report keeps as a review: a decision of today's gate
+    (divergence within the hard limits) marked review by hand. No rule decides REVIEW
+    since 2026-12-05 and every stored one is past the hard limits; this stands in for
+    whatever might, to test that a review is never ranked or quoted without the user's
+    sign-off."""
     same = {"gsm8k": [ItemResult(item_id=str(i), score=float(i % 2)) for i in range(400)]}
     decision = evaluate_gate(
         same,
         same,
-        div(0.2, 0.93, 0.2, 0.93),
-        None,
+        DivergenceResult.model_validate(_div(0.02, 0.97, 0.02, 0.97)),
+        SanityResult(
+            n=400, counts={"empty": 0, "truncated": 0, "repetition": 0, "language_drift": 0}
+        ),
         GatePolicy(n_boot=200),
-        self_divergence=div(0.01, 0.99, 0.02, 0.98),
+        self_divergence=DivergenceResult.model_validate(_div(0.005, 0.995, 0.01, 0.99)),
     )
-    assert decision.decision.value == "review"
-    return decision.details()
+    assert decision.decision.value == "pass"
+    doc = decision.details()
+    doc["decision"] = "review"
+    doc["blocked"] = True
+    doc["divergence"] = {**doc["divergence"], "verdict": "review"}
+    return doc
+
+
+def signoff_for(
+    gate: BenchGateDecision, name: str, *, date: dt.date = dt.date(2026, 12, 5)
+) -> QualitySignoff:
+    """The user's sign-off on `gate` (a review) as `bench/quality-signoffs.yaml` holds it."""
+    div = gate.details["divergence"]["result"]
+    return QualitySignoff(
+        config=name,
+        config_hash=gate.candidate_config_hash,
+        baseline_config_hash=gate.baseline_config_hash,
+        gate_decision=gate.id,
+        kl=div["kl"]["point"],
+        top1=div["top1"]["point"],
+        date=date,
+        user_words="ok to rank sglang-bf16",
+        source="https://github.com/example/loom/pull/1#issuecomment-1",
+    )
 
 
 def assert_self_contained(html: str, allowed: tuple[str, ...]) -> None:

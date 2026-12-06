@@ -189,15 +189,28 @@ prefix-cache hits from repeated prompts). Arrivals and prompts both use it.
 
 ## Budget rails
 
-Phase 0 has $150 of GPU money in total and $50 per experiment. Five independent rails keep
-it there.
+The bench's GPU money is capped overall and per experiment ($50); the overall cap began
+at $150 for Phase 0 and moves only on the user's word (below). Five independent rails keep
+spend within the caps.
 
-1. **Caps** (`bench/budget.yaml`): `per_experiment_cap` $50, `overall_cap` $249.75 (raised from $149.75 on 2026-11-02; lowered
-   by hand for spend made outside the results DB). An experiment's `budget.max_spend` may
-   be lower, never higher. The effective cap is
-   `min(max_spend, per_experiment_cap, overall_cap - billable spend already in the DB)`.
-   Spend from the `mock` provider is recorded but simulated: it never counts toward the
-   overall cap.
+1. **Caps** (`bench/budget.yaml`): `per_experiment_cap` $50, `overall_cap` $399.75
+   (raised from $149.75 on 2026-11-02 and by $150 on 2026-12-05; the user, 2026-12-05:
+   "count it but we can increase the budget by 150 to 400 to compensate and not lose bench
+   quality"). Billable spend the results DB does not hold is listed under `carried_over`
+   and counted as if recorded: the lost Phase 0 DB's $142.40 (41 experiments; the user
+   chose a fresh DB on 2026-12-04) and the PC results DB's $3.904562 (the 2026-12-04
+   RunPod v2 smoke; that DB, a Docker container on the user's PC, is out of use since
+   the 2026-12-05 no-Docker rule), so a fresh DB has about $253.45 of room. Switching
+   results DBs adds the old DB's billable total there before the next billable plan. An
+   experiment's `budget.max_spend` may be lower, never higher. The effective cap is
+   `min(max_spend, per_experiment_cap, overall_cap - billable spend already in the DB -
+   carried_over)`, whatever the provider (so `bench plan` holds a mock experiment to that
+   cap too), and the runtime guard counts `carried_over` the same way for billable
+   experiments. Spend from the `mock` provider is recorded but simulated: it never adds to
+   the overall spend.
+   RunPod spend is still bounded by the prepaid bench balance (about $139, auto-pay off);
+   the cap is no longer held at or below it, which follows from the user's 2026-12-05
+   decision. AWS bench spend has no prepaid limit, only these caps.
 2. **Planner refusal.** `bench run` prints the plan first and refuses (exit 3, nothing
    created) when the estimate exceeds the effective cap, when the worst case of every host
    living to its TTL exceeds it, when a host's estimated time exceeds its TTL, or when the
@@ -409,10 +422,12 @@ its noise floor (the baseline scored against its own capture one request at a ti
 stored as `evals/<config hash>/reference.json` with its config hash and provenance. Every
 other cell's job scores its engine against the reference of the baseline cell at the same
 sweep point, so the two engines never need to be up at once, and the cell is gated against
-that baseline on task scores, divergence (limits calibrated on the noise floor) and
-sanity; eval runs and gate decisions are stored (`bench_eval_runs`,
-`bench_gate_decisions`), reports never rank gate-failed configs, and configs whose gate
-needs review are ranked with that flag.
+that baseline on task scores, divergence (hard limits, KL 0.05 nats and top-1 95%; the
+noise floor is reported, never a limit) and sanity; eval runs and gate decisions are
+stored (`bench_eval_runs`, `bench_gate_decisions`), every verdict but a pass blocks, and
+reports rank only a pass: never a fail or inconclusive, and a needs-review decision only
+once the user has signed it off by name with a date (`bench/quality-signoffs.yaml`; "Old
+limits, and REVIEW blocks", the user, 2026-12-05).
 Code-executing tasks are refused at `bench plan` unless `allow_code_exec: true`. The suite
 is a name in `bench/evals/` or a YAML path from the repo root. See `docs/quality-gate.md`
 for the method. A failed eval job is recorded (`quality_failed` event, exit 8) and the
@@ -980,7 +995,7 @@ probability (0.85 → 0.81 pts) for about 26 min of host time (~$0.80), R = 10 a
 for ~$2 more; the user chose R = 3. IFEval must pass too (fp8-kv8 +0.43 [−1.60, +2.46]
 against 2 pts: predictive 78% at R = 3, 84% at R = 5, 88% at R = 10), and divergence
 top-1 (95.80% against the 95% limit) can fall under its limit on a new reference, which
-makes the gate REVIEW (allowed, not a PASS). Overall a PASS is about 23% at R = 3 (28%
+FAILs the gate (a non-blocking REVIEW under the 5dc44a8 rule until 2026-12-05). Overall a PASS is about 23% at R = 3 (28%
 at R = 5). The lever that can decide it is **more items**: at τ² ≈ 0.019 a non-inferiority bound of 1 pt needs ~3000 items of
 comparable math for a ~0.54-pt half-width (P(PASS on gsm8k-like items) ≈ 64%), ~5000
 for 0.42 (73%), ~8800 for 0.31 (81%), with the remaining risk being that the true delta
@@ -1188,6 +1203,16 @@ spent):
 |---|---|---|---|---|---|
 | `aws-smoke-g6e-sglang` | 1.92 h of a 2.08 h TTL | $3.62 | $3.92 | $4.00 | ~1.0 h, ~$1.85 |
 | `qwen3-8b-sglang-aws-g6e` | 5.03 h of a 5.17 h TTL | $9.46 | $9.73 | $9.75 | ~3.5 h, ~$6.60 |
+
+On 2026-12-05, before any re-run, both specs were cut to fit a 10% TTL margin (the plan's
+host time at most 90% of the TTL, as `qwen3-8b-aws-g6e` and its smoke hold; the plans above
+had 97% and 92%): the smoke's windows from 45 s to 35 s (1.86 h of the 2.08 h TTL, $3.49
+estimated), the real run's search from 5 points to 4 (4.40 h of the 5.17 h TTL, $8.29
+estimated; worst cases and caps unchanged). With 4 points the run visits the first four of
+95cde129's loads (4.5, 3, 2, 2.449 req/s at its knee; 95cde129's fifth was 2.213), so the
+in-run engines still meet at equal load, with a wider knee bracket. Keeping 5 points
+needs a TTL of at least 336 min and a max_spend of about $10.55, the user's call. The
+recorded runs (deb3ba58, fccf9ed3) used the old specs.
 
 "Expected" scales 80ff5648 and 95cde129, which ran the same two-cell shape (cold start,
 search, evals, warm restart, search, evals), plus about 5 min for SGLang's larger image

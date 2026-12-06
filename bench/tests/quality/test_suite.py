@@ -23,6 +23,13 @@ def test_pinned_suite_is_valid_and_fits_the_model(name):
         if t.kind == "lm_eval" and "max_seq_lengths" in t.params.get("metadata", {}):
             assert max(t.params["metadata"]["max_seq_lengths"]) <= model.max_context
     assert suite.divergence is not None
+    # The hard limits ("Old limits, and REVIEW blocks", the user, 2026-12-05): no shipped
+    # suite may measure divergence looser than KL 0.05 / top-1 95%, drop it, or let
+    # REVIEW or INCONCLUSIVE through.
+    policy = suite.policy()
+    assert policy.max_kl is not None and policy.max_kl <= 0.05
+    assert policy.min_top1 is not None and policy.min_top1 >= 0.95
+    assert policy.review_blocks is True and policy.inconclusive_blocks is True
     expected = model.engine.chat_template_kwargs
     assert suite.chat_template_kwargs == expected
 
@@ -121,9 +128,8 @@ def test_policy_from_suite():
     # 135 tool-calling items (data version 2): below ~67 one lost item cannot pass 6 points.
     for name in ("tool_calling", "tool_calling_strict"):
         assert (policy.threshold_for(name), policy.min_samples_for(name)) == (0.06, 100)
-    assert policy.max_kl == suite.divergence.max_kl
-    assert (policy.noise_multiple, policy.ceiling_kl, policy.ceiling_top1) == (5.0, 0.5, 0.8)
-    assert suite.divergence.floor_concurrency == 1 and not policy.review_blocks
+    assert (policy.max_kl, policy.min_top1) == (0.05, 0.95)
+    assert suite.divergence.floor_concurrency == 1 and policy.review_blocks
     assert policy.seed == suite.seed
     assert suite.extra_body() == {"chat_template_kwargs": {"enable_thinking": False}}
 
@@ -141,8 +147,14 @@ def _suite(**over):
 def test_suite_validation():
     assert _suite().extra_body() == {}
     assert _suite().policy().max_kl is None
-    with pytest.raises(ValueError, match="ceiling_kl must be above max_kl"):
-        _suite(divergence={"max_kl": 0.6})
+    assert _suite().policy().review_blocks is True
+    # The 5dc44a8 knobs are gone, and REVIEW / INCONCLUSIVE cannot be made non-blocking.
+    for div in ({"noise_multiple": 5.0}, {"ceiling_kl": 0.5}, {"ceiling_top1": 0.8}):
+        with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+            _suite(divergence=div)
+    for gate in ({"review_blocks": False}, {"inconclusive_blocks": False}):
+        with pytest.raises(ValueError):
+            _suite(gate=gate)
     with pytest.raises(ValueError, match="duplicate task names"):
         _suite(tasks=[{"name": "a", "kind": "toy_arithmetic"}] * 2)
     with pytest.raises(ValueError, match="unknown eval task kind"):

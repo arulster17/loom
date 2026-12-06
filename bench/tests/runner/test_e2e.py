@@ -3,6 +3,7 @@
 import asyncio
 import itertools
 import json
+import shutil
 import statistics
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -177,7 +178,7 @@ def test_smoke_hosts_cold_warm_and_teardown(smoke):
 
 
 @shares_smoke
-def test_smoke_quality_suite_and_gate(smoke):
+def test_smoke_quality_suite_and_gate(smoke, tmp_path):
     with session_scope(smoke.db) as s:
         evals = list(s.scalars(select(BenchEvalRun)))
         gates = list(s.scalars(select(BenchGateDecision)))
@@ -186,10 +187,17 @@ def test_smoke_quality_suite_and_gate(smoke):
     assert len(gates) == 1 and gates[0].decision == "pass"
     assert "quality gate small-batch vs baseline: pass" in smoke.output
 
+    # Re-deciding records a new decision: work on a copy, so the shared smoke DB keeps the
+    # run's one decision for the other tests (and for this test's repeats).
+    copy = tmp_path / "regate.db"
+    shutil.copy(smoke.db.removeprefix("sqlite:///"), copy)
+    db = f"sqlite:///{copy}"
     base, cand = gates[0].baseline_config_hash, gates[0].candidate_config_hash
-    result = invoke("quality", "gate", "--baseline", base, "--candidate", cand, "--db", smoke.db)
+    result = invoke("quality", "gate", "--baseline", base, "--candidate", cand, "--db", db)
     assert result.exit_code == 0, result.output
     assert "PASS" in result.output.upper()
+    with session_scope(db) as s:
+        assert sorted(s.scalars(select(BenchGateDecision.decision))) == ["pass", "pass"]
 
 
 @shares_smoke
@@ -464,14 +472,18 @@ def test_overall_cap_refusal_uses_prior_spend_through_the_cli(db, tmp_path):
             git=GitInfo(),
             budget_micros=None,
         )
-        s.get(BenchExperiment, prior.id).spent_micros = load_budget().overall_cap - parse_usd(
-            "$0.001"
+        # The carried-over spend counts too, so this leaves $0.001: the refusal comes
+        # from the DB's prior spend, not from the carry alone.
+        budget = load_budget()
+        s.get(BenchExperiment, prior.id).spent_micros = (
+            budget.overall_cap - budget.carried_over_micros - parse_usd("$0.001")
         )
     doc = {**mock_experiment().model_dump(mode="json"), "name": "after"}
     path = write_yaml(tmp_path / "after.yaml", doc)
     result = invoke("run", path, "--db", db, "--out", tmp_path)
     assert result.exit_code == 3, result.output
-    assert "$0.00 already spent" not in result.output
+    assert "$0.00 in this DB" not in result.output
+    assert "$146.30 carried over" in result.output  # $142.40 + $3.904562
     with session_scope(db) as s:
         assert (
             s.scalars(select(BenchExperiment).where(BenchExperiment.name == "after")).first()

@@ -72,6 +72,8 @@ QUOTES = {
 }
 # Billable spend in the results DB when the quotes were made (bench plan, 2026-11-02).
 SPENT_AT_QUOTE = parse_usd("$96.57")
+# The overall cap in force then: $249.75 (raised from $149.75 by the user that day).
+OVERALL_CAP_AT_QUOTE = parse_usd("$249.75")
 PINNED_PROVIDER = {
     "kind": "aws_ec2",
     "region": "us-east-1",
@@ -166,7 +168,9 @@ def test_the_real_runs_fit_the_per_experiment_cap_and_all_four_the_overall_cap()
     caps = {name: parse_usd(cap) for name, (cap, _, _) in QUOTES.items()}
     assert all(c <= parse_usd(budget.per_experiment_cap) for c in caps.values())
     assert sum(caps.values()) == parse_usd("$26.00")
-    assert sum(caps.values()) <= parse_usd(budget.overall_cap) - SPENT_AT_QUOTE
+    # Against the cap in force when the quotes were made ($249.75 on 2026-11-02), not
+    # today's: a later raise must not make this check trivially true.
+    assert sum(caps.values()) <= OVERALL_CAP_AT_QUOTE - SPENT_AT_QUOTE
 
 
 def test_every_host_fits_its_checkpoints_and_datasets_on_the_instance_store():

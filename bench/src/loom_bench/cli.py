@@ -4,9 +4,11 @@ Exit codes: 0 ok, 1 failed, 2 invalid input, 3 refused by the planner (over a
 cap), 4 stopped before a step that would pass the cap, 5 hard budget abort,
 6 reproduction or comparison outside normal variance, 7 quality gate blocked, 8 finished
 but some runs or quality evals failed (every load run failing marks the experiment failed
-and exits 1; a gate missing a side is inconclusive). A gate that needs
-review (divergence above the calibrated limits while every task passes) exits 0 unless
-the suite sets `gate.review_blocks`, in which case it is blocked and exits 7.
+and exits 1; a gate missing a side is inconclusive). Every gate verdict but a pass
+blocks: fail, inconclusive and needs review alike (hard divergence limits; "Old limits,
+and REVIEW blocks", the user, 2026-12-05). `bench quality gate` exits 7 on a blocked
+verdict; `bench run` records and reports its gates (blocked ones are never ranked) and
+takes its exit code from its runs, not its gates.
 `bench compare` exits 2 when nothing in the two experiments matched.
 
 Experiment and run ids can be given in full or as a unique prefix of at least 4 hex
@@ -231,7 +233,9 @@ def render_plan(plan: Plan) -> None:
         "caps",
         f"experiment {format_usd(caps.max_spend, 2)}, per-experiment "
         f"{format_usd(caps.per_experiment, 2)}, overall {format_usd(caps.overall, 2)} "
-        f"({format_usd(caps.overall_spent, 2)} already spent)",
+        f"({format_usd(caps.overall_spent + caps.carried_over, 2)} already spent: "
+        f"{format_usd(caps.overall_spent, 2)} in this DB + "
+        f"{format_usd(caps.carried_over, 2)} carried over)",
     )
     summary.add_row("effective cap", f"[bold]{format_usd(caps.effective, 2)}")
     console.print(summary)
@@ -256,6 +260,7 @@ def _analyze_experiments(
 ) -> list[ConfigResult]:
     """ConfigResults with quality for these experiments: the one analysis behind
     `bench report`, the results site and the summary printed after `bench run`."""
+    from loom_bench.quality.signoff import load_signoffs
     from loom_bench.report import analyze_runs, default_price_resolver, with_quality
     from loom_bench.store import repo
 
@@ -267,6 +272,7 @@ def _analyze_experiments(
         results,
         repo.list_eval_runs(session, experiment_ids),
         repo.list_gate_decisions(session, experiment_ids),
+        signoffs=load_signoffs(),
     )
 
 
@@ -326,12 +332,7 @@ def render_outcome(outcome: Outcome, results: list[ConfigResult] | None = None) 
     if outcome.reason:
         console.print(f"[{color}]reason:[/] {outcome.reason}")
     for g in outcome.gates:
-        if g.blocked:
-            verdict = "[red]BLOCKED"
-        elif g.decision == "review":
-            verdict = "[yellow]allowed, needs review"
-        else:
-            verdict = "[green]allowed"
+        verdict = "[red]BLOCKED" if g.blocked else "[green]allowed"
         console.print(f"quality gate {g.cell} vs {g.baseline}: {g.decision} ({verdict}[/])")
     render_goodput(results or [])
 
@@ -882,8 +883,10 @@ def quality_gate(
     ] = None,
     db: DbOpt = None,
 ) -> None:
-    """Re-decide the gate from stored per-item samples; exit 7 when blocked (REVIEW
-    exits 0 unless the suite makes it block)."""
+    """Re-decide the gate from stored per-item samples; exit 7 when blocked (any verdict
+    but a pass). The policy (--suite, else the recorded suite) must be at least as
+    strict as the recorded suite and as the policy stored with the pair's latest
+    decision, with the same bootstrap seed and draw count; exit 2 otherwise."""
     from loom_bench.runner import gate_stored
 
     with _invalid_input("cannot re-decide the gate"):

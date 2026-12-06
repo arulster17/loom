@@ -18,6 +18,7 @@ requests lacked a usage block (their tokens are missing from throughput and cost
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import StrEnum
@@ -39,6 +40,7 @@ from loom_bench.metrics.summary import RunSummary
 from loom_bench.money import Micros
 from loom_bench.prices import PriceBook
 from loom_bench.provenance import ContentKind, config_hash
+from loom_bench.quality.signoff import QualitySignoff
 from loom_bench.records import LoadMode
 from loom_bench.slo import GoodputResult, Slo, find_goodput
 from loom_bench.stats import Estimate
@@ -237,46 +239,66 @@ def gate_label(gate: str) -> str:
 
 
 class GateDivergence(BaseModel):
-    """A gate decision's logprob divergence and the limits it was held to."""
+    """A gate decision's logprob divergence, the hard limits it is held to, and the
+    baseline's noise floor (reported, never a limit)."""
 
     kl: float  # mean KL(reference || candidate), nats
     top1: float  # top-1 agreement
     max_kl: float | None
     min_top1: float | None
-    calibrated: bool  # limits from the baseline's measured noise floor
-    noise_multiple: float
+    floor_measured: bool  # whether the baseline's self-divergence was measured
     self_kl: float | None
     self_top1: float | None
+    # Decided under the 5dc44a8 rule (limits widened to 5x the noise floor), superseded
+    # on 2026-12-05; its hard limits are the absolute ones its policy recorded.
+    legacy: bool = False
 
     @classmethod
     def from_details(cls, details: Mapping[str, Any]) -> GateDivergence | None:
-        """From `GateDecision.details()`; None when divergence was not measured or the
-        decision predates calibrated limits."""
+        """From `GateDecision.details()`; None when no divergence was measured.
+
+        Decisions stored before 2026-12-05 recorded noise-calibrated limits (`limits`
+        has `calibrated`), or none at all (before 5dc44a8); they are held to the absolute
+        limits in their `policy`, the ones the gate now applies, and any floor they
+        recorded is kept for the reader."""
         div = details.get("divergence") or {}
-        result, limits = div.get("result"), div.get("limits")
-        if result is None or limits is None:
+        result, limits = div.get("result"), div.get("limits") or {}
+        if result is None:
             return None
+        legacy = "rule" not in limits
+        if legacy:
+            policy = details.get("policy") or {}
+            max_kl, min_top1 = policy.get("max_kl"), policy.get("min_top1")
+        else:
+            max_kl, min_top1 = limits["max_kl"], limits["min_top1"]
+        self_kl, self_top1 = limits.get("self_kl"), limits.get("self_top1")
         return cls(
             kl=result["kl"]["point"],
             top1=result["top1"]["point"],
-            max_kl=limits["max_kl"],
-            min_top1=limits["min_top1"],
-            calibrated=limits["calibrated"],
-            noise_multiple=limits["noise_multiple"],
-            self_kl=limits["self_kl"],
-            self_top1=limits["self_top1"],
+            max_kl=max_kl,
+            min_top1=min_top1,
+            floor_measured=self_kl is not None and self_top1 is not None,
+            self_kl=self_kl,
+            self_top1=self_top1,
+            legacy=legacy,
+        )
+
+    def over_limits(self) -> bool:
+        """Whether the divergence is past either hard limit (equality passes)."""
+        return (self.max_kl is not None and self.kl > self.max_kl) or (
+            self.min_top1 is not None and self.top1 < self.min_top1
         )
 
     def text(self) -> str:
         kl_lim = "" if self.max_kl is None else f" (limit {self.max_kl:.4f})"
         top1_lim = "" if self.min_top1 is None else f" (limit {self.min_top1:.1%})"
-        if self.calibrated and self.self_kl is not None and self.self_top1 is not None:
+        if self.floor_measured and self.self_kl is not None and self.self_top1 is not None:
             floor = (
-                f"limits {self.noise_multiple:g}x the baseline's noise floor of "
-                f"KL {self.self_kl:.4f}, top-1 {self.self_top1:.1%}, or the absolute ones"
+                f"noise floor (reported, not a limit): self-KL {self.self_kl:.4f}, "
+                f"self top-1 {self.self_top1:.1%}"
             )
         else:
-            floor = "uncalibrated: absolute limits, no noise floor measured"
+            floor = "noise floor not measured"
         return f"KL {self.kl:.4f} nats{kl_lim}, top-1 {self.top1:.1%}{top1_lim}; {floor}"
 
 
@@ -302,11 +324,16 @@ class GateCheck(BaseModel):
 
 
 class Quality(BaseModel):
-    gate: GateStatus | None  # None: no gate decision involves this config
+    # None: no gate decision involves this config. Re-derived under the rules in force
+    # (`standing_status`), so a decision stored under a superseded rule cannot pass.
+    gate: GateStatus | None
     baseline_config_hash: str | None
     tasks: list[TaskQuality]
-    divergence: GateDivergence | None = None  # of the latest gate decision on this config
+    divergence: GateDivergence | None = None  # of the gate decision that stands
     checks: list[GateCheck] = []  # per-check verdicts of that decision
+    # The user's dated sign-off on that decision, when it needs review and has one:
+    # without it a review is neither ranked nor quoted (bench/quality-signoffs.yaml).
+    signoff: QualitySignoff | None = None
     # The reference by what it is, e.g. "BF16 (RunPod L40S)" (`reference_label`); None
     # when the reference config is not among the analysed results.
     baseline_label: str | None = None
@@ -825,24 +852,112 @@ def _latest_scores(config: str, eval_runs: Sequence[BenchEvalRun]) -> dict[str, 
 
 # Worst first: which of two gate verdicts on one config stands when they disagree.
 _GATE_SEVERITY = {"fail": 3, "inconclusive": 2, "review": 1, "pass": 0}
+SUPERSEDED = "decided under the noise-floor rule superseded 2026-12-05"
+
+
+def _worse(a: str, b: str) -> str:
+    return a if _GATE_SEVERITY.get(a, 0) >= _GATE_SEVERITY.get(b, 0) else b
+
+
+class Standing(NamedTuple):
+    """A gate decision re-derived under the rules in force: its status and checks."""
+
+    status: str
+    checks: list[GateCheck]
+
+
+def standing_status(gate: BenchGateDecision) -> Standing:
+    """`gate`'s verdict under the rules in force since 2026-12-05, which never pass more
+    than the stored one did.
+
+    - A divergence past the hard limits its policy recorded fails, whatever was stored
+      (5dc44a8 widened the limits to 5x the noise floor and made such a divergence with
+      passing tasks a REVIEW, or a PASS inside the widened limits).
+    - A divergence the policy required, stored as passing with nothing measured or not
+      stored at all, is inconclusive; so is a sanity check stored as passing with
+      nothing measured (no result, or a result over no outputs) or not stored at all.
+    - The status is the worst of the stored decision and every check.
+    """
+    details = gate.details or {}
+    checks = GateCheck.from_details(details)
+    policy = details.get("policy") or {}
+    required = policy.get("max_kl") is not None or policy.get("min_top1") is not None
+    div = GateDivergence.from_details(details)
+    part = details.get("divergence")
+    part = part if isinstance(part, Mapping) else {}
+    sanity = details.get("sanity")
+    sanity = sanity if isinstance(sanity, Mapping) else {}
+    sanity_result = sanity.get("result")
+    sanity_measured = isinstance(sanity_result, Mapping) and bool(sanity_result.get("n"))
+    out = []
+    for c in checks:
+        if c.name == "divergence" and div is not None and div.over_limits() and c.verdict != "fail":
+            c = GateCheck(
+                name=c.name,
+                verdict="fail",
+                reason=f"{div.text()}: past the hard limits; stored as {c.verdict}, {SUPERSEDED}",
+            )
+        elif (
+            c.name == "divergence"
+            and required
+            and part.get("result") is None
+            and c.verdict in ("pass", "review")
+        ):
+            c = GateCheck(
+                name=c.name,
+                verdict="inconclusive",
+                reason="not measured, though the suite requires a divergence "
+                f"(stored as {c.verdict})",
+            )
+        elif c.name == "sanity" and not sanity_measured and c.verdict == "pass":
+            c = GateCheck(
+                name=c.name, verdict="inconclusive", reason=f"not measured (stored as {c.verdict})"
+            )
+        out.append(c)
+    # A check the decision never stored was not measured either.
+    names = {c.name for c in out}
+    if required and "divergence" not in names:
+        out.append(
+            GateCheck(
+                name="divergence",
+                verdict="inconclusive",
+                reason="not measured, though the suite requires a divergence (not stored)",
+            )
+        )
+    if "sanity" not in names:
+        out.append(GateCheck(name="sanity", verdict="inconclusive", reason="not stored"))
+    status = gate.decision
+    for c in out:
+        status = _worse(c.verdict, status)
+    return Standing(status, out)
 
 
 def _gated_tasks(gate: BenchGateDecision) -> set[str]:
-    return {
-        str(t["task"])
-        for t in (gate.details or {}).get("tasks") or []
-        if isinstance(t, Mapping) and "task" in t
+    """What `gate` decided on: its tasks, and divergence and sanity when measured."""
+    details = gate.details or {}
+    out = {
+        str(t["task"]) for t in details.get("tasks") or [] if isinstance(t, Mapping) and "task" in t
     }
+    for name in ("divergence", "sanity"):
+        part = details.get(name)
+        if isinstance(part, Mapping) and part.get("result") is not None:
+            out.add(name)
+    return out
 
 
-def effective_gate(gates: Iterable[BenchGateDecision]) -> BenchGateDecision | None:
+def effective_gate(
+    gates: Iterable[BenchGateDecision],
+    status: Callable[[BenchGateDecision], str] = lambda g: standing_status(g).status,
+) -> BenchGateDecision | None:
     """The gate decision that stands for one candidate config: the latest, unless an
-    earlier one was worse on tasks the latest did not run.
+    earlier one was worse on tasks or checks the latest did not decide.
 
     A narrower gate run later (e.g. a GSM8K-only pass on 2026-11-05 for 55b35655) must
     not clear an earlier failure on a task it never re-ran (that config's
-    tool_calling_strict FAIL). A later gate that re-ran every task of the earlier one
-    replaces it.
+    tool_calling_strict FAIL), nor one on a divergence it did not measure. A later gate
+    that re-decided everything the earlier one did replaces it. Severity is each
+    decision's `status`, by default re-derived under the rules in force
+    (`standing_status`), so an earlier decision that fails today cannot be hidden.
     """
     ordered = sorted(gates, key=_recency)
     if not ordered:
@@ -851,9 +966,50 @@ def effective_gate(gates: Iterable[BenchGateDecision]) -> BenchGateDecision | No
     covered = _gated_tasks(latest)
     out = latest
     for g in reversed(ordered[:-1]):
-        worse = _GATE_SEVERITY.get(g.decision, 0) > _GATE_SEVERITY.get(out.decision, 0)
+        worse = _GATE_SEVERITY.get(status(g), 0) > _GATE_SEVERITY.get(status(out), 0)
         if worse and not _gated_tasks(g) <= covered:
             out = g
+    return out
+
+
+def _check_signoffs(
+    config: str,
+    gates: Sequence[BenchGateDecision],
+    standing: Mapping[uuid.UUID, Standing],
+    signoffs: Sequence[QualitySignoff],
+) -> dict[uuid.UUID, QualitySignoff]:
+    """The sign-offs on `config`'s gate decisions, by decision id. Raises when one does
+    not match its decision: another config or baseline, another divergence, or a
+    decision that does not need review."""
+    by_id = {g.id: g for g in gates}
+    out = {}
+    for so in signoffs:
+        g = by_id.get(so.gate_decision)
+        if g is None:
+            continue
+        if (so.config_hash, so.baseline_config_hash) != (
+            g.candidate_config_hash,
+            g.baseline_config_hash,
+        ):
+            raise ValueError(
+                f"sign-off {so.config!r} names gate decision {g.id}, which gates "
+                f"{g.candidate_config_hash[:12]} vs {g.baseline_config_hash[:12]}, not "
+                f"{so.config_hash[:12]} vs {so.baseline_config_hash[:12]}"
+            )
+        if standing[g.id].status != "review":
+            raise ValueError(
+                f"sign-off {so.config!r} names gate decision {g.id}, which is "
+                f"{standing[g.id].status}, not review; only a review can be signed off"
+            )
+        div = GateDivergence.from_details(g.details or {})
+        if div is None or abs(div.kl - so.kl) > 5e-5 or abs(div.top1 - so.top1) > 5e-5:
+            seen = "none" if div is None else f"KL {div.kl:.4f}, top-1 {div.top1:.4f}"
+            raise ValueError(
+                f"sign-off {so.config!r} saw KL {so.kl:.4f}, top-1 {so.top1:.4f}; gate "
+                f"decision {g.id} recorded {seen}"
+            )
+        if g.candidate_config_hash == config:
+            out[g.id] = so
     return out
 
 
@@ -861,16 +1017,24 @@ def quality_for(
     config: str,
     eval_runs: Iterable[BenchEvalRun],
     gate_decisions: Iterable[BenchGateDecision],
+    *,
+    signoffs: Sequence[QualitySignoff],
 ) -> Quality | None:
     """Latest per-task scores of `config`, deltas vs its gate baseline, and the gate verdict
-    (`effective_gate`: a later, narrower gate does not clear an earlier failure).
+    (`effective_gate`: a later, narrower gate does not clear an earlier failure), each
+    decision re-derived under the rules in force (`standing_status`).
 
-    A config that is only ever a gate's baseline gets gate "baseline". None when the
-    store has neither eval runs nor gate decisions for it.
+    A config that is only ever a gate's baseline gets gate "baseline". A review carries
+    the user's sign-off on that decision when `signoffs` has one (`_check_signoffs`
+    refuses one that does not match). None when the store has neither eval runs nor
+    gate decisions for it.
     """
     evals = list(eval_runs)
     gates = list(gate_decisions)
-    gate = effective_gate(g for g in gates if g.candidate_config_hash == config)
+    mine = [g for g in gates if g.candidate_config_hash == config]
+    standing = {g.id: standing_status(g) for g in mine}
+    signed = _check_signoffs(config, mine, standing, signoffs)
+    gate = effective_gate(mine, lambda g: standing[g.id].status)
     is_baseline = any(g.baseline_config_hash == config for g in gates)
     scores = _latest_scores(config, evals)
     if not scores and gate is None and not is_baseline:
@@ -897,16 +1061,19 @@ def quality_for(
     status: GateStatus | None = "baseline" if is_baseline else None
     divergence = None
     checks: list[GateCheck] = []
+    signoff = None
     if gate is not None:
-        status = cast(GateStatus, gate.decision)
-        divergence = GateDivergence.from_details(gate.details)
-        checks = GateCheck.from_details(gate.details)
+        status = cast(GateStatus, standing[gate.id].status)
+        divergence = GateDivergence.from_details(gate.details or {})
+        checks = standing[gate.id].checks
+        signoff = signed.get(gate.id) if status == "review" else None
     return Quality(
         gate=status,
         baseline_config_hash=baseline,
         tasks=tasks,
         divergence=divergence,
         checks=checks,
+        signoff=signoff,
     )
 
 
@@ -914,13 +1081,21 @@ def with_quality(
     results: Iterable[ConfigResult],
     eval_runs: Iterable[BenchEvalRun],
     gate_decisions: Iterable[BenchGateDecision],
+    *,
+    signoffs: Sequence[QualitySignoff],
 ) -> list[ConfigResult]:
     evals, gates = list(eval_runs), list(gate_decisions)
     results = list(results)
     labels = {r.config_hash: reference_label(r) for r in results}
     out = []
     for r in results:
-        q = quality_for(r.config_hash, evals, gates)
+        q = quality_for(r.config_hash, evals, gates, signoffs=signoffs)
+        so = None if q is None else q.signoff
+        if so is not None and so.config not in {r.name, r.cell_key, *r.cell_keys}:
+            raise ValueError(
+                f"sign-off {so.config!r} names gate decision {so.gate_decision}, whose "
+                f"config {r.config_hash[:12]} is {r.name!r} here, not {so.config!r}"
+            )
         if q is not None and q.baseline_config_hash in labels:
             q = q.model_copy(update={"baseline_label": labels[q.baseline_config_hash]})
         out.append(r.model_copy(update={"quality": q}))

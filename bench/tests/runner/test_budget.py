@@ -47,12 +47,22 @@ def _host(hourly: int, host_id: str = "h1") -> Host:
     )
 
 
-def _guard(db, exp_id, clock, cap=1_000_000, overall=150_000_000, billable=True, interval=1.0):
+def _guard(
+    db,
+    exp_id,
+    clock,
+    cap=1_000_000,
+    overall=150_000_000,
+    billable=True,
+    interval=1.0,
+    carried=0,
+):
     return BudgetGuard(
         db_url=db,
         experiment_id=exp_id,
         cap_micros=cap,
         overall_cap_micros=overall,
+        carried_over_micros=carried,
         billable=billable,
         interval_s=interval,
         clock=clock,
@@ -124,6 +134,31 @@ def test_overall_cap_counts_other_billable_experiments(db):
     guard.accrue()
     assert guard.tripped.is_set()
     assert "overall cap" in guard.reason
+
+
+def test_carried_over_spend_counts_toward_the_overall_cap(db):
+    # $100 overall: $60 recorded in the DB + $39.99 carried over leaves $0.01. Without the
+    # carry this guard would not trip (60 + 0.005 < 100).
+    _experiment(db, "aws_ec2", spent=60_000_000)
+    exp_id, clock = _experiment(db), Clock()
+    guard = _guard(db, exp_id, clock, cap=10**9, overall=100_000_000, carried=39_990_000)
+    guard.add_host(_host(3_600_000))
+    clock.advance(5)  # $0.005: 99.995 < 100
+    guard.accrue()
+    assert not guard.tripped.is_set()
+    clock.advance(5)  # $0.010: 100.000 >= 100
+    guard.accrue()
+    assert guard.tripped.is_set()
+    assert "overall cap reached: $100.0000 ($39.9900 of it carried over)" in guard.reason
+    # The same spend and carry on a simulated (mock) experiment never trips it.
+    mock_id, mock_clock = _experiment(db, "mock"), Clock()
+    sim = _guard(
+        db, mock_id, mock_clock, cap=10**9, overall=100_000_000, carried=39_990_000, billable=False
+    )
+    sim.add_host(_host(3_600_000))
+    mock_clock.advance(10)
+    sim.accrue()
+    assert not sim.tripped.is_set()
 
 
 def test_simulated_spend_never_trips_the_overall_cap(db):

@@ -37,7 +37,9 @@ gate:
   confidence: 0.95
   n_boot: 10000
   inconclusive_blocks: true
-  review_blocks: false     # REVIEW is reported, not blocking
+  # REVIEW blocks and is never ranked or quoted without the user's dated sign-off
+  # (bench/quality-signoffs.yaml). The user, 2026-12-05: "Old limits, and REVIEW blocks".
+  review_blocks: true
 
 tasks:
   # General knowledge: MMLU-Pro, first 150 docs of each of the 14 subjects = 2100 items.
@@ -138,23 +140,15 @@ tasks:
 # Teacher-forced logprob divergence vs the BF16 reference on the 48 pinned prompts,
 # 64 continuation tokens each (~3000 positions), top-5 logprobs.
 #
-# Limits are calibrated in every run (docs/quality-gate.md): after capturing the reference
-# the baseline scores its own capture again at floor_concurrency 1 (each request alone,
-# vs 16 at capture), which changes batch composition and therefore kernel numerics. That
-# self-divergence is the noise floor of this model on this engine.
-#   - KL limit = max(max_kl, noise_multiple x self-KL CI upper bound); top-1 likewise on
-#     the disagreement rate. Above it with every task passing -> REVIEW (not blocking);
-#     with any task failing or inconclusive -> FAIL.
-#   - noise_multiple 5: a different engine's BF16 kernels perturb logits the same way
-#     batch-variance does (another reduction order in BF16), not by orders of magnitude
-#     more; 5x leaves room for that while staying far below a broken config.
-#   - max_kl 0.05 / min_top1 0.95: the limits never get stricter than this, so a
-#     bit-exact baseline (zero noise floor) does not flag every last-ulp difference.
-#   - Hard ceiling, FAIL whatever the floor: mean KL above 0.5 nats (the candidate gives
-#     the reference's confident token ~60% of its probability on average) or top-1 below
-#     80% (one teacher-forced token in five changes). Kernel noise and a sound
-#     quantization stay well inside it; a wrong chat template, RoPE scaling or broken
-#     weights do not.
+# Hard limits (docs/quality-gate.md): mean KL above max_kl 0.05 nats or top-1 agreement
+# below min_top1 95% FAILs, whatever the task scores. The user, 2026-12-05: "Old limits,
+# and REVIEW blocks" (from 5dc44a8, 2026-10-05, until then the limits widened to 5x the
+# noise floor and divergence past them with passing tasks was a non-blocking REVIEW).
+#   - Noise floor, reported only: after capturing the reference the baseline scores its
+#     own capture again at floor_concurrency 1 (each request alone, vs 16 at capture),
+#     which changes batch composition and therefore kernel numerics. That self-divergence
+#     is reported with every decision so a reader can see how much of a candidate's
+#     divergence kernel noise alone explains; it never sets or widens a limit.
 #   - hard_prompts: Qwen3's byte-level BPE splits " √" (prompt 20) and Chinese characters
 #     (prompt 40) across tokens in their BF16 continuations, which vLLM and SGLang render
 #     differently (sweep 565b8d3f lost SGLang's eval to it). A limited suite (the smoke)
@@ -164,11 +158,8 @@ divergence:
   max_new_tokens: 64
   hard_prompts: [20, 40]
   floor_concurrency: 1
-  noise_multiple: 5.0
   max_kl: 0.05
   min_top1: 0.95
-  ceiling_kl: 0.5
-  ceiling_top1: 0.80
 
 sanity_limits:
   max_empty: 0.01

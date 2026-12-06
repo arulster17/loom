@@ -48,12 +48,17 @@ SUITE = {
         # Added after the baseline ran (as tool_calling_strict is for the 70B FP8 run).
         {"name": "arithmetic_new", "kind": "toy_arithmetic", "params": {"n": 60, "seed": 8}},
     ],
+    # Hard limits at mock scale. The mock's divergence, measured (12 prompts x 16 tokens,
+    # jitter 0.25 a side; deterministic per config): noise 0.3 gives KL 0.068 / top-1
+    # 87.5%, noise 0.5 KL 0.110 / 78.6%; the jittery baseline's own floor reaches self-KL
+    # 0.043 / self top-1 89.1%. Stricter on both axes than the 5dc44a8 rule's effective
+    # limits here (2 x that floor: KL 0.086, top-1 78.1%, with a 60% ceiling).
     "divergence": {
         "prompts": 12,
         "top_k": 5,
         "max_new_tokens": 16,
-        "noise_multiple": 2.0,
-        "ceiling_top1": 0.6,
+        "max_kl": 0.08,
+        "min_top1": 0.83,
     },
     "subsets": {
         "then": ["arithmetic", "json_schema"],
@@ -96,12 +101,19 @@ def _baseline_ref(ctx: RunnerContext, experiment_id) -> dict[str, str]:
     return {"experiment": str(experiment_id), "config_hash": config}
 
 
-def _candidate(suite: Path, baseline: dict[str, str], subset: str = "now", **over):
+# Logits drifted past the hard limits, answers unchanged: its tasks pass, and the
+# divergence alone must block it (the 5dc44a8 rule made this a non-blocking REVIEW).
+DRIFTED = {"name": "drifted", "mock": {**JITTER, "logprob_noise": 0.5}}
+
+
+def _candidate(suite: Path, baseline: dict[str, str], subset: str = "now", extra=(), **over):
     doc = {
         "name": "fp8-like",
         "variants": [
-            {"name": "noisy-kernels", "mock": {**JITTER, "logprob_noise": 0.1}},
+            # Another engine's kernels: realistic noise, inside the limits.
+            {"name": "noisy-kernels", "mock": {**JITTER, "logprob_noise": 0.3}},
             {"name": "broken", "mock": {**JITTER, "degrade": 0.3, "logprob_noise": 3.0}},
+            *extra,
         ],
         "workloads": [],
         "quality": {"suite": str(suite), "subset": subset, "baseline": baseline},
@@ -133,7 +145,7 @@ def gated(stored):
     """The candidate experiment, gated against the stored baseline."""
     ctx, suite, ref = stored
     ctx.provider = RecordingProvider()
-    outcome = asyncio.run(run_experiment(_candidate(suite, ref), ctx))
+    outcome = asyncio.run(run_experiment(_candidate(suite, ref, extra=[DRIFTED]), ctx))
     return outcome, ctx.provider, ref
 
 
@@ -223,7 +235,7 @@ def test_capped_and_full_size_sides_never_pair(stored_both):
 def test_every_cell_is_scored_on_the_stored_reference(gated):
     outcome, provider, ref = gated
     assert outcome.status.value == "completed", outcome.reason
-    assert [j.divergence for j in provider.eval_jobs] == ["score", "score"]
+    assert [j.divergence for j in provider.eval_jobs] == ["score", "score", "score"]
     for job in provider.eval_jobs:
         assert job.reference is not None
         assert job.reference.config_hash == ref["config_hash"]
@@ -241,6 +253,7 @@ def test_the_gate_pairs_the_shared_tasks_and_lists_the_new_one(gated, stored):
     assert {g.baseline for g in gates.values()} == {label}
     assert gates["noisy-kernels"].decision == "pass" and not gates["noisy-kernels"].blocked
     assert gates["broken"].decision == "fail" and gates["broken"].blocked
+    assert gates["drifted"].decision == "fail" and gates["drifted"].blocked
     with session_scope(stored[0].db_url) as s:
         rows = list(
             s.scalars(
@@ -249,17 +262,36 @@ def test_the_gate_pairs_the_shared_tasks_and_lists_the_new_one(gated, stored):
                 )
             )
         )
-    assert len(rows) == 2
+    assert len(rows) == 3
     for row in rows:
         assert row.baseline_config_hash == ref["config_hash"]
         details = row.details
         assert [t["task"] for t in details["tasks"]] == ["arithmetic", "json_schema"]
         assert details["ungated"] == {"arithmetic_new": "the baseline did not run it"}
-        # Divergence measured against the stored reference and calibrated on its floor.
+        # Divergence measured against the stored reference; its noise floor reported.
         assert details["divergence"]["result"] is not None
-        assert details["divergence"]["limits"]["calibrated"]
-    ok = GateDecision.model_validate(next(r for r in rows if r.decision == "pass").details)
+        limits = details["divergence"]["limits"]
+        assert limits["rule"] == "absolute" and (limits["max_kl"], limits["min_top1"]) == (
+            0.08,
+            0.83,
+        )
+        assert limits["floor_measured"] and limits["self_kl"] is not None
+    decisions = {r.candidate_config_hash: GateDecision.model_validate(r.details) for r in rows}
+    ok = next(d for d in decisions.values() if d.decision.value == "pass")
     assert "arithmetic_new: not gated: the baseline did not run it" in ok.reasons
+    # The noisy candidate is inside the hard limits on its own merits.
+    assert ok.divergence.result is not None
+    assert ok.divergence.result["kl"]["point"] <= 0.08
+    assert ok.divergence.result["top1"]["point"] >= 0.83
+    # Drifted: every task passes, and the divergence alone fails it.
+    drifted = next(
+        d for d in decisions.values() if d.decision.value == "fail" and d.tasks[0].verdict == "pass"
+    )
+    assert [t.verdict.value for t in drifted.tasks] == ["pass", "pass"]
+    assert drifted.sanity.verdict.value == "pass"
+    assert drifted.divergence.verdict.value == "fail"
+    reason = drifted.divergence.reason
+    assert "exceeds 0.0800" in reason and "is below 83.00%" in reason, reason
 
 
 @pytest.fixture
@@ -289,6 +321,95 @@ def test_bench_quality_gate_re_decides_across_experiments(gated, private_db):
     assert decision.decision.value == "pass"
     assert decision.ungated == {"arithmetic_new": "the baseline did not run it"}
     assert decision.divergence.result is not None  # scored on that baseline's reference
+
+
+def test_bench_quality_gate_never_re_decides_under_looser_limits(gated, private_db, tmp_path):
+    outcome, _, ref = gated
+    with session_scope(private_db) as s:
+        drifted = [
+            r.candidate_config_hash
+            for r in s.scalars(
+                select(BenchGateDecision).where(
+                    BenchGateDecision.experiment_id == outcome.experiment_id,
+                    BenchGateDecision.decision == "fail",
+                )
+            )
+            if r.details["tasks"][0]["verdict"] == "pass"
+        ]
+    (cand,) = drifted
+    looser = {**SUITE, "divergence": {**SUITE["divergence"], "max_kl": 0.5, "min_top1": 0.5}}
+    no_div = {k: v for k, v in SUITE.items() if k != "divergence"}
+    # The same limits under another bootstrap seed or draw count: a re-roll of the same
+    # samples, which retried until one passes is a best of N.
+    reseeded = {**SUITE, "seed": SUITE["seed"] + 1}
+    fewer_draws = {**SUITE, "gate": {**SUITE["gate"], "n_boot": 100}}
+    for doc in (looser, no_div, reseeded, fewer_draws):
+        path = write_yaml(tmp_path / "looser.yaml", doc)
+        with pytest.raises(ValueError, match="looser than the recorded suite"):
+            gate_stored(private_db, ref["config_hash"], cand, suite=str(path))
+    with session_scope(private_db) as s:  # nothing recorded
+        n = s.query(BenchGateDecision).filter_by(candidate_config_hash=cand).count()
+    assert n == 1
+    # A stricter one is allowed, and still fails it.
+    stricter = {**SUITE, "divergence": {**SUITE["divergence"], "max_kl": 0.05, "min_top1": 0.95}}
+    path = write_yaml(tmp_path / "stricter.yaml", stricter)
+    decision, _, _ = gate_stored(private_db, ref["config_hash"], cand, suite=str(path))
+    assert decision.decision.value == "fail" and decision.blocked
+
+
+def _cand_hash(private_db, outcome, decision: str) -> str:
+    with session_scope(private_db) as s:
+        return s.scalars(
+            select(BenchGateDecision.candidate_config_hash).where(
+                BenchGateDecision.experiment_id == outcome.experiment_id,
+                BenchGateDecision.decision == decision,
+            )
+        ).first()
+
+
+def test_bench_quality_gate_holds_a_re_decision_to_the_policy_it_recorded(
+    gated, stored, private_db
+):
+    # The suite file a decision names is loosened in place after the decision: a plain
+    # re-decision (no --suite) reads the file as it is now, so it is held to the policy
+    # stored with the latest decision on that pair, and refused.
+    outcome, _, ref = gated
+    cand = _cand_hash(private_db, outcome, "pass")
+    suite = stored[1]
+    original = suite.read_text(encoding="utf-8")
+    try:
+        loosened = {
+            **SUITE,
+            "gate": {**SUITE["gate"], "threshold": 0.5},
+            "divergence": {**SUITE["divergence"], "max_kl": 0.5},
+        }
+        write_yaml(suite, loosened)
+        with pytest.raises(ValueError, match="as it reads now is looser than the policy") as e:
+            gate_stored(private_db, ref["config_hash"], cand)
+        assert "threshold 0.5 > 0.06" in str(e.value) and "max_kl 0.5 vs 0.08" in str(e.value)
+    finally:
+        suite.write_text(original, encoding="utf-8")
+    with session_scope(private_db) as s:  # nothing recorded
+        n = s.query(BenchGateDecision).filter_by(candidate_config_hash=cand).count()
+    assert n == 1
+    # The file as recorded re-decides the same way.
+    decision, _, _ = gate_stored(private_db, ref["config_hash"], cand)
+    assert decision.decision.value == "pass"
+
+
+def test_a_divergence_scored_against_another_reference_is_inconclusive(gated, private_db):
+    # Gated against another config of the same experiment: the candidate's divergence
+    # was scored against the stored baseline's reference, so it does not apply here.
+    outcome, _, ref = gated
+    cand = _cand_hash(private_db, outcome, "pass")
+    other = _cand_hash(private_db, outcome, "fail")
+    decision, base_hash, _ = gate_stored(private_db, other, cand)
+    assert decision.divergence.verdict.value == "inconclusive"
+    assert decision.divergence.reason == (
+        f"not measured: the candidate's divergence was scored against "
+        f"{ref['config_hash'][:12]}, not this baseline {base_hash[:12]}"
+    )
+    assert decision.blocked
 
 
 def test_the_plan_names_the_stored_baseline_and_the_ungated_tasks(stored):

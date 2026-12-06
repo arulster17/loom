@@ -14,15 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import os
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Self
 
-from pydantic import model_validator
+from pydantic import Field, StringConstraints, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -41,15 +42,29 @@ BUDGET_YAML_ENV = "LOOM_BUDGET_YAML"
 SIMULATED_PROVIDERS = frozenset({"mock"})
 
 
+class CarriedOverSpend(StrictModel):
+    """Billable spend the results DB does not hold (a lost DB, spend made outside it),
+    counted toward `overall_cap` as if recorded."""
+
+    amount: Annotated[UsdMicros, Field(gt=0)]
+    date: dt.date
+    what: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class BudgetConfig(StrictModel):
     overall_cap: UsdMicros
     per_experiment_cap: UsdMicros
+    carried_over: list[CarriedOverSpend] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:
         if self.per_experiment_cap > self.overall_cap:
             raise ValueError("per_experiment_cap must not exceed overall_cap")
         return self
+
+    @property
+    def carried_over_micros(self) -> Micros:
+        return sum(c.amount for c in self.carried_over)
 
 
 def load_budget(path: Path | str | None = None) -> BudgetConfig:
@@ -83,10 +98,11 @@ class Caps:
     per_experiment: Micros
     overall: Micros
     overall_spent: Micros  # billable spend already recorded by other experiments
+    carried_over: Micros = 0  # billable spend the results DB does not hold (budget.yaml)
 
     @property
     def overall_remaining(self) -> Micros:
-        return max(self.overall - self.overall_spent, 0)
+        return max(self.overall - self.overall_spent - self.carried_over, 0)
 
     @property
     def effective(self) -> Micros:
@@ -103,11 +119,14 @@ class Caps:
 
 
 def caps_for(max_spend: Micros, config: BudgetConfig, overall_spent: Micros) -> Caps:
+    """The caps for one experiment; `overall_spent` is the billable spend the results DB
+    holds, and the config's carried-over spend counts on top of it."""
     return Caps(
         max_spend=max_spend,
         per_experiment=config.per_experiment_cap,
         overall=config.overall_cap,
         overall_spent=overall_spent,
+        carried_over=config.carried_over_micros,
     )
 
 
@@ -155,6 +174,7 @@ class BudgetGuard:
         experiment_id: uuid.UUID,
         cap_micros: Micros,
         overall_cap_micros: Micros,
+        carried_over_micros: Micros,
         billable: bool,
         interval_s: float,
         clock: Clock = utcnow,
@@ -163,6 +183,9 @@ class BudgetGuard:
         self.experiment_id = experiment_id
         self.cap_micros = cap_micros
         self.overall_cap_micros = overall_cap_micros
+        # Billable spend the results DB does not hold (budget.yaml `carried_over`): it
+        # counts toward the overall cap like recorded spend, for billable experiments.
+        self.carried_over_micros = carried_over_micros
         self.billable = billable
         self.interval_s = interval_s
         self.clock = clock
@@ -223,9 +246,14 @@ class BudgetGuard:
                 f"budget cap reached: spent {format_usd(self.spent_micros)} "
                 f">= cap {format_usd(self.cap_micros)}"
             )
-        elif self.billable and others_billable + self.spent_micros >= self.overall_cap_micros:
+        elif (
+            self.billable
+            and (total := others_billable + self.carried_over_micros + self.spent_micros)
+            >= self.overall_cap_micros
+        ):
             self._trip(
-                f"overall cap reached: {format_usd(others_billable + self.spent_micros)} "
+                f"overall cap reached: {format_usd(total)} "
+                f"({format_usd(self.carried_over_micros)} of it carried over) "
                 f">= {format_usd(self.overall_cap_micros)} across all experiments"
             )
 

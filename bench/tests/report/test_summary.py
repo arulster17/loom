@@ -50,7 +50,11 @@ INCONCLUSIVE = {
         },
     ],
     "divergence": {"verdict": "pass", "reason": "KL 0.0006 nats"},
-    "sanity": {"verdict": "pass", "reason": "no empty outputs"},
+    "sanity": {
+        "verdict": "pass",
+        "reason": "no empty outputs",
+        "result": {"n": 541, "counts": {"empty": 0}, "rates": {"empty": 0.0}},
+    },
 }
 
 
@@ -75,7 +79,7 @@ def results(price_book):
     h = {r.name: r.config_hash for r in out}
     evals = [eval_row(h["vllm-bf16"], "gsm8k", 0.90), eval_row(h["sglang-bf16"], "gsm8k", 0.90)]
     gates = [gate_row(h["vllm-bf16"], h["sglang-bf16"], "inconclusive", INCONCLUSIVE)]
-    return with_quality(out, evals, gates)
+    return with_quality(out, evals, gates, signoffs=[])
 
 
 @pytest.fixture(scope="module")
@@ -102,7 +106,9 @@ def test_inconclusive_candidate_is_not_ranked_and_not_quoted(results):
 
 def test_headline_never_quotes_a_gate_failure_and_prefers_trusted(results, price_book):
     h = {r.name: r.config_hash for r in results}
-    failed = with_quality(results, [], [gate_row(h["vllm-bf16"], h["sglang-bf16"], "fail")])
+    failed = with_quality(
+        results, [], [gate_row(h["vllm-bf16"], h["sglang-bf16"], "fail")], signoffs=[]
+    )
     rows = build_leaderboard(failed).boards[0].rows
     assert headline_row(rows).result.name == "vllm-bf16"
     single = _analyze(
