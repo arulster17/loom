@@ -26,7 +26,9 @@
 #   req/s): the first point fails and drains an overload (stragglers cancelled at the 60 s
 #   drain timeout, so each engine must abort them), the search descends by `step: 3` (to
 #   4, then 1.33), passes, and bisects;
-# - 45 s windows after 15 s of warmup, 4 points.
+# - 35 s windows, the first 15 s of them warmup (20 s measured), 4 points. 45 s until
+#   2026-12-05 (the run recorded with this spec, deb3ba58, used 45 s): with 45 s the plan's
+#   host time was 92% of the TTL, 35 s gives 89%.
 #
 # Its scores and goodput measure nothing (4 items per task); `smoke: true` keeps it out
 # of default reports and the results site.
@@ -52,7 +54,7 @@ workloads:
     load:
       mode: open_loop
       search: {lo: 12, hi: 16, rel_tol: 0.05, max_points: 4, scale: geometric, step: 3, descend: 3}
-      duration_s: 45
+      duration_s: 35
       warmup_s: 15
       drain_timeout_s: 60
 repetitions: 3
@@ -66,8 +68,8 @@ quality:
   baseline_variant: bf16
   replicates: 3
   limit: 4
-# The TTL holds `bench plan`'s estimate with margin; max_spend holds the worst case of
-# the host living to its TTL.
+# The plan's host time is at most 90% of the TTL (test_aws_g6e_sglang); max_spend holds
+# the worst case of the host living to its TTL.
 budget:
   max_spend: "$4.00"
   ttl_minutes: 125
