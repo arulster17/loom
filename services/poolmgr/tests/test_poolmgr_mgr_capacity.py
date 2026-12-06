@@ -8,8 +8,11 @@ every fake second, so an attempt's time is exact to the second.
 
 from __future__ import annotations
 
+import asyncio
 import threading
+from collections.abc import Awaitable, Callable
 
+import httpx
 import pytest
 from poolmgr_fakes import (
     FakeServing,
@@ -20,10 +23,13 @@ from poolmgr_fakes import (
     step,
     tick,
     unique_model_id,
+    wait_until,
 )
+from redis.asyncio import Redis
 
-from loom_bench.providers.runpod_fake import rest_path
-from loom_platform.pool import wake_key
+import loom_poolmgr.manager as manager_module
+from loom_bench.providers.runpod_fake import GRAPHQL_PATH, rest_path
+from loom_platform.pool import PoolState, wake_key
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr.manager import PoolManager
 
@@ -62,6 +68,183 @@ async def ready_within(env: FakeServing, manager: PoolManager, model: str, ticks
         if (await env.pool(model)).routable:
             return True
     return False
+
+
+@pytest.mark.parametrize("how", ["stock", "refused"])
+async def test_no_capacity_backs_off_while_woken(env: FakeServing, how: str) -> None:
+    """Item 12: `unavailable` / `no_capacity` with the next backoff step as Retry-After;
+    retries on `backoff_s` only while the wake key lives; a later wake retries again; no
+    other GPU type is ever requested."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    no_capacity(env, how)
+    await env.wake(model)
+    t0 = env.clock()
+    await tick(manager, env.clock)
+
+    rows = await env.rows(model)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "terminated" and rows[0]["failure"] == "no_capacity"
+    pool = await env.pool(model)
+    assert (pool.state, pool.reason, pool.retry_after_s) == ("unavailable", "no_capacity", 10)
+
+    retry_after: dict[int, int] = {}
+    for _ in range(75):
+        await env.wake(model)
+        await tick(manager, env.clock, advance=1)
+        n = len(await env.rows(model))
+        retry_after.setdefault(n, (await env.pool(model)).retry_after_s)
+    offsets = [round(t - t0) for t in await attempts(env, model)]
+    assert offsets == [0, 10, 30, 70], offsets
+    # After attempt n the pool says how long until attempt n + 1 (the last step repeats).
+    assert retry_after == {1: 10, 2: 20, 3: 40, 4: 40}, retry_after
+    for row in await env.rows(model):
+        assert row["state"] == "terminated" and row["failure"] == "no_capacity"
+
+    # The wake key expires: no more attempts, however long.
+    await env.redis.delete(wake_key(model))
+    await run_ticks(env, manager, model, 90, wake=False)
+    assert len(await env.rows(model)) == 4
+    pool = await env.pool(model)
+    assert pool.state == "unavailable" and pool.reason == "no_capacity"
+
+    # A later wake retries (within one backoff step).
+    await run_ticks(env, manager, model, 41, wake=True)
+    assert len(await env.rows(model)) >= 5
+
+    gpu_types = {t for body in env.runpod.creates() for t in body["gpuTypeIds"]}
+    assert gpu_types <= {"NVIDIA L40S"}
+    if how == "stock":
+        assert env.runpod.creates() == []
+    assert env.runpod.snapshot() == []
+
+
+# The pool hash after a settled attempt (the cause of the CI failure that got the test above
+# deleted in 81d4e21: run 44883606259, `[stock]`, `{..., 4: 60}`). A tick computes the
+# pool while its create is in flight (`warming`) and writes it; the create's task fails
+# for capacity and writes `no_capacity`. Whatever the order of the two, the last write
+# must be the state after both, or a stale `warming` stays until the next tick (15 s in
+# production).
+
+HOLD_S = 3.0  # how long a held write waits for the write it is held behind (real seconds)
+
+SetPool = Callable[[Redis, PoolState], Awaitable[None]]
+
+
+def gate_the_attempt(
+    env: FakeServing, how: str, monkeypatch: pytest.MonkeyPatch
+) -> threading.Event:
+    """Hold the next capacity answer in RunPod's worker thread until the returned event is
+    set: the GraphQL `dataCenters` stock query ("stock"), or the POST that is refused with
+    the v2 capacity 400 ("refused"). Call before `env.manager()` (its provider binds
+    `env.runpod.handle`)."""
+    gate = threading.Event()
+    if how == "refused":
+        env.runpod.create_gate = gate
+        return gate
+    real = env.runpod.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == GRAPHQL_PATH and b"dataCenters" in request.content:
+            gate.wait(60)
+        return real(request)
+
+    monkeypatch.setattr(env.runpod, "handle", handle)
+    return gate
+
+
+@pytest.mark.parametrize("how", ["stock", "refused"])
+async def test_pool_hash_is_current_after_a_settled_attempt(
+    env: FakeServing, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The tick's `warming` (computed while the create is in flight) is held in `set_pool`
+    until the failed create's `no_capacity` has been written, or `HOLD_S`. Before the fix
+    the create's write went through and the held `warming` landed after it; now the
+    create's publish waits for the tick's, so the hold times out, `warming` is written,
+    and then `no_capacity`: the hash is the settled attempt's."""
+    model = unique_model_id()
+    gate = gate_the_attempt(env, how, monkeypatch)
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    no_capacity(env, how)
+
+    real_set_pool: SetPool = manager_module.set_pool
+    writes: list[tuple[str, str | None, int]] = []
+    held, no_capacity_written = asyncio.Event(), asyncio.Event()
+    hold: list[str] = []
+
+    async def set_pool(redis: Redis, state: PoolState) -> None:
+        if state.model_id == model and state.state == "warming" and not held.is_set():
+            held.set()
+            try:
+                await asyncio.wait_for(no_capacity_written.wait(), HOLD_S)
+                hold.append("released by the no_capacity write")
+            except TimeoutError:
+                hold.append("timed out")
+        await real_set_pool(redis, state)
+        if state.model_id == model:
+            writes.append((state.state, state.reason, state.retry_after_s))
+            if state.reason == "no_capacity":
+                no_capacity_written.set()
+
+    monkeypatch.setattr(manager_module, "set_pool", set_pool)
+    await env.wake(model)
+    ticking = asyncio.ensure_future(manager.reconcile_once())
+    try:
+        await wait_until(held.is_set)
+        gate.set()  # the attempt fails for capacity while the tick's `warming` is held
+        await ticking
+        await settle(manager, env.clock)
+    finally:
+        gate.set()
+        if not ticking.done():
+            ticking.cancel()
+    assert hold == ["timed out"], (hold, writes)
+    assert [w[:2] for w in writes[-2:]] == [("warming", None), ("unavailable", "no_capacity")], (
+        writes
+    )
+    pool = await env.pool(model)
+    assert (pool.state, pool.reason, pool.retry_after_s) == writes[-1]
+    assert (pool.state, pool.reason, pool.retry_after_s) == ("unavailable", "no_capacity", 10)
+
+
+async def test_publish_computes_the_pool_once_it_holds_the_models_lock(
+    env: FakeServing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A publish that starts while another is writing computes the state only once the
+    other has written: a change made in between is in its write. (Serializing only the
+    writes, with the state computed before waiting, would write the older state.)"""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+
+    real_set_pool: SetPool = manager_module.set_pool
+    writing, release = asyncio.Event(), asyncio.Event()
+    writes: list[tuple[str, str | None]] = []
+
+    async def set_pool(redis: Redis, state: PoolState) -> None:
+        if state.model_id == model and not writing.is_set():
+            writing.set()
+            await asyncio.wait_for(release.wait(), 10)
+        await real_set_pool(redis, state)
+        if state.model_id == model:
+            writes.append((state.state, state.reason))
+
+    monkeypatch.setattr(manager_module, "set_pool", set_pool)
+    first = asyncio.ensure_future(manager._publish(model))
+    second: asyncio.Future[None] | None = None
+    try:
+        await wait_until(writing.is_set)
+        second = asyncio.ensure_future(manager._publish(model))
+        await asyncio.sleep(0.05)  # it runs up to the lock (or, unlocked, to its write)
+        manager._holds[model] = "price_too_high"  # the change made while `first` writes
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second else []))
+    assert writes == [("cold", None), ("unavailable", "price_too_high")], writes
+    pool = await env.pool(model)
+    assert (pool.state, pool.reason) == ("unavailable", "price_too_high")
 
 
 async def test_min_replicas_is_demand_for_capacity_retries(env: FakeServing) -> None:
