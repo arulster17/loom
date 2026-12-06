@@ -63,7 +63,7 @@ from loom_devstack.acceptance import (
     residual_bound,
     say,
 )
-from loom_devstack.m4_session import NotRun, PodRow, PoolmgrExec, SessionCtx
+from loom_devstack.m4_session import GATE_BYTES, NotRun, PodRow, PoolmgrExec, SessionCtx
 
 # ---------------------------------------------------------------------------- constants
 
@@ -80,6 +80,11 @@ C5B_TOKENS = 8000  # min_tokens = max_tokens: about 12 MB of stream at ~1.5 KB p
 C5B_TOP_LOGPROBS = 20
 C5B_RCVBUF = 4096  # the driver's SO_RCVBUF (set before connect: no autotuning)
 C5B_CUT_WAIT_MIN_S, C5B_CUT_WAIT_MAX_S = 90.0, 600.0
+# The gateway's `stream cut` line is the only measure of the bytes at the cut (§3 step 1):
+# its log is read again (the same evidence, not a re-run) when a read fails or the line is
+# not there yet (a `docker logs` hiccup; the line is written as the cut settles).
+C5B_LOG_READS = 3
+C5B_LOG_EVERY_S = 5.0
 C6_TOKENS = 4000  # min_tokens = max_tokens: outlasts RunPod's asynchronous stop
 C6_STREAM_TIMEOUT_S = 660.0  # the gateway's upstream read timeout is 600 s
 GATEWAY_READ_TIMEOUT_S = 600.0  # request_timeout_s (routing.py:312-317)
@@ -846,10 +851,16 @@ def c5b(ctx: SessionCtx, res: ItemResult) -> None:
     mean_bytes = sum(chunks) / len(chunks) if chunks else 0.0
     estimate = round(billed * mean_bytes)
     cut_line = None
-    try:
-        cut_line = cut_log_fields(gateway_logs(ctx, started), seen.request_id)
-    except AcceptanceError as e:
-        res.notes.append(f"the gateway's log could not be read: {e}")
+    for n in range(C5B_LOG_READS):
+        if n:
+            ctx.sleep(C5B_LOG_EVERY_S)
+        try:
+            cut_line = cut_log_fields(gateway_logs(ctx, started), seen.request_id)
+        except AcceptanceError as e:
+            res.notes.append(f"read {n + 1}: the gateway's log could not be read: {e}")
+            continue
+        if cut_line is not None:
+            break
     received = int(cut_line["received_bytes"]) if cut_line else None
     gate.update(
         measured=True,
@@ -863,8 +874,8 @@ def c5b(ctx: SessionCtx, res: ItemResult) -> None:
     )
     if cut_line is None:
         res.notes.append(
-            f"no `{CUT_LOG_MSG}` line for {seen.request_id}: bytes at the cut estimated as"
-            " billed x mean chunk bytes"
+            f"no `{CUT_LOG_MSG}` line for {seen.request_id} in {C5B_LOG_READS} reads: the"
+            " estimate (billed x mean chunk bytes) is recorded only, never the gate"
         )
     res.numbers.update(
         cut_after_s=round(cut_after or 0.0, 1),
@@ -899,6 +910,19 @@ def c5b(ctx: SessionCtx, res: ItemResult) -> None:
         upper=False,
     )
     check(unforwarded > 0, f"C5b: unforwarded completion tokens went up by {unforwarded:g}")
+    # §3 step 1, §9 Q11: the cut under 6 MB, measured from the gateway's own line. Missing
+    # data never passes: no line means the bytes at the cut were not measured.
+    check(
+        received is not None,
+        f"C5b: no `{CUT_LOG_MSG}` line for {seen.request_id}: the bytes at the cut were not"
+        " measured",
+    )
+    assert received is not None
+    check(
+        received < GATE_BYTES,
+        f"C5b: the cut came at {received} bytes, not under 6 MB: re-plan C5b (a longer"
+        " stream or a smaller buffer)",
+    )
 
 
 # ---------------------------------------------------------------------------- C6
