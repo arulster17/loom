@@ -10,6 +10,9 @@
   `get_extra_info("socket")`. None when there is nothing to read; it never raises.
 - `GatewayMetrics.forget_replicas(model, keep)` drops both histograms' series of the
   model's replicas not in `keep` (the router calls it when a model's pool changes).
+- With an `UpstreamTiming`, `connect_trace` also records the attempt's connects, their
+  setup time and when httpcore began writing the request; `FirstByteStream` stamps the
+  first body bytes (T12, T13; contracts §9 "Network timing").
 
 No timing asserts: the clock is injected, and kernel RTTs are only checked to be in (0, 1) s.
 """
@@ -34,7 +37,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from loom_gateway.metrics import GatewayMetrics
-from loom_gateway.upstream_timing import connect_trace, min_rtt_s
+from loom_gateway.upstream_timing import (
+    FirstByteStream,
+    UpstreamTiming,
+    connect_trace,
+    min_rtt_s,
+)
 
 MODEL = "m-rtt"
 REPLICA = "e1"
@@ -343,3 +351,104 @@ def test_forget_replicas_with_no_series_is_a_no_op() -> None:
     m.forget_replicas(MODEL, set())
     m.forget_replicas(MODEL, {REPLICA})
     assert connect_sample(m, "tcp") is None
+
+
+# ------------------------------------------------------------------ per-request timing (T12, T13)
+
+
+def new_connections(m: GatewayMetrics) -> float | None:
+    return m.registry.get_sample_value(
+        "loom_gateway_upstream_new_connections_total", {"model": MODEL}
+    )
+
+
+async def test_trace_records_a_new_connection_in_the_timing() -> None:
+    """T12: a new connection: one connect, its TCP plus TLS time, and the moment httpcore
+    began writing the request; also one new connection in the per-model counter, which
+    `forget_replicas` never removes."""
+    m = GatewayMetrics()
+    timing = UpstreamTiming(sent_at=0.5)
+    clock = Clock(1.000, 1.010, 1.010, 1.030, 1.031)
+    trace = connect_trace(m, MODEL, REPLICA, clock=clock, timing=timing)
+    await trace("connection.connect_tcp.started", {})
+    await trace("connection.connect_tcp.complete", {})
+    await trace("connection.start_tls.started", {})
+    await trace("connection.start_tls.complete", {})
+    await trace("http11.send_request_headers.started", {})
+    await trace("http11.send_request_headers.complete", {})
+    await trace("http11.receive_response_headers.started", {})
+
+    assert timing.connects == 1
+    assert timing.connect_s == pytest.approx(0.030)
+    assert timing.wire_at == pytest.approx(1.031)
+    assert clock.times == []  # nothing else read the clock
+    assert new_connections(m) == 1
+    m.forget_replicas(MODEL, set())
+    assert new_connections(m) == 1
+    assert connect_sample(m, "tcp") is None
+
+
+async def test_trace_on_a_pooled_connection_records_only_the_write() -> None:
+    """T12: a pooled connection: no connect, no setup time, only the write's start."""
+    m = GatewayMetrics()
+    timing = UpstreamTiming(sent_at=0.5)
+    trace = connect_trace(m, MODEL, REPLICA, clock=Clock(2.0), timing=timing)
+    await trace("http11.send_request_headers.started", {})
+    await trace("http11.send_request_body.started", {})
+
+    assert timing.connects == 0
+    assert timing.connect_s is None
+    assert timing.wire_at == 2.0
+    assert new_connections(m) is None
+
+
+async def test_trace_keeps_the_timing_when_metrics_fail() -> None:
+    """T12: a metrics error never reaches the request, and the timing is still kept."""
+
+    class Broken:
+        def labels(self, *args: str) -> Broken:
+            return self
+
+        def observe(self, value: float) -> None:
+            raise RuntimeError("metrics broken")
+
+    m = SimpleNamespace(upstream_connect=Broken(), upstream_new_connections=Broken())
+    timing = UpstreamTiming(sent_at=0.0)
+    trace = connect_trace(m, MODEL, REPLICA, clock=Clock(1.0, 2.0), timing=timing)  # type: ignore[arg-type]
+    await trace("connection.connect_tcp.started", {})
+    await trace("connection.connect_tcp.complete", {})
+    assert timing.connects == 1
+    assert timing.connect_s == 1.0
+
+
+class Chunks(httpx.AsyncByteStream):
+    def __init__(self, *chunks: bytes) -> None:
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self) -> Any:
+        for c in self.chunks:
+            yield c
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_first_byte_stream_stamps_the_first_bytes_once() -> None:
+    """T13: the first non-empty chunk is stamped, once; chunks pass through unchanged and
+    `aclose` reaches the inner stream."""
+    inner = Chunks(b"", b"data: a", b"", b"data: b")
+    timing = UpstreamTiming(sent_at=0.0)
+    stream = FirstByteStream(inner, timing, clock=Clock(5.0))
+    seen = [c async for c in stream]
+    assert seen == [b"", b"data: a", b"", b"data: b"]
+    assert timing.first_byte_at == 5.0
+    await stream.aclose()
+    assert inner.closed
+
+
+async def test_first_byte_stream_of_an_empty_body_stamps_nothing() -> None:
+    timing = UpstreamTiming(sent_at=0.0)
+    stream = FirstByteStream(Chunks(), timing, clock=Clock())
+    assert [c async for c in stream] == []
+    assert timing.first_byte_at is None
