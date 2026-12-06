@@ -189,20 +189,25 @@ prefix-cache hits from repeated prompts). Arrivals and prompts both use it.
 
 ## Budget rails
 
-Phase 0 has $150 of GPU money in total and $50 per experiment. Five independent rails keep
-it there.
+The bench's GPU money is capped overall and per experiment ($50); the overall cap began
+at $150 for Phase 0 and moves only on the user's word (below). Five independent rails keep
+spend within the caps.
 
 1. **Caps** (`bench/budget.yaml`): `per_experiment_cap` $50, `overall_cap` $399.75
    (raised from $149.75 on 2026-11-02 and by $150 on 2026-12-05; the user, 2026-12-05:
    "count it but we can increase the budget by 150 to 400 to compensate and not lose bench
    quality"). Billable spend the results DB does not hold is listed under `carried_over`
    and counted as if recorded: the lost Phase 0 DB's $142.40 (41 experiments; the user
-   chose a fresh DB on 2026-12-04), so a fresh DB has $257.35 of room. Switching results
-   DBs adds the old DB's billable total there before the next billable plan. An
+   chose a fresh DB on 2026-12-04) and the PC results DB's $3.904562 (the 2026-12-04
+   RunPod v2 smoke; that DB, a Docker container on the user's PC, is out of use since
+   the 2026-12-05 no-Docker rule), so a fresh DB has about $253.45 of room. Switching
+   results DBs adds the old DB's billable total there before the next billable plan. An
    experiment's `budget.max_spend` may be lower, never higher. The effective cap is
    `min(max_spend, per_experiment_cap, overall_cap - billable spend already in the DB -
-   carried_over)`, and the runtime guard counts `carried_over` the same way. Spend from
-   the `mock` provider is recorded but simulated: it never counts toward the overall cap.
+   carried_over)`, whatever the provider (so `bench plan` holds a mock experiment to that
+   cap too), and the runtime guard counts `carried_over` the same way for billable
+   experiments. Spend from the `mock` provider is recorded but simulated: it never adds to
+   the overall spend.
    RunPod spend is still bounded by the prepaid bench balance (about $139, auto-pay off);
    the cap is no longer held at or below it, which follows from the user's 2026-12-05
    decision. AWS bench spend has no prepaid limit, only these caps.

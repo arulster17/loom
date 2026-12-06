@@ -461,14 +461,22 @@ stricter on both axes than what the 5dc44a8 rule applied to the same mock, and e
 records the divergence it measured.
 
 Sanity FAILs when any rate exceeds its limit (defaults: empty 1%, truncated 2%,
-repetition 2%, language drift 2%), and is INCONCLUSIVE when it was not measured.
+repetition 2%, language drift 2%), and is INCONCLUSIVE when it was not measured or
+checked no outputs ("no outputs checked": rates over zero outputs read 0%).
 
 The overall decision is the worst of all parts (FAIL > INCONCLUSIVE > REVIEW > PASS), and
 `blocked` is true for every decision but PASS. `bench quality gate` exits 7 when blocked
-and 0 on a pass; `bench run` prints each gate as BLOCKED or allowed. `bench quality gate
---suite` re-decides a stored gate under another suite only when that suite is at least as
-strict as the recorded one on every limit (`gate.looser_than`: thresholds, min_samples,
-confidence, divergence and sanity limits); otherwise it refuses and records nothing.
+and 0 on a pass; `bench run` prints each gate as BLOCKED or allowed and records it (a
+blocked config is never ranked), and takes its exit code from its runs, not its gates.
+`bench quality gate` re-decides a stored gate only under a policy at least as strict as
+what was recorded, on every limit (`gate.looser_than`: thresholds, min_samples,
+confidence, divergence and sanity limits), with the same bootstrap `seed` and `n_boot`
+(another seed or draw count re-rolls the same samples' intervals: retried until one
+passes, that would be a best of N). The policy it uses, `--suite` or else the recorded
+suite as its file reads now, is held to the policy stored with the latest decision on
+that (baseline, candidate) pair where one exists, so a suite file loosened after the
+decision cannot loosen a re-decision; `--suite` is also held to the recorded suite's
+file. Otherwise it refuses (exit 2) and records nothing.
 Every part carries a human-readable reason, e.g.
 
 ```
@@ -505,16 +513,25 @@ more than the stored decision did:
   `policy.min_top1`) is a FAIL, whatever was stored (a REVIEW, or a PASS inside the
   widened limits);
 - a divergence the policy required, stored as passing with nothing measured ("not
-  measured", e.g. `bench quality gate` against another baseline's reference), is
-  INCONCLUSIVE; so is a sanity check stored as passing with nothing measured;
+  measured", e.g. `bench quality gate` against another baseline's reference) or not
+  stored at all, is INCONCLUSIVE; so is a sanity check stored as passing with nothing
+  measured (no result, or a result over no outputs) or not stored at all;
 - the decision is the worst of the stored one and every re-derived check.
 
 `effective_gate` then picks the decision that stands from those re-derived verdicts, and a
 later decision replaces an earlier, worse one only if it re-decided everything the earlier
-one did (its tasks, and the divergence and sanity when measured). No committed report
-changes verdict: every divergence on record is inside the hard limits, and none is a
-REVIEW. Every REVIEW the 5dc44a8 rule could store was past the hard limits (its widened
-limits were never stricter), so each one stands as a FAIL.
+one did (its tasks, and the divergence and sanity when measured). Every REVIEW the
+5dc44a8 rule could store was past the hard limits (its widened limits were never
+stricter), so each one stands as a FAIL.
+
+The committed reports under `reports/` are static: they were rendered, and their text
+judged, under the rules in force then (some describe the 5dc44a8 noise-floor limits, and
+`reports/70b-h100-v1` lists an inconclusive config as ranked under an older ranking
+rule), and the Phase 0 results database behind them is lost, so they cannot be
+re-rendered. Checked by hand from their `leaderboard.csv` files on 2026-12-05: every
+divergence on record is inside the hard limits (the worst, `8b-config-sweep` fp8-kv8, KL
+0.0109 nats, top-1 95.8%), no row is a REVIEW and every reference is BF16, so no verdict
+in them changes under the rules above. Read them as judged under the superseded rules.
 
 ### Sign-offs
 
@@ -528,10 +545,11 @@ comment or commit). The report refuses a sign-off that does not match its decisi
 that names a decision which is not a review once re-derived. Only the user's words add an
 entry, and a test pins the file's contents, so an entry shows in review.
 
-The file is empty, and today nothing can be signed off: the gate no longer decides REVIEW
-(this is the implementer's reading of "Old limits, and REVIEW blocks": with hard limits,
-a divergence past them fails, so nothing is left for REVIEW to cover), and every stored
-REVIEW stands as a FAIL. The record exists so the rule holds whatever produces a REVIEW
+The file is empty, and today nothing can be signed off: the gate no longer decides REVIEW,
+because the user's decision makes KL 0.05 nats and top-1 95% hard FAIL limits again (the
+rule before 5dc44a8, under which a divergence past them failed and none was left for
+REVIEW), and every stored REVIEW stands as a FAIL. The report also refuses a sign-off
+whose `config` is not the name of the config its hashes pin. The record exists so the rule holds whatever produces a REVIEW
 later.
 
 ### How verdicts rank (reports and the site)
