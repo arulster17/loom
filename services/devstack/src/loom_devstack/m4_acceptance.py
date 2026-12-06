@@ -15,27 +15,35 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
         # one --fp8-smoke/--fp8-smoke-usd pair per smoke run that got a pod, the failed
         # one too (at most 2); a run that only waited for stock is not given
     loom-m4-acceptance teardown                  # C18's automated half
+    loom-m4-acceptance verdict                   # M4's verdict from the reports (no spend)
     loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
     loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> \\
         --client-cert <base64>
 
-Exit codes: 0 every item passed (or was recorded as not run) and no stop rule fired; 1
-otherwise; 2 a usage error (an `--only` that leaves out a dependency, a missing
-argument); 3 `plan` refused (§6, "Bounds": never a higher cap; the reaper's tail sets the
-estimate on both models, so fewer steps cannot lower it: stop and go to the user).
+Exit codes: 0 every item of the phase passed (C15 on the 70B is the one planned N/A) and
+no stop rule fired; 1 an item failed or a stop rule fired; 2 a usage error (an `--only`
+that leaves out a dependency, a missing argument); 3 `plan` refused (§6, "Bounds": never a
+higher cap; the reaper's tail sets the estimate on both models, so fewer steps cannot lower
+it: stop and go to the user); 4 incomplete: nothing failed, but an item was NOT RUN (a
+MANUAL step's timeout, C19 left mid-rollover, C3 without the other-IP host's report) or is
+missing (an `--only` run): that never passes (§9 Q11, the user's rule of 2026-12-05).
+`teardown` in mode m4 exits 1 by design (C18 checks the mode m3); run it again after the
+switch. M4 passes only when `verdict` exits 0 (§3, §7).
 
 `run` also needs `--elastic-ip` (`loom-deploy acceptance --driver m4` passes it) and waits
 at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
 
-The cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-12-01; the
-plan stays about $25); M4's open cap is $35 − M4-to-date − $1.25 x the FP8 smoke runs still
-allowed (PR #37). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
+The driver's cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-12-01;
+the plan stays about $25), within the user's $48 approval for all of M4 (2026-12-05, spec
+§9 Q11; the $48 covers what the driver cannot gate too, and raising the driver's cap is a
+code change for the user to merge); M4's open cap is $35 − M4-to-date − $1.25 x the FP8
+smoke runs still allowed (PR #37). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
 cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h), every
 exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
 with a 630 s fallback terminate from the poolmgr container, a failed or terminated row
 while waiting for readiness stops the wake, a 30 min no-capacity wait, the
-time boxes from the first create (8B 120 min, 70B 100 min), MANUAL steps at most 300 s,
+time boxes from the first create (8B 157 min, 70B 135 min), MANUAL steps at most 300 s,
 and the one-a-minute canaried trickle between steps, paused in counter windows.
 
 Items live in four modules (`m4_items_tls`, `m4_items_usage`, `m4_items_pod`,
@@ -78,15 +86,20 @@ from loom_devstack.m4_session import (
     ACCEPTANCE_DIR,
     FALLBACK_SETTLE_S,
     FP8_SMOKE_CAP_USD,
+    ITEMS,
     M4_CAP_REASON,
     M4_CAP_USD,
     MANUAL_TIMEOUT_S,
     MAX_SMOKE_RUNS,
     MODEL_OF,
     MONTHLY_CAP_CEILING_USD,
+    PAID_ITEMS,
+    PLANNED_NA,
     POLL_S,
     PRICE_CEILING_USD_PER_H,
     REAPER_TAIL_S,
+    REHEARSE_ITEMS,
+    RENEWAL,
     SERVING_BALANCE_MAX_USD,
     SERVING_MODE,
     SIGNAL_SETTLE_S,
@@ -103,6 +116,8 @@ from loom_devstack.m4_session import (
     StopRequested,
     Timing,
     billed_micros,
+    c5b_problems,
+    expected_items,
     m4_to_date_micros,
     open_cap_micros,
     redact,
@@ -112,11 +127,6 @@ from loom_devstack.m4_session import (
 
 # ---------------------------------------------------------------------------- items
 
-ITEMS = (
-    "c0", "c1", "c2", "c3", "c4", "c5a", "c5b", "c6", "c7", "c8", "c9", "c10", "c11",
-    "c12", "c13", "c14", "c15", "c16", "c17", "c18", "c19",
-)  # fmt: skip
-RENEWAL = "c14-renewal"  # C14's renewal half, overlapped with C10: its own report entry
 TITLES = {
     "c0": "Preflight: release, serving file, prerequisites, budget, CSR, MANUAL confirmations",
     "c1": "mTLS path through the real gateway (wake 503, the SDK's four calls)",
@@ -141,13 +151,6 @@ TITLES = {
     "c18": "Teardown verified",
     "c19": "One pod CA rollover against a real pod (MANUAL runbook steps 1-3)",
 }
-PAID_ITEMS = {
-    "8b": frozenset(ITEMS),
-    "70b": frozenset(ITEMS) - {"c15"},  # §4 C15: 8B only
-}
-# §3 step 1: tenant, SDK calls, counters, C5a and C5b, the open-loop generator at a low
-# rate, the report, stop and teardown logic. No RunPod, so no pod-side item.
-REHEARSE_ITEMS = frozenset({"c0", "c1", "c4", "c5a", "c5b", "c7", "c10", "c18"})
 ALWAYS = ("c0", "c7", "c18")  # the preflight, the wake, the teardown
 TENANT_PREFIX = "m4 acceptance "  # the driver's own test tenants (§5); C0 ignores their keys
 # Holds `loom-poolmgr reset` clears; C0 refuses a session while the model has one.
@@ -159,6 +162,7 @@ DEPENDS = {
     "c3": ("c10",),  # overlapped with C10 so it costs no pod time
     "c8": ("c10",),  # C10's windows
     "c9": ("c10",),  # during C10
+    "c12": ("c13",),  # engine.log's size before the run (§4 C12: it grew during the run)
 }
 # C12 looks for the prompts of these items: a selection without any of them would pass
 # C12 on nothing, so it needs at least one (the trickle's alone are not enough).
@@ -169,7 +173,11 @@ C12_SOURCES = ("c1", "c4", "c5a", "c5b", "c10", "c17", "c19")
 class Step:
     """One step of a session (§3 "Steps within a session"). `planned_s` is the planned
     length, MANUAL waits included, for the budget rule (§6's table at one attempt; C10's
-    re-runs check the budget again through `ctx.require_budget`)."""
+    re-runs check the budget again through `ctx.require_budget`). C10's is
+    `m4_items_load.attempt_planned_s` of the phase's set plus its preflights (both paths,
+    3 repetitions each: 8B 6 x (255 + 60 + 30) + 3 x 20 + 30 = 2160 s; 70B 6 x (180 + 90 +
+    30) + 3 x 20 + 30 = 1890 s); C11's holds its 400 pairs in 20 epochs, each with a
+    rotation and 2 warm pairs (§6)."""
 
     key: str
     planned_s: float
@@ -194,8 +202,8 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c5b", 240, quiet=True),
         Step("c16", 60),
         Step("c17", 120),
-        Step("c11", 120),
-        Step("c10", 1080, companions=C10_COMPANIONS),
+        Step("c11", 180, quiet=True),
+        Step("c10", 2160, companions=C10_COMPANIONS),
         Step("c19", 1200),
         Step("c12", 180),
         Step("c6", 420, creates=True),
@@ -212,8 +220,8 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c5b", 300, quiet=True),
         Step("c16", 60),
         Step("c17", 120),
-        Step("c11", 120),
-        Step("c10", 900, companions=C10_COMPANIONS),
+        Step("c11", 240, quiet=True),
+        Step("c10", 1890, companions=C10_COMPANIONS),
         Step("c19", 1200),
         Step("c12", 180),
         Step("c6", 60),
@@ -223,10 +231,14 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c4", 300, inner=("c1",), quiet=True),
         Step("c5a", 180, quiet=True),
         Step("c5b", 240, quiet=True),
+        Step("c11", 180, quiet=True),
         Step("c10", 600),
     ),
 }
-C10_RERUNS = 2  # §4 C10 / §6: at most one invalid and one missed attempt re-run
+# §6: the plan and the time boxes keep two C10 re-runs (the box caps the plan's length),
+# so §9 Q11's change ("A miss is a fail": at most one re-run, after an invalid attempt)
+# lowers no money check: it only makes the plan more conservative.
+C10_PLAN_RERUNS = 2
 
 
 class UsageError(ValueError):
@@ -403,7 +415,7 @@ def plan_verdict(
     `start` records, and none is held out any more."""
     steps = session_steps(phase, selected)
     planned = sum(s.planned_s for s in steps)
-    planned += C10_RERUNS * sum(s.planned_s for s in steps if s.key == "c10")
+    planned += C10_PLAN_RERUNS * sum(s.planned_s for s in steps if s.key == "c10")
     session_s = min(planned, TIME_BOX_S[phase])
     price = usd_micros(PRICE_CEILING_USD_PER_H[phase])
     estimate = int(
@@ -626,34 +638,30 @@ def check_request_sets(requests_dir: Path, phase: str, release: str | None) -> l
     return out
 
 
-GATE_BYTES = 6_000_000  # §3 step 1: the cut under 6 MB
-
-
 def c5b_gate(
     phase: str,
     release: str | None,
     rehearsal: dict[str, Any] | None,
     eight_b: dict[str, Any] | None,
 ) -> tuple[bool, str]:
-    """§3 step 1, §4 C0: the paid C5b runs only if the rehearsal of this release cut the
-    slow reader (`client_too_slow`) at under 6 MB; before the 70B the 8B's cut too.
-    Returns (enabled, why)."""
+    """§3 step 1, §4 C0: a paid session runs only if the rehearsal of this release cut the
+    slow reader (`client_too_slow`) under 6 MB, measured from the gateway's log; before the
+    70B the 8B's cut too. Returns (enabled, why). A gate that is off refuses the paid
+    session at C0 (never a C5b switched off): re-plan C5b (a longer stream or a smaller
+    buffer) on a new release and rehearse again (§9 Q11)."""
     if phase == "rehearse":
         return True, "the rehearsal measures the gate"
     if rehearsal is None:
         return False, "no rehearsal report (m4-rehearse.json)"
     if release and rehearsal.get("release") != release:
         return False, f"the rehearsal report is for release {str(rehearsal.get('release'))[:12]}"
-    r = (rehearsal.get("session") or {}).get("c5b") or {}
-    if not r.get("cut_fired"):
-        return False, "the rehearsal's slow reader was not cut"
-    if not int(r.get("bytes_at_cut") or 0) < GATE_BYTES:
-        return False, f"the rehearsal's cut came at {r.get('bytes_at_cut')} bytes, not under 6 MB"
+    r = (rehearsal.get("session") or {}).get("c5b")
+    problems = c5b_problems(r, "the rehearsal's C5b")
     if phase == "70b":
-        e = ((eight_b or {}).get("session") or {}).get("c5b") or {}
-        if not (e.get("cut_fired") and int(e.get("bytes_at_cut") or 0) < GATE_BYTES):
-            return False, "the 8B's C5b cut did not come under 6 MB"
-    return True, f"rehearsal cut at {r.get('bytes_at_cut')} bytes"
+        problems += c5b_problems(((eight_b or {}).get("session") or {}).get("c5b"), "the 8B's C5b")
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"rehearsal cut at {(r or {}).get('bytes_at_cut')} bytes"
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
@@ -695,17 +703,66 @@ def memory_numbers() -> dict[str, Any]:
     return out
 
 
-def c5b_measured_off(c5b: dict[str, Any]) -> bool:
-    """The rehearsal's C5b measured its outcome (`measured`) and the cut did not fire or
-    came at 6 MB or more: the gate is off for the paid sessions (§3 step 1)."""
-    if not c5b.get("measured"):
-        return False
-    return not (c5b.get("cut_fired") and int(c5b.get("bytes_at_cut") or 0) < GATE_BYTES)
-
-
 def public_gateway(domain: str | None) -> str:
     """The gateway's public URL, the path the paid runs use (§3 step 1, §4 C5)."""
     return f"https://api.{domain}/v1"
+
+
+def report_items_problems(doc: dict[str, Any], phase: str) -> tuple[list[str], list[str]]:
+    """A report's items recomputed from its `items` (never its stored `passed`): (failures,
+    incomplete). Failures: an item FAIL or of an unknown status, a stop. Incomplete: an item
+    of the phase missing, NOT RUN, or N/A where the plan does not skip it (`PLANNED_NA`)."""
+    fails: list[str] = []
+    incomplete: list[str] = []
+    items = [i for i in doc.get("items") or [] if isinstance(i, dict)]
+    status = {str(i.get("item")): i.get("status") for i in items}
+    for i in items:
+        name, st = str(i.get("item")), i.get("status")
+        if st == "PASS" or (st == "N/A" and name in PLANNED_NA.get(phase, {})):
+            continue
+        if st in ("NOT RUN", "N/A"):
+            incomplete.append(f"{name} {st}")
+        else:
+            fails.append(f"{name} {st}")
+    missing = sorted(expected_items(phase) - set(status))
+    if missing:
+        incomplete.append(f"not run at all: {', '.join(missing)}")
+    if doc.get("stop"):
+        fails.append(f"stopped ({(doc.get('stop') or {}).get('reason')})")
+    return fails, incomplete
+
+
+def check_session_report(
+    doc: dict[str, Any] | None, phase: str, release: str | None, *, name: str | None = None
+) -> list[str]:
+    """§3 step 4, §7 `verdict`: a session's report (`m4-<phase>.json`) passes only if it is
+    the driver's report of that phase and model, for `release` (when given), not stopped,
+    every item of the phase PASS (C15 on the 70B the one planned N/A; NOT RUN, a missing
+    item or an `--only` report never pass), recomputed from its items, and its C5b cut under
+    6 MB from the gateway's log."""
+    label = name or f"m4-{phase}.json"
+    if doc is None:
+        return [f"no {label}: the {phase} session has no report"]
+    out = []
+    if doc.get("driver") != "loom-m4-acceptance":
+        out.append(f"{label} is not loom-m4-acceptance's report")
+    if doc.get("phase") != phase or doc.get("model") != MODEL_OF.get(phase, doc.get("model")):
+        out.append(f"{label} is a report of {doc.get('phase')} / {doc.get('model')}, not {phase}")
+    if release is not None and doc.get("release") != release:
+        out.append(
+            f"{label} is for release {str(doc.get('release'))[:12]}, not {str(release)[:12]}"
+        )
+    fails, incomplete = report_items_problems(doc, phase)
+    if doc.get("passed") is not True and not fails and not incomplete:
+        fails.append("the report does not record a pass")
+    if fails:
+        out.append(f"{label}: the session did not pass: {'; '.join(fails)}")
+    if incomplete:
+        out.append(
+            f"{label}: the session is incomplete: {'; '.join(incomplete)}: rerun the session"
+        )
+    out += c5b_problems((doc.get("session") or {}).get("c5b"), f"{label}'s C5b")
+    return out
 
 
 def check_rehearsal(
@@ -714,10 +771,10 @@ def check_rehearsal(
     """§4 C0, §3 step 1: a paid session needs the free rehearsal's report for this
     release, run on the box (not `--local`) through the public URL (its C5a and C5b
     measure Caddy, Docker's NAT and both TCP legs: the C5b gate rests on it), not stopped,
-    and every item PASS (it covers the driver and the control-plane paths on the same
-    commit). One exception (§3 step 1): a C5b that FAILed because its measured cut did not
-    come under 6 MB (`c5b_measured_off`) does not block the paid sessions; `c5b_gate` then
-    switches their C5b off (recorded NOT RUN; C5a still runs) until a re-plan."""
+    every item of `REHEARSE_ITEMS` PASS (it covers the driver and the control-plane paths on
+    the same commit), and its C5b cut under 6 MB from the gateway's log. No exception: a
+    rehearsal C5b that failed blocks the paid sessions until C5b is re-planned (a longer
+    stream or a smaller buffer) on a new release and that rehearsal passes (§9 Q11)."""
     if rehearsal is None:
         return ["no rehearsal report (m4-rehearse.json): run `loom-m4-acceptance rehearse`"]
     got = str(rehearsal.get("release") or "")
@@ -732,51 +789,32 @@ def check_rehearsal(
             f"the rehearsal went through {session.get('gateway_url')}, not the public URL"
             f" {public_gateway(domain)} (§3 step 1)"
         )
-    excused = c5b_measured_off(session.get("c5b") or {})
-    items = rehearsal.get("items") or []
-    failed = [
-        f"{i.get('item')} {i.get('status')}"
-        for i in items
-        if i.get("status") != "PASS"
-        and not (i.get("item") == "c5b" and i.get("status") == "FAIL" and excused)
-    ]
-    if not items or failed:
-        out.append(f"the rehearsal of this release did not pass: {failed or 'no items'}")
-    if rehearsal.get("stop"):
-        out.append(f"the rehearsal stopped ({(rehearsal.get('stop') or {}).get('reason')})")
+    out += check_session_report(rehearsal, "rehearse", release, name="m4-rehearse.json")
+    if any("C5b" in p for p in out):
+        out.append(
+            "re-plan C5b (a longer stream or a smaller buffer) on a new release and rehearse"
+            " again (§3 step 1)"
+        )
     return out
 
 
 def check_before_70b(
     eight_b: dict[str, Any] | None, release: str | None, start: M4Start
 ) -> list[str]:
-    """§3 step 4: the 70B only after every 8B gate passed, on the same release; and
-    M4's start recorded, or the 8B's spend would drop out of M4-to-date. `passed`
-    counts NOT RUN as passing, so the 8B's items are read too: an item recorded NOT RUN
-    (a MANUAL step that timed out, C19 left mid-rollover, C3) refuses the 70B; only C5b
-    switched off by its gate (§3 step 1) is an intended NOT RUN."""
+    """§3 step 4: the 70B only after every 8B gate passed, on the same release
+    (`check_session_report`: every 8B item PASS, recomputed from its items, its C5b cut
+    under 6 MB); and M4's start recorded, or the 8B's spend would drop out of
+    M4-to-date."""
     out = []
     if eight_b is None:
         out.append("no 8B report (m4-8b.json): the 70B runs only after the 8B passed")
     else:
-        if not release or eight_b.get("release") != release:
-            out.append(
-                f"the 8B report is for release {str(eight_b.get('release'))[:12]},"
-                f" not {str(release)[:12]}"
-            )
-        if eight_b.get("passed") is not True:
-            out.append("the 8B session did not pass")
-        gate_off = ((eight_b.get("session") or {}).get("c5b_gate") or {}).get("enabled") is False
-        not_run = [
-            str(i.get("item"))
-            for i in eight_b.get("items") or []
-            if i.get("status") == "NOT RUN" and not (i.get("item") == "c5b" and gate_off)
+        if not release:
+            out.append("no release to check the 8B report against")
+        out += [
+            p + " (§3 step 4: the 70B needs every 8B gate passed)"
+            for p in check_session_report(eight_b, "8b", release)
         ]
-        if not_run:
-            out.append(
-                f"the 8B session did not run {', '.join(not_run)}: the 70B needs every 8B"
-                " gate passed (§3 step 4): rerun the 8B session"
-            )
     if start.started_at is None:
         out.append(f"{START_FILE} has no started_at: M4-to-date would leave out the 8B's spend")
     return out
@@ -877,6 +915,8 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
     ctx.c5b_enabled, why = c5b_gate(phase, ctx.report.release, rehearsal, eight_b)
     ctx.c5b_gate = {"enabled": ctx.c5b_enabled, "why": why}
     ctx.report.session["c5b_gate"] = ctx.c5b_gate
+    if paid and not ctx.c5b_enabled:
+        problems.append(f"the C5b gate is off ({why}): no paid session runs without C5b")
 
     # C3's CSR, when C3 runs.
     if paid and "c3" in getattr(args, "selected", ()):
@@ -931,14 +971,43 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         res.notes.extend(problems)
         raise AcceptanceError(f"preflight refused: {len(problems)} problem(s)")
 
+    # M4 started before this branch's C0 recorded a balance (the box's 8B of 2026-12-04):
+    # the teardown's window must still start at M4's start, so its balance then comes from
+    # the C0 report of the session that set `started_at`, else from the operator.
+    earlier_base: tuple[Decimal, str] | None = None
+    ask_start_balance = False
+    if paid and start.started_at is not None and start.balance_baseline_usd is None:
+        earlier_base = start_balance_from_reports(ctx.acceptance_dir, start.started_at)
+        ask_start_balance = earlier_base is None
     if paid:
-        answer = manual_confirmation(ctx, plan)
+        answer = manual_confirmation(ctx, plan, ask_start_balance=ask_start_balance)
         res.numbers["balance_usd"] = answer.get("balance_usd")
+        if ask_start_balance:
+            earlier_base = (
+                Decimal(str(answer["m4_start_balance_usd"])),
+                "the operator (RunPod's billing history at M4's start)",
+            )
 
     if phase != "rehearse":
         changed = start != ctx.start
         if start.started_at is None:
             start.started_at = now  # before the first create: every M4 row counts
+            changed = True
+        if paid and start.balance_baseline_usd is None:
+            # §4 C18: the teardown reconciles M4's spend since M4's start against the
+            # balance's drop from this value (never an assumed $50).
+            if earlier_base is not None:
+                start.balance_baseline_usd, source = earlier_base
+                start.balance_baseline_at = start.started_at
+            else:
+                start.balance_baseline_usd = Decimal(str(res.numbers["balance_usd"]))
+                start.balance_baseline_at = now
+                source = "this C0"
+            res.numbers["balance_baseline"] = {
+                "usd": str(start.balance_baseline_usd),
+                "at": start.balance_baseline_at.isoformat(),
+                "from": source,
+            }
             changed = True
         ctx.start = start
         if changed:
@@ -947,21 +1016,75 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         res.numbers["m4_started_at"] = ctx.start.started_at.isoformat()
 
 
-def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
+def start_balance_from_reports(
+    acceptance_dir: Path, started_at: dt.datetime
+) -> tuple[Decimal, str] | None:
+    """The RunPod serving balance at M4's start, from the C0 of the session that set
+    `started_at`: a session report (moved-aside ones included) that began no later than
+    `started_at`, whose C0 recorded `m4_started_at` equal to it and a numeric `balance_usd`
+    (the latest such report: the sessions run one at a time). None when no report holds
+    it. Returns (the balance, the report's file name)."""
+    best: tuple[dt.datetime, Decimal, str] | None = None
+    for path in sorted(acceptance_dir.glob("m4-*.json")):
+        doc = read_json(path)
+        if (
+            not doc
+            or doc.get("driver") != "loom-m4-acceptance"
+            or doc.get("phase")
+            not in (
+                "8b",
+                "70b",
+            )
+        ):
+            continue
+        try:
+            began = dt.datetime.fromisoformat(str(doc.get("started_at")))
+        except ValueError:
+            continue
+        began = began if began.tzinfo else began.replace(tzinfo=dt.UTC)
+        c0n = next(
+            (i.get("numbers") or {} for i in doc.get("items") or [] if i.get("item") == "c0"), {}
+        )
+        if c0n.get("m4_started_at") != started_at.isoformat() or began > started_at:
+            continue
+        try:
+            balance = Decimal(str(c0n.get("balance_usd")))
+        except InvalidOperation:
+            continue
+        if not balance.is_finite() or (best is not None and began <= best[0]):
+            continue
+        best = (began, balance, path.name)
+    return None if best is None else (best[1], best[2])
+
+
+def manual_confirmation(
+    ctx: SessionCtx, plan: PlanVerdict, *, ask_start_balance: bool = False
+) -> dict[str, Any]:
     """C0's MANUAL half (§4, §8): the operator confirms CLAUDE.md's cap, the RunPod
     serving balance (at most $50, the backstop of P5, and at least the session's plan)
     with auto-pay and auto-reload off and no top-up since its $50 funding (P5: else the
     $50 bound is per session, not for M4), and before the 70B that P11 is live and the FP8
-    smoke passed. Refused on a timeout or a wrong answer."""
+    smoke passed. `ask_start_balance`: M4 started with no balance recorded and no report
+    holds it, so the operator also gives the balance at M4's start (C18's teardown
+    baseline; at least today's balance, at most $50). Refused on a timeout or a wrong
+    answer."""
     need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off", "no_top_up"]
     if ctx.phase == "70b":
         need += ["p11_reaper_live", "fp8_smoke_passed"]
+    if ask_start_balance:
+        need.append("m4_start_balance_usd")
     prompt = (
-        f"confirm {', '.join(need)}: CLAUDE.md's standing approval gives M4 a ${M4_CAP_USD} cap;"
+        f"confirm {', '.join(need)}: cap_usd is the driver's ${M4_CAP_USD} cap (CLAUDE.md, within"
+        " the user's $48 approval for all of M4, 2026-12-05, spec §9 Q11: answer 35, not 48);"
         f" the RunPod serving balance is at least ${usd(plan.estimate_micros)} (the session's"
         f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop), with no top-up since"
         f" its ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5)"
     )
+    if ask_start_balance:
+        prompt += (
+            f"; m4_start_balance_usd is the serving balance at M4's start ({ctx.start.started_at},"
+            " from RunPod's billing history: no report holds it), C18's teardown baseline"
+        )
     try:
         answer = ctx.manual("c0", prompt)
     except NotRun as e:
@@ -977,7 +1100,11 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
             "preflight refused: cap_usd and balance_usd must be numbers"
         ) from None
     if cap != M4_CAP_USD:
-        raise AcceptanceError(f"preflight refused: CLAUDE.md's cap is ${cap}, not ${M4_CAP_USD}")
+        raise AcceptanceError(
+            f"preflight refused: cap_usd is ${cap}, not the driver's ${M4_CAP_USD} (the $48 M4"
+            " approval covers what the driver cannot gate; raising the driver's cap is a code"
+            " change for the user)"
+        )
     if usd_micros(balance) > usd_micros(SERVING_BALANCE_MAX_USD):
         raise AcceptanceError(
             f"preflight refused: the balance ${balance} > ${SERVING_BALANCE_MAX_USD},"
@@ -988,7 +1115,21 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
             f"preflight refused: the balance ${balance} < the session's plan"
             f" ${usd(plan.estimate_micros)} (RunPod stops the pods when it runs out)"
         )
-    flags = [k for k in need if k not in ("cap_usd", "balance_usd") and answer[k] is not True]
+    if ask_start_balance:
+        try:
+            at_start = Decimal(str(answer["m4_start_balance_usd"]))
+        except InvalidOperation:
+            at_start = Decimal("NaN")
+        if not at_start.is_finite() or not (
+            balance <= at_start <= Decimal(str(SERVING_BALANCE_MAX_USD))
+        ):
+            raise AcceptanceError(
+                f"preflight refused: m4_start_balance_usd {answer['m4_start_balance_usd']!r}"
+                f" is not a number between today's balance ${balance} and"
+                f" ${SERVING_BALANCE_MAX_USD}"
+            )
+    money = ("cap_usd", "balance_usd", "m4_start_balance_usd")
+    flags = [k for k in need if k not in money and answer[k] is not True]
     if flags:
         raise AcceptanceError(f"preflight refused: not confirmed: {flags}")
     return answer
@@ -1079,8 +1220,10 @@ def run_step(ctx: SessionCtx, step: Step, table: ItemTable) -> None:
                 # stop rules (§3), and C10 would load a model that is not up.
                 raise SessionStop("error", f"C7 {res.status} and {ctx.model} is not ready")
         elif step.key == "c5b" and not ctx.c5b_enabled:
+            # C0 refuses a paid session with the gate off; reaching here is a failure,
+            # never a C5b switched off (§9 Q11).
             why = ctx.c5b_gate.get("why", "the C5b gate is off")
-            run_item(ctx, "c5b", lambda c, r: _not_run(f"C5b gate off: {why}"))
+            run_item(ctx, "c5b", lambda c, r: _fail(f"C5b gate off: {why}"))
         elif step.inner:
             run_window(ctx, step, table)
         elif step.companions:
@@ -1095,6 +1238,10 @@ def run_step(ctx: SessionCtx, step: Step, table: ItemTable) -> None:
 
 def _not_run(why: str) -> None:
     raise NotRun(why)
+
+
+def _fail(why: str) -> None:
+    raise AcceptanceError(why)
 
 
 def run_window(ctx: SessionCtx, step: Step, table: ItemTable) -> None:
@@ -1190,6 +1337,8 @@ def run_session(
                 ctx.trickle.start()
             ctx.report.steps.append({"step": step.key, "ended_at": ctx.clock.now().isoformat()})
             save(ctx)
+        for item, why in PLANNED_NA.get(ctx.phase, {}).items():  # C15 on the 70B
+            ctx.report.items.append(ItemResult(item, TITLES[item], status="N/A", notes=[why]))
     except SessionStop as e:
         reason = e.reason
         ctx.report.stop = {
@@ -1434,6 +1583,12 @@ def summary(ctx: SessionCtx) -> None:
         say(f"{i.item:12} {i.status:8} {i.title}")
     if ctx.report.stop:
         say(f"stopped: {ctx.report.stop['reason']}: {ctx.report.stop['detail']}")
+    r = ctx.report
+    if not r.passed and not r.failed:
+        say(
+            f"incomplete (exit 4): not run {r.not_run or '-'}, missing {r.missing or '-'}:"
+            " the session does not pass"
+        )
 
 
 # ---------------------------------------------------------------------------- commands
@@ -1577,7 +1732,7 @@ def _session(args: argparse.Namespace, phase: str, table: ItemTable | None) -> i
     finally:
         restore()
     summary(ctx)
-    return 0 if ctx.report.passed else 1
+    return ctx.report.exit_code
 
 
 def cmd_teardown(args: argparse.Namespace, table: ItemTable | None = None) -> int:
@@ -1601,7 +1756,146 @@ def _teardown(args: argparse.Namespace, table: ItemTable | None) -> int:
         restore()
         write_report(ctx, path)
     summary(ctx)
-    return 0 if ctx.report.passed else 1
+    return ctx.report.exit_code
+
+
+VERDICT_FILE = "m4-verdict.json"
+
+
+def _c18_checked_at(doc: dict[str, Any] | None) -> dt.datetime | None:
+    c18: dict[str, Any] = next(
+        (i for i in (doc or {}).get("items") or [] if i.get("item") == "c18"), {}
+    )
+    value = (c18.get("numbers") or {}).get("checked_at")
+    try:
+        t = dt.datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+    return None if t is None else (t if t.tzinfo else t.replace(tzinfo=dt.UTC))
+
+
+def teardown_order_problems(
+    numbers: dict[str, Any], docs: dict[str, dict[str, Any] | None], start: M4Start
+) -> list[str]:
+    """§3 step 5: the teardown that ends M4 ran after both sessions (its C18 checked
+    after the 8B's and the 70B's own C18), and its balance window starts at M4's baseline
+    in m4-start.json (so it covers every session). A teardown that cannot be placed after
+    them is no evidence of the last one (incomplete, never a pass)."""
+    out: list[str] = []
+    td_at = _c18_checked_at({"items": [{"item": "c18", "numbers": numbers}]})
+    if td_at is None:
+        return ["m4-teardown.json: its C18 has no checked_at: the teardown cannot be dated"]
+    for phase in ("8b", "70b"):
+        if docs.get(phase) is None:
+            continue  # reported as missing by check_session_report
+        at = _c18_checked_at(docs[phase])
+        if at is None:
+            out.append(f"m4-{phase}.json: its C18 has no checked_at: the teardown cannot be dated")
+        elif td_at <= at:
+            out.append(
+                f"m4-teardown.json is not the last teardown: its C18 ({td_at.isoformat()}) is not"
+                f" after the {phase}'s ({at.isoformat()}); run `loom-m4-acceptance teardown`"
+                " in mode m3"
+            )
+    base = start.balance_baseline_at
+    window = numbers.get("balance_window_from")
+    if base is None:
+        out.append(f"{START_FILE} holds no balance baseline: the teardown reconciled nothing")
+    elif window != base.isoformat():
+        out.append(
+            f"m4-teardown.json: its balance window starts at {window!r}, not M4's baseline"
+            f" {base.isoformat()} ({START_FILE})"
+        )
+    return out
+
+
+def m4_verdict(
+    acceptance_dir: Path, domain: str | None, current_release: str | None, now: dt.datetime
+) -> tuple[dict[str, Any], int]:
+    """§3, §7: M4's verdict from the reports alone (no spend, no container): the box's
+    rehearsal, the 8B's and the 70B's own reports (each recomputed from its items,
+    `check_session_report`), all of one release, the last teardown (C18 PASS in mode m3),
+    and m4-start.json (M4's start, the FP8 smoke recorded as passed before the 70B).
+    Returns (the verdict document, the exit code: 0 passed, 1 something failed, 4
+    incomplete: a report missing or holding a NOT RUN). M4 passes only on exit 0."""
+    fails: list[str] = []
+    incomplete: list[str] = []
+    docs = {
+        phase: read_json(acceptance_dir / f"m4-{phase}.json")
+        for phase in ("rehearse", "8b", "70b", "teardown")
+    }
+    releases = {
+        phase: (docs[phase] or {}).get("release")
+        for phase in ("rehearse", "8b", "70b")
+        if docs[phase] is not None
+    }
+    release = releases.get("8b") or releases.get("70b") or releases.get("rehearse")
+    if len(set(releases.values())) > 1:
+        fails.append(f"the reports are of different releases: {releases}")
+
+    def judge(problems: list[str]) -> None:
+        for prob in problems:
+            if prob.startswith("no ") or "incomplete" in prob:
+                incomplete.append(prob)
+            else:
+                fails.append(prob)
+
+    if docs["rehearse"] is None:
+        incomplete.append("no m4-rehearse.json")
+    else:
+        judge(check_rehearsal(docs["rehearse"], release, domain))
+    for phase in ("8b", "70b"):
+        judge(check_session_report(docs[phase], phase, release))
+    try:
+        start = M4Start.load(acceptance_dir / START_FILE)
+    except (OSError, ValueError, KeyError) as e:
+        fails.append(f"{START_FILE} unreadable: {type(e).__name__}")
+        start = M4Start()
+    td = docs["teardown"]
+    if td is None:
+        incomplete.append("no m4-teardown.json: run `loom-m4-acceptance teardown` in mode m3")
+    else:
+        t_fails, t_incomplete = report_items_problems(td, "teardown")
+        fails += [f"m4-teardown.json: {x}" for x in t_fails]
+        incomplete += [f"m4-teardown.json: {x}" for x in t_incomplete]
+        c18: dict[str, Any] = next((i for i in td.get("items") or [] if i.get("item") == "c18"), {})
+        if (c18.get("numbers") or {}).get("serving_mode") != "m3":
+            fails.append("m4-teardown.json: the last teardown did not see the box in mode m3")
+        if td.get("driver") != "loom-m4-acceptance" or td.get("phase") != "teardown":
+            fails.append("m4-teardown.json is not loom-m4-acceptance's teardown report")
+        incomplete += teardown_order_problems(c18.get("numbers") or {}, docs, start)
+    if start.started_at is None:
+        incomplete.append(f"no {START_FILE} with M4's start")
+    if not (start.fp8_smoke_passed and start.fp8_smoke_runs):
+        incomplete.append(f"{START_FILE} records no passed FP8 smoke run (§3 step 3)")
+    code = 1 if fails else (4 if incomplete else 0)
+    doc = {
+        "driver": "loom-m4-acceptance",
+        "command": "verdict",
+        "checked_at": now.isoformat(),
+        "release": release,
+        "releases": releases,
+        "current_release": current_release,
+        "passed": code == 0,
+        "exit_code": code,
+        "failures": fails,
+        "incomplete": incomplete,
+    }
+    return doc, code
+
+
+def cmd_verdict(args: argparse.Namespace) -> int:
+    acceptance_dir = Path(args.acceptance_dir)
+    doc, code = m4_verdict(acceptance_dir, args.domain, args.release, dt.datetime.now(dt.UTC))
+    path = Path(args.json) if args.json else acceptance_dir / VERDICT_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc, indent=2) + "\n")
+    except OSError as e:
+        say(f"verdict not written to {path}: {e}")
+    say(json.dumps(doc, indent=2))
+    say(f"M4 {'PASSED' if code == 0 else 'FAILED' if code == 1 else 'INCOMPLETE'} (exit {code})")
+    return code
 
 
 def _global_ip(value: str) -> str:
@@ -1728,6 +2022,12 @@ def parser() -> argparse.ArgumentParser:
     _box_options(run)
     td = sub.add_parser("teardown", help="C18's automated half", allow_abbrev=False)
     _box_options(td)
+    vd = sub.add_parser(
+        "verdict",
+        help="M4's verdict from the reports (rehearsal, 8B, 70B, teardown); exit 0 = passed",
+        allow_abbrev=False,
+    )
+    _box_options(vd)
     return p
 
 
@@ -1763,6 +2063,8 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
     resolve_defaults(args)
     if args.command == "teardown":
         sys.exit(cmd_teardown(args, table))
+    if args.command == "verdict":
+        sys.exit(cmd_verdict(args))
     phase = "rehearse" if args.command == "rehearse" else args.phase
     try:
         selected = select_items(phase, args.only)

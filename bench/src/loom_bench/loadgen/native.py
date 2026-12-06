@@ -3,6 +3,12 @@
 Open loop dispatches on the arrival schedule whatever the server does, for
 latency SLOs; closed loop keeps a fixed number of requests in flight, for
 saturation. Both use one t0 (`time.perf_counter()`) for every timestamp.
+
+Connections are kept alive between requests (`keepalive_expiry_s`, default
+`DEFAULT_KEEPALIVE_EXPIRY_S`). Both drivers count the new TCP connections their client
+opens (httpcore's trace hook) and put them in `RunResult.meta["connections"]`: in total and,
+for the open loop, in the measured window. The open loop can also measure its own event
+loop's lag (`loop_lag=True`): a client whose loop falls behind stamps chunks late.
 """
 
 from __future__ import annotations
@@ -10,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Sequence
+from typing import Any
 
 import httpx
 import numpy as np
@@ -17,20 +24,78 @@ import numpy as np
 from loom_bench.client.openai_stream import PreparedRequest, new_record, send
 from loom_bench.loadgen.base import LoadContext, OpenLoopPlan, RunResult
 from loom_bench.records import LoadMode, RequestRecord
+from loom_bench.stats import percentile
+
+# Idle connections are dropped after 4 s: below the 5 s keep-alive of uvicorn's default,
+# which vLLM, SGLang and the mock engine serve with, so a request is never written to a
+# connection the server is closing. Callers that know the server's (M4: the gateway's and
+# the pod proxy's 75 s) pass their own. Ignored when a `transport` is given: httpx then
+# takes the pool settings from that transport.
+DEFAULT_KEEPALIVE_EXPIRY_S = 4.0
+LOOP_LAG_TICK_S = 0.01  # the lag probe's period
+TCP_CONNECTED = "connection.connect_tcp.complete"  # httpcore's trace event
 
 
 def _client(
-    max_connections: int, request_timeout_s: float, transport: httpx.AsyncBaseTransport | None
+    max_connections: int,
+    request_timeout_s: float,
+    transport: httpx.AsyncBaseTransport | None,
+    keepalive_expiry_s: float | None = None,
 ) -> httpx.AsyncClient:
+    expiry = DEFAULT_KEEPALIVE_EXPIRY_S if keepalive_expiry_s is None else keepalive_expiry_s
     return httpx.AsyncClient(
         transport=transport,
         limits=httpx.Limits(
-            max_connections=max_connections, max_keepalive_connections=max_connections
+            max_connections=max_connections,
+            max_keepalive_connections=max_connections,
+            keepalive_expiry=expiry,
         ),
         timeout=httpx.Timeout(request_timeout_s),
         # Env proxies would put an extra hop inside every latency measurement.
         trust_env=False,
     )
+
+
+class _Connections:
+    """New TCP connections the client opened, as offsets from t0 (httpcore's trace)."""
+
+    def __init__(self) -> None:
+        self.t0 = time.perf_counter()
+        self.at: list[float] = []
+
+    async def trace(self, event: str, info: dict[str, Any]) -> None:
+        if event == TCP_CONNECTED:
+            self.at.append(time.perf_counter() - self.t0)
+
+    def meta(self, window: tuple[float, float] | None = None) -> dict[str, int]:
+        out = {"new_total": len(self.at)}
+        if window is not None:
+            out["new_in_window"] = sum(1 for t in self.at if window[0] <= t < window[1])
+        return out
+
+
+async def _loop_lag(t0: float, window: tuple[float, float], out: list[float]) -> None:
+    """Every `LOOP_LAG_TICK_S`, how late the loop woke (s), for ticks in `window` (offsets
+    from t0). Runs until cancelled."""
+    while True:
+        due = time.perf_counter() + LOOP_LAG_TICK_S
+        await asyncio.sleep(LOOP_LAG_TICK_S)
+        now = time.perf_counter()
+        if window[0] <= now - t0 < window[1]:
+            out.append(max(0.0, now - due))
+
+
+def lag_summary_ms(lags_s: Sequence[float]) -> dict[str, Any]:
+    """p50, p99 and max of loop-lag samples (seconds), in ms; exact (bench `percentile`)."""
+    if not lags_s:
+        return {"n": 0, "p50": None, "p99": None, "max": None}
+    ms = [v * 1000 for v in lags_s]
+    return {
+        "n": len(ms),
+        "p50": round(percentile(ms, 50), 3),
+        "p99": round(percentile(ms, 99), 3),
+        "max": round(max(ms), 3),
+    }
 
 
 async def run_open_loop(
@@ -48,6 +113,8 @@ async def run_open_loop(
     load_value: float | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     api_key: str | None = None,
+    keepalive_expiry_s: float | None = None,
+    loop_lag: bool = False,
 ) -> RunResult:
     """Send `requests[i]` at `arrivals[i]` seconds after t0.
 
@@ -60,6 +127,11 @@ async def run_open_loop(
     `sent_at_s - scheduled_at_s` and in `client_saturated_count`. Nothing is
     dispatched after `duration_s`; in-flight requests get `drain_timeout_s`
     more, then are cancelled and recorded ABORTED.
+
+    `meta` also holds `connections` (new TCP connections in total and in the measured
+    window), `peak_inflight_window` (the most requests in flight at once while in the
+    measured window) and, with `loop_lag`, `loop_lag_ms` (the event loop's lag over the
+    measured window: p50, p99, max).
     """
     offsets = np.asarray(arrivals, dtype=np.float64)
     if len(requests) < offsets.size:
@@ -76,12 +148,25 @@ async def run_open_loop(
     records: list[RequestRecord] = []
     tasks: list[asyncio.Task[RequestRecord]] = []
     saturated = 0
+    window = (warmup_s, duration_s)
+    conns = _Connections()
+    lags: list[float] = []
+    inflight = peak = 0
+
+    def released(_: object) -> None:
+        nonlocal inflight
+        inflight -= 1
+        slots.release()
+
     async with (
-        _client(max_inflight, request_timeout_s, transport) as http,
+        _client(max_inflight, request_timeout_s, transport, keepalive_expiry_s) as http,
         asyncio.TaskGroup() as tg,
     ):
-        t0 = time.perf_counter()
+        t0 = conns.t0 = time.perf_counter()
         deadline = t0 + duration_s
+        # In the group, so an error in the loop below cancels it too; a cancelled child
+        # is not an error to the group.
+        lag_task = tg.create_task(_loop_lag(t0, window, lags)) if loop_lag else None
         for i, offset in enumerate(offsets):
             delay = t0 + offset - time.perf_counter()
             if delay > 0:
@@ -96,6 +181,9 @@ async def run_open_loop(
             rec = new_record(requests[i], t0, scheduled_at_s=float(offset))
             rec.warmup = bool(offset < warmup_s)
             records.append(rec)
+            inflight += 1
+            if window[0] <= time.perf_counter() - t0 < window[1]:
+                peak = max(peak, inflight)
             task = tg.create_task(
                 send(
                     http,
@@ -107,9 +195,10 @@ async def run_open_loop(
                     keep_output=keep_output,
                     model=model,
                     record=rec,
+                    trace=conns.trace,
                 )
             )
-            task.add_done_callback(lambda _: slots.release())
+            task.add_done_callback(released)
             tasks.append(task)
 
         pending = [t for t in tasks if not t.done()]
@@ -118,6 +207,18 @@ async def run_open_loop(
             _, stragglers = await asyncio.wait(pending, timeout=max(remaining, 0.0))
             for t in stragglers:
                 t.cancel()
+        if lag_task is not None:
+            lag_task.cancel()
+
+    meta: dict[str, Any] = {
+        "scheduled": int(offsets.size),
+        "unsent": int(offsets.size) - len(records),
+        "max_inflight": max_inflight,
+        "connections": conns.meta(window),
+        "peak_inflight_window": peak,
+    }
+    if loop_lag:
+        meta["loop_lag_ms"] = lag_summary_ms(lags)
 
     return RunResult(
         records=records,
@@ -126,11 +227,7 @@ async def run_open_loop(
         t_measure_start_s=warmup_s,
         t_measure_end_s=duration_s,
         client_saturated_count=saturated,
-        meta={
-            "scheduled": int(offsets.size),
-            "unsent": int(offsets.size) - len(records),
-            "max_inflight": max_inflight,
-        },
+        meta=meta,
     )
 
 
@@ -146,12 +243,15 @@ async def run_closed_loop(
     model: str | None = None,
     keep_output: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
+    api_key: str | None = None,
+    keepalive_expiry_s: float | None = None,
 ) -> RunResult:
     """`concurrency` workers, each sending its next request when the previous ends.
 
     Stops after `warmup_requests + num_requests` requests, or once `duration_s`
     has elapsed (in-flight requests finish; none start after). The first
-    `warmup_requests` dispatched are flagged warmup.
+    `warmup_requests` dispatched are flagged warmup. `meta["connections"]["new_total"]`
+    counts the new TCP connections the client opened.
     """
     if (num_requests is None) == (duration_s is None):
         raise ValueError("give exactly one of num_requests or duration_s")
@@ -163,6 +263,7 @@ async def run_closed_loop(
 
     queue = iter(enumerate(requests[:total]))
     records: list[RequestRecord] = []
+    conns = _Connections()
 
     async def worker(http: httpx.AsyncClient, t0: float) -> None:
         for i, req in queue:  # shared iterator: each worker takes the next request
@@ -177,13 +278,15 @@ async def run_closed_loop(
                 req,
                 t0,
                 timeout_s=request_timeout_s,
+                api_key=api_key,
                 keep_output=keep_output,
                 model=model,
                 record=rec,
+                trace=conns.trace,
             )
 
-    async with _client(concurrency, request_timeout_s, transport) as http:
-        t0 = time.perf_counter()
+    async with _client(concurrency, request_timeout_s, transport, keepalive_expiry_s) as http:
+        t0 = conns.t0 = time.perf_counter()
         async with asyncio.TaskGroup() as tg:
             for _ in range(concurrency):
                 tg.create_task(worker(http, t0))
@@ -205,6 +308,7 @@ async def run_closed_loop(
             "concurrency": concurrency,
             # Duration runs that end early ran out of prepared requests.
             "exhausted": duration_s is not None and ended_s < duration_s,
+            "connections": conns.meta(),
         },
     )
 

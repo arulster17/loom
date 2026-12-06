@@ -1,0 +1,598 @@
+"""C10's gates and verdict (`m4_c10_judge`, docs/phase1-m4-spec.md §4 C10, §9 Q10), as pure
+functions of what an attempt measured: (a) the direct path against the Lab with its raw
+RTT, (b) the gateway path within 10 ms of the direct path, (c) the old rule kept, (r)
+connection reuse per pair; the like-for-like invalid rules; the verdict order and the
+strictness it guarantees (a pass needs the old rule's pass; an old miss is never
+re-labelled invalid); observations without inferred causes; the gateway log's split.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import functools
+import itertools
+import json
+from typing import Any
+
+import devstack_m4_c10_old_rule as old_rule
+import numpy as np
+import pytest
+from devstack_m4_c10_kit import PROFILE, REPO, records
+
+from loom_bench.metrics.summary import RunSummary, summarize_run
+from loom_devstack import m4_c10_judge as judge
+from loom_devstack import m4_items_load as load
+
+LAB = load.lab_figures("8b", [REPO])  # TTFT p95 high 360.854, TPOT high 42.681, tok/s lo 627.6
+
+
+def summary(
+    ttft_s: float, *, tpot_s: float = 0.030, fail: int = 0, tokens: int = 400
+) -> RunSummary:
+    reqs = [{"request_id": f"r{i}"} for i in range(40)]
+    arrivals = [0.25 * i for i in range(40)]
+    p = {**PROFILE, "ttft": ttft_s, "tpot": tpot_s, "fail": fail, "tokens": tokens}
+    return summarize_run(records(reqs, arrivals, 1.0, p), window_s=9.0, gpus=1)
+
+
+def rep(
+    path: str, n: int, *, new: int | None = 2, requests: int = 36, lag: float | None = 2.0,
+    cached: float | None = 0.0, ttft: float | None = None, invalid: list[str] | None = None,
+    invalid_new: list[str] | None = None, product: list[str] | None = None,
+) -> dict[str, Any]:  # fmt: skip
+    conns: dict[str, Any] = {"requests_in_window": requests}
+    if path == "gateway":
+        conns.update(upstream_new_in_window=new, client={"new_in_window": 2})
+    else:
+        conns["new_in_window"] = new
+    return {
+        "rep": n,
+        "path": path,
+        "connections": conns,
+        "loop_lag_ms": {"p99": lag},
+        "cached_prompt_fraction": cached,
+        "ttft_p95_ms": ttft,
+        "invalid": invalid or [],
+        "invalid_new": invalid_new or [],
+        "product": product or [],
+        "engine": {"ttft": {"p95_ms": 500.0, "mean_ms": 180.0}},
+    }
+
+
+def attempt(
+    g_ttft: float, d_ttft: float, *, r_hist: float = 23.5, r_raw: float | None = 21.0,
+    reps: list[dict[str, Any]] | None = None, rehearsal: bool = False, lab: Any = LAB,
+    g_fail: int = 0, d_tpot: float = 0.030, d_tokens: int = 400,
+) -> dict[str, Any]:  # fmt: skip
+    a: dict[str, Any] = {
+        "reps": reps
+        if reps is not None
+        else [rep(p, n) for n in range(3) for p in ("direct", "gateway")]
+    }
+    raw = judge.rtt_raw([] if r_raw is None else [r_raw] * 5, [])
+    judge.judge_attempt(
+        a,
+        [summary(g_ttft / 1000, fail=g_fail)] * 3,
+        [summary(d_ttft / 1000, tpot_s=d_tpot, tokens=d_tokens)] * 3,
+        rtt_hist_p95_ms=r_hist,
+        raw_rtt=raw,
+        lab=lab,
+        rehearsal=rehearsal,
+    )
+    return a
+
+
+# ---------------------------------------------------------------------------- the verdict
+
+
+# Raw facts of an attempt, mapped onto the frozen old rule's inputs and the current
+# rule's (see `devstack_m4_c10_old_rule`'s docstring for the old classification).
+FACTS = (
+    "client_saturated",  # the gateway path's client fell behind: old invalid, new invalid
+    "gateway_cpu",  # the gateway at its CPU limit: old invalid, new product (a miss)
+    "acceptance_cpu",  # the acceptance container at its CPU limit: invalid in both
+    "stats_missing",  # a docker-stats sample missing: old a note, new invalid
+    "tls_reload",  # the gateway reloaded its client certificate: old new-invalid, new product
+    "pod_changed",  # the ready pod changed: old attempt-invalid, new product
+    "direct_lag",  # the direct generator's loop lagged: like-for-like, both read it raw
+    "direct_failed",  # the direct path failed: invalid in both
+)
+# The gateway path's TTFT p95 and the direct path's: a pass; a gateway inside the old
+# interpolated RTT term only (old pass, current (c) miss); a miss.
+TTFT_G = (300.0, 385.0, 500.0)
+TTFT_D = {300.0: 295.0, 385.0: 380.0, 500.0: 295.0}
+R_NEW = (2, 40)  # the gateway's new upstream connections: (r) pass, (r) miss
+
+
+def facts_attempt(
+    facts: dict[str, bool], g_ttft: float, r_new: int, *, current: bool
+) -> dict[str, Any]:
+    """One attempt with `facts`, judged by the current rule (`current`) or the frozen old
+    one, on the same summaries and connection counts."""
+    reps = []
+    for n in range(3):
+        g_invalid: list[str] = []
+        g_product: list[str] = []
+        g_new_inv: list[str] = []
+        if facts["client_saturated"]:
+            g_invalid.append("client_saturated_count 1 > 0")
+        if facts["gateway_cpu"]:
+            (g_product if current else g_invalid).append("gateway CPU-bound")
+        if facts["acceptance_cpu"]:
+            g_invalid.append("the acceptance container sat at its CPU limit")
+        if facts["stats_missing"] and current:
+            g_invalid.append("missing stats sample")
+        if facts["tls_reload"]:
+            (g_product if current else g_new_inv).append("client certificate changed")
+        d_new_inv = ["the direct path failed"] if facts["direct_failed"] else []
+        reps.append(rep("gateway", n, new=r_new, invalid=g_invalid, invalid_new=g_new_inv,
+                        product=g_product))  # fmt: skip
+        reps.append(rep("direct", n, lag=9.0 if facts["direct_lag"] else 2.0,
+                        invalid_new=d_new_inv))  # fmt: skip
+    a: dict[str, Any] = {"reps": reps}
+    if facts["pod_changed"]:
+        a["product_events" if current else "invalid_attempt"] = ["the ready pod changed"]
+    # (c)'s RTT term: the old rule's interpolated 23.5 ms; the current one's at most it
+    # (here the bucket's lower edge, 10 ms).
+    g_sum = [SUMMARY_CACHE[g_ttft]] * 3
+    d_sum = [] if facts["direct_failed"] else [SUMMARY_CACHE[TTFT_D[g_ttft]]] * 3
+    raw = judge.rtt_raw([21.0] * 5, [])
+    if current:
+        judge.judge_attempt(a, g_sum, d_sum, rtt_hist_p95_ms=10.0, raw_rtt=raw, lab=LAB,
+                            rehearsal=False)  # fmt: skip
+    else:
+        old_rule.judge_attempt(a, g_sum, d_sum, rtt_hist_p95_ms=23.5, raw_rtt=raw, lab=LAB,
+                               rehearsal=False)  # fmt: skip
+    return a
+
+
+SUMMARY_CACHE: dict[float, RunSummary] = {}
+
+
+def all_cases() -> list[tuple[dict[str, bool], float, int]]:
+    for t in (*TTFT_G, *TTFT_D.values()):
+        SUMMARY_CACHE.setdefault(t, summary(t / 1000))
+    return [
+        (dict(zip(FACTS, flags, strict=True)), g, r)
+        for flags in itertools.product([False, True], repeat=len(FACTS))
+        for g in TTFT_G
+        for r in R_NEW
+    ]
+
+
+@functools.cache
+def case_verdicts() -> tuple[tuple[dict[str, bool], float, int, str, str], ...]:
+    """Every case with its (old, current) verdicts, judged once per session."""
+    return tuple(
+        (
+            facts,
+            g,
+            r,
+            facts_attempt(facts, g, r, current=False)["verdict"],
+            facts_attempt(facts, g, r, current=True)["verdict"],
+        )
+        for facts, g, r in all_cases()
+    )
+
+
+def test_the_new_verdict_is_never_looser_than_the_old_rule() -> None:
+    """Every combination of raw facts (2^8 x 3 TTFTs x 2 reuse counts), judged by the
+    frozen old rule and the current one on the same data: a current pass is an old pass;
+    an old invalid is never a current pass; an old miss is a current miss unless an input
+    the user listed as invalid (the test client fell behind, `acceptance` at its CPU
+    limit, a missing stats sample) or the direct path's failure makes it unknown (the old
+    rule re-ran a miss too, so no re-run is gained: the loop test below)."""
+    pairs = set()
+    for facts, g, r, old, new in case_verdicts():
+        pairs.add((old, new))
+        if new == "pass":
+            assert old == "pass", (facts, g, r)
+        if old == "invalid":
+            assert new != "pass", (facts, g, r)
+        if old == "miss" and new != "miss":
+            assert new == "invalid", (facts, g, r)
+            listed = ("client_saturated", "acceptance_cpu", "stats_missing", "direct_failed")
+            assert any(facts[x] for x in listed), (facts, g, r)
+    # Every kind of disagreement the change makes is one the old rule was looser on.
+    assert ("pass", "miss") in pairs and ("invalid", "miss") in pairs
+    assert ("pass", "invalid") in pairs  # a missing stats sample, no longer a pass
+
+
+@pytest.mark.parametrize("length", [1, 2, 3])
+def test_c10_s_loop_is_never_looser_than_the_old_loop(length: int) -> None:
+    """Over every sequence of attempts whose (old, current) verdicts occur above, the
+    current loop (one re-run, only after an invalid attempt; a miss is a fail) passes only
+    where the old loop (one invalid and one miss re-run, the last valid attempt decides)
+    passed on the same attempts."""
+    outcomes = sorted({(old, new) for *_, old, new in case_verdicts()})
+    for seq in itertools.product(outcomes, repeat=length):
+        old_out, _ = old_rule.old_c10_loop([o for o, _ in seq])
+        new_out, used = new_c10_loop([n for _, n in seq])
+        if new_out == "pass":
+            assert old_out == "pass", seq
+        assert used <= 1 + load.INVALID_RERUNS
+
+
+def new_c10_loop(verdicts: list[str]) -> tuple[str, int]:
+    """`m4_items_load.c10`'s loop over a sequence of attempt verdicts: the product's own
+    re-run rule (`c10_outcome`), asked after each attempt as `c10` asks it."""
+    used: list[str] = []
+    for v in verdicts:
+        used.append(v)
+        outcome = load.c10_outcome(used)
+        if outcome is not None:
+            return outcome, len(used)
+    return "another attempt", len(used)  # the sequence ended where c10 would run one more
+
+
+def test_old_and_current_differ_where_the_user_asked() -> None:
+    """The four 2026-12-05 decisions, each on the same data."""
+    base = dict.fromkeys(FACTS, False)
+    all_cases()
+    # A CPU-bound gateway: old invalid (re-run), now a miss.
+    cpu = {**base, "gateway_cpu": True}
+    assert facts_attempt(cpu, 300.0, 2, current=False)["verdict"] == "invalid"
+    assert facts_attempt(cpu, 300.0, 2, current=True)["verdict"] == "miss"
+    # A missing stats sample: old pass, now invalid.
+    miss_stats = {**base, "stats_missing": True}
+    assert facts_attempt(miss_stats, 300.0, 2, current=False)["verdict"] == "pass"
+    assert facts_attempt(miss_stats, 300.0, 2, current=True)["verdict"] == "invalid"
+    # A miss is never re-run: miss then pass was an old PASS, is a FAIL now.
+    assert old_rule.old_c10_loop(["miss", "pass"]) == ("pass", 2)
+    assert new_c10_loop(["miss", "pass"]) == ("miss", 1)
+
+
+def test_an_r_miss_stands_with_a_missing_stats_sample() -> None:
+    """Per rule (§9 Q11): a missing docker-stats sample is not an input of (r), so an (r)
+    miss stays a miss instead of buying a re-run."""
+    reps = [rep(p, n, new=40 if p == "gateway" else 2,
+                invalid=["missing stats sample: 1 of 2 planned samples"] if p == "gateway"
+                else None) for n in range(3) for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 295.0, reps=reps)
+    assert a["verdict"] == "miss" and a["rules"]["r"] == "miss"
+
+
+def test_a_b_miss_stands_when_the_gateway_had_more_cache_hits() -> None:
+    """More cache hits on the gateway path only make (b) easier: a (b) miss then stands."""
+    reps = [rep(p, n, cached=0.03 if p == "gateway" else 0.0) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(320.0, 295.0, reps=reps)
+    assert a["verdict"] == "miss" and a["rules"]["b"] == "miss"
+    # A pass with the same cache gap is not like-for-like: invalid.
+    assert attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid"
+
+
+def test_the_gateway_s_5xx_are_a_miss_whatever_the_client() -> None:
+    reps = [rep(p, n, invalid=["client_saturated_count 3 > 0"] if p == "gateway" else None)
+            for n in range(3) for p in ("direct", "gateway")]  # fmt: skip
+    for r in reps:
+        if r["path"] == "gateway":
+            r["counts"] = {"ok": 90, "error": 10, "timeout": 0}
+            r["failed_by_status"] = {"error 502": 10}
+    a = attempt(300.0, 295.0, reps=reps)
+    assert a["verdict"] == "miss" and any("gateway 5xx rate" in p for p in a["product"])
+
+
+def test_c_rtt_term_is_never_inside_a_bucket() -> None:
+    """(c)'s RTT term (audit 2.7): the histogram interpolates 39.1 ms inside its (30, 40]
+    ms bucket; the gateway log's raw p95 is 31 ms; the term is 31 ms. Without a complete
+    log, the bucket's lower edge, 30 ms. Never above the interpolated value."""
+    h = load.Hist({0.01: 0.0, 0.03: 5.0, 0.04: 100.0, float("inf"): 100.0}, 100.0, 3.5)
+    assert h.quantile(0.95) == pytest.approx(0.03947, abs=1e-4)
+    assert h.lower_edge(0.95) == pytest.approx(0.03)
+    raw = [[29.0] * 50 + [31.0] * 50]
+    term, rec = load.c_rtt_term(h, raw)
+    assert term == pytest.approx(31.0) and rec["c_term_source"] == "gateway log raw p95"
+    term, rec = load.c_rtt_term(h, [None])
+    assert term == pytest.approx(30.0) and rec["c_term_source"] == "histogram bucket lower edge"
+    term, rec = load.c_rtt_term(h, [[45.0] * 10])  # raw above: the interpolated stays
+    assert term == pytest.approx(39.474, abs=1e-3)
+    assert load.c_rtt_term(load.Hist(), [])[0] == 0.0
+    # A gateway TTFT between the two bounds: the old rule passed it, (c) misses now.
+    a = attempt(405.0, 400.0, r_hist=39.474)
+    b = attempt(405.0, 400.0, r_hist=31.0)
+    assert a["rules"]["c"] == "pass" and b["rules"]["c"] == "miss"
+
+
+def test_a_pass_on_both_paths() -> None:
+    a = attempt(300.0, 295.0)
+    assert a["verdict"] == "pass", a["misses"]
+    assert a["misses"] == [] and a["observations"] == []
+    assert a["gates"]["b"] == {"value": 300.0, "bound": 305.0, "pass": True, "gated": True}
+
+
+def test_a_misses_while_b_and_c_pass() -> None:
+    """The direct path, without the gateway, 390 ms against the Lab's high + its raw RTT
+    (381.854): (a) misses although the gateway path is within (b) and (c)."""
+    a = attempt(395.0, 390.0, r_hist=40.0)
+    assert a["verdict"] == "miss"
+    assert a["gates"]["c"]["ttft_p95_ms"]["pass"] and a["gates"]["b"]["pass"]
+    assert a["misses"] == ["(a) direct TTFT p95 390.0 > 381.854"]
+    assert any("(a): the direct path, without the gateway, is 8.1 ms" in o
+               for o in a["observations"])  # fmt: skip
+
+
+@pytest.mark.parametrize(("over", "verdict"), [(10.5, "miss"), (9.5, "pass"), (10.0, "pass")])
+def test_b_is_the_gateways_ten_ms(over: float, verdict: str) -> None:
+    a = attempt(300.0 + over, 300.0)
+    assert a["verdict"] == verdict, a["misses"]
+    if verdict == "miss":
+        assert a["misses"] == [f"(b) gateway TTFT p95 {300.0 + over} > 310.000"]
+
+
+def test_a_gates_the_direct_paths_tpot_and_tok_s_against_the_lab() -> None:
+    """(a) is not TTFT alone: a direct path slower per token than the Lab's high, or with
+    less output than the Lab's low, misses although the gateway path passes (c) and (b)."""
+    a = attempt(300.0, 295.0, d_tpot=0.050)
+    assert a["verdict"] == "miss" and a["gates"]["c"]["tpot_p95_ms"]["pass"]
+    assert a["misses"] == ["(a) direct TPOT p95 50.0 > 42.681"]
+    # 36 measured requests x 100 tokens in 9 s: 400 tok/s, below the Lab's low (627.6).
+    a = attempt(300.0, 295.0, d_tokens=100)
+    assert a["verdict"] == "miss" and a["gates"]["c"]["output_tok_s"]["pass"]
+    assert a["misses"] == ["(a) direct output tok/s 400.0 < 627.574"]
+    assert a["gates"]["a"]["output_tok_s"]["pass"] is False
+
+
+def test_c_is_kept_when_the_raw_rtt_is_above_the_histograms() -> None:
+    """(a) and (b) alone allow G <= Lab high + R_raw + 10 ms, looser than the old rule when
+    R_raw > R_hist; keeping (c) makes the new rule never looser than the old one."""
+    a = attempt(389.0, 380.0, r_hist=0.0, r_raw=40.0)
+    assert a["gates"]["a"]["ttft_p95_ms"]["pass"] and a["gates"]["b"]["pass"]
+    assert a["verdict"] == "miss"
+    assert a["misses"] == ["TTFT p95 389.0 > 370.854"]
+
+
+def test_the_raw_rtt_term_is_exact_and_the_smaller_of_its_two_figures() -> None:
+    per_req = [20.0 + i * 0.1 for i in range(100)]
+    per_conn = [19.0, 20.0, 35.0]
+    raw = judge.rtt_raw(per_req, per_conn)
+    assert raw["per_request"]["p95"] == pytest.approx(float(np.percentile(per_req, 95)), abs=1e-3)
+    assert raw["per_connection"]["p95"] == pytest.approx(33.5)
+    assert raw["p95_ms"] == raw["per_request"]["p95"]  # 29.405 < 33.5: the stricter one
+    assert judge.rtt_raw([], [])["p95_ms"] is None
+
+
+def test_no_raw_rtt_adds_nothing_to_a_and_says_so() -> None:
+    a = attempt(300.0, 365.0, r_raw=None)
+    assert a["gates"]["a"]["ttft_p95_ms"]["bound"] == pytest.approx(360.854)
+    assert a["verdict"] == "miss"
+    assert "no raw RTT sample" in a["notes"][0]
+
+
+# ---------------------------------------------------------------------------- (r)
+
+
+def pair(g_new: int, d_new: int, requests: int = 465) -> tuple[list[str], list[str]]:
+    pc = judge.pair_checks(
+        rep("gateway", 0, new=g_new, requests=requests),
+        rep("direct", 0, new=d_new, requests=requests),
+        rehearsal=False,
+    )
+    return pc["r_miss"], pc["r_invalid"] + pc["r_easier"]
+
+
+def test_reuse_slack_is_five_or_two_percent() -> None:
+    assert judge.reuse_slack(36) == 5 and judge.reuse_slack(465) == 10
+    assert judge.reuse_slack(300) == 6
+
+
+def test_a_gateway_that_opens_a_connection_per_request_misses_r() -> None:
+    """M4's 8B session: 3,433 connects for 3,438 streams, about 1:1."""
+    misses, invalid = pair(460, 12)
+    assert misses and misses[0].startswith("connection reuse (rep 0)") and not invalid
+
+
+@pytest.mark.parametrize(("g_new", "missed"), [(22, False), (23, True)])
+def test_r_allows_the_slack_and_not_one_more(g_new: int, missed: bool) -> None:
+    misses, _ = pair(g_new, 12)  # slack 10 at 465 requests
+    assert bool(misses) is missed
+
+
+def test_a_direct_path_that_reopens_more_than_the_gateway_is_not_like_for_like() -> None:
+    misses, invalid = pair(2, 13)
+    assert not misses and any("not like-for-like" in i for i in invalid)
+    _, invalid = pair(300, 300, requests=465)  # both 0.65 per request: the direct path too
+    assert any("> 0.25 per request" in i for i in invalid)
+
+
+def test_r_misses_make_the_attempt_miss_and_are_reported() -> None:
+    reps = [rep(p, n, new=40 if p == "gateway" else 2) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 295.0, reps=reps)
+    assert a["verdict"] == "miss" and a["gates"]["r"]["pass"] is False
+    assert sum(m.startswith("connection reuse") for m in a["misses"]) == 3
+
+
+# ---------------------------------------------------------------------------- invalid rules
+
+
+def test_an_old_rule_miss_stays_a_miss_when_the_direct_path_is_also_invalid() -> None:
+    """(c) misses and the direct generator lagged: the attempt is a miss, so the invalid
+    re-run is not spent on it. The lag only makes (b) easier, so (b)'s miss stands too."""
+    reps = [rep(p, n, lag=9.0 if p == "direct" else 2.0) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(500.0, 295.0, reps=reps)
+    assert a["verdict"] == "miss" and a["rules"] == {"c": "miss", "r": "pass", "a": "pass",
+                                                     "b": "miss"}  # fmt: skip
+    assert a["misses"][0].startswith("TTFT p95 500.0")
+
+
+def test_old_invalid_wins_over_a_miss() -> None:
+    reps = [rep(p, n, invalid=["client_saturated_count 1 > 0"] if p == "gateway" else None)
+            for n in range(3) for p in ("direct", "gateway")]  # fmt: skip
+    assert attempt(500.0, 295.0, reps=reps)["verdict"] == "invalid"
+
+
+@pytest.mark.parametrize(
+    ("g_cached", "d_cached", "invalid"),
+    [(0.0, 0.03, True), (0.015, 0.0, True), (0.005, 0.0, False), (0.012, 0.008, False)],
+)
+def test_prefix_cache_hits_must_be_small_and_alike(
+    g_cached: float, d_cached: float, invalid: bool
+) -> None:
+    reps = [rep(p, n, cached=g_cached if p == "gateway" else d_cached) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 295.0, reps=reps)
+    assert (a["verdict"] == "invalid") is invalid, a["invalid_reasons"]
+
+
+@pytest.mark.parametrize(("d_lag", "invalid"), [(3.5, True), (3.0, False), (0.5, False)])
+def test_the_direct_generators_loop_may_not_lag_more_than_the_gateway_clients(
+    d_lag: float, invalid: bool
+) -> None:
+    reps = [rep(p, n, lag=d_lag if p == "direct" else 2.0) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    assert (attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid") is invalid
+
+
+@pytest.mark.parametrize(
+    ("path", "field", "reason"),
+    [
+        ("direct", "new", "no count of the direct path's new connections"),
+        ("gateway", "new", "no count of the gateway's upstream new connections"),
+        ("direct", "lag", "no loop-lag figure for the direct generator"),
+        ("gateway", "lag", "no loop-lag figure for the gateway path's client"),
+        ("direct", "cached", "no cached prompt share on the direct path"),
+        ("gateway", "cached", "no cached prompt share on the gateway path"),
+    ],
+)
+def test_a_missing_like_for_like_figure_is_invalid_never_a_pass(
+    path: str, field: str, reason: str
+) -> None:
+    """A guard that cannot be checked does not pass: the attempt is new-invalid (after
+    (c), so an old-rule miss stays a miss)."""
+    reps = [rep(p, n, **({field: None} if p == path else {})) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 295.0, reps=reps)
+    assert a["verdict"] == "invalid"
+    assert any(reason in r for r in a["invalid_reasons"]), a["invalid_reasons"]
+    if field == "new":
+        assert a["gates"]["r"]["pass"] is False and not a["misses"]
+    assert attempt(500.0, 295.0, reps=reps)["verdict"] == "miss"
+
+
+def test_the_rehearsal_gates_errors_and_reuse_and_records_b() -> None:
+    reps = [rep(p, n, lag=30.0 if p == "direct" else 1.0, cached=0.5) for n in range(1)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None)
+    assert a["verdict"] == "pass", a
+    assert a["gates"]["b"]["gated"] is False and a["gates"]["b"]["pass"] is False
+    reps[1]["connections"]["upstream_new_in_window"] = 30
+    assert attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None)["verdict"] == "miss"
+    # A gateway repetition that did not run is the gateway's (a miss); a direct one that
+    # did not run is the test instrument's (invalid).
+    only_direct = attempt(300.0, 100.0, reps=reps[:1], rehearsal=True, lab=None)
+    assert only_direct["verdict"] == "miss" and only_direct["product"]
+    only_gateway = attempt(300.0, 100.0, reps=reps[1:], rehearsal=True, lab=None)
+    assert only_gateway["verdict"] == "invalid"
+
+
+def test_the_generator_cpu_rule_needs_three_slices_in_a_row() -> None:
+    assert judge.gen_cpu_at_limit([96, 97, 99]) and not judge.gen_cpu_at_limit([96, 50, 97, 99])
+
+
+# ---------------------------------------------------------------------------- observations
+
+
+def test_observations_infer_no_cause_from_interpolated_buckets() -> None:
+    """The engine's p95 (interpolated in vLLM's 250-500 ms bucket) is above the Lab's high
+    in these repetitions: the old driver said "the engine, not the network"; now only
+    measured differences are stated."""
+    a = attempt(500.0, 480.0)
+    text = " ".join(a["observations"])
+    assert "the engine, not the network" not in text and "network or the gateway" not in text
+    assert "known configuration differences, not measured causes:" in a["observations"]
+
+
+def test_the_mean_split_is_labelled_as_a_mean() -> None:
+    a = attempt(500.0, 480.0)
+    a["means"] = {"client": 300.0, "engine": 180.0, "rtt": 30.0, "rest": 90.0}
+    obs = judge.observations(a, LAB)
+    assert any(o.startswith("means (exact, not a cause)") and "90.0 ms" in o for o in obs)
+
+
+# ---------------------------------------------------------------------------- the gateway's log
+
+
+def test_the_log_split_keeps_requests_that_started_in_the_window() -> None:
+    t0 = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.UTC)
+    window = (t0, t0 + dt.timedelta(seconds=10))
+
+    def line(at_s: float, latency: float, **over: Any) -> str:
+        doc = {
+            "ts": (t0 + dt.timedelta(seconds=at_s)).isoformat(timespec="milliseconds"),
+            "msg": "request", "model": "qwen3-8b", "stream": True, "latency_ms": latency,
+            "ttft_ms": 100.0, "upstream_headers_ms": 30.0, "org_id": "org-x",
+        }  # fmt: skip
+        doc.update(over)
+        return json.dumps(doc)
+
+    lines = [
+        line(5.0, 1000.0),  # started at 4 s: in
+        line(10.5, 1000.0),  # started at 9.5 s: in
+        line(10.5, 100.0),  # started at 10.4 s: out
+        line(0.5, 1000.0),  # started before the window: out
+        line(5.0, 1000.0, model="other"),
+        line(5.0, 1000.0, stream=False),
+        line(5.0, 1000.0, msg="upstream attempt failed"),
+        "not json",
+    ]
+    out = judge.gateway_log_split(lines, model="qwen3-8b", stream=True, window=window)
+    assert out["requests"] == 2
+    assert out["ttft_ms"]["n"] == 2 and out["upstream_headers_ms"]["p95"] == 30.0
+    assert out["upstream_first_byte_ms"] == "not available"
+    assert out["upstream_new_connection"] == 0
+    assert "org-x" not in json.dumps(out)
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "outcome"),
+    [
+        ([], None),
+        (["pass"], "pass"),
+        (["miss"], "miss"),  # never re-run
+        (["invalid"], None),  # the one re-run
+        (["invalid", "pass"], "pass"),
+        (["invalid", "miss"], "miss"),
+        (["invalid", "invalid"], "not measured"),
+    ],
+)
+def test_c10_outcome_re_runs_only_an_invalid_attempt_once(
+    verdicts: list[str], outcome: str | None
+) -> None:
+    """§9 Q11, "A miss is a fail": the rule `c10` runs, never best of two."""
+    assert load.c10_outcome(verdicts) == outcome
+
+
+def _b_miss_with_direct(invalid_new: list[str]) -> dict[str, Any]:
+    """A (b) miss (the gateway 320 ms, the direct path 295 ms, (c) and (a) pass) with
+    `invalid_new` on every direct repetition."""
+    reps = [rep(p, n, invalid_new=invalid_new if p == "direct" else None) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    return attempt(320.0, 295.0, reps=reps)
+
+
+def test_a_b_miss_stands_when_the_direct_generator_sat_at_its_cpu_limit() -> None:
+    """A generator at its CPU limit stamps late first bytes: D slower, (b) easier."""
+    a = _b_miss_with_direct([judge.GEN_CPU_LIMIT_REASON])
+    assert a["rules"]["b"] == "miss" and a["verdict"] == "miss"
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "client_saturated_count 4 > 0",
+        "send lag p99 80.0 ms > 50 ms",
+        "the direct script printed no send_lag_p99_ms: not measured",
+        "the direct path failed: Timeout",
+    ],
+)
+def test_a_b_miss_on_a_direct_client_problem_is_invalid(why: str) -> None:
+    """The direct client fell behind, or D came from fewer or unmeasured requests: D can
+    move either way, so (b)'s verdict is unknown (§9 Q11: the test client, a re-run)."""
+    a = _b_miss_with_direct([why])
+    assert a["rules"]["b"] == "invalid" and a["verdict"] == "invalid"
+    # Not a pass either: the same with (b) inside its 10 ms is still invalid.
+    reps = [rep(p, n, invalid_new=[why] if p == "direct" else None) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    assert attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid"

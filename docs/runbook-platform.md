@@ -881,7 +881,8 @@ the variables the gateway and the poolmgr run with, together
 ([phase1-m4-spec.md](phase1-m4-spec.md) §2 P6-P10, §3). `release.json` records the mode
 and `loom_deploy status` prints it; an apply without `--serving`, and a rollback, keep
 the recorded one. A box deployed before M4 is in `m3`. Running real pods costs money: the
-m4 modes only within M4's approval and cap ($35, spec §6).
+m4 modes only within M4's approval ($48 in all, the user's decision of 2026-12-05, spec §9
+Q11) and the driver's $35 cap (spec §6).
 
 | Mode | `/run/loom/serving/` (gateway and poolmgr, read-only) | compose.env sets | Secrets read |
 |---|---|---|---|
@@ -954,6 +955,24 @@ the proxy bootstrap used up the time before the engine start. Either way the pod
 terminated and counted: with `max_replacements_per_hour: 1` the second failure in an hour
 holds the model at `crash_loop` until `loom-poolmgr reset <model>`. A GPU that does not
 answer `nvidia-smi` is a host fault: a new pod usually lands on another host.
+
+**M4's driver: exit codes and the verdict** (spec §7, §9 Q11). `loom_deploy acceptance
+--driver m4 -- run --phase P ...` exits with the driver's code: 0 the session passed; 1 an
+item failed or a stop rule fired; 3 `plan` refused; 4 incomplete, nothing failed but an
+item was NOT RUN (a MANUAL step's 300 s timeout, C19 left mid-rollover, C3 without the
+other-IP host's report) or is missing (an `--only` run). Exit 4 never passes: run the
+session again. C3 needs the other-IP host's JSON report (the operator EC2 instance
+`loom-m4-operator`, or a laptop) written to `/var/lib/loom/acceptance/manual/<phase>-c3.json`
+while the box run waits. C18 asks for the RunPod balance now, not the drop; line items are
+typed (`earlier_session_lag`) and only in a session. The next paid C0 after M4 started
+with no balance baseline recorded (the 8B of 2026-12-04) takes the balance at M4's start
+from the report of the session that set it, moved-aside ones included; when none holds it,
+its MANUAL answer also needs `m4_start_balance_usd` (the serving balance at
+`m4-start.json`'s `started_at`, from RunPod's billing history). `teardown` in an m4 mode
+exits 1 by design (it checks the mode m3): switch, then run it again. Run the last
+`teardown` after the 70B: `verdict` takes only a teardown whose C18 came after both
+sessions' and whose window starts at M4's baseline. M4 passes only when `loom_deploy
+acceptance --driver m4 -- verdict` exits 0 (any mode; report `m4-verdict.json`).
 
 **After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
 --serving m3`. `loom_deploy acceptance` (loom-m3-acceptance, which calls both models) is

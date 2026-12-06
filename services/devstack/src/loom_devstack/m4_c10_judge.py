@@ -1,0 +1,617 @@
+"""C10's verdict (docs/phase1-m4-spec.md §4 C10, §5 "Load test", §9 Q3, Q10 and Q11): pure
+functions of what an attempt measured, so the rules are tested without a run.
+
+An attempt is 3 repetitions on each of two paths, on the same pod, interleaved in pairs
+that send the same requests at the same times (`m4_items_load.C10_ORDER`):
+
+- the gateway path: the Lab's requests through `http://gateway:8080/v1` (as before);
+- the direct path: the same requests straight to the pod from the poolmgr container, with
+  the manager's client certificate (`m4_c10_direct`).
+
+Gates, with G and D the attempt's combined figures (bench `log_mean_ci`, geometric mean
+over the 3 repetitions) on the gateway and direct paths:
+
+- (c) the rule of §9 Q3 on the gateway path: G TTFT p95 <= Lab high + R_c + 10 ms; G TPOT
+  p95 <= Lab high; G tok/s >= Lab low; errors <= 1%. R_c, the RTT term, is never a value
+  placed inside a histogram bucket above the samples (§9 Q11, audit 2.7): the smaller of
+  the histogram's interpolated p95 and either the exact p95 of the gateway log's raw
+  `upstream_min_rtt_us` (when the log holds every sample the histogram counted) or the
+  lower edge of the bucket that holds the p95 (`m4_items_load.run_attempt`).
+- (a) the direct path against the Lab: D TTFT p95 <= Lab high + R_raw (R_raw: the exact
+  p95 of the direct connections' kernel min RTT, the smaller of the per-request and the
+  per-connection figure); D TPOT p95 <= Lab high; D tok/s >= Lab low; errors <= 1%.
+- (b) the gateway's budget: G TTFT p95 <= D TTFT p95 + 10 ms.
+- (r) connection reuse, per pair: the new gateway-to-pod connections in the gateway
+  repetition's window exceed the direct repetition's by at most `reuse_slack`.
+
+Verdict (`verdict`, §9 Q11: "A miss is a fail", the user, 2026-12-05). Each rule is
+judged on its own inputs:
+
+1. Product events are misses whatever else was measured (`product`): the gateway at its
+   CPU limit ("gateway CPU-bound"), the gateway restarted or reloaded its client
+   certificate in a window, the gateway did not answer its metrics page, the ready pod
+   changed or was missing, gateway 5xx answers over 1%.
+2. A rule whose inputs are valid and that missed is a miss, whatever is invalid elsewhere.
+3. Otherwise, any invalid input of any rule makes the attempt invalid (the only kind that
+   is re-run, once): the test client fell behind (client_saturated_count, send lag), the
+   `acceptance` container at its CPU limit, a missing measurement (a docker-stats sample,
+   send-lag samples, the generator's CPU slices, a figure the direct script must print);
+   and the like-for-like rules of the direct path (its generator, loop lag, cache share,
+   connections), which only judge (a), (b) and (r).
+4. Else pass.
+
+A (b) or (r) miss stands when its only invalid inputs make it easier to pass (a slow
+direct generator, a gateway with more cache hits, a direct path with more new
+connections): the miss is then more certain, not less. So a pass needs every rule passed
+on valid inputs and no product event: everything the old rule needed on the same data.
+
+Nothing here infers a cause. `observations` states measured differences only.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+from loom_bench.metrics.summary import RunSummary
+from loom_bench.stats import log_mean_ci, percentile
+
+GATEWAY_BUDGET_MS = 10.0  # §9 Q3's "+10 ms": the gateway's overhead budget, (b) and (c)
+MAX_ERROR_RATE = 0.01
+# (r): a gateway window may open this many more new upstream connections than the paired
+# direct window: max(5, 2% of the requests). A pool that reuses its connections opens new
+# ones only when concurrency rises above its size or an idle one expires, the same on
+# both paths; one new connection per request (M4's 8B session: 3,433 for 3,438 streams)
+# is 50x over it.
+REUSE_SLACK_MIN = 5
+REUSE_SLACK_FRACTION = 0.02
+# The direct path's own sanity: at most this share of its requests on a new connection
+# (the defect's signature is 1.0; a correct pool at the 70B's peaks is about 0.1).
+DIRECT_NEW_CONN_MAX = 0.25
+# Prefix-cache hits (share of prompt tokens served from cache): either path above 2%, or
+# the gateway's above the direct path's by more than 1 point, makes (b) not like-for-like.
+# M4's 8B session measured 0-0.5%.
+CACHE_FRACTION_MAX = 0.02
+CACHE_FRACTION_GAP = 0.01
+# The direct generator's event-loop lag (p99) above the gateway path's client's by more
+# than this: a late loop stamps the first token late, which would make D slower and (b)
+# easier.
+LOOP_LAG_ASYM_MS = 1.0
+# The direct generator's own CPU (one process): 3 slices of 5 s in a row at >= 95% of a
+# core, as §5's container rule.
+GEN_CPU_AT_LIMIT_PCT = 95.0
+GEN_CPU_RUN = 3
+
+KNOWN_DIFFERENCES = (
+    "known configuration differences, not measured causes:",
+    "(a) adds mTLS, the pod proxy and the network round trip to the Lab's loopback;"
+    " (b) adds the gateway",
+    "the served engine adds --enable-prompt-tokens-details (plan §9)",
+    "the gateway asks for usage on every chunk (continuous_usage_stats, plan §8); the direct"
+    " path sends the same body",
+)
+
+RULES = {
+    "c": "gateway TTFT p95 <= Lab high + RTT p95 (the smaller of the gateway histogram's"
+    " interpolated p95 and the log's raw p95 or the bucket's lower edge) + 10 ms; gateway"
+    " TPOT p95 <= Lab high; gateway tok/s >= Lab low; gateway errors <= 1%",
+    "a": "direct TTFT p95 <= Lab high + RTT p95 (raw min_rtt, exact, the smaller of per"
+    " request and per connection); direct TPOT p95 <= Lab high; direct tok/s >= Lab low;"
+    " direct errors <= 1%",
+    "b": f"gateway TTFT p95 <= direct TTFT p95 + {GATEWAY_BUDGET_MS:g} ms",
+    "r": f"per pair: gateway new upstream connections in the window <= direct's +"
+    f" max({REUSE_SLACK_MIN}, {REUSE_SLACK_FRACTION:g} x requests)",
+    "order": "product event (gateway CPU-bound, gateway restart or TLS reload, gateway"
+    " metrics page unanswered, pod changed or missing, gateway 5xx > 1%) = miss; a rule"
+    " missed on valid inputs = miss; any invalid input (test client: fell behind, send lag,"
+    " acceptance at its CPU limit; missing measurement: stats sample, send lag, generator"
+    " CPU slices, direct figures; direct-path like-for-like) = invalid, re-run once;"
+    " else pass. A miss is a fail (§9 Q11)",
+}
+
+
+def reuse_slack(requests: int) -> int:
+    return max(REUSE_SLACK_MIN, math.ceil(REUSE_SLACK_FRACTION * requests))
+
+
+def _rounded(v: float | None, nd: int = 3) -> float | None:
+    return None if v is None else round(v, nd)
+
+
+def exact(values: Sequence[float]) -> dict[str, Any]:
+    """n, p50, p95, p99, mean, min, max of raw samples (bench `percentile`: numpy's linear
+    interpolation between samples, not a histogram's buckets)."""
+    vals = [float(v) for v in values]
+    if not vals:
+        return {"n": 0}
+    return {
+        "n": len(vals),
+        "p50": round(percentile(vals, 50), 3),
+        "p95": round(percentile(vals, 95), 3),
+        "p99": round(percentile(vals, 99), 3),
+        "mean": round(sum(vals) / len(vals), 3),
+        "min": round(min(vals), 3),
+        "max": round(max(vals), 3),
+    }
+
+
+def estimate(values: Sequence[float | None]) -> dict[str, Any] | None:
+    vals = [v for v in values if v is not None]
+    if not vals or len(vals) != len(values) or any(v <= 0 for v in vals):
+        return None
+    e = log_mean_ci(vals)
+    return {"mean": round(e.mean, 3), "lo": _rounded(e.lo), "hi": _rounded(e.hi), "n": e.n}
+
+
+def path_figures(summaries: Sequence[RunSummary]) -> dict[str, Any]:
+    """A path's combined figures over its repetitions and its error rate."""
+    attempted = sum(s.counts["ok"] + s.counts["error"] + s.counts["timeout"] for s in summaries)
+    failed = sum(s.counts["error"] + s.counts["timeout"] for s in summaries)
+    return {
+        "ttft_p95_ms": estimate([s.ttft_ms.p95 for s in summaries]),
+        "tpot_p95_ms": estimate([s.tpot_ms.p95 for s in summaries]),
+        "output_tok_s": estimate([s.throughput.output_tok_s for s in summaries]),
+        "error_rate": round(failed / attempted, 6) if attempted else 1.0,
+    }
+
+
+def _check(
+    label: str, e: dict[str, Any] | None, bound: float, op: str
+) -> tuple[dict[str, Any], str | None]:
+    if e is None:
+        return {"value": None, "bound": round(bound, 3), "pass": False}, f"{label}: no value"
+    v = float(e["mean"])
+    ok = v <= bound if op == "<=" else v >= bound
+    gate = {"value": v, "bound": round(bound, 3), "pass": ok}
+    return gate, None if ok else f"{label} {v} {'>' if op == '<=' else '<'} {bound:.3f}"
+
+
+def rtt_raw(per_request: Sequence[float], per_connection: Sequence[float]) -> dict[str, Any]:
+    """(a)'s RTT term: the exact p95 of the direct path's min_rtt samples, per request and
+    per connection; the smaller one (the stricter bound) is used."""
+    req = exact(per_request)
+    conn = exact(per_connection)
+    candidates = [x["p95"] for x in (req, conn) if x["n"]]
+    return {
+        "per_request": req,
+        "per_connection": conn,
+        "p95_ms": min(candidates) if candidates else None,
+    }
+
+
+GEN_CPU_LIMIT_REASON = "the direct generator sat at its CPU limit"
+
+
+def gen_cpu_at_limit(cpu_pct: Sequence[float]) -> bool:
+    run = 0
+    for v in cpu_pct:
+        run = run + 1 if v >= GEN_CPU_AT_LIMIT_PCT else 0
+        if run >= GEN_CPU_RUN:
+            return True
+    return False
+
+
+def gateway_5xx_rate(reps: Iterable[dict[str, Any]]) -> float:
+    """The share of the gateway repetitions' measured requests answered 5xx (from each
+    repetition's `failed_by_status`, "<status> <http status>"): the gateway's own errors,
+    counted whatever the test client's state."""
+    total = 0
+    bad = 0
+    for r in reps:
+        counts = r.get("counts") or {}
+        total += sum(int(counts.get(k) or 0) for k in ("ok", "error", "timeout"))
+        for key, n in (r.get("failed_by_status") or {}).items():
+            code = str(key).split()[-1]
+            if code.isdigit() and int(code) >= 500:
+                bad += int(n)
+    return bad / total if total else 0.0
+
+
+def pair_checks(gw: dict[str, Any], direct: dict[str, Any], *, rehearsal: bool) -> dict[str, Any]:
+    """(r) and the like-for-like rules of one pair (a gateway and a direct repetition of
+    the same plan). Returns {"r_miss", "r_invalid", "r_easier", "b_invalid", "b_easier",
+    "record"}: `*_invalid` inputs that make the rule's verdict unknown, `*_easier` inputs
+    that only make the rule easier to pass (a miss with only these still stands)."""
+    out: dict[str, Any] = {
+        "r_miss": [],
+        "r_invalid": [],
+        "r_easier": [],
+        "b_invalid": [],
+        "b_easier": [],
+    }
+    rep = gw.get("rep")
+    gc = gw.get("connections") or {}
+    dc = direct.get("connections") or {}
+    g_new, d_new = gc.get("upstream_new_in_window"), dc.get("new_in_window")
+    g_req, d_req = int(gc.get("requests_in_window") or 0), int(dc.get("requests_in_window") or 0)
+    slack = reuse_slack(max(g_req, d_req))
+    record: dict[str, Any] = {
+        "rep": rep,
+        "gateway_upstream_new": g_new,
+        "gateway_client_new": (gc.get("client") or {}).get("new_in_window"),
+        "direct_new": d_new,
+        "requests": {"gateway": g_req, "direct": d_req},
+        "slack": slack,
+        "counted": isinstance(g_new, int | float) and isinstance(d_new, int | float),
+    }
+    out["record"] = record
+    for name, v in (("the gateway's upstream", g_new), ("the direct path's", d_new)):
+        if not isinstance(v, int | float):
+            out["r_invalid"].append(f"rep {rep}: no count of {name} new connections")
+    if isinstance(g_new, int | float) and isinstance(d_new, int | float):
+        if g_new - d_new > slack:
+            out["r_miss"].append(
+                f"connection reuse (rep {rep}): the gateway opened {g_new:g} new upstream"
+                f" connections, the direct path {d_new:g} (slack {slack})"
+            )
+        if d_new - g_new > slack:
+            why = (
+                f"rep {rep}: the direct path opened {d_new:g} new connections, the gateway"
+                f" {g_new:g} (slack {slack}): not like-for-like"
+            )
+            out["r_easier"].append(why)
+            out["b_easier"].append(why)  # handshakes slow the direct path
+    if isinstance(d_new, int | float) and d_req and d_new / d_req > DIRECT_NEW_CONN_MAX:
+        why = (
+            f"rep {rep}: the direct path opened {d_new:g} new connections for {d_req}"
+            f" requests (> {DIRECT_NEW_CONN_MAX:g} per request)"
+        )
+        out["r_easier"].append(why)
+        out["b_easier"].append(why)
+    ttft_g, ttft_d = gw.get("ttft_p95_ms"), direct.get("ttft_p95_ms")
+    if ttft_g is not None and ttft_d is not None:
+        record["ttft_p95_diff_ms"] = round(float(ttft_g) - float(ttft_d), 3)
+    lag_g = (gw.get("loop_lag_ms") or {}).get("p99")
+    lag_d = (direct.get("loop_lag_ms") or {}).get("p99")
+    record["loop_lag_p99_ms"] = {"gateway_client": lag_g, "direct": lag_d}
+    cg, cd = gw.get("cached_prompt_fraction"), direct.get("cached_prompt_fraction")
+    record["cached_prompt_fraction"] = {"gateway": cg, "direct": cd}
+    if rehearsal:  # these guard (b), which the rehearsal records only
+        return out
+    if lag_d is not None and lag_g is not None and lag_d > lag_g + LOOP_LAG_ASYM_MS:
+        out["b_easier"].append(
+            f"rep {rep}: the direct generator's loop lag p99 {lag_d} ms > the gateway"
+            f" client's {lag_g} ms + {LOOP_LAG_ASYM_MS:g} ms"
+        )
+    for name, lag in (("the direct generator", lag_d), ("the gateway path's client", lag_g)):
+        if lag is None:
+            out["b_invalid"].append(f"rep {rep}: no loop-lag figure for {name}")
+    for name, v in (("gateway", cg), ("direct", cd)):
+        if v is None:
+            out["b_invalid"].append(
+                f"rep {rep}: no cached prompt share on the {name} path: the prefix-cache rule"
+                " not checked"
+            )
+        elif v > CACHE_FRACTION_MAX:
+            why = (
+                f"rep {rep}: {name} prefix-cache hits {v:.4f} of prompt tokens"
+                f" > {CACHE_FRACTION_MAX:g}"
+            )
+            # Gateway hits make the gateway path faster ((b) easier); direct hits make
+            # the direct path faster ((b) harder: its miss is not like-for-like).
+            out["b_easier" if name == "gateway" else "b_invalid"].append(why)
+    if cg is not None and cd is not None and cg - cd > CACHE_FRACTION_GAP:
+        out["b_easier"].append(
+            f"rep {rep}: the gateway's prefix-cache hits ({cg:.4f}) exceed the direct"
+            f" path's ({cd:.4f}) by more than {CACHE_FRACTION_GAP:g}"
+        )
+    return out
+
+
+def judged(missed: Sequence[str], invalid: Sequence[str], easier: Sequence[str] = ()) -> str:
+    """One rule: "miss" (missed on valid inputs, or with only inputs that make it easier),
+    "invalid" (missed on invalid inputs, or passed with any invalid or easier input),
+    "pass"."""
+    if missed:
+        return "invalid" if invalid else "miss"
+    return "invalid" if (invalid or easier) else "pass"
+
+
+def verdict(*, product: Sequence[str], rules: dict[str, str]) -> str:
+    """§9 Q11: a product event is a miss; a rule missed on valid inputs is a miss; else
+    any invalid input makes the attempt invalid; else pass."""
+    if product:
+        return "miss"
+    states = set(rules.values())
+    if "miss" in states:
+        return "miss"
+    if "invalid" in states:
+        return "invalid"
+    return "pass"
+
+
+def judge_attempt(
+    attempt: dict[str, Any],
+    gw_summaries: Sequence[RunSummary],
+    direct_summaries: Sequence[RunSummary],
+    *,
+    rtt_hist_p95_ms: float,
+    raw_rtt: dict[str, Any],
+    lab: Any,
+    rehearsal: bool,
+) -> None:
+    """Fill the attempt's `estimates`, `gates`, `misses`, `invalid_reasons`, `product`,
+    `rules`, `pairs`, `verdict` and `observations`. `attempt["reps"]` holds the
+    repetitions' records, each with `path`, `rep`, `product` (product events), `invalid`
+    (the gateway path's test client and missing measurements) and `invalid_new` (the
+    direct path's, and a (r) count not read); `attempt["product_events"]` the
+    attempt's own (the pod changed). `rtt_hist_p95_ms` is (c)'s RTT term, R_c."""
+    reps = attempt["reps"]
+    gws = {r["rep"]: r for r in reps if r["path"] == "gateway"}
+    directs = {r["rep"]: r for r in reps if r["path"] == "direct"}
+    g = path_figures(gw_summaries)
+    d = path_figures(direct_summaries) if direct_summaries else None
+    gates: dict[str, Any] = {}
+    product = [i for r in reps for i in r.get("product") or []]
+    product += list(attempt.get("product_events") or [])
+    rate_5xx = gateway_5xx_rate(gws.values())
+    gates["gateway_5xx_rate"] = round(rate_5xx, 6)
+    if rate_5xx > MAX_ERROR_RATE:
+        product.append(f"gateway 5xx rate {rate_5xx:.4f} > {MAX_ERROR_RATE}")
+    # Inputs of each rule that are invalid (unknown verdict) or only make it easier.
+    c_invalid = [i for r in gws.values() for i in r.get("invalid") or []]
+    d_invalid: list[str] = []
+    for r in directs.values():
+        d_invalid += r.get("invalid_new") or []
+        d_invalid += r.get("invalid") or []
+    r_invalid = [i for r in gws.values() for i in r.get("invalid_new") or []]
+    r_easier: list[str] = []
+    b_invalid: list[str] = []
+    b_easier: list[str] = []
+    c_misses: list[str] = []
+    a_misses: list[str] = []
+    b_misses: list[str] = []
+    r_misses: list[str] = []
+    if g["error_rate"] > MAX_ERROR_RATE:
+        c_misses.append(f"error rate {g['error_rate']:.4f} > {MAX_ERROR_RATE}")
+    gates["errors"] = {
+        "gateway": g["error_rate"],
+        "direct": None if d is None else d["error_rate"],
+        "bound": MAX_ERROR_RATE,
+    }
+    if lab is not None:
+        bound = lab.ttft_p95_ms.hi + rtt_hist_p95_ms + GATEWAY_BUDGET_MS
+        gates["c"] = {}
+        for key, label, e, b, op in (
+            ("ttft_p95_ms", "TTFT p95", g["ttft_p95_ms"], bound, "<="),
+            ("tpot_p95_ms", "TPOT p95", g["tpot_p95_ms"], lab.tpot_p95_ms.hi, "<="),
+            ("output_tok_s", "output tok/s", g["output_tok_s"], lab.output_tok_s.lo, ">="),
+        ):
+            gates["c"][key], miss = _check(label, e, b, op)
+            if miss:
+                c_misses.append(miss)
+        attempt["bounds"] = {
+            "ttft_p95_ms_max": round(bound, 3),
+            "tpot_p95_ms_max": lab.tpot_p95_ms.hi,
+            "output_tok_s_min": lab.output_tok_s.lo,
+            "error_rate_max": MAX_ERROR_RATE,
+        }
+    pairs = []
+    for rep_no in sorted(set(gws) | set(directs)):
+        if rep_no not in gws:
+            product.append(f"rep {rep_no}: the gateway repetition did not run")
+            continue
+        if rep_no not in directs:
+            d_invalid.append(f"rep {rep_no}: the direct repetition did not run")
+            r_invalid.append(f"rep {rep_no}: no direct repetition to pair")
+            continue
+        pc = pair_checks(gws[rep_no], directs[rep_no], rehearsal=rehearsal)
+        r_misses += pc["r_miss"]
+        r_invalid += pc["r_invalid"]
+        r_easier += pc["r_easier"]
+        b_invalid += pc["b_invalid"]
+        b_easier += pc["b_easier"]
+        pairs.append(pc["record"])
+    if not pairs:
+        r_invalid.append("no pair of repetitions: (r) not checked")
+    gates["r"] = {
+        "pass": bool(pairs) and all(p["counted"] for p in pairs) and not r_misses,
+    }
+    if d is None:
+        d_invalid.append("the direct path measured nothing")
+    else:
+        if d["error_rate"] > MAX_ERROR_RATE:
+            a_misses.append(f"direct error rate {d['error_rate']:.4f} > {MAX_ERROR_RATE}")
+        if lab is not None:
+            r_term = raw_rtt.get("p95_ms")
+            bound_a = lab.ttft_p95_ms.hi + (r_term or 0.0)
+            gates["a"] = {}
+            for key, label, e, b, op in (
+                ("ttft_p95_ms", "(a) direct TTFT p95", d["ttft_p95_ms"], bound_a, "<="),
+                ("tpot_p95_ms", "(a) direct TPOT p95", d["tpot_p95_ms"], lab.tpot_p95_ms.hi, "<="),
+                (
+                    "output_tok_s",
+                    "(a) direct output tok/s",
+                    d["output_tok_s"],
+                    lab.output_tok_s.lo,
+                    ">=",
+                ),
+            ):
+                gates["a"][key], miss = _check(label, e, b, op)
+                if miss:
+                    a_misses.append(miss)
+            if r_term is None:
+                attempt.setdefault("notes", []).append(
+                    "no raw RTT sample on the direct path: (a) adds 0 ms of RTT"
+                )
+        gt, dtt = g["ttft_p95_ms"], d["ttft_p95_ms"]
+        if gt is not None and dtt is not None:
+            bound_b = float(dtt["mean"]) + GATEWAY_BUDGET_MS
+            gate_b, miss_b = _check("(b) gateway TTFT p95", gt, bound_b, "<=")
+            gates["b"] = {**gate_b, "gated": not rehearsal}
+            if miss_b and not rehearsal:
+                b_misses.append(miss_b)
+        elif not rehearsal:
+            b_invalid.append("(b): no TTFT on a path")
+    # (b) compares the two paths: the gateway path's invalid client makes G unknown. Of
+    # the direct path's invalid inputs only its generator at its CPU limit is known to
+    # make D slower (a late read stamps a late first byte), so (b) easier and a miss with
+    # it stands; any other (a saturated or late sender sends less at once, a failed or
+    # missing repetition leaves D from fewer requests, missing figures) can move D either
+    # way, so (b)'s verdict is unknown: invalid, re-run once (§9 Q11, the test client).
+    d_easier_b = [x for x in d_invalid if x.endswith(GEN_CPU_LIMIT_REASON)]
+    d_unknown_b = [x for x in d_invalid if not x.endswith(GEN_CPU_LIMIT_REASON)]
+    rules = {
+        "c": judged(c_misses, c_invalid),
+        "r": judged(r_misses, r_invalid, r_easier),
+        "a": judged(a_misses, d_invalid),
+        "b": judged(b_misses, b_invalid + c_invalid + d_unknown_b, b_easier + d_easier_b),
+    }
+    misses = list(product)
+    for key, found in (("c", c_misses), ("r", r_misses), ("a", a_misses), ("b", b_misses)):
+        if rules[key] == "miss":
+            misses += found
+    invalid = c_invalid + d_invalid + r_invalid + b_invalid
+    invalid += [x for key, xs in (("r", r_easier), ("b", b_easier)) if rules[key] != "miss"
+                for x in xs]  # fmt: skip
+    invalid += list(attempt.get("invalid_attempt") or [])
+    attempt.update(
+        estimates={"gateway": g, "direct": d},
+        gates=gates,
+        pairs=pairs,
+        product=product,
+        rules=rules,
+        invalid_reasons=sorted(set(invalid)),
+        misses=misses,
+    )
+    attempt["verdict"] = verdict(product=product, rules=rules)
+    if attempt["verdict"] == "pass" and invalid:
+        attempt["verdict"] = "invalid"  # an attempt-level reason (never a pass on it)
+    attempt["observations"] = observations(attempt, lab)
+
+
+def observations(attempt: dict[str, Any], lab: Any) -> list[str]:
+    """Measured statements about a missed or invalid attempt; no inferred cause."""
+    if attempt.get("verdict") == "pass":
+        return []
+    out: list[str] = list(attempt.get("misses") or [])
+    gates = attempt.get("gates") or {}
+    a = (gates.get("a") or {}).get("ttft_p95_ms")
+    if a and not a["pass"] and a["value"] is not None:
+        out.append(
+            f"(a): the direct path, without the gateway, is {a['value'] - a['bound']:.1f} ms"
+            " over its Lab bound"
+        )
+    b = gates.get("b")
+    if b and not b["pass"] and b["value"] is not None:
+        over = b["value"] - b["bound"] + GATEWAY_BUDGET_MS
+        out.append(f"(b): the gateway path's TTFT p95 is {over:.1f} ms over the direct path's")
+    for p in attempt.get("pairs") or []:
+        out.append(
+            f"rep {p['rep']}: new connections in the window: gateway upstream"
+            f" {p['gateway_upstream_new']}, gateway client {p['gateway_client_new']}, direct"
+            f" {p['direct_new']} (requests {p['requests']})"
+        )
+    statuses: Counter[str] = Counter()
+    for r in attempt.get("reps") or []:
+        statuses.update(r.get("failed_by_status") or {})
+    if statuses:
+        out.append(f"failed requests by status: {dict(sorted(statuses.items()))}")
+    for r in attempt.get("reps") or []:
+        log = (r.get("upstream_timing") or {}).get("log")
+        ttft = log.get("ttft_ms") if isinstance(log, dict) else None
+        gw_ttft = ttft.get("p95") if isinstance(ttft, dict) else None
+        client = r.get("ttft_p95_ms")
+        if client is not None and isinstance(gw_ttft, int | float):
+            out.append(
+                f"rep {r['rep']} (gateway): client TTFT p95 {client} ms, the gateway's own"
+                f" {gw_ttft} ms (its log, exact): {float(client) - gw_ttft:.1f} ms between"
+            )
+    mean = attempt.get("means")
+    if mean:
+        out.append(
+            "means (exact, not a cause): direct client TTFT {client} ms, the engine's TTFT"
+            " {engine} ms, the direct min RTT {rtt} ms; client - engine - RTT = {rest} ms".format(
+                **mean
+            )
+        )
+    if attempt.get("misses"):
+        out.extend(KNOWN_DIFFERENCES)
+    return out
+
+
+# ---------------------------------------------------------------------------- the gateway's log
+
+# The gateway's per-request log line (`msg` "request"): `ts` at the settle, `latency_ms`
+# and `ttft_ms` from M3 on; the upstream split from the connection-reuse release on
+# (loom_gateway.proxy `_upstream_fields`). Read by name: a release without a field gives
+# "not available" for it, never a failure.
+LOG_FIELDS = (
+    "ttft_ms",
+    "latency_ms",
+    "pre_dispatch_ms",
+    "upstream_wait_ms",
+    "upstream_headers_ms",
+    "upstream_first_byte_ms",
+    "upstream_first_token_ms",
+    "first_token_sent_ms",
+    "upstream_connect_ms",
+    "upstream_min_rtt_us",
+)
+NOT_AVAILABLE = "not available"
+
+
+def _ts(value: Any) -> dt.datetime | None:
+    try:
+        t = dt.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.UTC)
+
+
+def gateway_log_split(
+    lines: Iterable[str],
+    *,
+    model: str,
+    stream: bool,
+    window: tuple[dt.datetime, dt.datetime],
+    rtt_sink: list[float] | None = None,
+) -> dict[str, Any]:
+    """Exact figures of the gateway's request lines for `model` whose request started
+    (`ts` - `latency_ms`) inside `window`: per field n, p50, p95, p99, mean, or "not
+    available". Counts and numbers only: never a line, an id or an org. `rtt_sink`, when
+    given, receives every such line's `upstream_min_rtt_us` in ms, streamed or not (the
+    raw samples behind (c)'s RTT term; kept in memory, never in the report)."""
+    values: dict[str, list[float]] = {f: [] for f in LOG_FIELDS}
+    n = 0
+    new_conn = 0
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict) or doc.get("msg") != "request":
+            continue
+        if doc.get("model") != model:
+            continue
+        end = _ts(doc.get("ts"))
+        lat = doc.get("latency_ms")
+        if end is None or not isinstance(lat, int | float):
+            continue
+        start = end - dt.timedelta(milliseconds=float(lat))
+        if not window[0] <= start < window[1]:
+            continue
+        rtt = doc.get("upstream_min_rtt_us")
+        if rtt_sink is not None and isinstance(rtt, int | float) and not isinstance(rtt, bool):
+            rtt_sink.append(float(rtt) / 1000.0)
+        if bool(doc.get("stream")) != stream:
+            continue
+        n += 1
+        if doc.get("upstream_new_connection") is True:
+            new_conn += 1
+        for f in LOG_FIELDS:
+            v = doc.get(f)
+            if isinstance(v, int | float) and not isinstance(v, bool):
+                values[f].append(float(v))
+    out: dict[str, Any] = {"requests": n}
+    for f, vals in values.items():
+        out[f] = exact(vals) if vals else NOT_AVAILABLE
+    out["upstream_new_connection"] = new_conn if values["upstream_headers_ms"] else NOT_AVAILABLE
+    return out

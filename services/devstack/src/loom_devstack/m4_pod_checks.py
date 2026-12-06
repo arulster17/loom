@@ -17,6 +17,8 @@ one JSON object of what is not secret: counts, ids, times, sizes, booleans, metr
                               # (both: an S3 failure is {"error": <its code>}, never its
                               # message, which names the bucket and the account id)
     python - gpu-runtime      # M4_DATA {pod_id}: RunPod GraphQL runtime.gpus (C9)
+    python - pod-clock        # M4_DATA {pod_id, host, port}: the pod's clock against the
+                              # box's over one SSH session (C15): theta_lo, theta_hi
 
 The pod scripts the driver sends print only what the items record (counts, sizes,
 versions, modes, epochs): their stdout comes back whole, their stderr as a short tail.
@@ -29,6 +31,7 @@ process. Standard library plus what the poolmgr image has (`loom_bench`, `httpx`
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
@@ -421,6 +424,87 @@ def gpu_runtime(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# C15's clock offset: one SSH session whose script prints the pod's clock each time it
+# reads a line; the box timestamps each request (t1) and answer (t2). The pod printed at
+# some box time in [t1, t2], so theta = pod - box lies in [p - t2, p - t1]; the round with
+# the smallest t2 - t1 bounds it tightest.
+CLOCK_SCRIPT = "while IFS= read -r _; do date +%s.%N; done\n"
+CLOCK_ROUNDS = 6
+CLOCK_ROUND_TIMEOUT_S = 10.0
+
+
+def clock_offset(rounds: list[tuple[float, float, float]]) -> dict[str, Any]:
+    """(t1, t2, p) per round (box send time, box answer time, the pod's clock, all epoch
+    seconds) -> the tightest bound on theta = pod clock - box clock."""
+    good = [(t1, t2, p) for t1, t2, p in rounds if t2 >= t1]
+    if not good:
+        return {"measured": False, "rounds": len(rounds)}
+    t1, t2, p = min(good, key=lambda r: r[1] - r[0])
+    return {
+        "measured": True,
+        "rounds": len(rounds),
+        "theta_lo": round(p - t2, 6),
+        "theta_hi": round(p - t1, 6),
+        "rtt_ms": round((t2 - t1) * 1000, 3),
+    }
+
+
+def pod_clock(data: dict[str, Any]) -> dict[str, Any]:
+    """`CLOCK_ROUNDS` request/answer rounds over one pinned SSH session (`bash -s` reads the
+    script, then its loop reads the rest of stdin line by line)."""
+    import select
+    import time
+
+    from loom_bench.providers.runpod_ssh import SshTarget, ssh_argv
+
+    pod_id = check_pod_id(data.get("pod_id"))
+    target = SshTarget(
+        host=str(data["host"]),
+        port=int(data["port"]),
+        key_path=manager_key(),
+        known_hosts=known_hosts_of(pod_id),
+    )
+    argv = strict_argv(ssh_argv(target))
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    rounds: list[tuple[float, float, float]] = []
+    error = None
+    try:
+        proc.stdin.write(CLOCK_SCRIPT.encode())
+        proc.stdin.flush()
+        buf = b""
+        for _ in range(CLOCK_ROUNDS):
+            t1 = time.time()
+            proc.stdin.write(b"x\n")
+            proc.stdin.flush()
+            while b"\n" not in buf:
+                ready, _, _ = select.select([proc.stdout], [], [], CLOCK_ROUND_TIMEOUT_S)
+                if not ready:
+                    raise TimeoutError("no answer from the pod's clock")
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    raise EOFError("the SSH session ended")
+                buf += chunk
+            t2 = time.time()
+            line, buf = buf.split(b"\n", 1)
+            rounds.append((t1, t2, float(line.decode().strip())))
+    except (OSError, ValueError, TimeoutError, EOFError) as e:
+        error = type(e).__name__
+    finally:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    out = clock_offset(rounds)
+    if error is not None:
+        out.update(measured=False, error=error)
+    return out
+
+
 def main(argv: list[str]) -> None:
     cmd = argv[0] if argv else ""
     data: Any = globals().get("M4_DATA")
@@ -438,6 +522,8 @@ def main(argv: list[str]) -> None:
         out = lease_prefix()
     elif cmd == "gpu-runtime":
         out = gpu_runtime(data)
+    elif cmd == "pod-clock":
+        out = pod_clock(data)
     else:
         raise SystemExit(f"m4_pod_checks: unknown command {cmd!r}")
     print(json.dumps(out))

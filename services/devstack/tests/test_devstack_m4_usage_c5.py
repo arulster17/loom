@@ -230,21 +230,49 @@ def test_c5b_passes_and_records_the_gate_from_the_gateway_log(
     assert_no_secret_in_docker(env)
 
 
-def test_c5b_estimates_the_bytes_without_the_log_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("logs", [None, "other line\n"])
+def test_c5b_fails_without_the_log_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logs: str | None
 ) -> None:
+    """No `stream cut` line (the log unreadable, or the line absent) after the re-reads:
+    the bytes at the cut were not measured, so C5b fails. The old rule passed on the
+    estimate (billed x mean chunk bytes)."""
     env = usage_ctx(tmp_path, monkeypatch)
-    slow_setup(env, monkeypatch, logs=None)
+    slow_setup(env, monkeypatch, logs=logs)
     route_abort(
         env, chunks=60, billed=300, generated=302, reason="client_too_slow", unforwarded=290
     )
     res = ItemResult("c5b", "C5b")
-    usage.c5b(env.ctx, res)
+    with pytest.raises(AcceptanceError, match="bytes at the cut were not measured"):
+        usage.c5b(env.ctx, res)
     gate = env.ctx.shared["c5b"]
     assert gate["cut_fired"] is True and gate["bytes_source"] == "estimate"
-    assert gate["bytes_at_cut"] == gate["estimate_bytes"] > 0
-    assert any("could not be read" in n for n in res.notes)
-    assert any("estimated" in n for n in res.notes)
+    reads = [c for c in env.kit.runner.calls if c[1] == "logs"]
+    assert len(reads) == usage.C5B_LOG_READS  # read again, never a re-run
+    assert any("never the gate" in n for n in res.notes)
+
+
+def test_c5b_fails_on_a_cut_at_6_mb_or_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rehearsal's own C5b fails on a late cut (the old item passed it and only the
+    gate read the size)."""
+    env = usage_ctx(tmp_path, monkeypatch)
+    rid = "00000000-0000-4000-8000-000000000001"
+    slow_setup(env, monkeypatch, logs=f"{cut_line(rid, 7_000_000)}\n")
+    route_abort(
+        env,
+        chunks=60,
+        billed=300,
+        generated=302,
+        row_at=7.0,
+        reason="client_too_slow",
+        unforwarded=290,
+        pad="x" * 1000,
+    )
+    with pytest.raises(AcceptanceError, match="not under 6 MB"):
+        usage.c5b(env.ctx, ItemResult("c5b", "C5b"))
+    assert env.ctx.shared["c5b"]["bytes_at_cut"] == 7_000_000
 
 
 def test_c5b_fails_and_says_so_in_the_gate_when_never_cut(
@@ -256,7 +284,7 @@ def test_c5b_fails_and_says_so_in_the_gate_when_never_cut(
     res = ItemResult("c5b", "C5b")
     with pytest.raises(AcceptanceError, match="never cut"):
         usage.c5b(env.ctx, res)
-    # Measured: the rehearsal's gate is then off, not the rehearsal refused (§3 step 1).
+    # Measured, and failed: the paid sessions stay refused until C5b is re-planned (§9 Q11).
     assert env.ctx.shared["c5b"]["cut_fired"] is False
     assert env.ctx.shared["c5b"]["measured"] is True
     assert env.kit.clock.t >= usage.C5B_CUT_WAIT_MIN_S

@@ -3,7 +3,8 @@
 pods, `LOOM_ENV=dev`) instead of the box in mode m3.
 
 It runs the rehearsal's items (`m4_acceptance.REHEARSE_ITEMS`: C0, the wake and C7, C1, C4,
-C5a, C5b, C10 at the rehearsal's low rate, C18's mock half) through the same code as the box
+C5a, C5b, C11 with its rotations, C10 on both paths at the rehearsal's low rate, C18's mock
+half) through the same code as the box
 run: the same session runner, stop rules and report, the poolmgr container reached with
 `docker exec` (`PoolmgrExec`, by the compose project's labels), the gateway's metrics and
 log, `docker stats`. What differs, and only with `--local`:
@@ -24,6 +25,10 @@ log, `docker stats`. What differs, and only with `--local`:
 - other orgs' live keys (M1's and M2's tenants on a shared dev stack) are noted, not
   refused, and mock pods left live by an earlier run are stopped first (they cost
   nothing; the rehearsal's C7 needs a cold model);
+- C10's `acceptance` CPU rule (§5: 95% of a core for 3 samples in a row) and the
+  completeness of each stats sample read the driver process's own CPU (all its threads,
+  one slice per 5 s sample, `m4_items_load.local_driver_name`): the dev stack has no
+  `acceptance` container;
 - the memory figure is the driver process's peak RSS (`getrusage`) next to the cgroup's
   `memory.peak` when the driver runs in a container (on the box, the `acceptance`
   container's peak), and the machine's available memory.

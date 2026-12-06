@@ -437,15 +437,45 @@ def test_c3_passes_on_the_refused_line_and_the_laptops_report(
     assert_no_secrets(ctx, k, out)
 
 
-def test_c3_without_the_laptops_report_passes_box_side_once_c10_ended(tmp_path: Path) -> None:
+def test_c3_without_the_other_ip_hosts_report_is_not_run(tmp_path: Path) -> None:
+    """The box half alone is not C3's pass row (§9 Q11): without the report C3 is NOT RUN
+    (the session incomplete), even after C10 ended. The old rule passed on the box half."""
     ctx, k, pod = c3_box(tmp_path)
     lead = Lead("c10")
     at(k, 10, lambda: pod.line(f"refused connection from {LAPTOP}: source address not allowed"))
     at(k, 60, lead.done.set)
     res = ItemResult("c3", "")
-    tls.c3(ctx, res, lead)
-    assert res.numbers["laptop"] is None and "results note" in res.notes[0]
-    assert 60 <= k.clock.t <= 65
+    with pytest.raises(NotRun, match="report was not handed"):
+        tls.c3(ctx, res, lead)
+    assert res.numbers["laptop"] is None and res.numbers["log"]["refused"] == 1
+    assert k.clock.t >= ctx.manual_timeout_s
+
+
+@pytest.mark.parametrize(
+    ("over", "why"),
+    [
+        ({"laptop_ip": None}, "its address None is not --other-ip"),
+        ({"laptop_ip": "8.8.8.8"}, "its address 8.8.8.8 is not --other-ip"),
+        ({"cert_deleted": False}, "certificate file was not deleted"),
+        ({"pass": False}, "its own probe did not pass"),
+        ({"key_deleted": None}, "key file was not deleted"),
+    ],
+)
+def test_c3_fails_on_a_report_missing_a_check(
+    tmp_path: Path, over: dict[str, Any], why: str
+) -> None:
+    ctx, k, pod = c3_box(tmp_path)
+    res = ItemResult("c3", "")
+
+    def both() -> None:
+        pod.line(f"refused connection from {LAPTOP}: source address not allowed")
+        path = ctx.manual_path("c3")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(laptop_report(ctx, k, res.numbers["serial"], **over)))
+
+    at(k, 10, both)
+    with pytest.raises(AcceptanceError, match=why):
+        tls.c3(ctx, res, Lead("c10"))
 
 
 def test_c3_is_not_run_when_no_probe_arrives(tmp_path: Path) -> None:

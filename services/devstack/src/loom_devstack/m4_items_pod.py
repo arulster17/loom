@@ -83,12 +83,21 @@ SETTLE_POLL_S = 10.0
 C18_MANUAL_PROMPT = (
     "C18's MANUAL half, with your credentials and the RunPod console: network volumes in "
     'the serving account; invoke the serving reaper with {"dry_run": true}; check the P1a '
-    "and P1b alarms; the RunPod balance drop{since} and the billing line items. Answer "
+    "and P1b alarms; the RunPod serving balance now and the billing line items. Answer "
     '{"volumes": <n>, "reaper_error": <bool>, "reaper_targets": <n>, "p1a_ok": <bool>, '
-    '"p1b_ok": <bool>, "balance_drop_usd": "<usd>", "data_transfer_line": <bool>, '
-    '"line_items": ["<item> <usd>", ...]} (line_items when the drop differs from the '
-    "spend below)."
+    '"p1b_ok": <bool>, "balance_usd": "<the balance now>", "data_transfer_line": <bool>, '
+    '"line_items": [{"kind": "earlier_session_lag", "report": "m4-8b.json", "usd": '
+    '"<usd>"}, ...]} (line_items only for charges of an earlier session\'s pods that '
+    "posted in this window; never in the teardown)."
 )
+# §4 C18 (§9 Q11): the balance drop must match the spend within this, after the allowed
+# line items; else C18 fails and the accrual is what gets fixed.
+C18_TOLERANCE_USD = Decimal("0.05")
+C18_TOLERANCE_SHARE = 0.02
+# The one kind of line item C18 accepts: charges for an earlier session's pods posted
+# late (RunPod's billing lags), at most the shortfall that session's own C18 recorded.
+LINE_ITEM_KIND = "earlier_session_lag"
+SESSION_REPORTS = ("m4-8b.json", "m4-70b.json")
 
 
 # ---------------------------------------------------------------------------- the poolmgr side
@@ -555,12 +564,16 @@ def refused_request(ctx: SessionCtx) -> dict[str, Any]:
 
 def c12(ctx: SessionCtx, res: ItemResult) -> None:
     """C12: no prompt text in any log: the canaries (`ctx.report.canaries`) and C10's
-    substrings (`ctx.shared["c10_substrings"]`) on stdin to a grep over SSH; counts only."""
-    if ctx.http is not None:
-        refused = refused_request(ctx)
-        res.numbers["refused_request"] = refused
-        if not 400 <= refused["status"] < 500:
-            res.notes.append(f"the request meant to be refused got {refused['status']}, not a 4xx")
+    substrings (`ctx.shared["c10_substrings"]`) on stdin to a grep over SSH; counts only.
+    Both of §4's conditions are checks (§9 Q11): the refused request gets a 4xx, and
+    engine.log grew from C13's size on this pod (no size: not measured, a failure)."""
+    check(ctx.http is not None, "no public client: the refused request cannot be sent")
+    refused = refused_request(ctx)
+    res.numbers["refused_request"] = refused
+    check(
+        400 <= refused["status"] < 500,
+        f"the request meant to be refused got {refused['status']}, not a 4xx",
+    )
     canaries = snapshot(ctx.report.canaries)
     substrings = [str(s) for s in ctx.shared.get("c10_substrings") or []]
     patterns, dropped = pod_patterns(ctx, [*canaries, *substrings])
@@ -584,12 +597,12 @@ def c12(ctx: SessionCtx, res: ItemResult) -> None:
     check(pod["grep_rc"] in ("0", "1"), f"grep on the pod: rc {pod['grep_rc']}")
     check(not hit_files, f"prompt text in pod logs (matching lines per file): {hit_files}")
     check(engine is not None and engine > 0, f"{ENGINE_LOG} is missing or empty ({engine})")
-    if before is None:
-        res.notes.append(
-            "engine.log's size before the run is unknown (C13 did not run on this pod)"
-        )
-    else:
-        check(engine > before, f"{ENGINE_LOG} did not grow during the run ({before} -> {engine})")
+    check(
+        before is not None,
+        f"{ENGINE_LOG}'s size before the run is unknown (C13 recorded none on this pod):"
+        " its growth is not measured",
+    )
+    check(engine > before, f"{ENGINE_LOG} did not grow during the run ({before} -> {engine})")
     check(not box["hits"], f"prompt text in container logs (patterns per container): {box['hits']}")
 
 
@@ -857,6 +870,8 @@ def c13(ctx: SessionCtx, res: ItemResult) -> None:
         problems.append(f"the allow file holds {allow}, not exactly ['{eip}/32']")
     if not res.numbers["proxy_from_venv"]:
         problems.append("the proxy does not run from /opt/loom/proxy-venv")
+    if not log_bytes.isdigit():
+        problems.append(f"engine.log's size not read ({log_bytes!r}): C12 needs it")
     check(not problems, "; ".join(problems))
 
 
@@ -1087,7 +1102,8 @@ def session_since(ctx: SessionCtx) -> dt.datetime | None:
     """Where this session's spend starts: its C0 (rows of earlier sessions are
     terminated by then), else the first create; for the teardown command, M4's start."""
     if ctx.phase == "teardown":
-        return ctx.start.started_at
+        # From the balance recorded at M4's first paid C0 (the window C18 reconciles).
+        return ctx.start.balance_baseline_at or ctx.start.started_at
     if "c0" in ctx.windows:
         return ctx.windows["c0"][0]
     return ctx.first_create_at
@@ -1137,9 +1153,117 @@ def earlier_evidence(ctx: SessionCtx, after: dt.datetime | None) -> dict[str, An
     return {"file": best["file"], "checked_at": best["checked"].isoformat()}
 
 
+def c18_report(ctx: SessionCtx, name: str) -> dict[str, Any] | None:
+    try:
+        doc = json.loads((ctx.acceptance_dir / name).read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def c18_numbers(doc: dict[str, Any] | None) -> tuple[str | None, dict[str, Any]]:
+    """A report's C18 (status, numbers)."""
+    for item in (doc or {}).get("items") or []:
+        if item.get("item") == "c18":
+            return item.get("status"), item.get("numbers") or {}
+    return None, {}
+
+
+def claiming_reports(ctx: SessionCtx, report: str, own: str) -> list[str]:
+    """Every other session report on the box that may already have claimed `report`'s
+    late charges: the other phase's, the moved-aside ones (`<name>.<mtime>.json`, an
+    earlier run of a re-run session) and `--only` runs. Each claim counts, whatever its
+    report's verdict: a late charge posts once, so it is claimed once."""
+    names: set[str] = set()
+    for name in SESSION_REPORTS:
+        stem = name.removesuffix(".json")
+        names.update(p.name for p in ctx.acceptance_dir.glob(f"{stem}*.json"))
+    return sorted(names - {report, own})
+
+
+def line_items_micros(ctx: SessionCtx, items: Any, problems: list[str]) -> int:
+    """The operator's line items (§4 C18, §9 Q11): typed, priced, and each at most what
+    the named earlier session's own C18 recorded as its shortfall (spend - drop) less what
+    other reports already claimed from it. Anything else is a problem; returns their sum."""
+    if items in (None, []):
+        return 0
+    if not isinstance(items, list):
+        problems.append(f"line_items is not a list: {items!r}")
+        return 0
+    if ctx.phase == "teardown":
+        problems.append(
+            "line items in the teardown: M4's whole spend is in its window, the gap must"
+            " close by itself"
+        )
+        return 0
+    own = f"m4-{ctx.phase}.json"
+    claims: dict[str, int] = {}
+    for item in items:
+        if not isinstance(item, dict) or item.get("kind") != LINE_ITEM_KIND:
+            problems.append(f"line item of an unknown kind: {item!r} (only {LINE_ITEM_KIND})")
+            continue
+        report = item.get("report")
+        if report not in SESSION_REPORTS or report == own:
+            problems.append(f"line item for {report!r}: not an earlier session's report")
+            continue
+        try:
+            amount = usd_micros(Decimal(str(item.get("usd"))))
+        except (InvalidOperation, ValueError):
+            problems.append(f"line item amount {item.get('usd')!r} is not a number")
+            continue
+        if amount <= 0:
+            problems.append(f"line item amount {item.get('usd')!r} is not positive")
+            continue
+        claims[report] = claims.get(report, 0) + amount
+    for report, claimed in sorted(claims.items()):
+        status, numbers = c18_numbers(c18_report(ctx, report))
+        shortfall = numbers.get("shortfall_usd")
+        if status != "PASS" or shortfall is None:
+            problems.append(f"{report} has no passed C18 with a recorded shortfall")
+            continue
+        earlier = 0
+        for other in claiming_reports(ctx, report, own):
+            _, n = c18_numbers(c18_report(ctx, other))
+            for it in (n.get("manual") or {}).get("line_items") or []:
+                if isinstance(it, dict) and it.get("report") == report:
+                    with contextlib.suppress(InvalidOperation, ValueError):
+                        earlier += usd_micros(Decimal(str(it.get("usd"))))
+        room = usd_micros(Decimal(str(shortfall))) - earlier
+        if claimed > room:
+            problems.append(
+                f"line items claim ${usd(claimed)} of {report}'s late charges, more than its"
+                f" recorded shortfall left (${usd(max(room, 0))})"
+            )
+    return sum(claims.values())
+
+
+def balance_drop(ctx: SessionCtx, res: ItemResult, balance: int) -> tuple[int | None, str]:
+    """The balance's drop over C18's window: since this session's C0 (its recorded
+    balance), or for the teardown since the first paid C0's (m4-start.json). Returns (the
+    drop or None, where the window starts)."""
+    if ctx.phase == "teardown":
+        base = ctx.start.balance_baseline_usd
+        if base is None or ctx.start.balance_baseline_at is None:
+            return None, "no balance recorded at M4's first paid C0 (m4-start.json)"
+        res.numbers["balance_baseline_usd"] = str(base)
+        return usd_micros(base) - balance, ctx.start.balance_baseline_at.isoformat()
+    c0 = ctx.results.get("c0")
+    raw = None if c0 is None else c0.numbers.get("balance_usd")
+    try:
+        at_c0 = usd_micros(Decimal(str(raw)))
+    except (InvalidOperation, ValueError):
+        return None, f"no balance recorded at this session's C0 ({raw!r})"
+    res.numbers["balance_at_c0_usd"] = usd(at_c0)
+    return at_c0 - balance, "this session's C0"
+
+
 def manual_half(ctx: SessionCtx, res: ItemResult, spend: int) -> None:
-    since = " since M4's funding" if ctx.phase == "teardown" else " over this session"
-    prompt = C18_MANUAL_PROMPT.replace("{since}", since)
+    since = (
+        " since M4's first paid C0 (m4-start.json)"
+        if ctx.phase == "teardown"
+        else " over this session"
+    )
+    prompt = C18_MANUAL_PROMPT
     prompt += f" Serving spend from serving_pods{since}: ${usd(spend)}."
     a = ctx.manual("c18", prompt)
     res.numbers["manual"] = a
@@ -1155,21 +1279,34 @@ def manual_half(ctx: SessionCtx, res: ItemResult, spend: int) -> None:
         problems.append(f"P1a {a.get('p1a_ok')}, P1b {a.get('p1b_ok')}")
     if a.get("data_transfer_line") is not False:
         problems.append(f"a data-transfer line: {a.get('data_transfer_line')}")
+    items = line_items_micros(ctx, a.get("line_items"), problems)
     try:
-        drop = usd_micros(Decimal(str(a.get("balance_drop_usd"))))
+        balance = usd_micros(Decimal(str(a.get("balance_usd"))))
     except (InvalidOperation, ValueError):
-        problems.append(f"balance_drop_usd {a.get('balance_drop_usd')!r} is not a number")
+        problems.append(f"balance_usd {a.get('balance_usd')!r} is not a number")
     else:
-        diff = abs(drop - spend)
-        tolerance = max(usd_micros("0.05"), math.ceil(spend * 0.02))
-        res.numbers.update(balance_drop_usd=usd(drop), balance_minus_spend_usd=usd(drop - spend))
-        if diff > tolerance and not a.get("line_items"):
-            problems.append(
-                f"|balance drop ${usd(drop)} - spend ${usd(spend)}| > ${usd(tolerance)} and no "
-                "line items listed"
+        drop, window = balance_drop(ctx, res, balance)
+        if drop is None:
+            problems.append(window)
+        else:
+            gap = drop - spend - items
+            tolerance = max(usd_micros(C18_TOLERANCE_USD), math.ceil(spend * C18_TOLERANCE_SHARE))
+            res.numbers.update(
+                balance_usd=usd(balance),
+                balance_window_from=window,
+                balance_drop_usd=usd(drop),
+                balance_minus_spend_usd=usd(drop - spend),
+                shortfall_usd=usd(max(spend - drop, 0)),
+                line_items_usd=usd(items),
+                gap_usd=usd(gap),
+                tolerance_usd=usd(tolerance),
             )
-        elif diff > tolerance:
-            res.notes.append(f"balance drop differs from the spend; line items: {a['line_items']}")
+            if abs(gap) > tolerance:
+                problems.append(
+                    f"the accrual does not match RunPod's charge: |balance drop ${usd(drop)} -"
+                    f" spend ${usd(spend)} - line items ${usd(items)}| > ${usd(tolerance)}:"
+                    " fix the accrual"
+                )
     check(not problems, "C18 MANUAL: " + "; ".join(problems))
 
 

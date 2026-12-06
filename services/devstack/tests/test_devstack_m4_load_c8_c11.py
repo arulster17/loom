@@ -1,7 +1,9 @@
 """C8 (gateway-to-pod RTT, a companion of C10) and C11 (the gateway's p50 added overhead
-against the real pod) on fakes (docs/phase1-m4-spec.md §4, §5, §7 "Secrets"): C8 reads
-C10's per-window RTT deltas and runs 20 TCP connects in the poolmgr container; C11 pipes
-M1 item d's probe there with the key and the pod token on stdin, never in argv.
+against the real pod) on fakes (docs/phase1-m4-spec.md §4, §5, §7 "Secrets", §9 Q10): C8
+reads C10's per-window RTT deltas and the direct path's raw samples and runs 20 TCP
+connects in the poolmgr container; C11 pipes M1 item d's probe there with the key and the
+pod token on stdin, never in argv, with new connections on both paths every 20 pairs, and
+fails when a rotation was not verified.
 """
 
 from __future__ import annotations
@@ -69,6 +71,9 @@ def test_c8_records_rtt_per_replica_over_c10s_windows(
     def c10_wrote(t: float) -> None:
         if t >= 10 and not ctx.shared.get("c10_rtt"):
             ctx.shared["c10_rtt"] = [{"start": None, "end": None, "replicas": win}] * 3
+            ctx.shared["c10_direct_rtt"] = [
+                {"start": None, "end": None, "ms": [20.0, 30.0], "per_connection": [25.0]}
+            ] * 3
 
     k.clock.on_sleep.append(c10_wrote)
     res = ItemResult("c8", "")
@@ -84,6 +89,9 @@ def test_c8_records_rtt_per_replica_over_c10s_windows(
     assert n["tcp_minus_rtt_p50_ms"] == pytest.approx(24.5 - 10.0)
     assert k.clock.t >= 30  # it waited for C10's end
     assert "c1_window" in n
+    raw = n["c10_direct_raw"]
+    assert n["c10_direct_windows"] == 3 and raw["per_request"]["n"] == 6
+    assert raw["per_request"]["p95"] == pytest.approx(30.0) and raw["p95_ms"] == 25.0
 
 
 def test_c8_is_not_run_without_c10(tmp_path: Path) -> None:
@@ -123,10 +131,16 @@ def test_tcp_connect_script_measures_a_listening_port() -> None:
 # ---------------------------------------------------------------------------- C11
 
 
-def overhead_fake(p50: float) -> Any:
+def overhead_fake(p50: float, **over: Any) -> Any:
     def fn(args: list[str], stdin: str) -> str:
         assert args == ["overhead"]
-        return json.dumps({"pairs": 400, "overhead_p50_ms": p50, "direct_p50_ms": 101.25}) + "\n"
+        doc = {
+            "pairs": 400, "overhead_p50_ms": p50, "direct_p50_ms": 101.25, "epochs": 20,
+            "gateway_rotations_verified": 20, "gateway_metrics_read": True,
+            "direct_new_connections": 20, "direct_p99_ms": 130.0,
+        }  # fmt: skip
+        doc.update(over)
+        return json.dumps(doc) + "\n"
 
     return fn
 
@@ -157,10 +171,15 @@ def test_c11_pipes_the_probe_with_secrets_on_stdin(
     assert n["overhead_p50_ms"] == 3.2 and n["pairs"] == 400 and n["pod_id"] == "pod1"
     assert n["gateway_overhead"]["pre_dispatch"]["n"] == 400
     assert n["gateway_overhead"]["settle"]["p99_ms"] == pytest.approx(9.2)
-    argv = k.runner.calls[-1]
-    assert argv[-1] == "overhead" and all(KEY not in a and TOKEN not in a for a in argv)
-    stdin = k.runner.stdins[-1] or ""
-    assert KEY in stdin and TOKEN in stdin and "def main(" in stdin
+    assert n["epochs"] == 20 and n["direct_p99_ms"] == 130.0
+    argv = next(c for c in k.runner.calls if c[-1:] == ["overhead"])
+    assert all(KEY not in a and TOKEN not in a for a in argv)
+    stdin = next(s for s in k.runner.stdins if s and "def main(" in s)
+    assert KEY in stdin and TOKEN in stdin
+    # The rotation's options travel in M4_DATA: every 20 pairs, the gateway's metrics
+    # inside the compose network (where the poolmgr container reaches them).
+    assert '\\"--rotate-every\\", \\"20\\"' in stdin
+    assert "http://gateway:9100/metrics" in stdin
     assert KEY not in json.dumps(n) and TOKEN not in json.dumps(n)
 
 
@@ -169,6 +188,33 @@ def test_c11_fails_at_ten_ms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     k.runner.scripts["overhead"] = overhead_fake(10.0)
     monkeypatch.setattr(load.DEPS, "metrics", lambda url: "")
     with pytest.raises(AcceptanceError, match=r"p50 overhead 10\.000 ms"):
+        load.c11(ctx, ItemResult("c11", ""))
+
+
+@pytest.mark.parametrize(
+    ("over", "message"),
+    [
+        ({"gateway_rotations_verified": 19}, "renewed in 19 of 20 epochs"),
+        ({"gateway_metrics_read": False}, "could not read the gateway's metrics"),
+        ({"direct_new_connections": 21}, "opened 21 connections in 20 epochs"),
+        ({"epochs": None, "gateway_rotations_verified": None}, "renewed in None of None"),
+        (
+            {"pairs": 60, "epochs": 3, "gateway_rotations_verified": 2,
+             "direct_new_connections": 3, "stopped_early": True},
+            "stopped after 60 of 400 pairs",
+        ),
+        ({"pairs": 380}, "measured 380 pairs, not 400"),
+    ],
+)  # fmt: skip
+def test_c11_fails_when_the_connections_were_not_renewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over: dict[str, Any], message: str
+) -> None:
+    """A p50 under 10 ms on one draw of the routes is not C11's pass (§9 Q10): every epoch
+    must start on new connections on both paths."""
+    ctx, k = ready(tmp_path)
+    k.runner.scripts["overhead"] = overhead_fake(3.0, **over)
+    monkeypatch.setattr(load.DEPS, "metrics", lambda url: "")
+    with pytest.raises(AcceptanceError, match=message):
         load.c11(ctx, ItemResult("c11", ""))
 
 
@@ -202,6 +248,7 @@ def test_overhead_program_calls_main_in_process_with_a_private_token_file() -> N
     assert argv[argv.index("--api-key") + 1] == KEY
     assert argv[argv.index("--pairs") + 1] == "400"
     assert argv[argv.index("--server-name") + 1] == "pod1"
+    assert "--rotate-every" not in argv  # M4_DATA has no "extra" here
     assert seen["token"] == TOKEN and not seen["path"].exists()
     if os.name == "posix":
         assert seen["mode"] == 0o600

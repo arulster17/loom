@@ -157,7 +157,7 @@ S3_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
 # M4's driver (docs/phase1-m4-spec.md §7): its subcommands and phases, as `--driver m4` reads
 # the words after `--`.
-M4_COMMANDS = ("plan", "rehearse", "run", "teardown")
+M4_COMMANDS = ("plan", "rehearse", "run", "teardown", "verdict")
 M4_PHASES = ("8b", "70b")
 # A prepared request set's file name (P13): `manifest.json`, `chat-sharegpt-8b.jsonl`, ...
 REQUEST_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -2713,9 +2713,9 @@ class M4Args:
 
     def report(self) -> str:
         """The report's file name (docs/phase1-m4-spec.md §7): `run --phase P` writes
-        `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse` and `teardown`
-        `m4-<command>.json`; an `--only` run adds `-only-<items>`, so a partial rerun never
-        lands on the full session's report."""
+        `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse`, `teardown` and
+        `verdict` `m4-<command>.json`; an `--only` run adds `-only-<items>`, so a partial
+        rerun never lands on the full session's report."""
         if self.command == "run":
             stem = f"m4-{self.phase}"
         elif self.command == "plan":
@@ -2856,8 +2856,11 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
     (0644) for the driver's C0. None of M3's options, no m3-p. An earlier report of the same
     name is moved aside first (`move_aside`). Refused (exit 2) while another driver's
     container runs, and for a phase the serving mode does not serve: `rehearse` only in mode
-    m3 (the mock backend, free), `run --phase P` only in mode m4-P. Exits with the driver's
-    exit code (3: its plan refused), 1 when it did not start or its code cannot be read."""
+    m3 (the mock backend, free), `run --phase P` only in mode m4-P (`plan`, `teardown` and
+    `verdict` in any mode). Exits with the driver's exit code (1: an item failed or a stop;
+    3: its plan refused; 4: incomplete, an item NOT RUN or missing, which never passes;
+    `teardown` in mode m4 exits 1 by design), 1 when it did not start or its code cannot be
+    read."""
     paths = Paths()
     word = help_word(extra)
     if word is not None:

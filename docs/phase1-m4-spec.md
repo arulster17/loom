@@ -14,14 +14,26 @@ stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it afte
 Done since: P1 (M3 Stage B; every item passed by 2026-12-03, B22 keep,
 [phase1-m3-acceptance.md](phase1-m3-acceptance.md)), P5 (the serving account: funded with
 $50 by the user, 2026-12-04, §9 Q8; auto-pay and auto-reload off, confirmed by the user
-2026-12-04), P16 (the RunPod REST v2 migration, added 2026-12-03: merged as PR #53,
-verified by the four paid smokes of 2026-12-04 together (no clean pass), both reapers'
-dry-run invokes passed on `/v2`). The M4 release is `main` 076e3db, the merge of PR #67,
+2026-12-04), P16 (the RunPod REST v2 migration, added 2026-12-03: merged as PR #53; v2
+paths exercised one by one, no end-to-end smoke pass yet; the US-pinned runpod-smoke-fp8
+on the M4 release closes it, held to the original bar; both reapers' dry-run invokes
+passed on `/v2`). The M4 release is `main` 076e3db, the merge of PR #67,
 with PRs #61-#67 (P16). Not done: the `images` dispatch that builds 076e3db and the apply,
 both under P14's yes; the box rehearsal (§3 step 1), the FP8 smoke (§3 step 3) and both
 sessions. M4 runs after
 M3 Stage B, from the AWS box (order decided 2026-12-01, [PLAN.md](PLAN.md), "Remaining
-Phase 1 order"). Background: [phase1-runpod-plan.md](phase1-runpod-plan.md) §3-§11 and
+Phase 1 order"). The 8B session of 2026-12-05 (release 9cf1e8d) missed C10 and C11; the
+user's decision of the same day (§9 Q10) fixed the gateway's connection reuse and changed
+how C10 and C11 measure, never loosening a gate: C10 is now judged on two paths on the
+same pod (through the gateway and straight to the pod) as well as against the Lab, and C11
+on new connections every 20 pairs. The user's rule of 2026-12-05 ("i am very against
+having explained misses if the test is not good") and decisions of that day (§9 Q11)
+tightened the driver, never loosening a gate: NOT RUN never passes a session (exit 4,
+"incomplete", and `loom-m4-acceptance verdict` is M4's pass); a failed rehearsal C5b
+blocks the paid sessions; C10 is not re-run after a miss ("A miss is a fail"), a gateway
+at its CPU limit is a miss and missing data is invalid; C19, C18, C15, C12 and C3 check
+what §4 asks without allowances. Background:
+[phase1-runpod-plan.md](phase1-runpod-plan.md) §3-§11 and
 §13 (row M4), [phase1-m3-spec.md](phase1-m3-spec.md) (the box, secrets, deploy, alarms),
 [m4-local-gateway-check.md](m4-local-gateway-check.md) (what M4 needs wherever it runs),
 [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md), and "What M4 must check on a real
@@ -39,7 +51,8 @@ served through the real gateway on the M3 box. Plan §13, row M4:
   terminated mid-stream;
 - cold start, gateway-to-pod RTT and GPU metrics are recorded;
 - a load test through the gateway at the Lab's goodput reports TTFT and tokens/s within
-  the Lab's intervals plus the RTT;
+  the Lab's intervals plus the RTT, and within the gateway's 10 ms of the same requests
+  sent straight to the pod in the same session (§9 Q10);
 - the engine log holds no prompt text, and teardown is verified.
 
 It also runs the pod checks M2 left to M4 (README items 1-6), re-measures the gateway's
@@ -79,7 +92,7 @@ all of them hold (C0 checks the ones it can see).
 | P13 | The prepared request sets: built off the box (the `images` workflow, which has the network) from the `chat-sharegpt` dataset (673 MB, pinned sha256) and `fixed-1k-1k` with both tokenizers at their registry revisions, each set a few MB with its own sha256, uploaded with the release and placed by `loom-deploy apply` under `/var/lib/loom/acceptance/requests/` (already mounted into `acceptance`, `compose.prod.yml:269`). The bench's ShareGPT reader `json.load`s the whole file (`sharegpt.py:36`), several GB of RAM on a 4 GiB box shared with every service, so the dataset never goes on the box | Branch `m4-acceptance-plumbing`: `loom-m4-requests` (`loom_devstack/m4_requests.py`; the Lab's seeds, arrivals and bodies; refuses a seed or workload profile hash other than the Lab's), the `images` step "Acceptance request sets", the manifest's `acceptance_requests`, placed by a full apply. Files: `chat-sharegpt-8b.jsonl`, `fixed-1k-1k-70b.jsonl`, `sets.json` (provenance) and `manifest.json` (`{file name: sha256}` of the others) |
 | P14 | The user's yes for the Terraform apply (P6, P7, P9's IAM user and `poolmgr-lease-writer`, P10's site keys, P11) and the `images` dispatch that builds the M4 release (CLAUDE.md: never without a yes). **Given 2026-12-01** (§9 Q1): one yes covers that apply and that dispatch; the reaper and P1 alarms stay live after M4. Any further apply or dispatch (a fix found in a session) asks again | §9 Q1 |
 | P15 | Abort billing by what the gateway received (§9 Q4): the gateway reads a stream's upstream independently of the client into a per-stream backlog of at most `LOOM_STREAM_BACKLOG_BYTES` (256 KiB); a stream whose backlog would overflow while the upstream is open is cut (`client_too_slow`); every end other than the client receiving `[DONE]` settles `aborted` for the prompt plus, per choice, the highest running count received (the engine's final usage when it was received), and closes the upstream at once. Metrics `loom_gateway_stream_aborts_total{reason}` and `loom_gateway_unforwarded_completion_tokens_total`. Contracts §9's "Per-chunk usage" sentence (`phase1-contracts.md:1059-1064`), `loom_platform`, the gateway, their tests and M1's abort checks (`acceptance.py:1076-1091`, and the slow reader, part 1b, `acceptance.py:1175-1328`) change together | Branch `m4-abort-billing` |
-| P16 | The RunPod REST v2 migration merged (`rest.runpod.io` is gone, so every v1 REST call fails; spec [runpod-v2-migration-spec.md](runpod-v2-migration-spec.md)), and dry-run invokes of both reapers pass on `/v2` (its §9 step 4). The M4 release is `main` 076e3db (the merge of PR #67), not the migration's merge commit 137a509. It contains the v2 smoke's fixes #61-#64 (migration spec §9 step 7; #63, the pool manager's stall guards and start deadline, and #64, the download restart, change the pool manager M4 runs, its §9 step 10); the serving balance rule (P5) and the driver's reaper-tail rule (`REAPER_TAIL_S`, §3), PR #65 (d533327); the fakes checked against real, redacted v2 pod JSON, PR #66 (9339357); and the weight download's too-slow check, PR #67 (§9 Q9): `serve_engine.sh` fails a download whose bytes left, at its measured rate, need more than 5/4 of the time to its deadline less 60 s, after one restart on the other transport, with the measured and needed rates, instead of at the deadline (a ~6 MB/s host about 8 min in), and the FP8 smoke is pinned to US datacenters with a 30 MB/s download floor. The `images` dispatch (P14; not run as of 2026-12-04) builds `main` while it is still 076e3db, so a later `main` commit, a docs-only merge included, is not this release; the FP8 smoke runs on 076e3db too (§3 step 3) | Done (PR #53; smokes 2026-12-04); branch `runpod-api-v2`; migration spec §9; PRs #61-#67 |
+| P16 | The RunPod REST v2 migration merged (`rest.runpod.io` is gone, so every v1 REST call fails; spec [runpod-v2-migration-spec.md](runpod-v2-migration-spec.md)), and dry-run invokes of both reapers pass on `/v2` (its §9 step 4). The M4 release is `main` 076e3db (the merge of PR #67), not the migration's merge commit 137a509. It contains the v2 smoke's fixes #61-#64 (migration spec §9 step 7; #63, the pool manager's stall guards and start deadline, and #64, the download restart, change the pool manager M4 runs, its §9 step 10); the serving balance rule (P5) and the driver's reaper-tail rule (`REAPER_TAIL_S`, §3), PR #65 (d533327); the fakes checked against real, redacted v2 pod JSON, PR #66 (9339357); and the weight download's too-slow check, PR #67 (§9 Q9): `serve_engine.sh` fails a download whose bytes left, at its measured rate, need more than 5/4 of the time to its deadline less 60 s, after one restart on the other transport, with the measured and needed rates, instead of at the deadline (a ~6 MB/s host about 8 min in), and the FP8 smoke is pinned to US datacenters with a 30 MB/s download floor. The `images` dispatch (P14; not run as of 2026-12-04) builds `main` while it is still 076e3db, so a later `main` commit, a docs-only merge included, is not this release; the FP8 smoke runs on 076e3db too (§3 step 3) | PR #53 merged; v2 paths exercised one by one, no end-to-end smoke pass yet; the US-pinned runpod-smoke-fp8 on the M4 release closes it, held to the original bar (smokes 2026-12-04; branch `runpod-api-v2`; migration spec §9; PRs #61-#67) |
 
 ## 3. Run sequence
 
@@ -108,7 +121,8 @@ shows no live pod.
 
 1. **Rehearsal, free.** The M4 release in mode `m3` (mock backend): `loom-m4-acceptance
    rehearse` runs every step that needs no RunPod (tenant, SDK calls, counters, C5a and
-   C5b, open-loop generator at a low rate, report, stop and teardown logic) and records the
+   C5b, C11's probe with its rotations, C10's preflights and both of its paths at a low
+   rate, report, stop and teardown logic) and records the
    `acceptance` container's peak RSS and the box's free memory. It covers the driver and
    the control-plane paths on the same commit. C5a and C5b run as in §4: through the public
    URL (Docker's NAT, Caddy and both TCP legs, the path the paid runs use), the same request
@@ -118,17 +132,23 @@ shows no live pod.
    when it cut (its `stream cut: client too slow` log line, `received_bytes`, contracts §9
    "Stream reading"), which is what the downstream buffers plus the 256 KiB backlog held;
    the completion tokens billed at the cut times the driver's mean bytes per content chunk
-   over its first 10 is the check on it. **Gate for the paid C5b:** the rehearsal's cut fired, at under
-   6 MB (half of the 70B's ~12 MB stream, about 4k tokens at ~1.5 KB each). Otherwise C5b
-   is recorded as not run in both sessions (C5a still runs) and the request is re-planned;
-   the 70B's C5b also needs the 8B's cut under 6 MB. The rehearsal's own C5b then fails,
-   and that failure alone does not block the paid sessions, provided C5b measured the
-   outcome (no usage row while it stayed connected, or the cut's bytes); any other failed
-   or not-run item does. Only the gateway-to-pod leg differs on
+   over its first 10 is recorded beside it (never the gate). **Gate for the paid sessions
+   (§9 Q11):** the rehearsal's cut fired, at under 6 MB (half of the 70B's ~12 MB stream,
+   about 4k tokens at ~1.5 KB each), measured from the gateway's own `stream cut` line;
+   the rehearsal's C5b fails otherwise (no line, after three reads of the log, or a cut at
+   6 MB or more), and a failed rehearsal C5b blocks both paid sessions until C5b is
+   re-planned (a longer stream or a smaller buffer) on a new release and that rehearsal
+   passes. There is no switched-off C5b: a paid session reached with the gate off is
+   refused at C0. The 70B also needs the 8B's cut under 6 MB from its log. Only the
+   gateway-to-pod leg differs on
    a real pod, and the gateway reads it whatever the client does, so the bytes at the cut
    carry over. It is not the runbook's paid smoke
    ([runbook-runpod.md](runbook-runpod.md), "Smoke test"): no pod-side path runs. The
-   release is built from a clean commit of `main`; C0 refuses a dirty one.
+   release is built from a clean commit of `main`; C0 refuses a dirty one. C0 requires
+   every rehearsal item (C0, C7, C1, C4, C5a, C5b, C11, C10, C18) in the report and PASS,
+   recomputed from the report's items (no exception), so a partial report (`rehearse
+   --only ...`) does not open a paid session; a report from before §9 Q10 is for another release and
+   fails C0 for that: rehearse again on the new release.
 2. **8B session** in mode `m4-8b`. It is the real-pod smoke for the 70B's shared paths
    (venv, users, ports, allowlist, watchdog, metrics names, SIGHUP, the CA rollover); the
    8B itself has no paid smoke.
@@ -173,7 +193,9 @@ shows no live pod.
 **Steps within a session.** C0 runs first. Then:
 
 - **8B:** wake and cold start (C7); C13, C14; C4 opens its counters, C1, C4 closes them;
-  C2; C5; C16; C17; C11; C10 with C3, C8, C9 and C14's renewal overlapped; C19; C12; C6
+  C2; C5; C16; C17; C11 (a counter window: it counts the gateway's new connections); C10
+  (its preflights, then each repetition on the direct path and through the gateway, §5)
+  with C3, C8, C9 and C14's renewal overlapped; C19; C12; C6
   (the replacement's cold start is a second C7 sample); C15 last; C18.
 - **70B:** wake and cold start (C7); C13, C14; C4 with C1; C2; C5; C16; C17; C11; C10 with
   C3, C8, C9 and C14's renewal; C19; C12; C6 last; C18.
@@ -184,8 +206,11 @@ before C12, so C12's scan covers its light request loop, and before C6, which en
 pod.
 
 `--only` refuses a selection that leaves out an item it depends on (C4 needs C1, C15
-needs C6, C12 runs after the items whose prompts it looks for). Between steps the driver
-sends one short canaried request a minute (paused during C4's and C5's counter windows), so
+needs C6, C12 needs C13, whose engine.log size it judges growth from, and runs after the
+items whose prompts it looks for). An `--only` run is never a passing session: its report
+is incomplete (exit 4). Between steps the driver
+sends one short canaried request a minute (paused during C4's, C5's and C11's counter
+windows and C10's preflights), so
 a pause never reaches `idle_stop_s`.
 
 **Never both models, nothing else on the models.** The serving files enforce one model; C0
@@ -257,9 +282,14 @@ playground.
   outage looks the same on the pod; the limit of two below bounds it. The
   re-run's C0 and the budget rule ("Before each step") still hold: the
   failed pod's cost is in M4-to-date, and the worst case (§6) already prices two failed
-  70B bootstraps. After the second such failed bootstrap in M4 (both sessions counted),
-  stop and ask the user; the manager's `max_replacements_per_hour: 1` also holds the model
-  at `crash_loop` after a second failure within the hour, and only `loom-poolmgr reset`
+  70B bootstraps. The stop after the second such failed bootstrap is lifted (the user,
+  2026-12-05, §9 Q11: "i approve up to 48 dollar budget for this entire section so if
+  somethings need reruns you can go ahead and do them, as long as the budget stays under
+  that"): re-runs go on while M4's whole spend stays within $48 and each session within
+  the driver's $35 cap and the 32.5 guard, which are unchanged; when the driver refuses a
+  step at its $35 open cap, stop and report (raising it is a code change for the user to
+  merge). The manager's `max_replacements_per_hour: 1` still holds the model at
+  `crash_loop` after a second failure within the hour, and only `loom-poolmgr reset`
   clears it. Any other failed 70B bootstrap (a timeout of another kind, `price_too_high`,
   `crash_loop`, any other reason) ends the session for a re-plan, as before. A second
   create that started anyway is reported and counted against the cap. Nothing in the
@@ -268,12 +298,16 @@ playground.
   `loom-deploy acceptance --driver m4` moves the failed session's report aside, and C0
   refuses only a live row, a hold or a pod RunPod still lists.
 - MANUAL steps in paid sessions wait at most 300 s (`--manual-timeout-s`, 900 in M3,
-  `m3_acceptance.py:689`). On timeout the item is recorded as not run and the session goes
-  on.
+  `m3_acceptance.py:689`). On timeout the item is recorded NOT RUN and the session goes
+  on, but it does not pass: NOT RUN makes the report incomplete (exit 4; §7, §9 Q11), and
+  the session is run again. The only item a full session skips by plan is C15 on the 70B,
+  recorded `N/A`.
 - No capacity costs nothing: the driver waits up to 30 min with the manager's backoff,
   then stops and reports.
-- Time boxes from the first create: 8B 120 min, 70B 100 min (§6; the 70B's grew from 80
-  min for C19 and C5b). At the box the driver stops the model, whatever is left.
+- Time boxes from the first create: 8B 157 min, 70B 135 min (§6; the 70B's grew from 80
+  min for C19 and C5b, and both grew for §9 Q10's two-path C10: each holds the session's
+  steps and one C10 re-run with the slack each box had before, 8B 7140 + 2160 + 120 s,
+  70B 5760 + 1890 + 450 s). At the box the driver stops the model, whatever is left.
 
 ## 4. Acceptance items
 
@@ -282,26 +316,26 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 
 | ID | Check | How | Pass | Recorded |
 |---|---|---|---|---|
-| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item passed except a C5b whose measured cut did not come under 6 MB, and C5b is switched off for the session unless its C5b gate passed (§3 step 1; before the 70B, the 8B's C5b too); the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run that got a pod, the failed one too (refused without; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms that CLAUDE.md's standing approval on `main` (`CLAUDE.md:62`) gives M4 a $35 cap (the user's change of 2026-12-01, §6; refused otherwise), and the RunPod serving balance ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7) with auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
+| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run that got a pod, the failed one too (refused without; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), and the RunPod serving balance ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7) with auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, see C18) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
 | C1 | mTLS path through the real gateway, per model | Wake with one request (503 `model_unavailable` + `Retry-After`), wait until ready, then the SDK's four calls (chat and completions, streamed and not) through `https://api.<domain>/v1` | All 200. Pool hash URL is `https://<public_ip>:<mapped 8443>` and `server_name` = pod id, equal to the `serving_pods` row. A TLS connection from the poolmgr container with SNI = pod id sees a certificate whose SAN is the pod id; one expecting another name fails. The proxy logs no peer for accepted connections (`proxy.py:240,262,266` are its only peer lines), so the source address is proven by C2's log lines (the proxy sees the EIP), C13's `allow` file (exactly `<EIP>/32`) and these calls passing that allowlist | Pod id, data center, URL |
 | C2 | Refused without our client certificate, per model | From the poolmgr container (the EIP passes the allowlist): TLS with no client certificate; with a certificate from a throwaway CA; with a valid client certificate but no `X-Loom-Pod-Token`. The first two send an HTTP request after the handshake and read until EOF or the alert (TLS 1.3 checks the client certificate after the client's Finished) | No HTTP response in the first two, and the proxy log has `TLS handshake with <EIP> failed` (WARNING, `proxy.py:266`) for each, not the DEBUG close (`:262`); the third gets 403 (`proxy.py:374`) | Log lines (counts only) |
-| C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the box run polls the proxy log | Laptop: TCP connects, zero bytes back, no ServerHello. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
+| C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the operator writes its JSON report to the box (`manual/<phase>-c3.json`), which the box run requires; the box run polls the proxy log. Since 2026-12-05 the other-IP host is the operator EC2 instance `loom-m4-operator` (or a laptop); "laptop" below means that host | The whole pass row (§9 Q11): without the other-IP host's report within the wait C3 is NOT RUN, and the session does not pass. Laptop: TCP connects, zero bytes back, no ServerHello, its own `pass`, its `laptop_ip` equal to `--other-ip` (a probe that could not read its address does not pass), key and certificate deleted. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe. The proxy log neither rotated nor the proxy restarted during the probe (a lost `TLS handshake with` line would pass unseen) | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
 | C4 | Usage equals engine tokens, completed requests, per model | Read `vllm:prompt_tokens_total` and `vllm:generation_tokens_total` through the proxy before and after C1's calls (from the poolmgr container); `wait_posted`. One prompt of at least 64 tokens (vLLM caches whole 16-token blocks) is sent twice, the second non-streamed | Sum of `usage_events` prompt and completion tokens equals each counter delta exactly; no other org's usage in the window. Every streamed chunk carries usage (vLLM 0.30.0 honours `continuous_usage_stats`, plan §8). The repeated prompt's `usage.prompt_tokens_details.cached_tokens` > 0, equals `usage_events.cached_prompt_tokens`, and its cost uses the cached input price (plan §9) | Both deltas, cached tokens |
-| C5 | Usage on a client abort, per model, two cases (§9 Q4; P15) | Through the public URL. `R = n × ceil(0.5 s / TPOT) + 1`, TPOT being the driver's mean inter-chunk time over the request's first 10 content chunks, floored at 1 ms (M1's `residual_bound`, `acceptance.py:671-675`; the 0.5 s covers the RunPod-to-AWS RTT plus vLLM's abort). Each case waits for the usage row, the replica's `vllm:num_requests_running` = 0 and the gateway metrics. **C5a, prompt hang-up:** M1 item a part 1a (`acceptance.py:1046-1108`), `min_tokens` 100, `max_tokens` 400; hang up after 10 content chunks. **C5b, slow reader:** M1 item a part 1b's case (`acceptance.py:1175-1328`, which streams 8 choices on the mock) on part 1a's request with one choice, with `min_tokens` = `max_tokens` = 8000 and `top_logprobs` 20 (about 12 MB of stream at ~1.5 KB per token; it must exceed the downstream buffers, Docker's NAT, Caddy and the kernel's autotuned socket buffers of a few MB each, plus the 256 KiB backlog, which nothing proves before the rehearsal: the paid C5b runs only after the rehearsal's cut came under 6 MB, §3 step 1); the driver's socket has `SO_RCVBUF` 4096; it reads 10 content chunks, then stops reading and stays connected, keeping the response's event iterator referenced until the row is in (a dropped iterator is closed, which closes the connection: a hang-up, `client_gone`, as in part 1b's first CI run, `acceptance.py:1223-1227`) | **C5a:** row `aborted`; prompt tokens = prompt delta; client saw ≤ billed completion tokens ≤ generation delta; generation delta − billed ≤ R. **C5b:** the usage row is written while the driver is still connected (the cut); `loom_gateway_stream_aborts_total{reason="client_too_slow"}` +1; row `aborted`; prompt tokens = prompt delta; billed ≥ client saw; generation delta − billed ≤ R; `loom_gateway_unforwarded_completion_tokens_total` > 0. Prompt delta = prompt tokens holds for one choice only: the engine counts the prompt once per sequence (vLLM fans `n` out into child requests; the mock likewise, `sim.py:367`) and billing once, so a case with n choices checks prompt delta = n × billed prompt tokens, as M1's 8-choice part 1b does (`engine_prompt_tokens`, `acceptance.py:678-685`) | Both cases: client count, billed, engine delta, residual (engine delta − billed), unforwarded tokens, TPOT. C5b: bytes received at the cut (the gateway's `stream cut: client too slow` log line, `received_bytes`, contracts §9 "Stream reading"; billed × mean chunk bytes as a check), against the rehearsal's |
+| C5 | Usage on a client abort, per model, two cases (§9 Q4; P15) | Through the public URL. `R = n × ceil(0.5 s / TPOT) + 1`, TPOT being the driver's mean inter-chunk time over the request's first 10 content chunks, floored at 1 ms (M1's `residual_bound`, `acceptance.py:671-675`; the 0.5 s covers the RunPod-to-AWS RTT plus vLLM's abort). Each case waits for the usage row, the replica's `vllm:num_requests_running` = 0 and the gateway metrics. **C5a, prompt hang-up:** M1 item a part 1a (`acceptance.py:1046-1108`), `min_tokens` 100, `max_tokens` 400; hang up after 10 content chunks. **C5b, slow reader:** M1 item a part 1b's case (`acceptance.py:1175-1328`, which streams 8 choices on the mock) on part 1a's request with one choice, with `min_tokens` = `max_tokens` = 8000 and `top_logprobs` 20 (about 12 MB of stream at ~1.5 KB per token; it must exceed the downstream buffers, Docker's NAT, Caddy and the kernel's autotuned socket buffers of a few MB each, plus the 256 KiB backlog, which nothing proves before the rehearsal: the paid C5b runs only after the rehearsal's cut came under 6 MB, §3 step 1); the driver's socket has `SO_RCVBUF` 4096; it reads 10 content chunks, then stops reading and stays connected, keeping the response's event iterator referenced until the row is in (a dropped iterator is closed, which closes the connection: a hang-up, `client_gone`, as in part 1b's first CI run, `acceptance.py:1223-1227`) | **C5a:** row `aborted`; prompt tokens = prompt delta; client saw ≤ billed completion tokens ≤ generation delta; generation delta − billed ≤ R. **C5b:** the usage row is written while the driver is still connected (the cut); `loom_gateway_stream_aborts_total{reason="client_too_slow"}` +1; row `aborted`; prompt tokens = prompt delta; billed ≥ client saw; generation delta − billed ≤ R; `loom_gateway_unforwarded_completion_tokens_total` > 0. Prompt delta = prompt tokens holds for one choice only: the engine counts the prompt once per sequence (vLLM fans `n` out into child requests; the mock likewise, `sim.py:367`) and billing once, so a case with n choices checks prompt delta = n × billed prompt tokens, as M1's 8-choice part 1b does (`engine_prompt_tokens`, `acceptance.py:678-685`) | Both cases: client count, billed, engine delta, residual (engine delta − billed), unforwarded tokens, TPOT. C5b: bytes received at the cut (the gateway's `stream cut: client too slow` log line, `received_bytes`, contracts §9 "Stream reading"; the only source of the figure: billed × mean chunk bytes is recorded for information and never stands in for it, §9 Q11), against the rehearsal's |
 | C6 | Exact usage when the pod is terminated mid-stream, per model | M2's `pod_kill_replaced` (`m2_acceptance.py:236-306`) with a real terminate and a longer stream: `min_tokens` = `max_tokens` = 4000 (under `LOOM_MAX_TOKENS_CAP` 16,384 and the 32,768 context), so it outlasts RunPod's asynchronous stop (M2's 200 tokens end in about 5 s on the 8B). After 10 content chunks the driver calls `RunpodApi.terminate_pod` in the poolmgr container (`runpod_api.py`, `RunpodApi.terminate_pod`: REST `DELETE /v2/pods/{id}`, GraphQL on 401/403). Driver-side stream timeout 660 s (the gateway's upstream read timeout is `request_timeout_s` 600, `routing.py:312-317`). 70B: before the kill the warm loop and trickle stop and the wake key is deleted (a live wake makes the next tick create a replacement, `manager.py:1061-1079`); `loom-poolmgr stop` as soon as the stream ends | Stream ends with an `upstream_lost` error chunk and `[DONE]`; row `aborted` with (prompt, completion) = the last per-chunk usage the client saw; within 2 × `pod_state_every_s` + `reconcile_every_s` + 30 s (105 s; a first miss triggers a GET, `manager.py:775-791`) the row is terminated with `terminated_by='runpod'`, failure `pod_lost`; the pool leaves `ready`. 8B: one request then gets 503 and a replacement becomes ready; `loom-poolmgr reset` after. 70B: no new `serving_pods` row for the model after the kill | Terminate-to-error-chunk time, whether the end was a reset or the read timeout, detection delay, replacement's cold start (8B) |
 | C7 | Cold start recorded, per model | `serving_pods.stages` and `ready_at`, `loom_poolmgr_cold_start_seconds` at `http://poolmgr:9102/metrics`, the gateway's `Retry-After` while warming | Recorded, not gated; the pod is ready before `bootstrap_timeout_s` | §5 |
-| C8 | Gateway-to-pod RTT recorded, per model | The RTT metric (P4) during C1 and C10, plus 20 TCP connects from the poolmgr container | Recorded, not gated | p50, p95, data center |
+| C8 | Gateway-to-pod RTT recorded, per model | The RTT metric (P4) during C1 and C10's gateway windows (a histogram: quantiles interpolated in its buckets), the direct path's raw per-request and per-connection TCP_INFO min_rtt over C10's direct windows (exact), plus 20 TCP connects from the poolmgr container | Recorded, not gated | p50, p95, data center |
 | C9 | GPU metrics recorded, per model | During C10: `nvidia-smi` over SSH every 5 s (bench's `NVIDIA_SMI_ARGS`, `parse_nvidia_smi`), and the RunPod GraphQL pod runtime (`runtime.gpus[].gpuUtilPercent`, `memoryUtilPercent`) every 15 s | `nvidia-smi` parses and shows utilisation > 0 on every GPU under load. The API half is recorded; if its fields do not exist it is recorded as not available (plan §9 said "to verify the fields in M4") | Per-GPU samples, API vs `nvidia-smi` |
-| C10 | Load test against the Lab, per model | §5, through the gateway, from the box | Default rule (accepted, §9 Q3): TTFT p95 ≤ Lab high + RTT p95 + 10 ms; TPOT p95 ≤ Lab high; output tok/s ≥ Lab low; error rate ≤ 1%. A miss is reported with its likely cause and re-run once. An invalid run (§5) is re-run once; if both attempts are invalid, C10 is "not measured" and the session does not count as passed | §5, per-container CPU |
-| C11 | Gateway p50 added overhead, per model | M1 item d's `overhead_probe.py` in the poolmgr container against the real pod (as m3-d), about 400 pairs | p50 < 10 ms | p50, p99, the gateway's overhead histograms |
-| C12 | No prompt text in any log, per model | Every prompt the driver writes carries a fresh canary (C1-C5, C17, C19's request loop, the trickle, and one request the engine refuses with a 4xx). C10's prompts are the Lab's, unchanged (a canary would change token counts), so the driver also samples 20 distinctive 40-character substrings from the C10 prompts it sent. Over SSH, `grep -r -c -F -f -` with all of them on stdin over `/var/log/loom/*.log`, `/opt/loom/proxy-venv.log`, `/var/lib/loom/*.log` and the `/var/lib/loom/ctl` directory; then M3's container-log scan (m3-i) on the box | 0 matches in every file; `engine.log` is not empty and grew during the run. Only counts and sizes come back, never log text | File sizes, counts |
-| C13 | Pod setup (README 1-3), per model | Over SSH: `python3` on sshd's `PATH` and on PID 1's (read with a filter that prints only `PATH=`; `/proc/1/environ` holds the pod-scoped key); `/opt/loom/proxy-venv/bin/loom-podproxy --help` as `loomproxy` (root passes any directory mode); `id loomproxy loomengine`; `stat` of `/etc/loom/proxy/*` and of `/opt/loom`, `/etc/loom`, `/etc/loom/proxy`; `ss -ltnp`; `HF_HUB_OFFLINE=1` in the engine's environ (filtered); the `allow` file | Both `python3`s are CPython 3.12 (the bundle is cp312, `bundle.py:63-72`), or the report says why the difference is harmless; uids 10002/10003; files 600 `loomproxy`; `/etc/loom/proxy` 700 `loomproxy`, `/opt/loom` and `/etc/loom` root's with o+x and no group or other write; engine as `loomengine` on `127.0.0.1:8000` only, proxy on `0.0.0.0:8443`; `allow` holds exactly `<EIP>/32`. Implied by readiness, and recorded: `engine_isolation ok` (the bootstrap fails without it: `start_engine` in `bootstrap.py`) and the venv install (the proxy runs from `/opt/loom/proxy-venv`) | Versions, paths |
+| C10 | Load test against the Lab and against the pod itself, per model (§9 Q3, Q10) | §5: each of the 3 repetitions on two paths, on the same pod, in pairs with the same requests at the same times (gateway, direct; direct, gateway; direct, gateway: never two gateway repetitions in a row): through the gateway from the `acceptance` container, and straight to the pod from the poolmgr container with the manager's client certificate. Before any load, a preflight on each path: 3 short streams one after the other | G and D: the gateway and direct paths' combined figures. **(c)** the rule of §9 Q3 on the gateway path: TTFT p95 ≤ Lab high + RTT p95 + 10 ms, the RTT term never a value placed inside a histogram bucket (§9 Q11): the smaller of the gateway histogram's interpolated p95 and the exact p95 of its log's raw `upstream_min_rtt_us` (when the log holds every sample the histogram counted) or else that bucket's lower edge; TPOT p95 ≤ Lab high; tok/s ≥ Lab low; errors ≤ 1%. **(a)** D TTFT p95 ≤ Lab high + the exact p95 of the direct connections' min_rtt (the smaller of its per-request and per-connection figures); D TPOT p95 ≤ Lab high; D tok/s ≥ Lab low; D errors ≤ 1%. **(b)** G TTFT p95 ≤ D TTFT p95 + 10 ms. **(r)** per pair, the gateway's new upstream connections in its window ≤ the direct path's + max(5, 2% of the requests). Preflights: each path one connection for its 3 streams, the gateway at most one new upstream connection, TCP_INFO read, `cache_salt` accepted, and on a paid pod the cached prompt tokens reported; each preflight runs once, and a failed one (a 5xx included) fails C10 before any load. Verdict (§5, §9 Q11): a product event is a miss (the gateway at its CPU limit, "gateway CPU-bound"; a gateway restart or TLS reload in a window; the gateway not answering its metrics page; the pod changed or missing; gateway 5xx over 1%); a rule missed on valid inputs is a miss; otherwise an invalid input (the test client fell behind, send lag, `acceptance` at its CPU limit, a missing measurement, the direct path's like-for-like rules) makes the attempt invalid; else pass. The `acceptance` container is the driver's, `<project>-m4-acceptance` on the box (`loom-deploy acceptance --driver m4`); under `rehearse --local` the driver runs on the host and its own process's CPU (all threads, per 5 s sample) stands in for it, under the same rules. "A miss is a fail" (the user, 2026-12-05): a miss is never re-run; only an invalid attempt is, once; if both attempts are invalid, C10 is "not measured", a failure. The rehearsal gates errors, (r) and the preflights, and records (b) | §5; per path and repetition: new connections, requests, peak in flight, loop lag, cached prompt fraction; the direct path's raw RTT, headers and first-byte times; the gateway's per-request split from its log or "not available"; the paired TTFT differences; observations (measured differences only, no inferred cause) |
+| C11 | Gateway p50 added overhead, per model | M1 item d's `overhead_probe.py` in the poolmgr container against the real pod (as m3-d), 400 pairs in 20 epochs of 20 (§9 Q10): each epoch on new connections on both paths (a new direct client; the gateway's pod connection replaced by a hang-up, checked on its connection counter), then 2 unmeasured pairs; which path goes first alternates. A counter window (no trickle). Nothing is subtracted from either path. The probe stops after the first epoch whose rotation was not verified (C11 fails then) | p50 < 10 ms (median of all gateway times − median of all direct times), the gateway's rotation verified in every epoch, the direct path one new connection per epoch | p50, p90, p99 of each path and of the paired difference, the direct connection's min_rtt per epoch, each epoch's p50 overhead, the gateway's overhead histograms and per-request split |
+| C12 | No prompt text in any log, per model | Every prompt the driver writes carries a fresh canary (C1-C5, C17, C19's request loop, the trickle, and one request the engine refuses with a 4xx). C10's prompts are the Lab's, unchanged (a canary would change token counts), so the driver also samples 20 distinctive 40-character substrings from the C10 prompts it sent. Over SSH, `grep -r -c -F -f -` with all of them on stdin over `/var/log/loom/*.log`, `/opt/loom/proxy-venv.log`, `/var/lib/loom/*.log` and the `/var/lib/loom/ctl` directory; then M3's container-log scan (m3-i) on the box | 0 matches in every file; the refused request got a 4xx; `engine.log` is not empty and grew from C13's size on this pod (no size from C13: not measured, a failure; `--only` refuses C12 without C13). Only counts and sizes come back, never log text | File sizes, counts |
+| C13 | Pod setup (README 1-3), per model | Over SSH: `python3` on sshd's `PATH` and on PID 1's (read with a filter that prints only `PATH=`; `/proc/1/environ` holds the pod-scoped key); `/opt/loom/proxy-venv/bin/loom-podproxy --help` as `loomproxy` (root passes any directory mode); `id loomproxy loomengine`; `stat` of `/etc/loom/proxy/*` and of `/opt/loom`, `/etc/loom`, `/etc/loom/proxy`; `ss -ltnp`; `HF_HUB_OFFLINE=1` in the engine's environ (filtered); the `allow` file | Both `python3`s are CPython 3.12 (the bundle is cp312, `bundle.py:63-72`), or the report says why the difference is harmless; uids 10002/10003; files 600 `loomproxy`; `/etc/loom/proxy` 700 `loomproxy`, `/opt/loom` and `/etc/loom` root's with o+x and no group or other write; engine as `loomengine` on `127.0.0.1:8000` only, proxy on `0.0.0.0:8443`; `allow` holds exactly `<EIP>/32`; `engine.log`'s size is read (C12 judges its growth from it). Implied by readiness, and recorded: `engine_isolation ok` (the bootstrap fails without it: `start_engine` in `bootstrap.py`) and the venv install (the proxy runs from `/opt/loom/proxy-venv`) | Versions, paths |
 | C14 | sshd and lease (README 4a-b), per model | Over SSH: `authorized_keys` and `/var/lib/loom/sshd_config`; a throwaway key is refused; read `/run/loom/lease` across one renewal (overlapped with C10); `loom_poolmgr_lease_renewals_total`; the S3 record | One authorized key, the manager's; `PasswordAuthentication no`, `AllowUsers root`; throwaway login exit 255; the epoch moves and equals `serving_pods.lease_until`; renewals `error` stays 0; `serving/leases/<pod id>` has `lease_until` = `serving_pods.lease_until` and is at most `lease_renew_every_s` + `reconcile_every_s` + 30 s (345 s) old (a failed write only logs a warning, `manager.py:1511-1514`, and the live reaper would then reap the pod at 2 h) | Epochs, record age |
-| C15 | The pod terminates itself at its lease (README 4c), 8B only, the session's last pod step | On C6's replacement: stop the trickle, delete the wake key, `docker stop` the poolmgr container (as m3-s does with billing, `m3_acceptance.py:399-409`; the `acceptance` image has the docker CLI only, no compose plugin, `Dockerfile:8-10`). With no key in the container, the driver detects the end by TCP connects to the pod's public SSH and 8443 ports every 10 s until three in a row are refused or time out. Then `docker start` poolmgr and confirm with `list_pods()` in it. If the pod still answers at lease epoch + 120 s: `docker start` poolmgr, `loom-poolmgr stop`, `RunpodApi.terminate_pod` from the poolmgr container, and C15 fails | The pod is gone at or after its lease epoch and before epoch + 120 s; after the restart, adoption marks the row terminated by `runpod` and deletes its lease record; no new pod. H1 fires while poolmgr is down: expected, noted | Lease epoch, gone time |
+| C15 | The pod terminates itself at its lease (README 4c), 8B only, the session's last pod step | On C6's replacement: stop the trickle, delete the wake key, `docker stop` the poolmgr container (as m3-s does with billing, `m3_acceptance.py:399-409`; the `acceptance` image has the docker CLI only, no compose plugin, `Dockerfile:8-10`). Before the stop, from the poolmgr container over the manager's pinned SSH, `m4_pod_checks pod-clock` measures θ = the pod's clock − the box's: six rounds of one line each over one session, the round with the smallest round trip bounding θ in [θ_lo, θ_hi]. With no key in the container, the driver detects the end by TCP connects to the pod's public SSH and 8443 ports every 10 s, then every second from 30 s before the epoch (both ports at once, 1 s timeout), until three rounds in a row are refused or time out. Then `docker start` poolmgr and confirm with `list_pods()` in it. If the pod still answers at lease epoch + 120 s: `docker start` poolmgr, `loom-poolmgr stop`, `RunpodApi.terminate_pod` from the poolmgr container, and C15 fails | The pod is gone at or after its lease epoch, judged in its own time and conservatively (§9 Q11, no fixed allowance): the last answer + θ_lo ≥ the integer epoch the pod holds (a sufficient condition, not a necessary one: a pod that terminated itself within about a second plus the round trip of its epoch can fail it although it acted correctly; such a fail is a fail, never explained away, and the rule changes only to one that measures this at least as strictly); also gone ≥ epoch − 5 s (box time; the old rule's inequality, kept as a necessary condition); gone before epoch + 120 s in box time and gone + θ_hi before it in the pod's. θ not measured: C15 fails. After the restart, adoption marks the row terminated by `runpod` and deletes its lease record; no new pod. H1 fires while poolmgr is down: expected, noted | Lease epoch (and the pod's integer epoch), θ_lo, θ_hi, the round trip, last answer and gone times |
 | C16 | Metric names and GPU fields (README 5), per model | `/metrics` through the proxy; `nvidia-smi` over SSH | `vllm:num_requests_running`, `vllm:generation_tokens_total`, `vllm:prompt_tokens_total`, `vllm:num_requests_waiting`, `vllm:time_to_first_token_seconds`, `vllm:e2e_request_latency_seconds` exist; GPU name, count, driver and CUDA version parse and match the pod's `gpu_type_id` and count. The manager checks `engine_isolation` and drops the other `loom-sys` lines (`start_engine` in `bootstrap.py`), so the driver reads gpus, driver and CUDA version itself | KV-cache and prefix-cache metric names present (for M5) |
 | C17 | SIGHUP during a stream (README 6), per model | Over SSH read `/opt/loom/proxy-venv.pid` (`serve_bootstrap.sh:132`). A stream with `min_tokens` = `max_tokens` = 2000 (about 50-60 s; the manager pops the command on its next 15 s tick, then delivers over SSH); after 5 chunks `loom-poolmgr rekey --model <m>`. Read the pid file again after `[DONE]` | The stream reaches `[DONE]` with no error, row `ok`; the pid is unchanged and the process alive; `/opt/loom/proxy-venv.log` has `reloaded certificate, key, client CA, token and allowlist` (`proxy.py:545-548`) timed between the stream's first chunk and its `[DONE]`; the manager logs `admin rekey: new server certificate on pod <id>` (`manager.py:1004`; it does not log the proxy's pid: `deliver` in `bootstrap.py`); a fresh TLS connection sees a new serial and `notBefore`; a new request returns 200 | Serials, first chunk, reload and `[DONE]` times |
-| C18 | Teardown verified, after each session | `loom-poolmgr stop`, then from the poolmgr container `list_pods()`; `serving_pods`; the lease prefix. After the last session, mode `m3` deployed (§3 step 5). **Manual**: the operator checks network volumes in the RunPod console (`RunpodApi` lists none), invokes the serving reaper with `{"dry_run": true}`, checks P1a/P1b, and the RunPod balance and billing | Pods `[]` and volumes none (the account is serving only); every row terminated with `terminated_by` and `terminated_at`; no record under `serving/leases/`; the reaper run has no error and 0 targets; \|balance drop − the session's `serving_pods` spend\| ≤ max($0.05, 2%), else the line items are listed; no data-transfer line (plan §3, "to verify in M4"); after the last session the poolmgr runs the mock backend | Spend per session |
-| C19 | One pod CA rollover against a real pod, per model (§9 Q5: both models; the user approved $5 more for it, §6) | **Manual**: step 0 of [runbook-pod-ca.md](runbook-pod-ca.md) (make the new CA) is done before each session, free and off the clock: one new CA for the 8B's rollover and another for the 70B's, which starts from the CA the 8B's left in use. Steps 1-3 run in the session, after C10 (§3), while the driver keeps a light canaried request loop running; each `loom-deploy apply` in them passes the session's `--serving m4-<phase>` (P10) | No request fails for a trust reason; failures in the manager-restart gaps are recorded with step and cause, as B20 does; the manager adopts the running pod after each restart (no new `serving_pods` row); the pod is re-keyed by the new CA | Failures per step, step times |
+| C18 | Teardown verified, after each session | `loom-poolmgr stop`, then from the poolmgr container `list_pods()`; `serving_pods`; the lease prefix. After the last session, mode `m3` deployed (§3 step 5). **Manual**: the operator checks network volumes in the RunPod console (`RunpodApi` lists none), invokes the serving reaper with `{"dry_run": true}`, checks P1a/P1b, and gives the RunPod balance now and the billing line items | Pods `[]` and volumes none (the account is serving only); every row terminated with `terminated_by` and `terminated_at`; no record under `serving/leases/`; the reaper run has no error and 0 targets; the driver computes the balance drop (from this session's C0 balance; for the teardown from M4's start, `m4-start.json`'s baseline, with M4's spend since then: the balance the first paid C0 recorded; when M4 started before a C0 recorded one, as the box's 8B of 2026-12-04 did, the next paid C0 takes the balance the C0 of the session that set `started_at` recorded in its report, moved-aside reports included, else asks the operator for it from RunPod's billing history, between today's balance and $50, and dates it at `started_at`, so the teardown's window always covers all of M4) and \|drop − spend − line items\| ≤ max($0.05, 2%), else C18 fails and the accrual is fixed (§9 Q11). Line items are typed: only `earlier_session_lag` (an earlier session's report, a positive amount, in all at most the shortfall that session's own passed C18 recorded, less what every other session report on the box claimed from it, moved-aside and `--only` ones included, whatever their verdict: a late charge posts once); none in the teardown; no data-transfer line (plan §3, "to verify in M4"); after the last session the poolmgr runs the mock backend | Spend per session, balance drop, shortfall, line items, gap |
+| C19 | One pod CA rollover against a real pod, per model (§9 Q5: both models; the user approved $5 more for it, §6) | **Manual**: step 0 of [runbook-pod-ca.md](runbook-pod-ca.md) (make the new CA) is done before each session, free and off the clock: one new CA for the 8B's rollover and another for the 70B's, which starts from the CA the 8B's left in use. Steps 1-3 run in the session, after C10 (§3), while the driver keeps a light canaried request loop running; each `loom-deploy apply` in them passes the session's `--serving m4-<phase>` (P10) | A failed request passes only if it is a 503 `model_unavailable` sent and answered inside its step's measured restart window [S_n, E_n] (§9 Q11; it holds under either M4-1 option, the user has not chosen between A and B): S_n the recreated poolmgr container's `StartedAt` (after the step's prompt, a new container), E_n the last pool read before the pod showed up under a new token, plus the gateway's 1 s pool cache (the pool is read every 0.25 s through C19). Anything else fails C19: a failure before step 1 or after the last adoption, a 429, an exception, another code, a 503 outside its window, a step whose window was not measured. 30 s of the loop before step 1 and after the last adoption, every request 200, each stretch running on until it also holds 15 requests (slow answers space the sends out: at 0.45 s a send lands every 2.25 s, 14 in 30 s), and failing on its count after 90 s; each window holds a request; the loop never idles over 30 s. Each apply exits 0 with its gate true; the manager adopts the running pod after each restart (no new `serving_pods` row); the pod is re-keyed by the new CA; after the drop the manager trusts one CA (an unread trust fails). B20's logs: no trust marker in any manager's log or the gateway's: each manager's log is read after its step's adoption and again, from its step's prompt, just before the next step's prompt (the first manager's from C19's start), and the last manager's again after the final steady 30 s; a read that fails fails C19 (lines a manager writes between the next prompt and its recreation are not read: compose removes the old container); no gateway `upstream attempt failed` line for the model outside a window (it counts failed attempts, not their TLS reason, until the gateway logs the reason: a follow-up); no `TLS handshake with <EIP> failed` or `reload failed` line in the pod proxy's log, which neither rotated nor restarted | Requests and failures per step with send and answer times, each window, step times, log counts |
 
 **C3's throwaway certificate (§9 Q6).** No private key that the platform trusts beyond
 the probe moves, and nothing secret is printed:
@@ -366,32 +400,137 @@ the Lab figures from the CSVs copied into the image (P12), not from numbers in c
 | TTFT p95 | 339 [318, 361] ms | 304 [275, 336] ms |
 | TPOT p95 | 40.8 [38.9, 42.7] ms | 29.4 [25.2, 34.3] ms |
 | Output tok/s | 718.1 [627.6, 821.8] | 2,036.5 [1,982.9, 2,091.6] |
-| Pod time, 3 repetitions | up to 18 min | up to 15 min |
+| Pod time, 3 repetitions on each path (§9 Q10) | up to 36 min | up to 31.5 min |
 
 The Lab's load generator ran on the pod over loopback, so its TTFT has no network in it;
 M4 adds the gateway, mTLS and the RTT. The served config also differs by
 `--enable-prompt-tokens-details` (plan §9) and the gateway asks for usage on every chunk
-(plan §8). The report names these when a figure misses. The engine's own
-`vllm:time_to_first_token_seconds` and `vllm:e2e_request_latency_seconds` over the window
-are recorded too, a comparison with no network term.
+(plan §8). The report lists these with a miss as known differences, not as measured
+causes. The engine's own `vllm:time_to_first_token_seconds` and
+`vllm:e2e_request_latency_seconds` over the window are recorded too; their quantiles are
+interpolated inside vLLM's 250-500 ms buckets, so only their means are exact, and no
+verdict or cause is drawn from them.
 
-The generator runs in the `acceptance` container against `http://gateway:8080/v1`, so the
-Caddy hop (m3-d measures it) stays out of the gated figure. It shares the t4g.medium's 2
+**Two paths (§9 Q10).** The Lab's run came from another host, without our gateway or
+network path, so a miss against it alone cannot say whether the gateway costs too much.
+Each repetition therefore also runs straight to the pod, in the same session on the same
+pod, interleaved in pairs that send the same requests at the same times (gateway,
+direct; direct, gateway; direct, gateway: each path has the same mean position as in
+direct, gateway; gateway, direct; direct, gateway, so the engine's drift falls on both
+paths, though not exactly evenly, and no gateway repetition follows another, see
+"Keep-alive on both clients"). The direct path is `m4_c10_direct` piped into the poolmgr container: the
+bench's open loop with the manager's client certificate (TLS 1.3, SNI = the pod id, the
+pod token), the body the gateway would send for the same request (usage on every chunk,
+an explicit `max_tokens`: C0 refuses a set without one), and a fresh `cache_salt` per
+repetition so that one path's prompts never warm the engine's prefix cache for the other
+(the gateway refuses `cache_salt`; a pod that refuses it fails the preflight). Its
+requests bypass the gateway, so they are not billed; their pod time is in the session's
+cost. Its transport times each request: TCP_INFO min_rtt of the connection that carried
+it (raw samples, so (a)'s RTT term is an exact percentile, not a bucket), the response
+headers and the first byte from when it went on the wire. The gateway's own split (its
+request log: time to the pod's headers, first byte, first token, pre-dispatch, new
+connections, min_rtt) is read for each gateway window by the field names of the release
+that fixed its connection reuse, and recorded as "not available" on a release without
+them (on the box `docker logs` reads Docker's local cache of the awslogs stream).
+
+**Keep-alive on both clients.** Both paths' clients keep their connections alive (60 s
+idle, below the gateway's and the pod proxy's 75 s), as Caddy keeps its connections to the
+gateway (32 idle per host by default, so at the 70B's 56-85 streams in flight production
+also opens some). Before §9 Q10 the bench closed its connection at `[DONE]`, so every
+request paid a new connection; it now reads the body to its end (at most 3 s), and the
+Lab's future runs keep idle connections 4 s (below uvicorn's 5 s). C10 records each
+path's new connections in each window, the gateway's upstream ones from its connection
+counter, and (r) compares them per pair: both pools start cold, see the same arrivals and
+keep idle connections 60 s. The direct generator is a new process each repetition; the
+gateway's pool idles out (60 s) during the direct repetition before each gateway one
+(255 + 60 s or 180 + 90 s), and the first gateway repetition follows only the preflight's
+3 streams, one connection. Before the review of 2026-12-05 the order was direct, gateway;
+gateway, direct; direct, gateway, so the second gateway repetition began seconds after
+the first with its peak pool, while the direct one began cold: not like-for-like for (b)
+and (r). The trickle runs during C10 and may keep one gateway connection or add one to the
+gateway's count; the slack covers it.
+
+**The verdict (§9 Q11, the user's decisions of 2026-12-05).** Each rule is judged on its
+own inputs, in this order:
+
+1. **Product events are misses**, whatever else was measured: the gateway container at its
+   CPU limit (3 samples in a row at ≥ 95% of a core: "gateway CPU-bound"; the gateway is
+   the thing under test, and a lagging client only lowers its load); the gateway's
+   connection counter going back (a restart) or its client certificate changing in a
+   window (a TLS reload opens a new pool); the gateway not answering its metrics page (a
+   refused, timed-out or broken connection); the ready pod changing or missing within the
+   attempt; the gateway's 5xx over 1% of its measured requests; a gateway repetition that
+   did not run.
+2. **A rule missed on valid inputs is a miss**, whatever is invalid elsewhere: (c) on the
+   gateway path's client; (a) on the direct path's; (r) on both connection counts; (b) on
+   both clients and the like-for-like rules. A (b) or (r) miss also stands when its only
+   invalid inputs make it easier to pass (a direct generator at its CPU limit or whose
+   loop lagged more than the gateway client's, a gateway with more cache hits, a direct
+   path with more new connections): the miss is then more certain. The direct path's
+   other client problems (saturated, send lag, a figure missing, a repetition failed or
+   not run) can move D either way: (b) is then invalid, not a miss (rule 3).
+3. **Otherwise an invalid input makes the attempt invalid**, the only kind re-run, once.
+   The user's list: the test client fell behind (`client_saturated_count` > 0, send lag
+   p99 > 50 ms), the `acceptance` container at its CPU limit, a missing stats sample (a
+   gateway repetition's docker-stats record must hold every planned sample, each with
+   the `gateway` and `acceptance` containers, none more than 10 s from the next). Mapped
+   onto it by the implementation, as test-client causes or missing measurements: no
+   send-lag samples; a figure the direct script must print missing (saturation count,
+   send lag, its start time, its CPU slices and their times, its connection and loop-lag
+   figures); the direct generator's CPU slices not covering the window, or 3 slices of
+   5 s in a row at a core (its own CPU: the poolmgr container also runs the manager, so
+   its `docker stats` is recorded only); the direct path failing (the test instrument: a
+   pod that does not answer also fails the gateway path's (c)); the direct path's
+   like-for-like rules (loop lag p99 above the gateway client's by more than 1 ms, a
+   prefix-cache hit share above 2% or the gateway's above the direct path's by more than
+   1 point, the direct path opening more new connections than the gateway + the slack or
+   more than 0.25 per request); the gateway's metrics page not read for a client-side
+   reason; a figure a rule needs missing on either path (a new-connection count, a
+   loop-lag p99, on paid runs the cached prompt share): a rule that cannot be checked is
+   never passed.
+4. Else pass.
+
+So a pass needs every rule passed on valid inputs and no product event: everything the old
+rule needed on the same data (the tests check it on 1,536 combinations of raw facts, and
+the loop over every sequence of up to three attempts, against a frozen copy of the old
+rule). A late start of the direct generator is recorded, not invalid: its window is taken
+from its own start. The
+pod proxy's upstream pool keeps idle connections httpx's default 5 s, as vLLM's uvicorn
+does, so an occasional 502 can hit either path (a known race, unchanged: §9 Q10 does not
+change the pinned pod proxy bundle).
+
+The gateway path's generator runs in the `acceptance` container against
+`http://gateway:8080/v1`, so the Caddy hop (m3-d measures it) stays out of the gated
+figure. It shares the t4g.medium's 2
 vCPUs and 4 GiB with every service. A run where the client fell behind
-(`client_saturated_count` > 0, or send lag p99 above 50 ms) is invalid, not failed. The
-driver records per-container CPU (`docker stats`) and the gateway's overhead histogram over
-each window, and a window where the gateway or `acceptance` container sat at its CPU limit
-is also invalid: a gateway stall would look like a TTFT or TPOT miss. The test tenant (as
+(`client_saturated_count` > 0, or send lag p99 above 50 ms) or the `acceptance` container
+sat at its CPU limit is invalid, not failed; the gateway at its CPU limit is a miss (§9
+Q11). The driver records per-container CPU (`docker stats`, every 5 s) and the gateway's
+overhead histogram over each window; a missing stats sample makes the attempt invalid. The test tenant (as
 M2's `_tenant`, `m2_acceptance.py:98-125`) gets $20 of ledger credit (no real money) and
 raised limits (`Db.raise_limits`): the defaults (120 rpm and 16 in flight per org) refuse
 the 8B's 133 rpm and the 70B's ~60 streams in flight. The load uses about $2 of credit.
 
 ## 6. Cost and cap
 
-Cap **$35** for all of M4, retries and the FP8 smoke runs included, once P5 holds. The
+**The user's $48 (2026-12-05, §9 Q11).** "i approve up to 48 dollar budget for this entire
+section so if somethings need reruns you can go ahead and do them, as long as the budget
+stays under that." The $48 covers all of M4: the FP8 smoke runs on the bench account, the
+8B session of 2026-12-05 (release 9cf1e8d) and every re-run. The creates the manager
+starts on its own and their accepted overrun stay governed by §9 Q8 as given (the $48
+does not reinterpret it). The driver's cap below
+stays **$35** (`M4_CAP_USD`), with the serving files' 32.5 guard: the driver refuses a step
+before M4-to-date would cross its open cap, and then M4 stops and reports; raising the
+driver's cap is a code change for the user to merge. Re-runs within the $48 need no new
+ask (this lifts §9 Q9's stop after the second slow-download failure), and a code fix still
+stops for the user to merge and build.
+
+The driver's cap: **$35**, retries and the FP8 smoke runs included, once P5 holds,
+within the user's $48 above. The
 user raised M4's standing approval from $20 on 2026-12-01: first by $5 for C19 on both
 models (§9 Q5, $25), then to $35, the $5 for C19 and the rest retry headroom, with the
-plan kept to about $25 (the estimate below and the worst case, $23.22, are under $25).
+plan kept to about $25 (the estimate below and the worst case, $23.22, were under $25
+until §9 Q10; the two-path C10 puts the worst case at $28.86, "Worst case" below).
 CLAUDE.md's standing approval (`CLAUDE.md:62`) says so from the user's change of
 2026-12-01 (PR #37, on `main`); agents run M4 under that text (C0's MANUAL half confirms
 it).
@@ -404,21 +543,30 @@ $7.98 × 1.05 + disk); the worst case below uses those.
 |---|---|---|
 | Cold start | 3-7 min, $0.06-0.13 | 5.1-13.5 min, $0.68-1.80 |
 | C1, C2, C4, C5, C12-C14, C16, C17 | ~18 min, $0.33 | ~18 min, $2.41 |
-| C11 | ~2 min, $0.04 | ~2 min, $0.27 |
-| C10 (C3, C8, C9, C14's renewal overlapped) | up to 18 min, $0.33 | up to 15 min, $2.01 |
-| C10 re-run, each (at most one invalid and one miss) | 18 min, $0.33 | 15 min, $2.01 |
+| C11 (20 epochs on new connections, §9 Q10) | ~3 min, $0.06 | ~4 min, $0.53 |
+| C10, both paths (C3, C8, C9, C14's renewal overlapped; §9 Q10) | up to 36 min, $0.66 | up to 31.5 min, $4.21 |
+| C10 re-run (only after an invalid attempt, at most one; a miss is a fail, §9 Q11; the plan and the boxes still hold two, so no money check is lowered) | 36 min, $0.66 | 31.5 min, $4.21 |
 | C19, list to ratio price | 15-20 min at $1.10-1.16/h, $0.28-0.39 | 15-20 min at $8.02-8.42/h, $2.00-2.81 |
 | C6 | replacement cold start, $0.06-0.13 | last step, ~1 min, $0.13 |
 | C15 | up to 22 min on the replacement, ≤ $0.41 | not run |
-| Session, no re-runs | about 78-98 min, $1.43-1.80 | about 56-70 min, $7.50-9.29 |
-| Time box | 120 min | 100 min |
+| Session, no re-runs | about 97-117 min, $1.78-2.15 | about 75-89 min, $9.96-11.83 |
+| Time box | 157 min | 135 min |
 
 The C1-C17 block grew from ~15 to ~18 min for C5b (§4): the engine stops at the cut after
 about 4k tokens at most, about 2-3 min at the 70B's ~30 tok/s for one stream, and less on
 the 8B. That rests on the rehearsal's gate (§3 step 1: the cut came under 6 MB); without
-the cut the 70B would make all 8000 tokens, about 4.5 min and $0.63, and the paid C5b
-does not run unless the gate passed. The 70B's box grew from 80 to 100 min to hold C19 and C5b with its two re-runs
+the cut the 70B would make all 8000 tokens, about 4.5 min and $0.63, and a paid session
+does not run at all unless the box's rehearsal C5b passed (C0 refuses, §3 step 1, §9 Q11). The 70B's box grew from 80 to 100 min to hold C19 and C5b with its two re-runs
 (70 + 2 × 15 min); the 8B's 120 min already held its C19 (98 + 18 min with one re-run).
+§9 Q10 (2026-12-05) grew both boxes again, to 157 and 135 min: C10 runs each repetition on
+two paths (36 / 31.5 min an attempt) and C11 runs 20 epochs (3 / 4 min). Each box holds
+the session's steps and one C10 re-run with the slack it had before (the driver's steps:
+8B 7140 + 2160 + 120 s, 70B 5760 + 1890 + 450 s; before §9 Q10, 8B 6000 + 1080 + 120 s =
+120 min and 70B 4650 + 900 + 450 s = 100 min, each holding one re-run, not two). A second
+re-run is cut by the box, as before. The 70B keeps its 450 s for its cold start's spread
+(C7 is planned at the worst, 13.5 min); a first draft cut it to 150 s to keep the 70B's
+`plan` at the reaper's tail ($21.05). With 450 s, the 70B's 135 min and a 1200 s lease
+(9300 s) are above the tail (9000 s), so its `plan` estimate is $21.75.
 The 8B's C19 already fit under $20; the $5 is what C19 on the 70B needs. P11's gate and
 the lost-manager case below are unchanged by it.
 
@@ -431,14 +579,19 @@ files' `monthly_cap_usd` leaves out the caps of two runs, the smoke and at most 
 and never got a pod (about $0) is not counted (§3 step 3). Until a run has happened, its
 $1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
 
-**Worst case**, at the ratio's prices: the 8B for its whole box ($2.32, one re-run
-included), the 70B for its whole box ($14.03, two re-runs included), two failed 70B
+**Worst case**, at the ratio's prices: the 8B for its whole box ($3.04, one re-run
+included), the 70B for its whole box ($18.95, one re-run included), two failed 70B
 bootstraps of 1200 s each ($5.62; `max_replacements_per_hour: 1` holds the model after the
-second), and the FP8 smoke at its cap ($1.25): **$23.22**, $11.78 under the $35 cap and
-$1.78 under the $25 plan. A retried smoke adds up to $1.25 more ($24.47). Before the
-2026-12-01 decisions it was $19.17 under $20. C19 on the 70B and C5b moved the 70B's box
-by 20 min (+$2.81), and the smoke adds $1.25. The $5 was approved for C19; the smoke and
-C5b fit in the same $25, and the raise to $35 is retry headroom, not planned spend.
+second), and the FP8 smoke at its cap ($1.25): **$28.86**; a retried smoke adds up to
+$1.25 more ($30.11). With the 8B session of 2026-12-05 already spent (about $1.22, its
+C10 and C11 missed, §9 Q10), M4's worst case is **$30.08** ($31.33 with a smoke retry):
+$4.92 under the $35 cap the driver enforces (`M4_CAP_USD`; $3.67 with the retry), and above
+the ~$25 plan. Until
+§9 Q10 it was $23.22 ($24.47): the two-path C10 and C11's epochs moved the boxes by 37 and
+35 min (+$0.72 and +$4.92). Before the 2026-12-01 decisions it was $19.17 under $20. C19 on
+the 70B and C5b moved the 70B's box by 20 min (+$2.81), and the smoke adds $1.25. The $5
+was approved for C19; the smoke and C5b fit in the same $25, and the raise to $35 is retry
+headroom, not planned spend.
 
 **A slow-download failure** (§3 stop rules, §9 Q9). `serve_engine.sh` measures the
 download's rate at the end of every 120 s window from the second on (the larger of the
@@ -452,7 +605,8 @@ of $2.55-2.81 for the full 1200 s. The worst case above still prices each of the
 failed bootstraps at 1200 s ($5.62), and it stays the upper bound: a failure of another
 kind costs that, and so does a download somewhat short of the needed rate, which the
 5/4 deliberately leaves to run and which then fails at the deadline. A re-run after
-such a failure (§3) spends from the same $35 under the same rules.
+such a failure (§3) spends from the same $35 under the same rules, and from the user's
+$48 for all of M4 (§9 Q11).
 
 **Bounds.** The guard refuses a create when month-to-date + listed $/h × `lease_ttl_s` > cap
 (`spend.py:56-61`, `manager.py:1099-1110`); at 1200 s it reserves $0.36 (8B) and $2.66
@@ -465,11 +619,10 @@ month than M4's start, that mode's `monthly_cap_usd` is set to 32.5 minus M4's
 M4-to-date, the smoke runs included, and counts each create for at least the reaper's
 tail (2.5 h, "Lost manager" below). Stop and report before any step that could cross
 $35; the driver's `plan` exits 3 instead of starting it, never a higher cap. `plan`
-counts the session for at least the reaper's tail, which sets its estimate on both models (8B $2.90, above the box and a
-lease, $2.71; 70B $21.05, above $16.84), so fewer steps do not lower `plan`'s estimate;
-they still lower each step's need. Shorter steps or fewer load points would help only if
-the session's length + `lease_ttl_s` were above the tail; on both models' planned
-sessions the tail sets the estimate, so an exit 3 means stop and go to the user. M5's
+counts the session for its box and a lease, but at least the reaper's tail. Since §9 Q10
+both boxes and a lease (8B 157 + 20 min, $3.422; 70B 135 + 20 min, $21.75) are above the
+tail ($2.90 and $21.05), so the box sets a full session's estimate and a shorter
+selection lowers it, never below the tail. An exit 3 means stop and go to the user. M5's
 serving file carries M5's own cap.
 
 **Lost manager before the container starts.** The lease is enforced by `serve_start.sh`'s
@@ -500,7 +653,7 @@ the manager starts them on its own and the driver does not price them:
   wake at the highest M4-to-date the driver allows ($13.95), one failed bootstrap
   (1200 s, $2.81 at the ratio, "Worst case") and the second pod's tail ($21.05), **$37.81**; on the
   8B $0.39 over, $35.39 with both smoke runs. (From the worst case before the 70B,
-  $4.82, the 8B's box and two smoke runs, it is $28.68.)
+  $6.76, the 8B's box, the 2026-12-05 session and two smoke runs, it is $30.62.)
 - *A replacement after a ready pod is lost mid-session* (`pod_lost`). The trickle keeps
   the wake alive, and the manager replaces the pod (`max_replacements_per_hour: 1`,
   within its guard). The driver priced the lost pod for its step and a lease, not the
@@ -545,6 +698,7 @@ loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> [--only c1,c
 loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \
     --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
 loom-m4-acceptance teardown                  # C18's automated half
+loom-m4-acceptance verdict                   # M4's verdict from the reports (§9 Q11)
 # laptop, C3: print its public IPv4, make a key in <dir> (0600) and print its CSR
 loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
 # laptop, C3: check the certificate, probe, delete the key and the certificate
@@ -556,6 +710,26 @@ Each session needs its own `--c3-prepare` (a fresh key and CSR): the laptop dele
 after the probe. `--fp8-smoke` and `--fp8-smoke-usd` come in pairs, one pair per FP8
 smoke run that got a pod, the failed one too (at most two; a run that only waited for
 stock is not given, §3 step 3).
+
+**Exit codes** (§9 Q11). 0: every item of the phase PASS (C15 on the 70B is the one
+planned `N/A`) and no stop rule fired; 1: an item failed or a stop rule fired (a signal
+stop included); 2: a usage error; 3: `plan` refused; 4: incomplete, nothing failed but an
+item is NOT RUN (a MANUAL step's timeout, C19 left mid-rollover, C3 without the other-IP
+host's report), an unplanned `N/A`, or missing (an `--only` run): never a pass. The report
+records `passed`, `complete`, `not_run` and `missing`. `teardown` in an m4 mode exits 1 by
+design (C18 checks the mode m3): run it again after `loom-deploy apply --serving m3`.
+
+**M4's verdict.** M4 passes only when `loom-m4-acceptance verdict` exits 0 (`loom-deploy
+acceptance --driver m4 -- verdict`, any serving mode; report `m4-verdict.json`, quoted in
+the acceptance record). It reads only the reports: `m4-rehearse.json` (`check_rehearsal`),
+`m4-8b.json` and `m4-70b.json` (each recomputed from its items, its C5b cut under 6 MB
+from the gateway's log; the 70B's own report is re-checked, not only the 8B's before the
+70B), all of one release, the last `m4-teardown.json` (C18 PASS in mode m3, its C18 checked
+after both sessions' own C18, and its balance window starting at `m4-start.json`'s
+baseline: a teardown run before the 70B, or left from an earlier attempt, is no evidence of
+the last one, exit 4), and `m4-start.json` (M4's start, a passed FP8 smoke run). Exit 0
+passed, 1 failed, 4 incomplete. It records the deploy's current release beside the reports' (a later apply
+does not fail it).
 
 Run through `loom-deploy acceptance --driver m4 -- run --phase 8b ...` (P12). It starts the
 container detached and follows its log, so a dropped SSM session ends only the follow, not
@@ -569,7 +743,8 @@ RunPod key. Anything that needs the manager's key, SSH key, client certificate o
 token runs as a stdin-piped stdlib script in the poolmgr container (the `pod_tool`
 pattern, `acceptance.py:470-473`): SSH with the manager's key and per-pod `known_hosts`,
 mTLS to the proxy with the token in a 0600 temp file (`acceptance.py:1514-1545`), and
-`RunpodApi`. C3's signing script runs the same way, with the pod CA (§4, "C3's throwaway
+`RunpodApi`. C15's clock offset (`m4_pod_checks pod-clock`: one SSH session, six
+request/answer rounds, `date +%s.%N` on the pod) runs the same way. C3's signing script runs the same way, with the pod CA (§4, "C3's throwaway
 certificate"). No secret goes in argv, `docker inspect` output, the report or stdout; the
 pool hash is never printed. C3's CSR and certificate are public and may; the laptop's
 key never leaves the laptop.
@@ -610,15 +785,22 @@ for, in `step_need_micros` and `plan` (§6, "Lost manager").
 never the account id). The items are in `m4_items_tls.py` (C1, C2,
 C3 and its `--external` side, C17), `m4_items_usage.py` (C4's window, C5a, C5b, C6, C15),
 `m4_items_pod.py` (C7, C9, C12, C13, C14 and its renewal half, C16, C18) and
-`m4_items_load.py` (C8, C10, C11, C19). Two more scripts are piped into the poolmgr
+`m4_items_load.py` (C8, C10, C11, C19; C10's verdict is `m4_c10_judge.py`, pure functions
+of what an attempt measured). Three more scripts are piped into the poolmgr
 container, so the CA key, the client certificate, the SSH key, the pod tokens and the
 lease writer's credentials stay in it: `m4_tls_ops.py` (C1-C3, C17: TLS probes, the CSR
 signing, the proxy log read over SSH from a byte offset) and `m4_pod_checks.py` (C9, C12-C14,
 C16, C18: SSH to the pod with the pinned known_hosts, the proxy's and the manager's
-metrics, the lease record and prefix, RunPod's GPU runtime); `m4_items_usage.py` and
+metrics, the lease record and prefix, RunPod's GPU runtime) and `m4_c10_direct.py` (C10's
+direct path: a repetition, the preflight, and the stop: the driver runs it on any exit
+during a direct repetition, a signal, the time box or a failed exec, since killing `docker
+exec` would leave the generator running; it also stops at its own deadline and on a stop marker, and
+signals only a process whose command line holds its run id); `m4_items_usage.py` and
 `m4_items_load.py` pipe their own small scripts (engine counters, lease record, the
 overhead probe, TCP connects, the pod's certificate). `SessionCtx.shared` keys beyond
 `m4_session`'s list: `c1_stream_usage` (C1 -> C4), `c10_rtt` (C10 -> C8),
+`c10_direct_rtt` (C10 -> C8: the direct path's raw min_rtt per window; `c10_windows` holds
+both paths' windows, for C9),
 `pod_engine_log_bytes` (C13 -> C12). C6 on the 70B sends `loom-poolmgr stop` once the
 manager has detected the loss (and on every exit path), not as soon as the stream ends as
 §4's table says: a stop drains the ready pod (`manager.py` `_admin_remove`), and a drained
@@ -632,18 +814,19 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 (`loom-m4-requests/1`, each phase's file, size, window and repetitions) and
 `<workload>-<phase>.jsonl`. `--gateway-url` replaces `https://api.<domain>/v1` (refused by
 `run`); a rehearsal on the dev stack is `rehearse --local` (below). Test fakes:
-`services/devstack/tests/devstack_m4_driver_kit.py`.
+`services/devstack/tests/devstack_m4_driver_kit.py`, and C10's
+`services/devstack/tests/devstack_m4_c10_kit.py`.
 
 **As built, beyond §3 and §4's text** (review of branch `m4-driver`):
 
 - C0 of a paid session also refuses: no `m4-rehearse.json` for this release, or one with
-  an item not PASS (other than a C5b that measured no cut under 6 MB: that switches C5b
-  off, §3 step 1), stopped, a local one (below), or one whose `session.gateway_url` is not
-  `https://api.<domain>/v1` (`rehearse` refuses `--gateway-url` without `--local`); before
-  the 70B, no `m4-8b.json` of this release that passed, or one with an item NOT RUN other
-  than C5b switched off by its gate (`passed` counts NOT RUN as passing; a MANUAL step
-  that timed out, such as C19 mid-rollover, blocks the 70B: rerun the 8B session), or no
-  `started_at` in `m4-start.json`; a request set C10 would refuse (its workload, the
+  an item not PASS (recomputed from its items; no exception, §9 Q11), its C5b cut not
+  under 6 MB from the gateway's log, stopped, a local one (below), or one whose
+  `session.gateway_url` is not `https://api.<domain>/v1` (`rehearse` refuses
+  `--gateway-url` without `--local`); the C5b gate off (no paid session runs without
+  C5b); before the 70B, no `m4-8b.json` of this release, of the 8B phase and model, with
+  every 8B item PASS and its cut under 6 MB (any NOT RUN, such as C19 mid-rollover,
+  blocks the 70B: rerun the 8B session), or no `started_at` in `m4-start.json`; a request set C10 would refuse (its workload, the
   Lab's 3 repetitions, §5's window, the Lab row's rate: `m4_items_load.check_load_inputs`,
   free, so it fails before a pod exists, not after ~30 min of one); request sets built
   from another commit than the release (`sets.json`'s `source_commit`; C0 checks the sets
@@ -680,14 +863,16 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   driver's exit path fits it: at most `drain_max_s` + 2 × `reconcile_every_s` (630 s)
   to the fallback terminate, then `SIGNAL_SETTLE_S` (45 s) for the rows, the report saved,
   the tenant revoked; C18 is recorded NOT RUN and left to `loom-m4-acceptance teardown`.
-  Only the first signal raises; later ones are recorded and never interrupt a cleanup.
+  A signal stop is a stop: the session exits 1 and does not pass. Only the first signal
+  raises; later ones are recorded and never interrupt a cleanup.
 - C7 not PASS with no ready replica ends the session (`error`): every later item's
   requests would wake the model outside `wait_ready`'s rules.
 - C5's arithmetic and the cut's log line are M1's helpers from PR #35
   (`acceptance.residual_bound`, `mean_interval`, `engine_prompt_tokens`, `cut_log_fields`),
   not copies.
 - **Local rehearsal** (`loom-m4-acceptance rehearse --local`, `loom_devstack/m4_local.py`):
-  the rehearsal's items (C0, C7, C1, C4, C5a, C5b, C10 at its low rate, C18's mock half)
+  the rehearsal's items (C0, C7, C1, C4, C5a, C5b, C11 with its rotations, C10's
+  preflights and both of its paths at its low rate, C18's mock half)
   through the same runner on the dev compose stack, run from a checkout like
   `loom-m1-acceptance`: its URLs and database from the `LOOM_*_PORT` variables and
   `COMPOSE_PROJECT_NAME`, the published gateway port for C5 and C10 (Docker's NAT, no
@@ -704,10 +889,12 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 
 ## 8. What stays manual
 
-- C3 on the laptop (the other IP): before each session `--external --c3-prepare` (its IP,
-  a fresh key and the CSR, passed to the box run as `--other-ip` and `--c3-csr`); during
-  C10 the probe with the certificate the box run prints; the laptop's report goes into
-  the results note.
+- C3 on the other-IP host (the operator EC2 instance `loom-m4-operator`, or a laptop):
+  before each session `--external --c3-prepare` (its IP, a fresh key and the CSR, passed
+  to the box run as `--other-ip` and `--c3-csr`); during C10 the probe with the
+  certificate the box run prints; its JSON report is handed to the box run (written to
+  `manual/<phase>-c3.json` while it waits, required: without it C3 is NOT RUN) and goes
+  into the results note.
 - C0's balance (≤ $50, P5's backstop, §9 Q8, and ≥ the session's plan), no top-up since
   the $50 funding (P5), and auto-pay and auto-reload check, and before the 70B that P11 is live and the FP8 smoke
   passed; watching the RunPod console during the 70B session, and terminating by hand
@@ -716,8 +903,9 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   release's commit with a clean tree, from the operator's machine with the bench account,
   and its checks per [runbook-runpod.md](runbook-runpod.md), "Smoke test". It runs in US
   datacenters only; a run that got no pod is not one of its two runs (§9 Q9).
-- C18's volume check, reaper dry-run invoke, P1a/P1b, the RunPod balance and billing
-  (operator's credentials and console). The lease prefix is listed by the driver from the
+- C18's volume check, reaper dry-run invoke, P1a/P1b, the RunPod balance now (the
+  driver computes the drop) and any line items, typed (operator's credentials and
+  console). The lease prefix is listed by the driver from the
   poolmgr container with the lease writer's `ListBucket` (P9).
 - `CPUCreditBalance` and `NetworkOut` at C0 and after C10.
 - Revoking other orgs' API keys before the first session.
@@ -732,13 +920,18 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 ## 9. Open questions for the user
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
-2026-12-04 added, and applied to §1-§8 above. The answers are the record; the questions
-as first asked follow them (8 was the user's own decision, not a question).
+2026-12-04 and decisions (10, 11) of 2026-12-05 added, and applied to §1-§8 above. The
+answers are the record; the questions as first asked follow them (8, 10 and 11 were the
+user's own decisions, not questions). Answer 3 was changed by decision 11.
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
    alarms stay live after M4.
 2. (b): the narrow IAM user, its key in Secrets Manager container `poolmgr-lease-writer`.
-3. Accepted as written.
+3. Accepted as written. **Changed 2026-12-05: "A miss is a fail."** (the user, decision
+   11). The re-run once after a miss (best of two) is gone: a valid miss fails C10 at
+   once. Only an attempt made invalid by the test client or a missing measurement is
+   re-run, once (§5, §9 Q11); if both attempts are invalid C10 is "not measured", a
+   failure. PR #73's first version kept the re-run once after a miss; this removes it.
 4. **Changed: bill what the engine generated.** On a client abort a slow-reading client
    that hangs up must not get the tokens the engine ran ahead with for free ("less holes
    in our billing that can be abused"). As first recorded: "billed completion tokens are
@@ -808,6 +1001,8 @@ as first asked follow them (8 was the user's own decision, not a question).
      $35 approval; after the second such failed bootstrap in M4, stop and ask the user.
      Asked again the same day, the user added a download that stalled through every
      restart (`weight download stalled`) to the same rule and the same limit of two.
+     **The limit of two is lifted by decision 11 (2026-12-05):** re-runs go on within the
+     user's $48 for M4 and the driver's $35 cap.
      Each re-run still passes C0 and the budget rule (§3); the worst case already prices
      two failed 70B bootstraps (§6).
    - (c) The FP8 smoke (`bench/experiments/runpod-smoke-fp8.yaml`) is pinned to US
@@ -824,6 +1019,141 @@ as first asked follow them (8 was the user's own decision, not a question).
    `data_center_ids` and its 30 MB/s download floor, `weights_min_bytes_per_s`, since its
    cold start's deadline does not see the rest of the run (§3 step 3); the slow-download
    re-run rule (§3 stop rules) and CLAUDE.md's clause for it.
+10. **Decided 2026-12-05: fix the gateway, and make C10 and C11 measure the right thing,
+    never looser.** The 8B session on release 9cf1e8d missed C10 (TTFT p95 504-1090 ms
+    against about 410 ms) and C11 (12.2 ms against 10 ms). The free investigation found a
+    gateway bug: it opened a new TCP and TLS connection to the pod for every streamed
+    request (3,433 connections for 3,438 streams, about 65-75 ms each and exposure to 1-2 s
+    connect stalls), because it closed the upstream at `[DONE]` before the body's end and
+    kept idle connections only httpx's 5 s. It also found the tests weak: C10's baseline
+    was a Lab run on another host without our gateway or network path, its RTT term was
+    read from an interpolated histogram bucket (39 ms against a real 29-34 ms), and C11
+    compared two single connections whose routes differed by several ms. The user is
+    "very against having explained misses if the test is not good": no gate is waived or
+    loosened. Decided:
+    - **The product fix** (branch `fix-gateway-conn-reuse`): after `[DONE]` the gateway
+      reads the upstream body to its end and keeps the connection (idle 60 s), with a test
+      that counts upstream connections, and logs each request's upstream split (time to
+      the pod's headers, first byte, first token).
+    - **C10 on two paths** (§4, §5): each repetition also runs straight to the pod from the
+      poolmgr container, interleaved on the same pod. Gates: (c) the old rule unchanged,
+      (a) the direct path against the Lab with its RTT from raw samples, (b) the gateway
+      path within 10 ms of the direct path (§5's meaning of the "+10 ms"), (r) the
+      gateway reusing its connections as the direct client does. Preflights catch a
+      deterministic defect before any load. The bench client's own close at `[DONE]` is
+      fixed the same way, so both paths are like-for-like.
+    - **C11 on new connections** every 20 pairs on both paths, verified on the gateway's
+      connection counter; the p50 limit is unchanged and nothing is subtracted; p99 is
+      reported.
+    - **No cause from an interpolated bucket**: the driver's "the engine, not the network"
+      note is gone; a miss lists measured differences only.
+
+    **Why the new C10 is never looser than the old one.** On the same data, a pass needs
+    everything the old rule needed: the old rule (c) is checked first after §5's old
+    invalid rules, which are unchanged. An attempt the old rule called invalid is invalid,
+    and one it called a miss is a miss: the invalid rules added for the direct path come
+    after (c), so they cannot turn an old miss into a re-run. (Decision 11 replaced this
+    order and the re-run budget: a miss is not re-run at all, and each rule is judged on
+    its own inputs; §5.) (a) and (b) alone would allow
+    the gateway path Lab high + R_raw + 10 ms, looser than the old bound when the raw RTT
+    term is above the histogram's; keeping (c) removes that case. TPOT, tok/s and errors
+    are gated on both paths. C11 keeps its limit and adds two conditions.
+
+    **What changes in what is measured, for the user's yes.** The theorem is about the
+    judging on the same data; three things change the data itself. (1) The bench client
+    now keeps its connection to the gateway (`http://gateway:8080`, plain TCP on the
+    Docker bridge), where it opened one per request before. In production the gateway's
+    client is Caddy, which keeps its connections (32 idle per host by default, so at the
+    70B's 56-85 streams in flight it also opens some), so the old figure carried a test
+    artifact; the investigation measured the client-to-gateway leg at 8-21 ms at p95 in
+    the good reps, and part of that may have been this connect. This is the one change
+    that can make a figure from the same product lower; C10 records the client's new
+    connections per window and the client-to-gateway leg (the client's TTFT p95 less the
+    gateway's own, from its log) so the change is visible. The alternative, one connection
+    per request on the gateway path only, would make (b) compare a client handshake
+    against none. (2) The gateway's pool starts cold at each gateway repetition (it idles
+    out during the direct one before it; no gateway repetition follows another), which
+    counts against the gateway, as the direct generator's cold start counts against it.
+    (3) The gateway's own fix. **Open for the user:** a yes on (1) before the paid 8B re-run.
+
+    **Not adopted, for the user to choose.** (b) compares the means of 3 repetitions' p95s
+    per path, and a repetition's p95 varies by about ±10-15 ms, so a true 0 ms overhead
+    can occasionally miss and a true 15 ms one occasionally pass; (c) bounds the second
+    case as before. The report gives each pair's TTFT difference. A stricter (b), "every
+    pair within 10 ms" or "the interval's high within 10 ms", is possible; it would likely
+    fail a gateway whose true overhead is about 5 ms.
+
+    **Expected result.** The fix removes the handshakes; the rest of the old gap (the pod
+    proxy hop, the gateway's tail under load, possibly the engine) was never split out.
+    (a) leaves no room for the pod proxy hop, so the most likely outcome of the paid 8B
+    re-run is a clean result on (b) and (r) and possibly a miss on (a), now attributable.
+    The FP8 smoke and the 70B still need every 8B gate passed (§3).
+
+    **Time and cost.** C10 runs about twice as long (36 / 31.5 min an attempt), C11 3 / 4
+    min (it stops at the first unverified rotation, so a gateway that keeps hung-up
+    connections costs at most one rotation window, 60 s, more); the boxes are 157 and 135
+    min; `plan` is $3.422 (8B) and $21.75 (70B); M4's worst case is $30.08 with the
+    2026-12-05 session spent, under the $35 cap (§6). Before the
+    paid 8B re-run: the gateway fix merged first (done: PR #72, c501e90, on `main`
+    2026-12-05; the rehearsal's C10 preflight fails on a gateway that does not reuse its
+    connections, correctly), a new release, the `images` dispatch (the user's yes), and a fresh rehearsal on it (C0
+    requires every rehearsal item in its report and passed, C10's two paths and C11
+    included).
+11. **Decided 2026-12-05: no explained misses; a miss is a fail; $48 for M4.** The user's
+    rule: "i am very against having explained misses if the test is not good." A test
+    may change only to measure the right thing at least as strictly: never waive, never
+    accept a miss by explanation, never raise a limit because a run missed it, never let
+    NOT RUN, invalid or missing data count as a pass. The user's decisions, in their
+    words where they gave them:
+    - **C10: "A miss is a fail".** Answer 3's re-run after a miss is gone. Re-runs only
+      for an invalid measurement caused by the test client: the client fell behind, send
+      lag, the `acceptance` container at its CPU limit, a missing stats sample. A gateway
+      at its CPU limit is a miss, with the cause "gateway CPU-bound". (The implementation
+      maps further reasons onto "test client or missing measurement", §5 step 3: no
+      send-lag samples, a direct-script figure missing, the generator's CPU slices not
+      covering the window, the direct path failing, the direct path's like-for-like
+      rules, a metrics read failing on the client's side. These are the implementer's
+      mapping, not the user's words. For (b), which compares the two paths, only the
+      direct generator at its CPU limit, or its loop lagging more than the gateway
+      client's, is known to make D slower: a (b) miss with only those stands; with any
+      other direct-path client problem, D can move either way, so (b) is invalid.) Product events, a gateway that does not answer its
+      metrics page among them, are misses.)
+    - **M4's budget: $48.** "i approve up to 48 dollar budget for this entire section so
+      if somethings need reruns you can go ahead and do them, as long as the budget stays
+      under that." It covers all of M4 (§6). The driver keeps its $35 cap and the 32.5
+      guard; when it refuses at its cap, M4 stops and reports. Re-runs within $48 need no
+      new ask, which lifts answer 9(b)'s stop after the second slow-download failure. A
+      code fix still stops for the user to merge and build. Decision 8 (the manager's own
+      creates may overrun up to the $50 balance) stands as given; both decisions are
+      quoted, neither reinterprets the other.
+    - **C19 (M4-1's option A, restart gaps, or B, zero downtime): not chosen.** The user
+      has not chosen. The tightening that holds under both: a C19 client failure passes
+      only if it is a 503 `model_unavailable` inside a measured manager-restart window
+      (manager start to adoption done, §4 C19); anything else fails C19.
+
+    How each gate changed, every one at least as strict on the same data (the PR's tests
+    fail on the old code for each):
+
+    | Gate | Before | Now |
+    |---|---|---|
+    | Session pass | Every item PASS or NOT RUN | Every item of the phase PASS (C15 on the 70B the one planned N/A); NOT RUN, missing or `--only`: exit 4, never a pass; `verdict` re-checks every report, the 70B's included |
+    | C5b gate | A failed rehearsal C5b switched the paid C5b off (NOT RUN, passing) | It blocks both paid sessions until re-planned and rehearsed clean; the cut's bytes only from the gateway's log; no line or a cut at 6 MB fails C5b |
+    | C10 re-runs | One after a miss and one after an invalid attempt; the last valid decides | One, only after an invalid attempt; the first valid decides (`c10_outcome`, tested over every sequence against the old loop) |
+    | C10 `acceptance` container | Matched only `-acceptance-`: the box's `loom-m4-acceptance` was never seen (its CPU rule never applied) | Matched by its box name too; a sample without it is missing (invalid); under `--local` the driver's own CPU |
+    | C10 gateway CPU | Invalid (re-run) | A miss |
+    | C10 missing data | A missing stats sample a note; a missing send lag read as 0 | Invalid (never a pass) |
+    | C10 (c)'s RTT term | Interpolated inside a histogram bucket | At most that: the log's raw p95, or the bucket's lower edge |
+    | C10 preflights | A failed path tried once more | Once |
+    | C19 | Failed only on trust markers in the final manager's log | Only a 503 inside a measured restart window passes; 30 s and 15 requests steady before and after; every manager's log, each read after its adoption and again before the next prompt, the last after the final steady stretch; the gateway's upstream failures; the pod proxy's log |
+    | C18 | Any listed line items passed any gap | Typed, priced, bounded by an earlier session's recorded shortfall less every other report's claims (moved-aside ones included); the gap must close; none in the teardown, whose base is the balance at M4's start |
+    | Verdict's teardown | Any `m4-teardown.json` with C18 PASS in mode m3 | Also checked after both sessions' C18 and reconciled from M4's baseline; else exit 4 |
+    | C12 | No C13 size or a refused request not refused: notes | Both are failures; C12 needs C13 |
+    | C15 | Gone ≥ epoch − 5 s (a fixed allowance), judged on the first refused round | The last answer + θ_lo ≥ the pod's epoch, θ measured over SSH; the old inequality kept |
+    | C3 | Passed on the box half alone; a report without its IP accepted | The other-IP host's report required, with its IP = `--other-ip`; a rotated proxy log fails |
+
+    Follow-up, not in this change (it needs `services/gateway`): put the TLS reason into
+    the gateway's `upstream attempt failed` line; until it lands, C19 counts the failed
+    attempts outside a window, not their reasons.
 
 The questions as first asked:
 
@@ -876,3 +1206,5 @@ The questions as first asked:
    (d) Keep M4 US-only although US L40S stock was empty on 2026-12-04?
    *Recommendation:* the early failure and the US pin before the release, both M4 files
    at 1200 s with `["US-"]`.
+10. (No question: the user's own decision of 2026-12-05, recorded above as 10.)
+11. (No question: the user's own rule and decisions of 2026-12-05, recorded above as 11.)
