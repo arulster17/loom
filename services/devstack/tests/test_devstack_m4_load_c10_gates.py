@@ -214,17 +214,15 @@ def test_c10_s_loop_is_never_looser_than_the_old_loop(length: int) -> None:
 
 
 def new_c10_loop(verdicts: list[str]) -> tuple[str, int]:
-    """`m4_items_load.c10`'s loop over a sequence of attempt verdicts."""
-    invalid_left = load.INVALID_RERUNS
-    used = []
+    """`m4_items_load.c10`'s loop over a sequence of attempt verdicts: the product's own
+    re-run rule (`c10_outcome`), asked after each attempt as `c10` asks it."""
+    used: list[str] = []
     for v in verdicts:
         used.append(v)
-        if v == "invalid" and invalid_left:
-            invalid_left -= 1
-            continue
-        break
-    valid = [v for v in used if v != "invalid"]
-    return (valid[0] if valid else "not measured"), len(used)
+        outcome = load.c10_outcome(used)
+        if outcome is not None:
+            return outcome, len(used)
+    return "another attempt", len(used)  # the sequence ended where c10 would run one more
 
 
 def test_old_and_current_differ_where_the_user_asked() -> None:
@@ -545,3 +543,56 @@ def test_the_log_split_keeps_requests_that_started_in_the_window() -> None:
     assert out["upstream_first_byte_ms"] == "not available"
     assert out["upstream_new_connection"] == 0
     assert "org-x" not in json.dumps(out)
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "outcome"),
+    [
+        ([], None),
+        (["pass"], "pass"),
+        (["miss"], "miss"),  # never re-run
+        (["invalid"], None),  # the one re-run
+        (["invalid", "pass"], "pass"),
+        (["invalid", "miss"], "miss"),
+        (["invalid", "invalid"], "not measured"),
+    ],
+)
+def test_c10_outcome_re_runs_only_an_invalid_attempt_once(
+    verdicts: list[str], outcome: str | None
+) -> None:
+    """§9 Q11, "A miss is a fail": the rule `c10` runs, never best of two."""
+    assert load.c10_outcome(verdicts) == outcome
+
+
+def _b_miss_with_direct(invalid_new: list[str]) -> dict[str, Any]:
+    """A (b) miss (the gateway 320 ms, the direct path 295 ms, (c) and (a) pass) with
+    `invalid_new` on every direct repetition."""
+    reps = [rep(p, n, invalid_new=invalid_new if p == "direct" else None) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    return attempt(320.0, 295.0, reps=reps)
+
+
+def test_a_b_miss_stands_when_the_direct_generator_sat_at_its_cpu_limit() -> None:
+    """A generator at its CPU limit stamps late first bytes: D slower, (b) easier."""
+    a = _b_miss_with_direct([judge.GEN_CPU_LIMIT_REASON])
+    assert a["rules"]["b"] == "miss" and a["verdict"] == "miss"
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "client_saturated_count 4 > 0",
+        "send lag p99 80.0 ms > 50 ms",
+        "the direct script printed no send_lag_p99_ms: not measured",
+        "the direct path failed: Timeout",
+    ],
+)
+def test_a_b_miss_on_a_direct_client_problem_is_invalid(why: str) -> None:
+    """The direct client fell behind, or D came from fewer or unmeasured requests: D can
+    move either way, so (b)'s verdict is unknown (§9 Q11: the test client, a re-run)."""
+    a = _b_miss_with_direct([why])
+    assert a["rules"]["b"] == "invalid" and a["verdict"] == "invalid"
+    # Not a pass either: the same with (b) inside its 10 ms is still invalid.
+    reps = [rep(p, n, invalid_new=[why] if p == "direct" else None) for n in range(3)
+            for p in ("direct", "gateway")]  # fmt: skip
+    assert attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid"

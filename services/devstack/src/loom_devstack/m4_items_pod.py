@@ -1169,6 +1169,18 @@ def c18_numbers(doc: dict[str, Any] | None) -> tuple[str | None, dict[str, Any]]
     return None, {}
 
 
+def claiming_reports(ctx: SessionCtx, report: str, own: str) -> list[str]:
+    """Every other session report on the box that may already have claimed `report`'s
+    late charges: the other phase's, the moved-aside ones (`<name>.<mtime>.json`, an
+    earlier run of a re-run session) and `--only` runs. Each claim counts, whatever its
+    report's verdict: a late charge posts once, so it is claimed once."""
+    names: set[str] = set()
+    for name in SESSION_REPORTS:
+        stem = name.removesuffix(".json")
+        names.update(p.name for p in ctx.acceptance_dir.glob(f"{stem}*.json"))
+    return sorted(names - {report, own})
+
+
 def line_items_micros(ctx: SessionCtx, items: Any, problems: list[str]) -> int:
     """The operator's line items (§4 C18, §9 Q11): typed, priced, and each at most what
     the named earlier session's own C18 recorded as its shortfall (spend - drop) less what
@@ -1210,9 +1222,7 @@ def line_items_micros(ctx: SessionCtx, items: Any, problems: list[str]) -> int:
             problems.append(f"{report} has no passed C18 with a recorded shortfall")
             continue
         earlier = 0
-        for other in SESSION_REPORTS:
-            if other in (report, own):
-                continue
+        for other in claiming_reports(ctx, report, own):
             _, n = c18_numbers(c18_report(ctx, other))
             for it in (n.get("manual") or {}).get("line_items") or []:
                 if isinstance(it, dict) and it.get("report") == report:

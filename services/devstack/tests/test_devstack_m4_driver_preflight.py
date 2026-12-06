@@ -11,6 +11,7 @@ confirmation, and M4's start written only when everything passed. All on fakes.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import json
 from collections.abc import Callable
@@ -57,11 +58,15 @@ def report_doc(phase: str, cut: dict[str, Any] | None = None, **status: str) -> 
     """A session report as the driver writes it: every item PASS unless `status` says
     otherwise, `passed` as the driver computes it, the C5b record of the gate."""
     items = items_of(phase, **status)
+    for i in items:  # the session that started M4 at T0 recorded its balance there
+        if i["item"] == "c0" and phase in ("8b", "70b"):
+            i["numbers"] = {"m4_started_at": T0.isoformat(), "balance_usd": "30.00"}
     return {
         "driver": "loom-m4-acceptance",
         "phase": phase,
         "model": m4.MODEL_OF[phase],
         "release": RELEASE,
+        "started_at": (T0 - dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "passed": all(i["status"] == "PASS" for i in items),
         "stop": None,
         "items": items,
@@ -1129,3 +1134,82 @@ def test_the_8b_c0_does_not_ask_for_the_70bs_gates(
     assert res.status == "PASS", res.notes
     prompt = ctx.report.manual[-1]["prompt"]
     assert "p11_reaper_live" not in prompt and "fp8_smoke_passed" not in prompt
+
+
+# ---------------------------------------------------------------------------- C18's baseline
+
+
+def test_c0_takes_the_baseline_from_the_session_that_started_m4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M4 started (m4-start.json's `started_at`) before a C0 recorded a balance: the
+    teardown's window must still start at M4's start, so its baseline is the balance the
+    C0 of the session that set `started_at` recorded (here the 8B's), at `started_at`."""
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    answer_manual(
+        ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
+    )
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert start.balance_baseline_usd == Decimal("30.00") and start.balance_baseline_at == T0
+    assert res.numbers["balance_baseline"]["from"] == "m4-8b.json"
+    assert not any(m.get("prompt", "").count("m4_start_balance_usd") for m in ctx.report.manual)
+
+
+def test_c0_reads_a_moved_aside_report_for_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 8B re-run: the first 8B's report was moved aside (`<name>.<mtime>.json`)."""
+    ctx, k = make_ctx(tmp_path, phase="8b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    first = ctx.acceptance_dir / "m4-8b.json"
+    first.rename(ctx.acceptance_dir / "m4-8b.2026-12-04T12-30-00Z.json")
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert start.balance_baseline_usd == Decimal("30.00") and start.balance_baseline_at == T0
+
+
+def test_c0_never_takes_a_later_sessions_balance_as_m4s_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report that began after M4's start is not the session that started it (its
+    balance is lower): no report holds the start, so the operator gives it."""
+    ctx, k = make_ctx(tmp_path, phase="8b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    path = ctx.acceptance_dir / "m4-8b.json"
+    doc = json.loads(path.read_text())
+    doc["started_at"] = (T0 + dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    path.write_text(json.dumps(doc))
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and "lacks ['m4_start_balance_usd']" in " ".join(res.notes)
+
+
+@pytest.mark.parametrize(
+    ("given", "ok"),
+    [(None, False), ("40.00", True), ("10.00", False), ("60", False), ("lots", False)],
+)
+def test_c0_asks_the_operator_for_m4s_start_balance_when_no_report_holds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str | None, ok: bool
+) -> None:
+    """Between today's balance (23.5) and $50, from RunPod's billing history."""
+    ctx, k = make_ctx(tmp_path, phase="8b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "8b", monkeypatch)
+    (ctx.acceptance_dir / "m4-8b.json").unlink()
+    answer = dict(CONFIRM) if given is None else {**CONFIRM, "m4_start_balance_usd": given}
+    answer_manual(ctx, k.clock, "c0", answer, at=10)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    if ok:
+        assert res.status == "PASS", res.notes
+        assert start.balance_baseline_usd == Decimal(given or "0")
+        assert start.balance_baseline_at == T0
+        assert res.numbers["balance_baseline"]["from"].startswith("the operator")
+    else:
+        assert res.status == "FAIL" and "m4_start_balance_usd" in " ".join(res.notes)
+        assert start.balance_baseline_usd is None

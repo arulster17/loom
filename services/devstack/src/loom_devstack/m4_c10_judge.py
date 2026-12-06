@@ -183,6 +183,9 @@ def rtt_raw(per_request: Sequence[float], per_connection: Sequence[float]) -> di
     }
 
 
+GEN_CPU_LIMIT_REASON = "the direct generator sat at its CPU limit"
+
+
 def gen_cpu_at_limit(cpu_pct: Sequence[float]) -> bool:
     run = 0
     for v in cpu_pct:
@@ -444,13 +447,19 @@ def judge_attempt(
                 b_misses.append(miss_b)
         elif not rehearsal:
             b_invalid.append("(b): no TTFT on a path")
-    # (b) compares the two clients: the gateway path's invalid client makes G unknown; a
-    # direct generator that fell behind only makes D slower, so (b) easier.
+    # (b) compares the two paths: the gateway path's invalid client makes G unknown. Of
+    # the direct path's invalid inputs only its generator at its CPU limit is known to
+    # make D slower (a late read stamps a late first byte), so (b) easier and a miss with
+    # it stands; any other (a saturated or late sender sends less at once, a failed or
+    # missing repetition leaves D from fewer requests, missing figures) can move D either
+    # way, so (b)'s verdict is unknown: invalid, re-run once (§9 Q11, the test client).
+    d_easier_b = [x for x in d_invalid if x.endswith(GEN_CPU_LIMIT_REASON)]
+    d_unknown_b = [x for x in d_invalid if not x.endswith(GEN_CPU_LIMIT_REASON)]
     rules = {
         "c": judged(c_misses, c_invalid),
         "r": judged(r_misses, r_invalid, r_easier),
         "a": judged(a_misses, d_invalid),
-        "b": judged(b_misses, b_invalid + c_invalid, b_easier + d_invalid),
+        "b": judged(b_misses, b_invalid + c_invalid + d_unknown_b, b_easier + d_easier_b),
     }
     misses = list(product)
     for key, found in (("c", c_misses), ("r", r_misses), ("a", a_misses), ("b", b_misses)):

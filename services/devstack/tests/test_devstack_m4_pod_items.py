@@ -811,7 +811,7 @@ def test_c18_a_typed_line_item_within_the_earlier_shortfall_closes_the_gap(
     pod.c18(ctx, res0)
     assert res0.status == "PASS"
     assert res0.numbers["line_items_usd"] == "0.0400" and res0.numbers["gap_usd"] == "0.0300"
-    # The same claim with the shortfall already claimed by another report: refused.
+    # The same claim against an 8B whose C18 did not pass: no recorded shortfall, refused.
     ctx2, k2, _ = setup(tmp_path / "twice", phase="70b")
     ready_pod(k2, model=M70, price=PRICE_70B, created_at=at(-10))
     stopped(ctx2, k2, run_s=1282)
@@ -1014,3 +1014,33 @@ def test_c18_fails_when_the_lease_prefix_cannot_be_listed(tmp_path: Path) -> Non
     with pytest.raises(AcceptanceError, match="listing the lease prefix failed: AccessDenied"):
         pod.c18(ctx, res)
     assert res.numbers["lease_keys"] is None
+
+
+@pytest.mark.parametrize("claimed_by", ["m4-70b.2026-12-08T10-00-00Z.json", "m4-70b-only-c18.json"])
+def test_c18_a_shortfall_claimed_by_an_earlier_70b_run_is_not_claimed_again(
+    tmp_path: Path, claimed_by: str
+) -> None:
+    """A re-run 70B: the first 70B's report (moved aside) already claimed the 8B's $0.04
+    of late charges; they posted once, so the re-run may not claim them again."""
+    ctx, k, _ = setup(tmp_path, phase="70b")
+    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
+    stopped(ctx, k, run_s=1282)
+    earlier_session(ctx, "m4-8b.json", "0.0400")
+    earlier = {
+        "items": [
+            {
+                "item": "c18",
+                "status": "FAIL",  # a claim counts whatever its report's verdict
+                "numbers": {"manual": {"line_items": [lag("m4-8b.json", "0.03")]}},
+            }
+        ]
+    }
+    (ctx.acceptance_dir / claimed_by).write_text(json.dumps(earlier))
+    ctx.results["c0"].numbers["balance_usd"] = "40.00"
+    spend = Decimal(pod.usd(pod.spend_micros(ctx.rows(), T0, k.clock.now())))
+    balance = Decimal("40.00") - spend - Decimal("0.04")
+    answer = {**GOOD_MANUAL, "balance_usd": str(balance), "line_items": [lag("m4-8b.json", "0.04")]}
+    answer_manual(ctx, k.clock, "c18", answer, at=k.clock.t)
+    with pytest.raises(AcceptanceError, match=r"recorded shortfall left \(\$0\.0100\)"):
+        pod.c18(ctx, ItemResult("c18", "t"))
+    assert pod.claiming_reports(ctx, "m4-8b.json", "m4-70b.json") == [claimed_by]

@@ -809,3 +809,71 @@ def test_c0_refuses_a_set_without_max_tokens(tmp_path: Path) -> None:
     assert not load.has_max_tokens(
         PreparedRequest("x", "completions", {"max_completion_tokens": 5})
     )
+
+
+# ---------------------------------------------------------------------------- the driver
+
+
+def test_role_of_reads_the_drivers_container_by_its_box_name() -> None:
+    """On the box the driver runs as `<project>-m4-acceptance` (`loom-deploy acceptance
+    --driver m4`): the old match (`-acceptance-`) never saw it, so every sample lacked the
+    acceptance container and every C10 attempt was invalid."""
+    from loom_devstack import deploy
+
+    assert deploy.m4_container() == "loom-m4-acceptance"
+    assert load.role_of(deploy.m4_container()) == "acceptance"
+    assert load.role_of("loom-acceptance-run-1a2b") == "acceptance"  # a plain compose run
+    assert load.role_of("loom-gateway-1") == "gateway"
+    assert load.role_of("loom-poolmgr-1") == "poolmgr"
+    assert load.role_of("loom-web-1") is None
+    obs = load.Observation(planned_samples=1)
+    obs.samples = [{"loom-gateway-1": {"cpu_pct": 5.0}, "loom-m4-acceptance": {"cpu_pct": 9.0}}]
+    obs.sample_at = [0.0]
+    assert load.stats_missing(obs) == []
+
+
+def test_c10_local_measures_the_drivers_own_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`rehearse --local`: the driver runs on the host, the dev stack has no acceptance
+    container; each sample holds the driver process's own CPU under the acceptance role,
+    so §5's rule and the completeness rule are measured, not dropped."""
+    ctx, _, _, box = setup(tmp_path, monkeypatch)
+    ctx.args.local = True
+    only_gw = "\n".join(ln for ln in stats_lines().splitlines() if "acceptance" not in ln)
+    box.stats = [only_gw + "\n"]
+    res = run_c10(ctx)
+    assert res.numbers["verdict"] == "pass", res.notes
+    name = load.local_driver_name(ctx)
+    assert load.role_of(name) == "acceptance"
+    reps = [r for r in res.numbers["attempts"][0]["reps"] if r["path"] == "gateway"]
+    assert reps and all(name in r["cpu"] for r in reps)
+
+
+def test_c10_local_driver_at_its_cpu_limit_is_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver's process busy a whole core (CPU time moving as fast as the wall clock):
+    the acceptance rule (95% x 3 samples) makes the attempt invalid, as on the box."""
+    clock = {"t": 0.0}
+
+    def busy() -> tuple[float, float]:
+        clock["t"] += 1.0
+        return clock["t"], clock["t"]
+
+    monkeypatch.setattr(load, "_process_clock", busy)
+    obs = load.Observation()
+    ctx, _, _, _ = setup(tmp_path, monkeypatch)
+    ctx.args.local = True
+    load._driver_cpu(obs)
+    for _ in range(3):
+        load._sample(ctx, obs)
+    name = load.local_driver_name(ctx)
+    values = [s[name]["cpu_pct"] for s in obs.samples]
+    assert values == [100.0, 100.0, 100.0]
+    assert load.at_cpu_limit(values)
+    # Without --local no such entry: the box's container stands for the driver.
+    ctx.args.local = False
+    obs2 = load.Observation()
+    load._sample(ctx, obs2)
+    assert name not in obs2.samples[0]

@@ -971,9 +971,22 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         res.notes.extend(problems)
         raise AcceptanceError(f"preflight refused: {len(problems)} problem(s)")
 
+    # M4 started before this branch's C0 recorded a balance (the box's 8B of 2026-12-04):
+    # the teardown's window must still start at M4's start, so its balance then comes from
+    # the C0 report of the session that set `started_at`, else from the operator.
+    earlier_base: tuple[Decimal, str] | None = None
+    ask_start_balance = False
+    if paid and start.started_at is not None and start.balance_baseline_usd is None:
+        earlier_base = start_balance_from_reports(ctx.acceptance_dir, start.started_at)
+        ask_start_balance = earlier_base is None
     if paid:
-        answer = manual_confirmation(ctx, plan)
+        answer = manual_confirmation(ctx, plan, ask_start_balance=ask_start_balance)
         res.numbers["balance_usd"] = answer.get("balance_usd")
+        if ask_start_balance:
+            earlier_base = (
+                Decimal(str(answer["m4_start_balance_usd"])),
+                "the operator (RunPod's billing history at M4's start)",
+            )
 
     if phase != "rehearse":
         changed = start != ctx.start
@@ -981,10 +994,20 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
             start.started_at = now  # before the first create: every M4 row counts
             changed = True
         if paid and start.balance_baseline_usd is None:
-            # §4 C18: the teardown reconciles M4's spend from here on against the
+            # §4 C18: the teardown reconciles M4's spend since M4's start against the
             # balance's drop from this value (never an assumed $50).
-            start.balance_baseline_usd = Decimal(str(res.numbers["balance_usd"]))
-            start.balance_baseline_at = now
+            if earlier_base is not None:
+                start.balance_baseline_usd, source = earlier_base
+                start.balance_baseline_at = start.started_at
+            else:
+                start.balance_baseline_usd = Decimal(str(res.numbers["balance_usd"]))
+                start.balance_baseline_at = now
+                source = "this C0"
+            res.numbers["balance_baseline"] = {
+                "usd": str(start.balance_baseline_usd),
+                "at": start.balance_baseline_at.isoformat(),
+                "from": source,
+            }
             changed = True
         ctx.start = start
         if changed:
@@ -993,15 +1016,63 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
         res.numbers["m4_started_at"] = ctx.start.started_at.isoformat()
 
 
-def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
+def start_balance_from_reports(
+    acceptance_dir: Path, started_at: dt.datetime
+) -> tuple[Decimal, str] | None:
+    """The RunPod serving balance at M4's start, from the C0 of the session that set
+    `started_at`: a session report (moved-aside ones included) that began no later than
+    `started_at`, whose C0 recorded `m4_started_at` equal to it and a numeric `balance_usd`
+    (the latest such report: the sessions run one at a time). None when no report holds
+    it. Returns (the balance, the report's file name)."""
+    best: tuple[dt.datetime, Decimal, str] | None = None
+    for path in sorted(acceptance_dir.glob("m4-*.json")):
+        doc = read_json(path)
+        if (
+            not doc
+            or doc.get("driver") != "loom-m4-acceptance"
+            or doc.get("phase")
+            not in (
+                "8b",
+                "70b",
+            )
+        ):
+            continue
+        try:
+            began = dt.datetime.fromisoformat(str(doc.get("started_at")))
+        except ValueError:
+            continue
+        began = began if began.tzinfo else began.replace(tzinfo=dt.UTC)
+        c0n = next(
+            (i.get("numbers") or {} for i in doc.get("items") or [] if i.get("item") == "c0"), {}
+        )
+        if c0n.get("m4_started_at") != started_at.isoformat() or began > started_at:
+            continue
+        try:
+            balance = Decimal(str(c0n.get("balance_usd")))
+        except InvalidOperation:
+            continue
+        if not balance.is_finite() or (best is not None and began <= best[0]):
+            continue
+        best = (began, balance, path.name)
+    return None if best is None else (best[1], best[2])
+
+
+def manual_confirmation(
+    ctx: SessionCtx, plan: PlanVerdict, *, ask_start_balance: bool = False
+) -> dict[str, Any]:
     """C0's MANUAL half (§4, §8): the operator confirms CLAUDE.md's cap, the RunPod
     serving balance (at most $50, the backstop of P5, and at least the session's plan)
     with auto-pay and auto-reload off and no top-up since its $50 funding (P5: else the
     $50 bound is per session, not for M4), and before the 70B that P11 is live and the FP8
-    smoke passed. Refused on a timeout or a wrong answer."""
+    smoke passed. `ask_start_balance`: M4 started with no balance recorded and no report
+    holds it, so the operator also gives the balance at M4's start (C18's teardown
+    baseline; at least today's balance, at most $50). Refused on a timeout or a wrong
+    answer."""
     need = ["cap_usd", "balance_usd", "auto_pay_off", "auto_reload_off", "no_top_up"]
     if ctx.phase == "70b":
         need += ["p11_reaper_live", "fp8_smoke_passed"]
+    if ask_start_balance:
+        need.append("m4_start_balance_usd")
     prompt = (
         f"confirm {', '.join(need)}: cap_usd is the driver's ${M4_CAP_USD} cap (CLAUDE.md, within"
         " the user's $48 approval for all of M4, 2026-12-05, spec §9 Q11: answer 35, not 48);"
@@ -1009,6 +1080,11 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
         f" plan) and at most ${SERVING_BALANCE_MAX_USD} (P5's backstop), with no top-up since"
         f" its ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5)"
     )
+    if ask_start_balance:
+        prompt += (
+            f"; m4_start_balance_usd is the serving balance at M4's start ({ctx.start.started_at},"
+            " from RunPod's billing history: no report holds it), C18's teardown baseline"
+        )
     try:
         answer = ctx.manual("c0", prompt)
     except NotRun as e:
@@ -1039,7 +1115,21 @@ def manual_confirmation(ctx: SessionCtx, plan: PlanVerdict) -> dict[str, Any]:
             f"preflight refused: the balance ${balance} < the session's plan"
             f" ${usd(plan.estimate_micros)} (RunPod stops the pods when it runs out)"
         )
-    flags = [k for k in need if k not in ("cap_usd", "balance_usd") and answer[k] is not True]
+    if ask_start_balance:
+        try:
+            at_start = Decimal(str(answer["m4_start_balance_usd"]))
+        except InvalidOperation:
+            at_start = Decimal("NaN")
+        if not at_start.is_finite() or not (
+            balance <= at_start <= Decimal(str(SERVING_BALANCE_MAX_USD))
+        ):
+            raise AcceptanceError(
+                f"preflight refused: m4_start_balance_usd {answer['m4_start_balance_usd']!r}"
+                f" is not a number between today's balance ${balance} and"
+                f" ${SERVING_BALANCE_MAX_USD}"
+            )
+    money = ("cap_usd", "balance_usd", "m4_start_balance_usd")
+    flags = [k for k in need if k not in money and answer[k] is not True]
     if flags:
         raise AcceptanceError(f"preflight refused: not confirmed: {flags}")
     return answer
@@ -1672,6 +1762,53 @@ def _teardown(args: argparse.Namespace, table: ItemTable | None) -> int:
 VERDICT_FILE = "m4-verdict.json"
 
 
+def _c18_checked_at(doc: dict[str, Any] | None) -> dt.datetime | None:
+    c18: dict[str, Any] = next(
+        (i for i in (doc or {}).get("items") or [] if i.get("item") == "c18"), {}
+    )
+    value = (c18.get("numbers") or {}).get("checked_at")
+    try:
+        t = dt.datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+    return None if t is None else (t if t.tzinfo else t.replace(tzinfo=dt.UTC))
+
+
+def teardown_order_problems(
+    numbers: dict[str, Any], docs: dict[str, dict[str, Any] | None], start: M4Start
+) -> list[str]:
+    """§3 step 5: the teardown that ends M4 ran after both sessions (its C18 checked
+    after the 8B's and the 70B's own C18), and its balance window starts at M4's baseline
+    in m4-start.json (so it covers every session). A teardown that cannot be placed after
+    them is no evidence of the last one (incomplete, never a pass)."""
+    out: list[str] = []
+    td_at = _c18_checked_at({"items": [{"item": "c18", "numbers": numbers}]})
+    if td_at is None:
+        return ["m4-teardown.json: its C18 has no checked_at: the teardown cannot be dated"]
+    for phase in ("8b", "70b"):
+        if docs.get(phase) is None:
+            continue  # reported as missing by check_session_report
+        at = _c18_checked_at(docs[phase])
+        if at is None:
+            out.append(f"m4-{phase}.json: its C18 has no checked_at: the teardown cannot be dated")
+        elif td_at <= at:
+            out.append(
+                f"m4-teardown.json is not the last teardown: its C18 ({td_at.isoformat()}) is not"
+                f" after the {phase}'s ({at.isoformat()}); run `loom-m4-acceptance teardown`"
+                " in mode m3"
+            )
+    base = start.balance_baseline_at
+    window = numbers.get("balance_window_from")
+    if base is None:
+        out.append(f"{START_FILE} holds no balance baseline: the teardown reconciled nothing")
+    elif window != base.isoformat():
+        out.append(
+            f"m4-teardown.json: its balance window starts at {window!r}, not M4's baseline"
+            f" {base.isoformat()} ({START_FILE})"
+        )
+    return out
+
+
 def m4_verdict(
     acceptance_dir: Path, domain: str | None, current_release: str | None, now: dt.datetime
 ) -> tuple[dict[str, Any], int]:
@@ -1709,6 +1846,11 @@ def m4_verdict(
         judge(check_rehearsal(docs["rehearse"], release, domain))
     for phase in ("8b", "70b"):
         judge(check_session_report(docs[phase], phase, release))
+    try:
+        start = M4Start.load(acceptance_dir / START_FILE)
+    except (OSError, ValueError, KeyError) as e:
+        fails.append(f"{START_FILE} unreadable: {type(e).__name__}")
+        start = M4Start()
     td = docs["teardown"]
     if td is None:
         incomplete.append("no m4-teardown.json: run `loom-m4-acceptance teardown` in mode m3")
@@ -1721,11 +1863,7 @@ def m4_verdict(
             fails.append("m4-teardown.json: the last teardown did not see the box in mode m3")
         if td.get("driver") != "loom-m4-acceptance" or td.get("phase") != "teardown":
             fails.append("m4-teardown.json is not loom-m4-acceptance's teardown report")
-    try:
-        start = M4Start.load(acceptance_dir / START_FILE)
-    except (OSError, ValueError, KeyError) as e:
-        fails.append(f"{START_FILE} unreadable: {type(e).__name__}")
-        start = M4Start()
+        incomplete += teardown_order_problems(c18.get("numbers") or {}, docs, start)
     if start.started_at is None:
         incomplete.append(f"no {START_FILE} with M4's start")
     if not (start.fp8_smoke_passed and start.fp8_smoke_runs):

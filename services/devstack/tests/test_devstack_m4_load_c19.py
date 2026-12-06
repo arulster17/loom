@@ -52,24 +52,27 @@ class Resp:
 class FakeHttp:
     """The public gateway: 503 `model_unavailable` while the pool is empty (a manager
     restart), else 200, unless `force` says otherwise for the next requests. Keeps the
-    prompts it was sent."""
+    prompts it was sent. Each answer takes `latency` s of the box's clock (`latency_503`
+    for a 503; the hooks run at the loop's next sleep), as a real request does."""
 
     def __init__(self, box: Rollover) -> None:
         self.box = box
         self.prompts: list[str] = []
         self.force: list[Any] = []  # a Resp or an exception, for each next request
+        self.latency = 0.0
+        self.latency_503 = 0.0
 
     def post(self, path: str, json: dict[str, Any]) -> Resp:
         assert path == "/chat/completions" and json["max_tokens"] == 4
         self.prompts.append(json["messages"][0]["content"])
+        out: Any = Resp(503, "model_unavailable") if self.box.down else Resp(200)
         if self.force:
             out = self.force.pop(0)
-            if isinstance(out, Exception):
-                raise out
-            return out  # type: ignore[no-any-return]
-        if self.box.down:
-            return Resp(503, "model_unavailable")
-        return Resp(200)
+        took = self.latency_503 if getattr(out, "status_code", 0) == 503 else self.latency
+        self.box.k.clock.t += took
+        if isinstance(out, Exception):
+            raise out
+        return out  # type: ignore[no-any-return]
 
 
 class Rollover:
@@ -510,3 +513,164 @@ def test_c19_runs_the_rollover_when_the_baseline_read_fails(tmp_path: Path) -> N
     assert res.status == "FAIL" and "before step 1 unread" in res.notes[-1]
     assert [s["name"] for s in res.numbers["steps"]] == ["add", "switch", "drop"]
     assert res.numbers["steps"][1]["cert"]["issuer"] == NEW
+
+
+# ---------------------------------------------------------------------------- real latencies
+
+
+@pytest.mark.parametrize("latency", [0.0, 0.45, 0.72, 1.45])
+def test_c19_passes_with_real_request_latencies(tmp_path: Path, latency: float) -> None:
+    """A healthy rollover on a clock that moves while a request is answered: at 0.45 s,
+    0.72 s or 1.45 s a send lands every 2.25 s, so 30 s alone would hold 14 requests; the
+    steady stretches run until they hold their 15 (a 503 answers at once)."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.http.latency = latency
+    box.http.latency_503 = 0.05
+    res = run(ctx)
+    assert res.status == "PASS", res.notes
+    need = load.C19_STEADY_S / load.C19_LOOP_EVERY_S
+    assert res.numbers["requests"]["0"]["sent"] >= need
+    assert res.numbers["requests"]["4"]["sent"] >= need
+
+
+def test_c19_fails_when_the_loop_sends_too_few_steady_requests(tmp_path: Path) -> None:
+    """A request loop that cannot keep its pace (10 s answers): the steady stretch gives
+    up after 90 s with too few requests, and C19 fails on the count."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.http.latency = 10.0
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert "step 0:" in res.notes[-1] and "not the steady 30 s" in res.notes[-1]
+
+
+# ---------------------------------------------------------------------------- the window's bounds
+
+
+def test_c19_fails_on_503s_before_the_new_managers_start(tmp_path: Path) -> None:
+    """The pool emptied 4 s before the new container's StartedAt (S_n): 503s sent then are
+    outside [S_n, E_n], so they fail, though every one is a 503 `model_unavailable`."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    real = box.restart
+
+    def restart(n: int) -> None:
+        real(n)
+        if n == 2:
+            box.started_at = k.clock.now() + dt.timedelta(seconds=4)
+
+    box.restart = restart  # type: ignore[method-assign]
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert "step 2: a request failed outside a measured restart window" in res.notes[-1]
+    assert "HTTP 503 model_unavailable" in res.notes[-1]
+
+
+def test_c19_fails_on_a_503_answered_after_the_window(tmp_path: Path) -> None:
+    """A 503 sent inside the window but answered 3 s later, after the pod showed up
+    re-keyed (E_n is the last read without it plus the 1 s pool cache): it fails."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.http.latency_503 = 3.0
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert "a request failed outside a measured restart window" in res.notes[-1]
+    assert "HTTP 503 model_unavailable" in res.notes[-1]
+
+
+def test_c19_fails_when_no_request_falls_inside_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loop that sent nothing while the pool was empty measured no window: not a pass."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    real = load.RequestLoop.send
+
+    def send(self: load.RequestLoop) -> None:
+        if box.down:
+            self.last = self.ctx.clock.monotonic()  # skipped, as a stalled loop would
+            return
+        real(self)
+
+    monkeypatch.setattr(load.RequestLoop, "send", send)
+    res = run(ctx)
+    assert res.status == "FAIL"
+    # A send in the 1 s pool cache after the adoption may still fall inside one window;
+    # with the pool empty for 8 s and nothing sent then, at least one holds none.
+    assert "no request inside the restart window: not measured" in " ".join(res.notes)
+
+
+def test_c19_fails_when_the_pod_proxy_restarts(tmp_path: Path) -> None:
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+
+    def restarted() -> None:
+        box.proxy_pid = 4343
+
+    box.on_answer[2] = restarted
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert "the proxy restarted (pid 4242 -> 4343)" in res.notes[-1]
+
+
+def test_c19_fails_when_the_pod_proxys_log_rotates(tmp_path: Path) -> None:
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.proxy_line("loom_podproxy started")  # the log has a size before step 1
+
+    def rotated() -> None:
+        box.proxy_log = b""
+
+    box.on_answer[2] = rotated
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert "the pod proxy's log rotated" in res.notes[-1]
+    assert res.numbers["proxy_log"]["rotated"] is True
+
+
+def test_c19_reads_the_last_managers_log_after_the_final_steady_stretch(tmp_path: Path) -> None:
+    """A trust marker the step-3 manager logs 5 s after its adoption (during the final
+    steady 30 s): its step's read is already done, the read after the stretch sees it."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    adopted: dict[str, float] = {}
+
+    def later(t: float) -> None:
+        if box.generation == 3 and not box.down:
+            adopted.setdefault("t", t)
+            if t - adopted["t"] >= 5.0:
+                box.logs["poolmgr"] = "x TLSV1_ALERT_UNKNOWN_CA y\n"
+
+    k.clock.on_sleep.append(later)
+    res = run(ctx)
+    assert res.status == "FAIL"
+    assert "manager 3: trust failures in the poolmgr log" in res.notes[-1]
+    steps = res.numbers["trust_failures"]["poolmgr_steps"]
+    assert not any(steps[2].values())  # the read after step 3's adoption saw nothing
+
+
+def test_c19_reads_each_managers_log_again_before_the_next_prompt(tmp_path: Path) -> None:
+    """A marker the step-1 manager logs after its step's read, before step 2's prompt."""
+    ctx, k = ready(tmp_path)
+    Rollover(ctx, k)
+    real = load.scan_logs
+    reads = {"n": 0}
+
+    def scan(ctx_: SessionCtx, service: str, since: dt.datetime) -> str:
+        text = real(ctx_, service, since)
+        if service == "poolmgr":
+            reads["n"] += 1
+            if reads["n"] == 3:  # manager 0 again, step 1's read, then manager 1 again
+                return "x TLSV1_ALERT_UNKNOWN_CA y\n"
+        return text
+
+    load_scan = pytest.MonkeyPatch()
+    load_scan.setattr(load, "scan_logs", scan)
+    try:
+        res = run(ctx)
+    finally:
+        load_scan.undo()
+    assert res.status == "FAIL"
+    assert "manager 1: trust failures in the poolmgr log" in res.notes[-1]
+    assert not any(res.numbers["trust_failures"]["poolmgr_steps"][0].values())

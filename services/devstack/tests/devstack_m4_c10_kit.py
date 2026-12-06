@@ -26,6 +26,7 @@ from loom_bench.loadgen.arrivals import poisson
 from loom_bench.loadgen.base import RunResult
 from loom_bench.metrics.summary import summarize_run
 from loom_bench.records import LoadMode, RequestRecord, RequestStatus
+from loom_devstack import deploy
 from loom_devstack import m4_items_load as load
 from loom_devstack.acceptance import AcceptanceError, ItemResult
 from loom_devstack.m4_session import MODEL_OF, M4Start, SessionCtx, Tenant
@@ -260,9 +261,11 @@ def gateway_page(n: int, connects: float, cert_expiry: float | None) -> str:
 
 
 def stats_lines(gateway_cpu: str = "20.0%", acceptance_cpu: str = "30.0%") -> str:
+    # The driver's container by the name `loom-deploy acceptance --driver m4` gives it, so a
+    # rename on either side breaks these tests (the box's project is "loom", as the kit's).
     rows = [
         {"Name": "loom-gateway-1", "CPUPerc": gateway_cpu, "MemUsage": "120MiB / 3.8GiB"},
-        {"Name": "loom-acceptance-run-1a2b", "CPUPerc": acceptance_cpu,
+        {"Name": deploy.m4_container(), "CPUPerc": acceptance_cpu,
          "MemUsage": "300MiB / 3.8GiB"},
         {"Name": "loom-poolmgr-1", "CPUPerc": "99%", "MemUsage": "200MiB / 3.8GiB"},
         {"Name": "other-web-1", "CPUPerc": "99%", "MemUsage": "1GiB / 3.8GiB"},

@@ -316,3 +316,45 @@ def test_the_clock_offset_is_the_tightest_rounds_interval() -> None:
     assert got["theta_lo"] == pytest.approx(1.99) and got["theta_hi"] == pytest.approx(2.01)
     assert got["rtt_ms"] == pytest.approx(20.0)
     assert pc.clock_offset([]) == {"measured": False, "rounds": 0}
+
+
+def _clock_on_a_local_shell(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+) -> dict[str, Any]:
+    """`pod_clock` with the SSH command replaced by a local shell (the same pipe, the same
+    script on stdin, the same loop reading lines and select on its stdout)."""
+    monkeypatch.setenv("LOOM_POOLMGR_SSH_KEY", str(tmp_path / "id_ed25519"))
+    monkeypatch.setenv("LOOM_POOLMGR_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(pc, "strict_argv", lambda _argv: list(argv))
+    return pc.pod_clock({"pod_id": "pod1", "host": "198.51.100.7", "port": 40022})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="select on a pipe is POSIX only")
+def test_pod_clock_measures_a_shell_on_the_same_clock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """C15 (§9 Q11): a shell on this machine's clock reads theta near 0, every round."""
+    got = _clock_on_a_local_shell(monkeypatch, tmp_path, ["bash", "-s"])
+    assert got["measured"] is True and got["rounds"] == pc.CLOCK_ROUNDS, got
+    assert got["theta_lo"] <= got["theta_hi"]
+    assert got["theta_lo"] <= 0.001 and got["theta_hi"] >= -0.001  # 0 inside, to %N's rounding
+    assert got["rtt_ms"] >= 0.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="select on a pipe is POSIX only")
+def test_pod_clock_is_unmeasured_when_a_line_is_not_a_time(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A login banner (or any other text) before the answers: never read as a time."""
+    got = _clock_on_a_local_shell(
+        monkeypatch, tmp_path, ["bash", "-c", "echo 'Welcome to the pod'; exec bash -s"]
+    )
+    assert got["measured"] is False and got["error"] == "ValueError", got
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="select on a pipe is POSIX only")
+def test_pod_clock_is_unmeasured_when_the_session_ends(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    got = _clock_on_a_local_shell(monkeypatch, tmp_path, ["true"])
+    assert got["measured"] is False and got["error"] in ("EOFError", "BrokenPipeError"), got

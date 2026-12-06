@@ -869,10 +869,12 @@ def _mem_bytes(text: str) -> int | None:
 def role_of(name: str) -> str | None:
     """The compose service a container name belongs to, for §5's watches (the poolmgr
     container's is recorded only: it also runs the manager and, in mode m3, the mock pods;
-    the direct generator's own CPU is its rule)."""
+    the direct generator's own CPU is its rule). The driver's container on the box is
+    `<project>-m4-acceptance` (`loom-deploy acceptance --driver m4`, `deploy.m4_container`);
+    a `compose run` without `--name` is `<project>-acceptance-run-<id>`."""
     if "-gateway-" in name:
         return "gateway"
-    if "-acceptance-" in name:
+    if "-acceptance-" in name or name.endswith("-m4-acceptance"):
         return "acceptance"
     if "-poolmgr-" in name:
         return "poolmgr"
@@ -924,6 +926,9 @@ class Observation:
     # The gateway did not answer its metrics page (a refused or timed-out connection, a
     # broken answer): product behaviour, a miss; any other read error is the client's.
     unanswered: list[str] = field(default_factory=list)
+    # `rehearse --local`: the driver runs on the host, not in an `acceptance` container, so
+    # its own process's CPU (wall s, process CPU s at the last slice) stands in for it.
+    driver_cpu_mark: tuple[float, float] | None = None
 
 
 # What the gateway not answering its metrics page looks like from the client (httpx).
@@ -962,9 +967,40 @@ def _snapshot(ctx: SessionCtx, rep: dict[str, Any] | None, obs: Observation) -> 
     return snap
 
 
+def local_driver_name(ctx: SessionCtx) -> str:
+    """The name `rehearse --local` records the driver's own process under in each stats
+    sample: `role_of` reads it as `acceptance`, so §5's 95% x 3 rule and §9 Q11's
+    completeness rule hold for it as for the box's container."""
+    return f"{ctx.poolmgr.project}-acceptance-local-driver"
+
+
+def is_local(ctx: SessionCtx) -> bool:
+    return bool(getattr(ctx.args, "local", False))
+
+
+def _process_clock() -> tuple[float, float]:
+    """(wall s, this process's CPU s): the driver's own CPU under `rehearse --local`."""
+    return time.perf_counter(), time.process_time()
+
+
+def _driver_cpu(obs: Observation) -> float | None:
+    """The driver process's CPU % of one core since the last mark (all its threads, as
+    `docker stats` counts a container), and a new mark."""
+    wall, cpu = _process_clock()
+    mark, obs.driver_cpu_mark = obs.driver_cpu_mark, (wall, cpu)
+    if mark is None or wall <= mark[0]:
+        return None
+    return 100.0 * (cpu - mark[1]) / (wall - mark[0])
+
+
 def _sample(ctx: SessionCtx, obs: Observation) -> None:
     try:
-        obs.samples.append(docker_stats(ctx))
+        sample = docker_stats(ctx)
+        if is_local(ctx):
+            pct = _driver_cpu(obs)
+            if pct is not None:  # no slice: the sample has no acceptance entry (missing)
+                sample[local_driver_name(ctx)] = {"cpu_pct": round(pct, 1), "mem_bytes": None}
+        obs.samples.append(sample)
         obs.sample_at.append(time.monotonic())
     except Exception as e:
         obs.stats_errors.append(f"docker stats: {type(e).__name__}"[:200])
@@ -985,6 +1021,8 @@ async def _observe(
         await DEPS.sleep(max(0.0, t0 + offset - loop.time()))
 
     obs.planned_samples = planned_samples(rp.warmup_s, rp.duration_s)
+    if is_local(ctx):  # the first slice covers the warm-up: never a slice of a few ms
+        _driver_cpu(obs)
     await until(rp.warmup_s)
     obs.start = await asyncio.to_thread(_snapshot, ctx, rep, obs)
     offset = rp.warmup_s
@@ -1512,7 +1550,7 @@ def direct_rep(
     cpu_t = [float(v) for v in parsed.get("cpu_t") or []]
     invalid += gen_cpu_missing(cpu, cpu_t, rp)
     if judge.gen_cpu_at_limit(cpu):
-        invalid.append("the direct generator sat at its CPU limit")
+        invalid.append(judge.GEN_CPU_LIMIT_REASON)
     t0_unix = parsed.get("t0_unix")
     t0 = dt.datetime.fromtimestamp(
         float(t0_unix) if isinstance(t0_unix, int | float) else start_at.timestamp(), dt.UTC
@@ -1911,22 +1949,22 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     res.numbers["attempts"] = attempts
     # §9 Q11: a miss is a fail; only an invalid attempt is re-run (INVALID_RERUNS, once),
     # and the verdict is the first valid attempt's (MISS_RERUNS = 0: never best of two).
-    invalid_left, reason = INVALID_RERUNS, "first"
+    reason = "first"
     planned = attempt_planned_s(plans)
     while True:
         if attempts:
             ctx.require_budget("c10 re-run", planned)
         attempt = run_attempt(ctx, plans, lab, gpus, ctx.tenant.key, reason)
         attempts.append(attempt)
-        if attempt["verdict"] == "invalid" and invalid_left:
-            invalid_left -= 1
+        outcome = c10_outcome([a["verdict"] for a in attempts])
+        if outcome is None:
             reason = "re-run after an invalid attempt"
             continue
         break
     if ctx.rehearsal:
         res.numbers["rehearsal"] = rehearsal_numbers(attempts)
     valid = [a for a in attempts if a["verdict"] != "invalid"]
-    if not valid:
+    if outcome == "not measured":
         res.numbers["verdict"] = "not measured"
         reasons = sorted(
             {i for a in attempts for r in a["reps"] for i in r.get("invalid") or []}
@@ -1944,6 +1982,20 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
         f"missed: {'; '.join(final['misses'])};"
         f" observed: {'; '.join(final.get('observations') or [])}",
     )
+
+
+def c10_outcome(verdicts: Sequence[str]) -> str | None:
+    """C10's re-run rule over its attempts' verdicts so far (§9 Q11, "A miss is a fail"):
+    None, run another attempt (the last was invalid and an invalid re-run is left); else
+    the outcome: the first valid attempt's verdict ("pass" or "miss"), or "not measured"
+    when every attempt was invalid. A miss is never re-run (`MISS_RERUNS` = 0)."""
+    if not verdicts:
+        return None
+    reruns = len(verdicts) - 1
+    if verdicts[-1] == "invalid" and reruns < INVALID_RERUNS:
+        return None
+    valid = [v for v in verdicts if v != "invalid"]
+    return valid[0] if valid else "not measured"
 
 
 def rehearsal_numbers(attempts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2347,12 +2399,20 @@ def _prompt(ctx: SessionCtx, n: int, name: str, what: str) -> str:
 
 def _steady(ctx: SessionCtx, loop: RequestLoop, step: int) -> None:
     """`C19_STEADY_S` of the loop with nothing changing (before step 1, after the last
-    adoption): every request must succeed."""
+    adoption): every request must succeed. It runs until both the 30 s have passed and
+    the step holds `C19_STEADY_S / C19_LOOP_EVERY_S` requests: the loop sends at most every
+    `every_s` from the send's start, on a 0.25 s tick, so slow answers space the sends out
+    (one at 2.25 s) and 30 s alone could hold 14. A loop that still has too few after
+    three times that has stalled; c19 then fails the step on its count."""
     loop.step = step
+    need = math.ceil(C19_STEADY_S / C19_LOOP_EVERY_S)
     t0 = ctx.clock.monotonic()
     loop.send()
-    while ctx.clock.monotonic() - t0 < C19_STEADY_S:
-        ctx.sleep(C19_LOOP_EVERY_S)
+    while ctx.clock.monotonic() - t0 < C19_STEADY_S or (
+        sum(1 for r in loop.requests if r["step"] == step) < need
+        and ctx.clock.monotonic() - t0 < 3 * C19_STEADY_S
+    ):
+        ctx.sleep(C19_ADOPT_POLL_S)
 
 
 def c19(ctx: SessionCtx, res: ItemResult) -> None:
@@ -2412,10 +2472,28 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
     not_run: str | None = None
     completed = False
     previous = start
+    # B20's markers over each manager's life: besides the read after its adoption, each
+    # manager's log is read again (from its step's prompt) just before the next step's
+    # prompt, and the last one's after the final steady 30 s, so lines it wrote after
+    # its adoption are read too. (Lines between the next prompt and the recreate are
+    # not: compose removes the old container.)
+    rescans: list[dict[str, Any]] = []
+    manager, manager_since = 0, since
+
+    def rescan() -> None:
+        try:
+            counts: dict[str, Any] = trust_counts(scan_logs(ctx, "poolmgr", manager_since))
+        except AcceptanceError as e:
+            counts = {"error": str(e)}
+        rescans.append(
+            {"manager": manager, "read_at": ctx.clock.now().isoformat(), "counts": counts}
+        )
+
     try:
         _steady(ctx, loop, 0)  # step 0: before the rollover
         for n, name, what in C19_STEPS:
             loop.step = n
+            rescan()  # the manager the coming apply replaces, up to now
             prompted = ctx.clock.now()
             entry: dict[str, Any] = {"step": n, "name": name, "started_at": prompted.isoformat()}
             steps.append(entry)
@@ -2465,6 +2543,8 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
                     }
                     entry["window"] = {k: v.isoformat() for k, v in w.items()}
                 previous = now_start
+                if recreated:
+                    manager, manager_since = n, prompted
             new_rows = [r.pod_id or r.id for r in ctx.rows(ctx.model) if r.id not in rows_before]
             entry["new_rows"] = len(new_rows)
             try:
@@ -2495,6 +2575,7 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
             completed = True
             ctx.sleep(POOL_CACHE_TTL_S)  # the gateway's pool cache, after the last publish
             _steady(ctx, loop, 4)  # after step 3
+            rescan()  # the last manager, through the final steady 30 s
     finally:
         ctx.clock = inner
     res.numbers["requests"] = loop.summary()
@@ -2554,6 +2635,19 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
             problems.append(f"step {s['step']}: the manager's log not scanned ({counts['error']})")
         elif any(counts.values()):
             problems.append(f"step {s['step']}: trust failures in the poolmgr log: {counts}")
+    trust["poolmgr_rescans"] = rescans
+    for r in rescans:
+        counts = r["counts"]
+        if "error" in counts:
+            problems.append(
+                f"manager {r['manager']}: its log not read again at {r['read_at']}"
+                f" ({counts['error']})"
+            )
+        elif any(counts.values()):
+            problems.append(
+                f"manager {r['manager']}: trust failures in the poolmgr log (read at"
+                f" {r['read_at']}): {counts}"
+            )
     if gw_text is not None:
         trust["gateway"] = gw = trust_counts(gw_text)
         if any(gw.values()):

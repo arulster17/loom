@@ -22,6 +22,14 @@ DOMAIN = "example.test"
 PUBLIC = f"https://api.{DOMAIN}/v1"
 NOW = dt.datetime(2026, 12, 6, 12, 0, tzinfo=dt.UTC)
 CUT = {"cut_fired": True, "bytes_at_cut": 700_000, "bytes_source": "gateway_log"}
+BASELINE_AT = NOW - dt.timedelta(days=1)  # M4's start, the first paid C0's balance
+# Each report's C18 time: the 8B's, then the 70B's, then the last teardown's.
+C18_AT = {
+    "rehearse": NOW - dt.timedelta(days=2),
+    "8b": NOW - dt.timedelta(hours=20),
+    "70b": NOW - dt.timedelta(hours=2),
+    "teardown": NOW - dt.timedelta(hours=1),
+}
 
 
 def report(phase: str, **status: str) -> dict[str, Any]:
@@ -29,6 +37,9 @@ def report(phase: str, **status: str) -> dict[str, Any]:
         {"item": i, "title": i, "status": status.get(i, "PASS"), "numbers": {}, "notes": []}
         for i in sorted(m4.expected_items(phase))
     ]
+    for i in items:
+        if i["item"] == "c18":
+            i["numbers"] = {"checked_at": C18_AT[phase].isoformat()}
     if phase == "70b":
         items.append({"item": "c15", "title": "c15", "status": "N/A", "numbers": {}, "notes": []})
     passed = all(i["status"] in ("PASS", "N/A") for i in items)
@@ -44,7 +55,12 @@ def report(phase: str, **status: str) -> dict[str, Any]:
     }
 
 
-def teardown(mode: str = "m3") -> dict[str, Any]:
+def teardown(
+    mode: str = "m3",
+    *,
+    checked_at: dt.datetime | None = C18_AT["teardown"],
+    window_from: dt.datetime | None = BASELINE_AT,
+) -> dict[str, Any]:
     return {
         "driver": "loom-m4-acceptance",
         "phase": "teardown",
@@ -57,7 +73,11 @@ def teardown(mode: str = "m3") -> dict[str, Any]:
                 "item": "c18",
                 "title": "c18",
                 "status": "PASS",
-                "numbers": {"serving_mode": mode},
+                "numbers": {
+                    "serving_mode": mode,
+                    "checked_at": None if checked_at is None else checked_at.isoformat(),
+                    "balance_window_from": None if window_from is None else window_from.isoformat(),
+                },
                 "notes": [],
             }
         ],
@@ -77,9 +97,11 @@ def box(tmp_path: Path, **docs: dict[str, Any] | None) -> Path:
         if doc is not None:
             (tmp_path / f"m4-{phase}.json").write_text(json.dumps(doc))
     M4Start(
-        started_at=NOW - dt.timedelta(days=1),
+        started_at=BASELINE_AT,
         fp8_smoke_runs=[SmokeRun("smoke-1", Decimal("0.93"))],
         fp8_smoke_passed=True,
+        balance_baseline_usd=Decimal("50.00"),
+        balance_baseline_at=BASELINE_AT,
     ).save(tmp_path / START_FILE)
     return tmp_path
 
@@ -116,6 +138,38 @@ def test_a_missing_report_is_incomplete(tmp_path: Path) -> None:
 def test_the_teardown_must_have_seen_mode_m3(tmp_path: Path) -> None:
     doc, code = verdict(box(tmp_path, teardown=teardown("m4")))
     assert code == 1 and any("mode m3" in p for p in doc["failures"]), doc
+
+
+@pytest.mark.parametrize(
+    ("td", "why"),
+    [
+        # Run after the 8B, before the 70B: the last switch to m3 and the 70B's teardown
+        # were never checked (the stale teardown the old verdict accepted).
+        (teardown(checked_at=C18_AT["8b"] + dt.timedelta(hours=1)), "not the last teardown"),
+        # Left over from an earlier M4 attempt, before both sessions.
+        (teardown(checked_at=C18_AT["8b"] - dt.timedelta(days=1)), "not the last teardown"),
+        (teardown(checked_at=None), "cannot be dated"),
+        # Its balance window does not start at M4's baseline: not all of M4 reconciled.
+        (teardown(window_from=C18_AT["8b"]), "not M4's baseline"),
+        (teardown(window_from=None), "not M4's baseline"),
+    ],
+)
+def test_a_teardown_that_is_not_the_last_one_is_incomplete(
+    tmp_path: Path, td: dict[str, Any], why: str
+) -> None:
+    doc, code = verdict(box(tmp_path, teardown=td))
+    assert code == 4 and not doc["passed"], doc
+    assert any(why in p for p in doc["incomplete"]), doc
+
+
+def test_a_teardown_needs_dated_session_reports(tmp_path: Path) -> None:
+    undated = report("70b")
+    for i in undated["items"]:
+        if i["item"] == "c18":
+            i["numbers"] = {}
+    doc, code = verdict(box(tmp_path, **{"70b": undated}))
+    undated_msg = "m4-70b.json: its C18 has no checked_at"
+    assert code == 4 and any(undated_msg in p for p in doc["incomplete"]), doc
 
 
 def test_mixed_releases_are_refused(tmp_path: Path) -> None:
