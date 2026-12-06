@@ -85,7 +85,7 @@ class SseServer:
                                 {"index": 0, "delta": {"content": "b"}, "finish_reason": "stop"}
                             ]
                         }
-                    ),  # fmt: skip
+                    ),
                     _event({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}),
                     b"data: [DONE]\n\n",
                 ]
