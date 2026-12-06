@@ -318,7 +318,7 @@ def test_ci_runs_trivy_without_the_ignore_file_against_the_pin() -> None:
     assert "--exit-code 0" in step
     # The job's steps run in the stack's directory: paths go from the workspace.
     assert 'python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK"' in step
-    assert '--pins "$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json"' in step
+    assert 'pins="$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json"' in step
     # The accepted tree is the infra commit of the 2026-11-19 acceptance.
     assert "accepted=2a52a13b44466b7db4595a25b8ec3aad6f0cfb71" in step
     assert 'scan "/repo/$STACK" head' in step and 'scan "/runner/accepted/$STACK" accepted' in step

@@ -467,15 +467,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/trivy"
           git -C "$GITHUB_WORKSPACE" archive "$accepted" "$STACK" | tar -x -C "$RUNNER_TEMP/accepted"
           scan() {
-            docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP:/runner" "$TRIVY_IMAGE" config \
-              --skip-check-update --skip-dirs '**/.terraform' --include-non-failures \
-              --format json --output "/runner/trivy/$2.json" --exit-code 0 "$1"
+            docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP:/runner" "$TRIVY_IMAGE" config --skip-check-update --skip-dirs '**/.terraform' --include-non-failures --format json --exit-code 0 --output "/runner/trivy/$2.json" "$1"
           }
           scan "/repo/$STACK" head
           scan "/runner/accepted/$STACK" accepted
-          python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK" \
-            --pins "$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json" \
-            --accepted "$RUNNER_TEMP/trivy/accepted.json" "$RUNNER_TEMP/trivy/head.json"
+          pins="$GITHUB_WORKSPACE/.github/terraform/trivy-findings.json"
+          python3 "$GITHUB_WORKSPACE/scripts/trivy_pin.py" --stack "$STACK" --pins "$pins" --accepted "$RUNNER_TEMP/trivy/accepted.json" "$RUNNER_TEMP/trivy/head.json"
 
   # A15 (docs/phase1-m3-spec.md §13): the production compose stack (deploy/compose.prod.yml
   # with local images, a TLS Postgres standing in for RDS, a throwaway CA) comes up in
