@@ -18,12 +18,18 @@ sudo docker exec "$B" /app/.venv/bin/loom-billing stripe-event list --unapplied
 Facts the steps rely on:
 
 - Stripe retries a delivery that does not get a 2xx: in live mode for up to three days, **in
-  test mode only a few times over a few hours**. Seen twice in B7 (2026-12-02, test mode):
-  the first attempt got 502, Stripe retried on its own 14-16 s later (21:05:06 → 21:05:20
-  and 22:42:57 → 22:43:13 UTC), and the dashboard then showed the next retry in 50 and 51
-  minutes. How many retries follow was not observed. How long Stripe still lets an event be
-  resent (dashboard or `stripe events resend`) was not measured either. B7 stays partly until
-  both are measured (`docs/phase1-m3-acceptance.md`, B7 row, says how). Each retry and each
+  test mode only a few times over a few hours** (Stripe's documentation). Seen twice in B7
+  (2026-12-02, test mode): the first attempt got 502, Stripe retried on its own 14-16 s later
+  (21:05:06 → 21:05:20 and 22:42:57 → 22:43:13 UTC), and the dashboard then showed the next
+  retry in 50 and 51 minutes (Stripe's plan; that retry was not observed). Measured in B7 on
+  2026-12-07 (sandbox), for one failing delivery timed by our gateway's log: 3 attempts in
+  all, at 04:42:14.881, 04:42:31.486 (+16.6 s) and 05:42:37.651 UTC (+1 h 0 min 6 s), each
+  401; then the dashboard said "All delivery attempts have failed", and no 4th attempt came
+  in the 17 h 35 min after: that delivery was given up about an hour after its first
+  attempt. Not measured: whether the sandbox always stops after 3 attempts, live mode's
+  schedule, and how long Stripe still lets an event be resent (dashboard or `stripe events
+  resend`; one resend a day is running). B7 stays partly until both of the sandbox ones are
+  measured (`docs/phase1-m3-acceptance.md`, B7 row and "B7 in detail"). Each retry and each
   resend is signed afresh.
 - A Checkout Session expires 1 hour after it is created: billing sends `expires_at` = now +
   3600 s and `adaptive_pricing.enabled` = false
