@@ -44,7 +44,11 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
   not part of B4's pass rule.
 
   So M4's prerequisite P1 ("B1-B26 passed", `docs/phase1-m4-spec.md` §2) is not met until
-  B7 and B20 pass. On 2026-12-03 B3 passed (SES DKIM verified), and B24 passed: its
+  B7 and B20 pass, as written. On 2026-12-07 the user changed P1 for B7 only ("why though.
+  can we continue dev assumign b7 behaves? i dont want to wait weeks for this";
+  `docs/PLAN.md`, Decisions, "P1 and B7 (2026-12-07)"): the paid M4 sessions wait for B20
+  only, and B7's row stays partly until Stripe's resend limit and retry schedule are
+  measured. On 2026-12-03 B3 passed (SES DKIM verified), and B24 passed: its
   magic-link sign-in to a verified recipient, with the mail's sender and link checked (its
   Google half passed on 2026-12-02), and so did the cost check (spec §14 corrected to the
   measured log volume and metric count: about $68 a month, $68.04) and B21 (the optional

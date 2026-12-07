@@ -494,7 +494,12 @@ yes), and B4, partly from 2026-12-05, failed on 2026-12-06 (the RDS-managed mast
 secret was readable by `loom-admin`) and passed the same day after its fix (PR #81, a
 resource policy on that secret, applied with the user's yes; all 15 secrets refuse both of
 the user's profiles, 30 of 30), so M4 spec §2's P1 ("B1-B26 passed") is not met until B7
-and B20 pass, and the
+and B20 pass. On 2026-12-07 the user changed P1 for B7 only: "why though. can we
+continue dev assumign b7 behaves? i dont want to wait weeks for this" (P1 as amended: the
+B1-B26 items must pass, except B7, which stays partly until its session measures Stripe's
+resend limit and retry schedule, with no early pass; if that shows a problem, it is fixed
+in billing and M4's results stand; [PLAN.md](PLAN.md), Decisions, "P1 and B7
+(2026-12-07)"), so the paid M4 sessions wait for B20 only. The
 other items passed (B22 is keep: the site stays up with no teardown); the cost check
 corrected §14 to about $68 a month; results are in
 [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
