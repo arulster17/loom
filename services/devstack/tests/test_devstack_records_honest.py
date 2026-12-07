@@ -266,9 +266,13 @@ def test_m3_stage_b_table_is_parsed_with_its_known_rows() -> None:
     # arrived after the operator set each alarm to ALARM. Its row is scanned for gap words
     # like every pass row.
     assert PASS_CELL.match(results["m3-a"]), f"m3-a: {results['m3-a']!r}"
-    # B4, measured 2026-12-06: the RDS-managed master user secret is readable by the
-    # user's admin principal. It stays a FAIL until a re-check of all 15 secrets passes.
-    assert results["B4"].lower().startswith("fail"), f"B4: {results['B4']!r}"
+    # B4, partly from 2026-12-05, failed on 2026-12-06 at 19:42Z (the RDS-managed master
+    # user secret was readable by the user's admin principal) and passed the same day at
+    # 21:29:52Z: after PR #81's resource policy was applied, all 15 secrets had a current
+    # version and refused both of the user's profiles (30 of 30). Its row keeps the FAIL
+    # and is scanned for gap words like every pass row.
+    assert PASS_CELL.match(results["B4"]), f"B4: {results['B4']!r}"
+    assert "fail" in results["B4"].lower(), f"B4 must keep its FAIL: {results['B4']!r}"
 
 
 # ------------------------------------------------------ 2. the RunPod v2 migration record
