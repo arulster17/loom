@@ -490,10 +490,11 @@ the CloudWatch metrics trim; first about $63). Stage B ran by 2026-12-03: B7 and
 partly (corrected 2026-12-05: each row names a check its pass rule needs that was not made,
 and what closes it), B10-B19's m3-a, partly from 2026-12-05, passed on 2026-12-06 (P1a's,
 P1b's and H2's ALARM mails arrived after the operator set each to ALARM with the user's
-yes), and B4 is FAIL (2026-12-06: the RDS-managed master
-user secret is readable by `loom-admin`; a resource policy on branch `rds-secret-policy`,
-applied with the user's yes, and a re-check of all 15 secrets close it), so M4 spec §2's P1 ("B1-B26 passed") is not met
-until B4, B7 and B20 pass, and the
+yes), and B4, partly from 2026-12-05, failed on 2026-12-06 (the RDS-managed master user
+secret was readable by `loom-admin`) and passed the same day after its fix (PR #81, a
+resource policy on that secret, applied with the user's yes; all 15 secrets refuse both of
+the user's profiles, 30 of 30), so M4 spec §2's P1 ("B1-B26 passed") is not met until B7
+and B20 pass, and the
 other items passed (B22 is keep: the site stays up with no teardown); the cost check
 corrected §14 to about $68 a month; results are in
 [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
