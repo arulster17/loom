@@ -28,7 +28,12 @@ to 40 s locally: `LOOM_POOLMGR_LOCAL_COLD_START_S`, 20 s, plus the bootstrap). A
 without demand for its `idle_stop_s` (compose: `LOOM_POOLMGR_IDLE_STOP_S`, 600 s) is
 drained back to cold. Demand is a wake key, a request in flight, or a change in
 `loom:pool:<model>:last_request`, which the gateway stamps whenever it settles a request
-for the model (not the usage stream: billing trims it too soon).
+for the model (not the usage stream: billing trims it too soon). A restarted manager
+adopts running pods (RunPod; the local backend's pods die with the container): until a
+model's pod is re-keyed and probed the model says `warming` with reason `adopting` and a
+15 s `Retry-After`, never its cold-start estimate (docs/phase1-contracts.md §10, "Restart
+gap"). An adoption has 120 s in all (3-4 s measured); a pod not adopted by then is failed
+and replaced, and only then does the model say `cold`.
 
 Outside compose: `uv run loom-poolmgr run` with `LOOM_ENV=dev`, `LOOM_DATABASE_URL`
 (migrated with `uv run loom-migrate`) and `LOOM_REDIS_URL`. In dev without a CA, SSH key
@@ -140,6 +145,9 @@ Metrics: `loom_poolmgr_pods{model,state}`, `loom_poolmgr_cold_start_seconds{mode
   (`crash_loop`, `spend_cap`, `price_too_high`, `not_configured`, `no_capacity`), 0 for the
   others, rewritten each tick (alarm P2b reads `spend_cap`);
 - `loom_poolmgr_mock_backend`: 1 with `LOOM_POOLMGR_MOCK_BACKEND`, else 0.
+
+and from M4 `loom_poolmgr_adoption_seconds{model,result}` (`ok`, `failed`): one pod's
+adoption by a restarted manager, also logged as `adopted pod <id> (<model>) in <s> s`.
 
 Every `creates_total{model,result}` and `pool_reason{model,reason}` series of the models the
 manager serves exists at 0 from start, so the alarms never see a missing series.

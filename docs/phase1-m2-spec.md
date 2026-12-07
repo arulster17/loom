@@ -395,6 +395,7 @@ for logs and metrics.
 | Condition (evaluated in this order) | `state` | `retry_after_s` | `reason` |
 |---|---|---|---|
 | >= 1 `ready` pod | `ready`, replicas = the ready pods | 0 | |
+| *(M4, 2026-12-06)* a `ready` pod being adopted after a restart | `warming` | 15 | `adopting` |
 | crash loop, spend cap, price too high, not configured | `unavailable` | `unavailable_retry_after_s` | `crash_loop` / `spend_cap` / `price_too_high` / `not_configured` |
 | last create answered no capacity, nothing in flight | `unavailable` | the next backoff step | `no_capacity` |
 | a pod is `creating` or `bootstrapping` | `warming` | `max(15, cold_start_estimate_s - elapsed)` | |

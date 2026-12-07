@@ -289,7 +289,7 @@ stream, settle, usage event. On RunPod:
 
 | What fails | Client sees | Retry | Billing |
 |---|---|---|---|
-| No ready replica (pool empty, warming, all circuits open) | 503 `model_unavailable`, OpenAI-shaped, `Retry-After` (warming: the model's cold-start estimate) | No | Reservation released; nothing billed |
+| No ready replica (pool empty, warming, all circuits open) | 503 `model_unavailable`, OpenAI-shaped, `Retry-After` (cold: the model's cold-start estimate; warming: what is left of it, at least 15 s; while a restarted manager adopts a running pod: 15 s, contracts §10 "Restart gap") | No | Reservation released; nothing billed |
 | Connect error, TLS failure, timeout or 5xx **before the first byte** is sent to the client | Nothing, if the retry works | **Once**, on a different replica of the same model; with no other replica, 503 | Billed once, for the request that succeeded |
 | Pod lost **mid-stream** | The stream ends with an OpenAI-shaped error chunk (`server_error`, `upstream_lost`) and `[DONE]` | Never: tokens were already sent | Prompt tokens plus the completion tokens received from the engine (contracts §9 "Stream reading") |
 | Pod lost during a non-streamed request | 502 `upstream_lost` | Once if nothing was returned and it is still within the timeout budget | Nothing (the client got nothing) |

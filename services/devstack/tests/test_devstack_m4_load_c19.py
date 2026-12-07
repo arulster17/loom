@@ -782,3 +782,40 @@ def test_c19_records_no_retry_after_when_headers_are_unreadable(tmp_path: Path) 
 )  # fmt: skip
 def test_retry_after_problem(value: Any, ok: bool) -> None:
     assert (load.retry_after_problem(value) is None) is ok
+
+
+def test_c19_records_the_managers_adoption_time_per_step(tmp_path: Path) -> None:
+    """Each step records the new manager's own `adopted pod <id> (<model>) in <s> s` time
+    (docs/phase1-contracts.md §10 "Restart gap"), so the 15 s Retry-After can be checked
+    against a measured adoption. Information only: it never changes the verdict."""
+    ctx, k = ready(tmp_path)
+    box = Rollover(ctx, k)
+    box.logs["poolmgr"] = (
+        "2026-12-06 10:00:00,000 INFO loom_poolmgr.manager adopted pod other (m) in 9.9 s\n"
+        f"2026-12-06 10:00:01,000 INFO loom_poolmgr.manager adopted pod pod1 ({ctx.model})"
+        " in 3.4 s\n"
+    )
+    res = run(ctx)
+    assert res.status == "PASS", res.notes
+    assert [s["adoption_s"] for s in res.numbers["steps"]] == [3.4, 3.4, 3.4]
+
+
+def test_c19_adoption_time_is_none_without_the_line(tmp_path: Path) -> None:
+    ctx, k = ready(tmp_path)
+    Rollover(ctx, k)  # its manager log has no `adopted pod ... in <s> s` line
+    res = run(ctx)
+    assert res.status == "PASS", res.notes
+    assert [s["adoption_s"] for s in res.numbers["steps"]] == [None, None, None]
+
+
+def test_adoption_seconds_reads_the_last_line_of_the_pod() -> None:
+    text = (
+        "adopted pod pod1 (m) in 4.0 s\n"
+        "adopted pod pod2 (m) in 1.0 s\n"
+        "adopted pod pod1 (m) in 3.1 s\n"
+        "adopted pod pod1 (m)\n"  # a release before the timing: ignored
+    )
+    assert load.adoption_seconds(text, "pod1") == 3.1
+    assert load.adoption_seconds(text, "pod2") == 1.0
+    assert load.adoption_seconds(text, "pod3") is None
+    assert load.adoption_seconds("adopted pod pod1 (m)\n", "pod1") is None

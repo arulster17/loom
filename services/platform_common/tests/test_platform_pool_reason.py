@@ -9,7 +9,14 @@ import uuid
 
 import pytest
 
-from loom_platform.pool import PoolState, Replica, get_pool, pool_key, set_pool
+from loom_platform.pool import (
+    REASON_ADOPTING,
+    PoolState,
+    Replica,
+    get_pool,
+    pool_key,
+    set_pool,
+)
 
 pytestmark = pytest.mark.redis
 
@@ -95,3 +102,25 @@ async def test_m1_hash_without_reason_still_loads(redis_client, state: str) -> N
 async def test_missing_hash_is_cold_without_reason(redis_client) -> None:
     got = await get_pool(redis_client, _model(), cold_retry_after_s=450)
     assert (got.state, got.retry_after_s, got.reason) == ("cold", 450, None)
+
+
+def test_adopting_reason_name() -> None:
+    """The name the manager writes and the gateway counts (contracts §10, from M4)."""
+    assert REASON_ADOPTING == "adopting"
+
+
+async def test_warming_with_the_adopting_reason_round_trips(redis_client) -> None:
+    """From M4 a restarted manager writes `warming` / `adopting` with a short retry while it
+    adopts running pods; the reason is no longer only an `unavailable` one."""
+    model = _model()
+    try:
+        await set_pool(redis_client, PoolState(model, "warming", 15, reason=REASON_ADOPTING))
+        got = await get_pool(redis_client, model, cold_retry_after_s=450)
+        assert (got.state, got.retry_after_s, got.reason) == ("warming", 15, REASON_ADOPTING)
+        assert not got.routable and got.replicas == ()
+        # Adopted: the `ready` rewrite clears the reason.
+        await set_pool(redis_client, PoolState(model, "ready", 0, (REPLICA,)))
+        got = await get_pool(redis_client, model)
+        assert (got.state, got.reason) == ("ready", None) and got.routable
+    finally:
+        await redis_client.delete(pool_key(model))

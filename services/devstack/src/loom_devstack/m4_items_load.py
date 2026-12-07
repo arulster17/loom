@@ -2379,6 +2379,17 @@ def trust_counts(text: str) -> dict[str, int]:
     return {m: text.count(m) for m in TRUST_MARKERS}
 
 
+_ADOPTED = re.compile(r"adopted pod (\S+) \(\S+\) in (\d+(?:\.\d+)?) s\b")
+
+
+def adoption_seconds(text: str, pod_id: str | None) -> float | None:
+    """The manager's own time to adopt `pod_id`, from its `adopted pod <id> (<model>) in
+    <s> s` line (the last one in `text`; docs/phase1-contracts.md §10 "Restart gap"), or
+    None (no such line: a release before it, or no adoption logged)."""
+    found = [float(m[2]) for m in _ADOPTED.finditer(text) if pod_id and m[1] == pod_id]
+    return found[-1] if found else None
+
+
 def upstream_failures(text: str, model: str) -> list[dict[str, Any]]:
     """The gateway's `upstream attempt failed` lines for `model`: their times and replicas
     (never the line or its error text)."""
@@ -2584,11 +2595,15 @@ def c19(ctx: SessionCtx, res: ItemResult) -> None:
                 entry["cert"] = pod_cert(ctx, pod)
             except Exception as e:
                 entry["cert"] = {"error": f"{type(e).__name__}: {e}"[:200]}
-            # This manager's log, before the next apply recreates it (B20's markers).
+            # This manager's log, before the next apply recreates it (B20's markers), and
+            # its own adoption time (information: no pass rule reads it).
             try:
-                entry["poolmgr_trust"] = trust_counts(scan_logs(ctx, "poolmgr", prompted))
+                text = scan_logs(ctx, "poolmgr", prompted)
+                entry["poolmgr_trust"] = trust_counts(text)
+                entry["adoption_s"] = adoption_seconds(text, pod.pod_id)
             except AcceptanceError as e:
                 entry["poolmgr_trust"] = {"error": str(e)}
+                entry["adoption_s"] = None
             if watch is not None:
                 proxy_reads.append(_poll_watch(ctx, watch))
             if answer.get("done") is not True or answer.get("apply_exit") != 0:

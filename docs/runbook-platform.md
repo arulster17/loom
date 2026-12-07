@@ -482,7 +482,10 @@ pods are processes inside the poolmgr container, so stopping it stops them too: 
 calls fail until the manager is back and has started the model again (502
 `upstream_lost` for a model that was warm, whose pool still lists the stopped pods; 503
 `model_unavailable` for a cold one). In the m4 modes no pod starts or stops while it is
-down. In a session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
+down: the pool hash it left still routes to the running pod, and once it starts again the
+model answers 503 `model_unavailable` with `Retry-After: 15` until the pod is adopted
+(seconds; at most 120 s, then the pod is failed and replaced; docs/phase1-contracts.md
+§10 "Restart gap"). In a session: `sudo docker stop <the poolmgr container>`; `loom-platform-h1-poolmgr-down`'s
 ALARM mail arrives after about 5-7 minutes (5 of 5 one-minute periods, plus the scrape
 interval and CloudWatch's evaluation delay; record the minutes), and no other alarm
 fires. Then `sudo docker start <the poolmgr container>` and wait for its OK mail (a few
