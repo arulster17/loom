@@ -167,7 +167,7 @@ async def test_an_older_failed_row_never_publishes_cold_while_a_ready_pod_waits(
     set_pool = manager_mod.set_pool
 
     async def recording(redis: object, state: PoolState) -> None:
-        if state.model == model:
+        if state.model_id == model:
             writes.append(state)
         await set_pool(redis, state)  # type: ignore[arg-type]
 
