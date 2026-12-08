@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 
@@ -12,6 +13,7 @@ import httpx
 import openai
 import psycopg
 import pytest
+from gateway_loop_watch import LoopWatch
 from gateway_m3_kit import wait_until
 from gateway_testkit import HIGH_LIMITS, replica, set_ready
 
@@ -424,33 +426,67 @@ async def test_cross_tenant_isolation(stack):
     assert len(await stack.events()) == 2
 
 
-async def test_balance_cannot_overshoot_under_concurrency(stack):
-    """Contracts §6 worst-case overshoot: zero when the engine honours max_tokens."""
-    credit = 10_000
-    t = await stack.tenant(credit_micros=credit, key_limits=HIGH_LIMITS, org_limits=HIGH_LIMITS)
-    stack.engine.behavior.tokens = "max"  # every request generates its full max_tokens
-    stack.engine.behavior.first_token_delay_s = 0.2
-
-    async def one(stream: bool) -> int:
-        async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.post(
-                f"{stack.url}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {t.key}"},
-                json={
-                    "model": stack.small,
-                    "messages": MESSAGES,
-                    "max_tokens": 2000,
-                    "stream": stream,
-                },
+def _overshoot_diagnosis(
+    watch: LoopWatch, others: list[str], records: list[logging.LogRecord]
+) -> str:
+    """Issue #74 (cause not found yet): every answer that was neither 200 nor 402, the
+    gateway's refusal and auth-invalidation records with their error class, and what
+    kept the shared event loop from running, per wave."""
+    lines = ["answers neither 200 nor 402:", *(others or ["none"]), "gateway records:"]
+    for r in records:
+        msg = r.getMessage()
+        fields = getattr(r, "fields", None) or {}
+        if msg in ("redis unavailable", "postgres unavailable"):
+            detail = f"error {fields.get('error')}"
+        elif msg == "rejected" and fields.get("http_status") not in (402, None):
+            detail = (
+                f"{fields.get('code')} {fields.get('latency_ms')} ms {fields.get('request_id')}"
             )
-            await r.aread()
-            return r.status_code
+        elif msg == "auth invalidation failed" and r.exc_info and r.exc_info[1]:
+            detail = f"error {type(r.exc_info[1]).__name__}"
+        else:
+            continue
+        w = watch.window_at(r.created)
+        lines.append(f"  [{w.name if w else '?'}] {msg}: {detail}")
+    return "\n".join([*lines, watch.report()])
 
-    statuses: list[int] = []
-    for _ in range(4):  # waves until the money runs out
-        statuses += await asyncio.gather(*(one(i % 2 == 0) for i in range(40)))
+
+async def test_balance_cannot_overshoot_under_concurrency(stack, caplog):
+    """Contracts §6 worst-case overshoot: zero when the engine honours max_tokens."""
+    async with LoopWatch() as watch:  # diagnostics only (#74): never asserted on
+        watch.window("tenant, before wave 1")
+        credit = 10_000
+        t = await stack.tenant(credit_micros=credit, key_limits=HIGH_LIMITS, org_limits=HIGH_LIMITS)
+        stack.engine.behavior.tokens = "max"  # every request generates its full max_tokens
+        stack.engine.behavior.first_token_delay_s = 0.2
+        others: list[str] = []  # answers neither 200 nor 402, for the failure message
+
+        async def one(stream: bool) -> int:
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(
+                    f"{stack.url}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {t.key}"},
+                    json={
+                        "model": stack.small,
+                        "messages": MESSAGES,
+                        "max_tokens": 2000,
+                        "stream": stream,
+                    },
+                )
+                await r.aread()
+                if r.status_code not in (200, 402) and (w := watch.current) is not None:
+                    others.append(
+                        f"  [{w.name}] +{time.perf_counter() - w.t0:.2f}s {r.status_code}"
+                        f" {r.headers.get('x-loom-request-id')} {r.text[:200]}"
+                    )
+                return r.status_code
+
+        statuses: list[int] = []
+        for wave in range(1, 5):  # waves until the money runs out
+            watch.window(f"wave {wave}")
+            statuses += await asyncio.gather(*(one(i % 2 == 0) for i in range(40)))
     ok, refused = statuses.count(200), statuses.count(402)
-    assert ok + refused == len(statuses)
+    assert ok + refused == len(statuses), _overshoot_diagnosis(watch, others, caplog.records)
     assert ok >= 10 and refused > 0
     events = await stack.wait_events(ok)
     assert len(events) == ok
