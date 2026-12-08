@@ -557,7 +557,7 @@ at`, besides the new manager's pod lines. The reason given for the change (the o
 before the run): the gateway re-reads its files on its own timer, so its reload could come
 before `poolmgr started at`. In this run every reload came after `poolmgr started at` (0.9
 s after at step 1, 53.7 s at step 2, 26.6 s at step 3), and `poolmgr started at` came
-about 5-7 s after `render ok` (logged to the whole second), so the old check would also
+4.5-6.6 s after `render ok` (logged truncated to the whole second), so the old check would also
 have held. Interim scans, each
 over the window from t0 and each on its first try: step 1 at about 00:38Z, step 2 at
 00:44:31Z, step 3 at 00:50:09Z. Each: delivery control `yes` on all three parts; trust
