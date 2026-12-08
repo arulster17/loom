@@ -24,7 +24,6 @@ from billing_m3s_kit import (
     billing_client,
     body_of,
     checkout_event,
-    closed_port,
     deliver,
     ep,
     error_code,
@@ -34,6 +33,7 @@ from billing_m3s_kit import (
     make_admin,
     make_org,
     purchases,
+    refused_port,
     rid,
     sample,
     scalar,
@@ -82,7 +82,7 @@ async def test_a22_t14_credit_refresh_that_raises_is_logged_and_answer_stays_200
     log record billing emits, and the applied purchase still answers 200 within the bound."""
     org = await make_org(pool)
     ev = checkout_event(org, 1700)
-    port = closed_port()
+    port = refused_port()
     refusing = aioredis.Redis(
         host="127.0.0.1", port=port, socket_connect_timeout=1, retry=Retry(NoBackoff(), 0)
     )

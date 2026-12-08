@@ -43,7 +43,6 @@ from platform_m3_review2_kit import (
     TlsRedis,
     assert_start_warning_wording,
     drop_all,
-    free_port,
     make_certs,
     owner_problem,
     redis_upstream,
@@ -62,6 +61,7 @@ from psycopg import sql
 
 from loom_platform.apikeys import generate_api_key
 from loom_platform.migrate import ensure_app_login, upgrade
+from loom_platform.testing_ports import reserved_port
 
 pytestmark = [pytest.mark.postgres, pytest.mark.redis]
 
@@ -172,7 +172,7 @@ def start_gateway(roles, proxy, tls_redis, certs, tmp_path: Path) -> Iterator:
     front, redis_db = tls_redis
 
     def start(role: str) -> Gateway:
-        port = free_port()
+        port = reserved_port()  # the gateway binds both ports itself (issue #45)
         env = service_env(
             LOOM_ENV="prod",
             LOOM_DATABASE_URL=proxied_url(
@@ -189,7 +189,7 @@ def start_gateway(roles, proxy, tls_redis, certs, tmp_path: Path) -> Iterator:
             LOOM_SETTLE_SPOOL_PATH=str(tmp_path / f"spool-{role}.jsonl"),
             LOOM_GATEWAY_HOST="127.0.0.1",
             LOOM_GATEWAY_PORT=str(port),
-            LOOM_GATEWAY_METRICS_PORT=str(free_port()),
+            LOOM_GATEWAY_METRICS_PORT=str(reserved_port()),
             LOOM_USAGE_STREAM=f"loom:test:usage:{uuid.uuid4().hex[:12]}",
             LOOM_SHUTDOWN_GRACE_S="0",
             LOOM_LOG_LEVEL="INFO",

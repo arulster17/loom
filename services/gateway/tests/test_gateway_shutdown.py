@@ -10,7 +10,6 @@ import asyncio
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -35,12 +34,7 @@ from loom_bench.registry import Registry
 from loom_platform.limiter import api_key_key, org_key
 from loom_platform.pool import pool_key
 from loom_platform.testing import DEFAULT_REDIS, REDIS_ENV
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+from loom_platform.testing_ports import reserved_port
 
 
 async def _wait_ready(url: str, proc: subprocess.Popen[bytes], timeout_s: float = 30) -> None:
@@ -66,7 +60,7 @@ async def test_sigterm_mid_stream_settles_and_releases(
     models_yaml = tmp_path / "models.yaml"
     models_yaml.write_text(yaml.safe_dump(test_registry.model_dump(mode="json")))
     stream = f"loom:test:usage:{uuid.uuid4().hex}"
-    port = _free_port()
+    port = reserved_port()  # the gateway process binds both ports itself (issue #45)
     engine = FakeEngine("e1", Behavior(tokens="max", token_delay_s=0.05))
     tenant = await make_tenant(pg_url)
     env = {
@@ -78,7 +72,7 @@ async def test_sigterm_mid_stream_settles_and_releases(
         "LOOM_MODELS_YAML": str(models_yaml),
         "LOOM_GATEWAY_HOST": "127.0.0.1",
         "LOOM_GATEWAY_PORT": str(port),
-        "LOOM_GATEWAY_METRICS_PORT": str(_free_port()),
+        "LOOM_GATEWAY_METRICS_PORT": str(reserved_port()),
         "LOOM_SHUTDOWN_GRACE_S": "1",
         "LOOM_LOG_LEVEL": "WARNING",
     }

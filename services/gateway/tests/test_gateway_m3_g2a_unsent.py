@@ -14,9 +14,9 @@ import pytest
 from gateway_m3_g2a_kit import (
     ScriptBlackhole,
     assert_unavailable,
-    free_port,
     limiter_on,
     post,
+    refused_port,
     skipped,
     spy_release,
     unanswered_listener,
@@ -89,7 +89,7 @@ async def test_g2a_item1_pool_timeout_starts_no_release(stack, monkeypatch, limi
 async def test_g2a_item2_connection_refused_starts_no_release(stack, monkeypatch, limiters):
     """Done-when G2a item 2: connecting failed with connection refused (nobody listens on
     the port): the same 503, no release, reason "unsent"."""
-    lim = limiter_on(stack, f"redis://127.0.0.1:{free_port()}/0", socket_connect_timeout=2)
+    lim = limiter_on(stack, f"redis://127.0.0.1:{refused_port()}/0", socket_connect_timeout=2)
     limiters.append(lim)
     with pytest.raises(RedisConnectionError):
         await lim.redis.ping()  # test setup: the connection is refused

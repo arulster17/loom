@@ -32,6 +32,7 @@ from starlette.routing import Route
 from loom_platform.ledger import approve_org
 from loom_platform.pool import PoolState, Replica, set_pool
 from loom_platform.testing import create_api_key, create_org, create_user
+from loom_platform.testing_ports import reserved_port
 from loom_platform.usage import UsageEvent
 
 POD_TOKEN = "pod-token-test"
@@ -338,11 +339,17 @@ class TcpProxy:
     """A TCP forwarder in front of the shared Redis, to simulate an outage without
     touching the server: `stop()` refuses and drops every connection (Redis down),
     `freeze()` accepts and forwards nothing (Redis frozen), `start()` restores it on the
-    same port."""
+    same port.
+
+    The port is a `reserved_port()` (issue #45): held, never listening, until the test
+    process ends, so while the proxy is stopped nothing listens on it (a connect is
+    refused, as with Redis down) and no other socket can take it before `start()` binds
+    it again. asyncio's `start_server` sets SO_REUSEADDR on POSIX, so each start binds
+    and listens beside the hold."""
 
     def __init__(self, host: str, port: int) -> None:
         self.target = (host, port)
-        self.port = 0
+        self.port = reserved_port()
         self.frozen = False
         self._server: asyncio.Server | None = None
         self._writers: set[asyncio.StreamWriter] = set()

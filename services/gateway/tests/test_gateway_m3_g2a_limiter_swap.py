@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from gateway_m3_g2a_kit import LOCATION_KWARGS, configured_kwargs, free_port, limiter_on
+from gateway_m3_g2a_kit import LOCATION_KWARGS, configured_kwargs, limiter_on, refused_port
 
 from loom_platform.limiter import Limiter
 
@@ -75,7 +75,7 @@ async def test_swapped_limiter_changes_only_what_it_is_given(stack, limiters):
     """Overrides and the URL change only the location and the named settings; every other
     setting of the gateway's pool is kept."""
     gw = stack.gateway
-    port = free_port()
+    port = refused_port()
     lim = limiter_on(
         stack,
         f"redis://127.0.0.1:{port}/3",

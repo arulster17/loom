@@ -29,7 +29,6 @@ from billing_m3s_kit import (
     billing_client,
     body_of,
     checkout_event,
-    closed_port,
     deliver,
     ep,
     error_code,
@@ -41,6 +40,7 @@ from billing_m3s_kit import (
     make_org,
     poison,
     purchases,
+    refused_port,
     rid,
     sample,
     ungate,
@@ -248,7 +248,7 @@ async def test_a22_t14_frozen_redis_delays_the_answer_by_at_most_the_bound(pool)
 
 
 async def test_a37_stripe_health_answers_with_postgres_and_redis_unreachable():
-    port = closed_port()
+    port = refused_port()
     dead_pg = AsyncConnectionPool(f"postgresql://loom:loom@127.0.0.1:{port}/loom", open=False)
     dead_redis = aioredis.Redis(
         host="127.0.0.1", port=port, socket_timeout=1, socket_connect_timeout=1

@@ -38,7 +38,6 @@ from platform_m3_review2_kit import (
     PG_WARNING,
     REPO_ROOT,
     QuietPgProxy,
-    free_port,
     superuser_problem,
 )
 from platform_m3_review3_kit import (
@@ -59,6 +58,7 @@ from loom_platform.apikeys import hash_api_key
 from loom_platform.auth import auth_cache_key, load_auth_record, put_cached
 from loom_platform.limiter import Limiter, api_key_key, org_key, org_prefix
 from loom_platform.pool import pool_key
+from loom_platform.testing_ports import reserved_port
 
 sys.path.insert(0, str(REPO_ROOT / "services" / "gateway" / "tests"))
 from gateway_testkit import (
@@ -216,7 +216,7 @@ async def test_item5_failed_deferred_check_settles_open_stream_then_exits_2(
             url = proxied_url(proxy, dbname=dbname, user=login.name, password=password)
             async with serve(engine.app(), **mtls_server_config(pod_certs)) as engine_port:
                 await set_ready(redis_client, model, [replica("e1", engine_port)])
-                port = free_port()
+                port = reserved_port()
                 env = gateway_env(
                     rf,
                     url,
