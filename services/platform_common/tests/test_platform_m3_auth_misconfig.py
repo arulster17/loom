@@ -21,13 +21,14 @@ wording for that failure, so the test does not depend on the test server's pg_hb
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from platform_m3_auth_kit import LISTED, MISCONFIG, POOLMGR, AuthPg, misconfig_error, prod_env
-from platform_m3_review2_kit import PG_WARNING
+from platform_m3_review2_kit import PG_WARNING, held_port
 from platform_m3_review3_kit import COMMANDS, RedisFront, pg_unreachable_lines, redis_front
 from platform_m3_review_proxy import Service
 
@@ -36,6 +37,25 @@ pytestmark = [pytest.mark.redis]
 EXIT_S = 45  # a refusal takes seconds; generous for a loaded CI runner
 WARN_S = 30  # the unreachable-at-start warning (gate tests); 75 s in all with EXIT_S
 ALL_COMMANDS = {**COMMANDS, "poolmgr": POOLMGR}
+
+
+@contextlib.contextmanager
+def _started(kind: str, server: AuthPg, rf: RedisFront, tmp_path: Path) -> Iterator[Service]:
+    """The service under test, stopped when the block ends. The gateway's API and metrics
+    ports are held for it until then (`held_port`, issue #45): with `free_port`, another
+    socket on the loaded runner took the metrics port before the gateway bound it, and the
+    gateway died (`Address already in use`) right after its start warning, before Postgres
+    answered, so the gate check read that crash as "never tried Postgres"."""
+    with contextlib.ExitStack() as ports:
+        env = prod_env(kind, rf, server.url(), tmp_path)
+        if kind == "gateway":
+            env["LOOM_GATEWAY_PORT"] = str(ports.enter_context(held_port()))
+            env["LOOM_GATEWAY_METRICS_PORT"] = str(ports.enter_context(held_port()))
+        svc = Service(ALL_COMMANDS[kind], env)
+        try:
+            yield svc
+        finally:
+            svc.stop()
 
 
 @pytest.fixture
@@ -65,19 +85,18 @@ def _assert_refused(kind: str, code: int | None, out: str, named: re.Pattern[str
 def _refuses_at_start(kind: str, case: str, rf: RedisFront, tmp_path: Path) -> None:
     error, ask, named = misconfig_error(case)
     server = AuthPg(error, ask_password=ask)
-    svc = Service(ALL_COMMANDS[kind], prod_env(kind, rf, server.url(), tmp_path))
     try:
-        code = svc.wait_exit(EXIT_S)
-        out = svc.output
-        assert server.startups >= 1, f"the {kind} never reached Postgres:\n{out}"
-        _assert_refused(kind, code, out, named, case)
-        unreachable = pg_unreachable_lines(out)
-        assert unreachable == [], (
-            f"the {kind} reported the misconfiguration ({case}) as Postgres unreachable:\n"
-            f"{unreachable}"
-        )
+        with _started(kind, server, rf, tmp_path) as svc:
+            code = svc.wait_exit(EXIT_S)
+            out = svc.output
+            assert server.startups >= 1, f"the {kind} never reached Postgres:\n{out}"
+            _assert_refused(kind, code, out, named, case)
+            unreachable = pg_unreachable_lines(out)
+            assert unreachable == [], (
+                f"the {kind} reported the misconfiguration ({case}) as Postgres unreachable:\n"
+                f"{unreachable}"
+            )
     finally:
-        svc.stop()
         server.close()
 
 
@@ -101,23 +120,22 @@ def test_item2_guard_password_failure_at_start_exits_2(rf, tmp_path, kind, case)
 def _refuses_in_gate(kind: str, case: str, rf: RedisFront, tmp_path: Path) -> None:
     error, ask, named = misconfig_error(case)
     server = AuthPg(error, ask_password=ask, listening=False)
-    svc = Service(ALL_COMMANDS[kind], prod_env(kind, rf, server.url(), tmp_path))
     try:
-        warned = svc.wait_for(PG_WARNING, WARN_S)
-        assert svc.returncode is None, (
-            f"the {kind} exited ({svc.returncode}) while Postgres was unreachable at start "
-            f"(spec: start with a warning):\n{svc.output}"
-        )
-        assert warned, f"no warning about Postgres being unreachable at start:\n{svc.output}"
-        assert server.startups == 0, "reached Postgres although it refused connections"
+        with _started(kind, server, rf, tmp_path) as svc:
+            warned = svc.wait_for(PG_WARNING, WARN_S)
+            assert svc.returncode is None, (
+                f"the {kind} exited ({svc.returncode}) while Postgres was unreachable at "
+                f"start (spec: start with a warning):\n{svc.output}"
+            )
+            assert warned, f"no warning about Postgres being unreachable at start:\n{svc.output}"
+            assert server.startups == 0, "reached Postgres although it refused connections"
 
-        server.open()
-        code = svc.wait_exit(EXIT_S)
-        out = svc.output
-        assert server.startups >= 1, f"the {kind} never tried Postgres once it answered:\n{out}"
-        _assert_refused(kind, code, out, named, case)
+            server.open()
+            code = svc.wait_exit(EXIT_S)
+            out = svc.output
+            assert server.startups >= 1, f"the {kind} never tried Postgres once it answered:\n{out}"
+            _assert_refused(kind, code, out, named, case)
     finally:
-        svc.stop()
         server.close()
 
 

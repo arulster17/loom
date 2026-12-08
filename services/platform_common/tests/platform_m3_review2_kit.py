@@ -27,6 +27,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -375,6 +376,28 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+@contextlib.contextmanager
+def held_port() -> Iterator[int]:
+    """A port on 127.0.0.1 that stays reserved for a service subprocess while the block
+    runs (issue #45).
+
+    `free_port` closes its socket before the service binds the port, and in that window
+    any other socket on the runner (another xdist worker's `bind(0)`, an outgoing
+    connection's local port) can take it: the gateway then dies binding it, `OSError:
+    [Errno 98] Address already in use`. Here the socket stays bound, not listening, with
+    SO_REUSEADDR until the block ends. On Linux (the CI runners) the kernel then never
+    hands the port to a `bind(0)` or an outgoing connection, a socket without
+    SO_REUSEADDR cannot bind it, and the service's own listener, which sets SO_REUSEADDR
+    (uvicorn, `http.server` for the Prometheus endpoint), binds and listens on it."""
+    s = socket.socket()
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        yield int(s.getsockname()[1])
+    finally:
+        s.close()
 
 
 def drop_role(info: dict[str, str], name: str) -> None:
