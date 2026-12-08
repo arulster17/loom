@@ -277,14 +277,18 @@ START_LEAD_S = 0.5
 
 def _load_the_client() -> None:
     """Does the client's lazy imports (`CLIENT_IMPORTS`, as the `import` statements do),
-    so that a test that times the client takes its first time after them and times the
-    client, not a first import."""
+    then builds and closes the module's transport once: httpx imports httpcore (with h11,
+    h2 and certifi) only when a transport is built, and loads the CA bundle then. So a
+    test that times the client takes its first time after them and times the client, not
+    a first import."""
     for module, names in CLIENT_IMPORTS:
         mod = importlib.import_module(module)
         for name in names:  # an attribute of the module, else its submodule (as `from`)
             if not hasattr(mod, name):
                 importlib.import_module(f"{module}.{name}")
             getattr(mod, name)
+    data = {"url": "http://127.0.0.1", "server_name": "pod1", "token": TOKEN}
+    asyncio.run(direct.build_transport(data, 1).aclose())
 
 
 # ---------------------------------------------------------------------------- the test server
