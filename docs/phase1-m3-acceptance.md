@@ -557,7 +557,8 @@ at`, besides the new manager's pod lines. The reason given for the change (the o
 before the run): the gateway re-reads its files on its own timer, so its reload could come
 before `poolmgr started at`. In this run every reload came after `poolmgr started at` (0.9
 s after at step 1, 53.7 s at step 2, 26.6 s at step 3), and `poolmgr started at` came
-5.5-6.6 s after `render ok`, so the old check would also have held. Interim scans, each
+about 5-7 s after `render ok` (logged to the whole second), so the old check would also
+have held. Interim scans, each
 over the window from t0 and each on its first try: step 1 at about 00:38Z, step 2 at
 00:44:31Z, step 3 at 00:50:09Z. Each: delivery control `yes` on all three parts; trust
 filter 0 events; each of the four markers 0 on the gateway's stream, the manager's and the
@@ -637,7 +638,7 @@ Causes:
   attempt failed` line with the same request id (203 of 203), naming that step's old pod;
   all have `tls` null and `trust` false. The old manager's stop terminates the mock pods;
   the gateway kept routing to them, connection refused, until about when the new manager
-  marked them gone (4.1-4.3 s after the terminations): in step 1 the last 502
+  marked them gone (4.1-4.35 s after the terminations): in step 1 the last 502
   (00:34:58.810Z) came 0.7 s before the `went away` lines (00:34:59.55Z), in steps 2 and 3
   0.5-0.7 s after them (00:41:11.244Z against 00:41:10.70Z; 00:46:43.343Z against
   00:46:42.68Z); why the gateway still routed to them after those lines is not logged
@@ -647,9 +648,9 @@ Causes:
   the compose name `poolmgr`, and it fell in the second between the old manager
   container's stop (00:46:38Z) and the new one's start (00:46:39.527Z).
 - **Cut after a 200**: the gateway logs them `aborted` (00:34:55.250Z twice, 00:41:06.228
-  and .234Z, 00:46:38.288Z), 0.10-0.13 s before the manager's `terminated` lines
-  (00:34:55.380, 00:41:06.359, 00:46:38.405Z); the client counts them as HTTP 200 with the
-  error "The model server stopped responding.". Cause inferred from that timing, not
+  and .234Z, 00:46:38.288Z), 0.12-0.22 s before the manager's `terminated` line for
+  each stream's own pod; the client counts them as HTTP 200 with the error
+  "The model server stopped responding.". Cause inferred from that timing, not
   logged: streams in flight on the old pods when the old manager's stop ended them.
 - **503**: the new pods starting (`warming`; created to ready in 26 s), and step 2's 12
   `cold`; every 503 ended before its model's `ready` line. Step 2's `cold` came from

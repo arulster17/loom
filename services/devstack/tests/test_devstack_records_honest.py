@@ -15,11 +15,16 @@ network, no services), so they run anywhere, CI's flake-check included.
    on nothing.
 2. The RunPod REST v2 migration is not recorded as verified: no end-to-end smoke has
    passed (`docs/runpod-v2-migration-spec.md` §9 step 7), and each status record says so.
-3. M3 Stage B is not recorded as fully passed while a Stage B row is partly.
+3. M3 Stage B is not recorded as fully passed while a Stage B row is open, and M4's
+   prerequisite P1 as the user amended it on 2026-12-07 ("P1 as amended ... is met" or
+   "... is done") is claimed only while B7 is the only open Stage B row. The M4 spec is
+   scanned for both; its prerequisite table's Prerequisite column (the requirement text,
+   "M3 Stage B done: ..., B1-B26 passed") is left out of the full-pass scan, because it
+   states the rule and no result, while the prose and the "Where it is tracked" cell
+   (where P1's verdict is) are scanned.
 
-`docs/phase1-m4-spec.md` is not scanned here: another change owns it, and its v2 status,
-its "Done since: P1" line and its P1 row are added to these checks in the change that
-corrects them.
+`docs/phase1-m4-spec.md` is not scanned for the v2 status (2. above): another change owns
+that, and adds it to these checks in the change that corrects it.
 
 Changing a floor or a known row below goes with the evidence that changed it, in the same
 commit.
@@ -390,7 +395,14 @@ STAGE_B_RECORDS = (
     "docs/PLAN.md",
     "docs/phase1-runpod-plan.md",
     "docs/phase1-m3-acceptance.md",
+    "docs/phase1-m4-spec.md",
 )
+# Table columns that state a requirement, not a result, left out of the full-pass scan:
+# doc -> (the table's header, the column). The M4 spec's P1 row requires "M3 Stage B done:
+# ..., B1-B26 passed"; its verdict is in the "Where it is tracked" cell, which is scanned.
+REQUIREMENT_COLUMNS = {
+    "docs/phase1-m4-spec.md": ("# | Prerequisite | Where it is tracked", 1),
+}
 # Claims that M3 Stage B passed in full, each tied to Stage B: "every item passed" alone is
 # not one (the M4 rehearsal and sessions use it for their own items).
 _STAGE_B = r"(?:\bStage B\b|\bB1-B26\b|\bP1\b)"
@@ -406,8 +418,10 @@ FULL_PASS_CLAIM = re.compile(
 )
 # P1 as the user amended it on 2026-12-07 (docs/PLAN.md, Decisions, "P1 and B7"): every
 # B1-B26 item passed except B7, which may stay partly.
+# Its verbs are FULL_PASS_CLAIM's own ("met" or "done"), so the carve-out above lets no
+# claim through that the full-pass rule would have caught.
 AMENDED_P1_MET = re.compile(
-    r"\bP1 as amended\b[^.;]{0,80}?\b(?:is|was) (?:now )?met\b", re.IGNORECASE
+    r"\bP1 as amended\b[^.;]{0,80}?\b(?:is|was) (?:now )?(?:met|done)\b", re.IGNORECASE
 )
 AMENDED_P1_MAY_STAY_OPEN = {"B7"}
 # Quoted text (a rule's wording, the user's words) states no result.
@@ -416,6 +430,24 @@ QUOTED = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
 
 def full_pass_claims(text: str) -> list[str]:
     return [m.group(0) for m in FULL_PASS_CLAIM.finditer(QUOTED.sub(" ", text))]
+
+
+def stage_b_text(rel: str) -> str:
+    """The record's text, normalized, with its requirement columns (REQUIREMENT_COLUMNS)
+    blanked; a listed table that is gone fails instead of scanning less."""
+    path = ROOT / rel
+    assert path.is_file() and path.stat().st_size > 0, f"{rel} is missing or empty"
+    if rel not in REQUIREMENT_COLUMNS:
+        return normalized(path)
+    header_text, col = REQUIREMENT_COLUMNS[rel]
+    lines = path.read_text(encoding="utf-8").splitlines()
+    found = [t for t in tables(path) if t.header_text == header_text]
+    assert found, f"{rel}: the table {header_text!r} is gone: update REQUIREMENT_COLUMNS"
+    for table in found:
+        for n, row in table.rows:
+            if col < len(row):
+                lines[n - 1] = "| " + " | ".join((*row[:col], "", *row[col + 1 :])) + " |"
+    return " ".join("\n".join(lines).split())
 
 
 def test_full_pass_detector_is_tied_to_stage_b() -> None:
@@ -444,8 +476,27 @@ def test_full_pass_detector_is_tied_to_stage_b() -> None:
         "P1 as written is not met",
     ):
         assert not full_pass_claims(fine), fine
-    assert AMENDED_P1_MET.search("so P1 as amended by the user on 2026-12-07 is met")
+    for amended in (
+        "so P1 as amended by the user on 2026-12-07 is met",
+        "so M4's P1 as amended by the user on 2026-12-07 is done",
+        "P1 as amended on 2026-12-07 was done",
+        "with B20's pass P1 as amended is now met",
+    ):
+        # Out of the full-pass rule, so the amended rule must catch it (the same verbs).
+        assert not full_pass_claims(amended), amended
+        assert AMENDED_P1_MET.search(amended), amended
     assert not AMENDED_P1_MET.search("P1 as amended: the B1-B26 items must pass")
+    assert not AMENDED_P1_MET.search("P1 as amended is not met")
+
+
+def test_requirement_columns_are_left_out_and_only_they() -> None:
+    raw = full_pass_claims(normalized(ROOT / "docs/phase1-m4-spec.md"))
+    assert raw, "the M4 spec's P1 requirement text no longer reads as a claim: drop it"
+    text = stage_b_text("docs/phase1-m4-spec.md")
+    assert "B1-B26 passed" not in text
+    # The verdict cell and the prose are still scanned.
+    assert "Met as amended (2026-12-08)" in text
+    assert "so P1 as amended by the user on 2026-12-07 is met" in text
 
 
 def stage_b_open_rows() -> list[str]:
@@ -462,12 +513,11 @@ def test_stage_b_not_recorded_as_fully_passed_while_a_row_is_open(rel: str) -> N
     open_rows = stage_b_open_rows()
     if not open_rows:
         return
-    text = normalized(ROOT / rel)
-    claims = full_pass_claims(text)
+    claims = full_pass_claims(stage_b_text(rel))
     assert not claims, f"M3 Stage B rows {open_rows} are not passed, yet {rel} says {claims}"
 
 
-@pytest.mark.parametrize("rel", (*STAGE_B_RECORDS, "docs/phase1-m4-spec.md"))
+@pytest.mark.parametrize("rel", STAGE_B_RECORDS)
 def test_amended_p1_met_only_while_b7_is_the_only_open_row(rel: str) -> None:
     open_rows = set(stage_b_open_rows())
     text = QUOTED.sub(" ", normalized(ROOT / rel))
