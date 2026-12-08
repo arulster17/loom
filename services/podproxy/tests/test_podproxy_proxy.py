@@ -15,6 +15,7 @@ from podproxy_testlib import POD, client_ssl, gateway_client, pod_ext, serve_asg
 
 from loom_bench.mock.config import MockConfig
 from loom_bench.mock.server import create_app
+from loom_platform import testing_ports
 from loom_podproxy.proxy import ProxyConfig, parse_networks
 
 CHAT = "/v1/chat/completions"
@@ -355,9 +356,7 @@ async def test_engine_lost_mid_stream_is_not_a_clean_end(certs, aborting_engine,
 
 
 async def test_health_is_503_when_engine_is_down(certs, start_proxy):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        dead_port = s.getsockname()[1]
+    dead_port = testing_ports.refused_port()  # held, never listening: always refused
     _, port = await start_proxy(dead_port)
     async with gateway_client(certs, port) as http:
         health = await http.get("/health", headers=auth(certs), extensions=pod_ext())
@@ -372,9 +371,8 @@ async def test_health_is_503_when_engine_is_down(certs, start_proxy):
 
 def test_cli_serves(certs, tmp_path):
     with serve_asgi(create_app(MockConfig(models=["m"], time_scale=0.001))) as engine_port:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        # Held in this process; the proxy's listener (SO_REUSEADDR) binds beside the hold.
+        port = testing_ports.reserved_port()
         cmd = [
             sys.executable,
             "-m",
