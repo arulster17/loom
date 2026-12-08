@@ -109,9 +109,13 @@ jobs:
       # checked against config/serving-artifacts.lock (--check exits 1 on a mismatch). It
       # goes into the deploy bundle at podproxy/<file>; the manifest's podproxy_bundle names
       # it, and loom-deploy renders it for the m4-* serving modes (LOOM_POOLMGR_PROXY_BUNDLE).
+      # The builder fetches each wheel once with no retry, so the locked wheels are first
+      # downloaded into its cache with bounded retries, each stored only when its sha256 is
+      # uv.lock's (scripts/prefetch_podproxy_wheels.py); the builder re-hashes them.
       - name: Pod proxy bundle
         run: |
           set -euo pipefail
+          PYTHONPATH=services/podproxy/src python3 scripts/prefetch_podproxy_wheels.py
           PYTHONPATH=services/podproxy/src python3 -m loom_podproxy.bundle --check --out out/podproxy
           read -r file want < <(python3 -c 'import tomllib; d = tomllib.load(open("config/serving-artifacts.lock", "rb"))["podproxy-bundle"]; print(d["file"], d["sha256"])')
           echo "$want  out/podproxy/$file" | sha256sum --check

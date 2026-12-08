@@ -222,6 +222,12 @@ jobs:
   # The pinned pod proxy bundle (docs/phase1-m2-spec.md §9): rebuilt from `git archive
   # HEAD` and the locked wheels (downloaded), it must match config/serving-artifacts.lock.
   # Its own job: it needs the network, the main test job does not.
+  # The builder fetches each wheel once with no retry, so the locked wheels are first
+  # downloaded into its cache by scripts/prefetch_podproxy_wheels.py: every wheel on every
+  # run (no actions/cache, so a wheel gone upstream still fails here), up to 4 tries each,
+  # stored only when its sha256 is uv.lock's. The builder re-hashes each cached file
+  # against uv.lock, and the network tests read the same cache. Run as images.yml runs it
+  # (the runner's python3, standard library only), so CI also proves that works.
   podproxy-bundle:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -229,6 +235,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --frozen
+      - name: Download the locked wheels (retried, checked against uv.lock)
+        run: PYTHONPATH=services/podproxy/src python3 scripts/prefetch_podproxy_wheels.py
       - run: uv run loom-podproxy-bundle --check --out "$RUNNER_TEMP/podproxy-bundle"
       - run: >-
           uv run pytest -q -m network services/podproxy/tests/test_podproxy_bundle.py
@@ -386,6 +394,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --frozen
+      # The test's image is pinned by digest, so a retried pull fetches the same bytes;
+      # only the pull is retried (scripts/ci_retry.sh), never the test.
+      - name: Pull the test's digest-pinned image (retried)
+        run: |
+          image=$(python3 - <<'EOF'
+          import ast
+          path = "services/poolmgr/tests/test_poolmgr_scripts_pod_root.py"
+          tree = ast.parse(open(path, encoding="utf-8").read())
+          found = [
+              ast.literal_eval(node.value)
+              for node in tree.body
+              if isinstance(node, ast.Assign)
+              and [getattr(t, "id", None) for t in node.targets] == ["IMAGE"]
+          ]
+          assert len(found) == 1 and "@sha256:" in found[0], f"{path}: IMAGE {found}"
+          print(found[0])
+          EOF
+          )
+          sh scripts/ci_retry.sh docker pull "$image"
       - run: uv run pytest -q -m podroot services/poolmgr/tests/test_poolmgr_scripts_pod_root.py
 
   # The M3 Terraform stacks (docs/phase1-m3-spec.md §5.5, A1, A11), checked with no AWS
@@ -442,13 +469,21 @@ jobs:
             echo "::error::inline ignore comments in $STACK: fix the finding, or triage it in the PR (A11)"
             exit 1
           fi
+      # Fetches retried by scripts/ci_retry.sh (4 tries, 15/30/45 s apart), each of a
+      # pinned thing, so every try gets the same bytes: the two images (by digest), the
+      # AWS ruleset (`tflint --init`: version 0.50.0, checked by tflint against its signed
+      # checksums) and the accepted tree (a fixed SHA). The checks are never retried.
+      - name: Pull the digest-pinned tflint and trivy images (retried)
+        run: |
+          sh "$GITHUB_WORKSPACE/scripts/ci_retry.sh" docker pull "$TFLINT_IMAGE"
+          sh "$GITHUB_WORKSPACE/scripts/ci_retry.sh" docker pull "$TRIVY_IMAGE"
       - name: tflint
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           docker run --rm -e GITHUB_TOKEN -v "$GITHUB_WORKSPACE:/repo:ro" -w "/repo/$STACK"
           --entrypoint /bin/sh "$TFLINT_IMAGE" -c
-          'tflint --init --config /repo/.github/terraform/tflint.hcl
+          'sh /repo/scripts/ci_retry.sh tflint --init --config /repo/.github/terraform/tflint.hcl
           && tflint --config /repo/.github/terraform/tflint.hcl'
       - name: trivy config
         run: >-
@@ -465,7 +500,7 @@ jobs:
       - name: trivy findings per resource against the pin (no ignore file)
         run: |
           accepted=2a52a13b44466b7db4595a25b8ec3aad6f0cfb71
-          git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth 1 origin "$accepted"
+          sh "$GITHUB_WORKSPACE/scripts/ci_retry.sh" git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth 1 origin "$accepted"
           mkdir -p "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/trivy"
           git -C "$GITHUB_WORKSPACE" archive "$accepted" "$STACK" | tar -x -C "$RUNNER_TEMP/accepted"
           scan() {
