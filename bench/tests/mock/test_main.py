@@ -1,4 +1,3 @@
-import socket
 import subprocess
 import sys
 import time
@@ -7,6 +6,7 @@ import httpx
 import pytest
 
 from loom_bench.mock.config import MockConfig
+from loom_platform.testing_ports import reserved_port
 
 
 def test_config_from_yaml(tmp_path):
@@ -22,9 +22,7 @@ def test_config_from_yaml(tmp_path):
 def test_module_entry_point_serves(tmp_path):
     config = tmp_path / "mock.yaml"
     config.write_text("models: [cli-model]\ntime_scale: 0.001\n")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = reserved_port()  # held; uvicorn's listener (SO_REUSEADDR) binds beside it
     cmd = [sys.executable, "-m", "loom_bench.mock", "--port", str(port), "--config", str(config)]
     proc = subprocess.Popen([*cmd, "--log-level", "warning"])
     try:

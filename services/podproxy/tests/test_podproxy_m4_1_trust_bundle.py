@@ -21,7 +21,6 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import ssl
 import subprocess
 import sys
@@ -35,6 +34,7 @@ from cryptography.hazmat.primitives import serialization
 from podproxy_testlib import POD, Upstream, pod_ext
 
 from loom_devstack.devcerts import Issued, issue, make_ca, write_issued
+from loom_platform.testing_ports import reserved_port
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="SIGHUP is POSIX only")
 
@@ -43,12 +43,6 @@ SAME_NAME = "Loom pod CA"
 
 def pem(issued: Issued) -> bytes:
     return issued.cert.public_bytes(serialization.Encoding.PEM)
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _proxy_command() -> list[str]:
@@ -74,7 +68,7 @@ class Pod:
         self.write_client_ca(self.a, self.b)
         self.token = secrets.token_urlsafe(24)
         (self.dir / "token").write_text(self.token + "\n")
-        self.port = _free_port()
+        self.port = reserved_port()  # held; the proxy (SO_REUSEADDR) binds beside it
         self.log_path = root / "proxy.log"
         self._log = self.log_path.open("wb")
         env = {k: v for k, v in os.environ.items() if not k.startswith("LOOM_POD")}

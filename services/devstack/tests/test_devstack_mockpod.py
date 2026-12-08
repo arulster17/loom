@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import signal
-import socket
 import ssl
 import subprocess
 import sys
@@ -13,12 +12,7 @@ from loom_bench.registry import load_registry
 from loom_devstack.devcerts import ensure_dev_certs
 from loom_devstack.mockpod import ENGINE_PROFILES, engine_config, healthcheck
 from loom_platform.pricing import servable
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+from loom_platform.testing_ports import reserved_port
 
 
 def test_engine_profiles_cover_servable_models():
@@ -31,7 +25,9 @@ def test_engine_profiles_cover_servable_models():
 
 def test_mock_pod_serves_over_mtls_only(tmp_path):
     ensure_dev_certs(tmp_path, ("mock-pod-9",))
-    port, engine_port = free_port(), free_port()
+    # Both held in this process and distinct; the engine (uvicorn, 127.0.0.1) and the
+    # proxy (0.0.0.0) set SO_REUSEADDR and bind beside the holds.
+    port, engine_port = reserved_port(), reserved_port()
     cmd = [
         sys.executable,
         "-m",

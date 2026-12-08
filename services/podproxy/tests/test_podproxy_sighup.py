@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from podproxy_testlib import POD, Upstream, pod_ext
 
 from loom_devstack.devcerts import Issued, issue, make_ca, write_issued
+from loom_platform.testing_ports import reserved_port
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="SIGHUP is POSIX only")
 
@@ -100,12 +101,6 @@ class Files:
         return ctx
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
 def _proxy_command() -> list[str]:
     script = shutil.which("loom-podproxy", path=str(Path(sys.executable).parent))
     return [script] if script else [sys.executable, "-m", "loom_podproxy.proxy"]
@@ -114,7 +109,9 @@ def _proxy_command() -> list[str]:
 class ProxyProcess:
     def __init__(self, files: Files, upstream_port: int, log: Path, allow_file: bool) -> None:
         self.files = files
-        self.port = _free_port()
+        # Held in this process until it ends; the proxy's listener (SO_REUSEADDR) binds
+        # beside the hold.
+        self.port = reserved_port()
         self.log_path = log
         args = [
             *_proxy_command(),
