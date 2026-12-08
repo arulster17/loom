@@ -5,8 +5,10 @@
   a real `loom-podproxy` in front of it, both subprocesses, set up by the manager's own
   create/bootstrap code (the SSH steps replaced by direct file writes). The pod answers
   over mTLS with the manager's client certificate and the token it delivered, and
-  refuses a wrong token and a client without a certificate. `terminate` stops both
-  processes. `no_capacity` makes a create raise `NoCapacity`.
+  refuses a wrong token and a client without a certificate; both serve beside the
+  backend's reservations of their ports. `terminate` stops both processes and closes
+  the reservations (more in test_poolmgr_local_ports.py). `no_capacity` makes a create
+  raise `NoCapacity`.
 - `loom-poolmgr local-capacity off|on` (admin queue) switches that from outside: off,
   a woken model goes `unavailable` / `no_capacity`; on, it comes up.
 - `extra_allow` (`LOOM_POOLMGR_ALLOW_CIDRS`): added to every pod's proxy allowlist
@@ -204,6 +206,13 @@ async def test_a_local_pod_is_engine_plus_proxy_over_mtls_and_terminate_stops_bo
         [replica] = pool.replicas
         port = int(replica.url.rsplit(":", 1)[1])
         assert replica.url.startswith("https://")
+        # The proxy and the engine serve beside the backend's reservations of their ports
+        # (`loom_poolmgr.local._reserve`), held open from create until terminate.
+        pod = local.pods[replica.id]
+        assert pod.proxy_port == port and pod.engine_port != port
+        assert pod.proxy_hold is not None and pod.proxy_hold.getsockname()[1] == port
+        assert pod.engine_hold is not None
+        assert pod.engine_hold.getsockname()[1] == pod.engine_port
 
         client = env.client()
         assert (await proxy_get(client, replica, "/health")).status_code == 200
@@ -226,6 +235,7 @@ async def test_a_local_pod_is_engine_plus_proxy_over_mtls_and_terminate_stops_bo
         assert alive(proxy_pid) and alive(engine_pid)
         await local.terminate(replica.id)
         await eventually(lambda: not alive(proxy_pid) and not alive(engine_pid))
+        assert pod.proxy_hold.fileno() == -1 and pod.engine_hold.fileno() == -1
         assert refused(port)
         assert replica.id not in {p.pod_id for p in await local.list()}
         await local.terminate(replica.id)  # idempotent

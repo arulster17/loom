@@ -7,7 +7,8 @@ manager delivers, both subprocesses of the manager. `LocalServing` is the
 exec protocol of `loom_poolmgr.bootstrap` without SSH: it writes the delivered files
 into the pod's directory and starts (or SIGHUPs) the proxy, starts the engine for
 serve_engine, and records serve_lease's epoch. The create, health, drain, idle and pool
-hash code in the manager is the same as for RunPod.
+hash code in the manager is the same as for RunPod. The backend holds each pod's proxy and
+engine ports from `create` until the pod is dropped (`_reserve`).
 
 `cold_start_s` (`LOOM_POOLMGR_LOCAL_COLD_START_S`) delays a pod's `RUNNING` status, as
 an image pull would. `no_capacity` makes every create raise `NoCapacity` (the
@@ -84,10 +85,36 @@ _HEREDOC_START = "<<'LOOM_RUN_EOF'\n"
 _HEREDOC_END = "\nLOOM_RUN_EOF\n"
 
 
-def _free_port(bind: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((bind, 0))
-        return int(s.getsockname()[1])
+def _reserve(bind: str) -> socket.socket:
+    """A port for a pod's proxy or engine, held from `create` until the pod is dropped
+    (`_LocalPod.release_ports`): a socket bound to (`bind`, 0) without SO_REUSEADDR, so
+    the kernel never picks a port another socket holds, then marked SO_REUSEADDR, never
+    listening. The port number is its `getsockname()`.
+
+    A port picked by `bind(0)` and released before the process binds it is free in the
+    ephemeral range until then: any `bind(0)` or outgoing connection on the machine can
+    take it meanwhile (issue #45). Held, it cannot: on Linux, `bind(0)` and `connect()`
+    never return a port a bound socket holds, and a socket without SO_REUSEADDR cannot bind
+    it. The pod's processes set SO_REUSEADDR before their bind, so they bind and listen
+    beside the hold: the proxy (`loom_podproxy.proxy.PodProxy.start`) and the mock engine
+    (uvicorn's `loop.create_server(host=..., port=...)`, whose `reuse_address` defaults to
+    on for POSIX). The proxy and the engine of one pod hold their ports at the same time,
+    so the two never get the same port, and the engine's port stays held while it is
+    stopped and started again (the control script's `kill -KILL`, then a new launch).
+
+    The bind-beside rules are Linux's (checked on CI by
+    services/platform_common/tests/test_platform_m3_held_port.py, R3, R4, R6 and R7);
+    Windows gives SO_REUSEADDR another meaning. The local backend runs in compose (Linux).
+    The socket is not inherited by the pod's subprocesses (Python's sockets are
+    non-inheritable)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((bind, 0))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
 
 
 @dataclass
@@ -113,6 +140,17 @@ class _LocalPod:
     engine: subprocess.Popen[bytes] | None = None
     jobs: dict[str, _Job] = field(default_factory=dict)
     lease_epoch: int | None = None
+    # The reservations (`_reserve`) that hold `proxy_port` and `engine_port` from
+    # `create` until the pod is dropped; None for a pod made without them (tests).
+    proxy_hold: socket.socket | None = None
+    engine_hold: socket.socket | None = None
+
+    def release_ports(self) -> None:
+        """Close both reservations (idempotent): once the pod's processes are stopped, on
+        every path that drops the pod."""
+        for hold in (self.proxy_hold, self.engine_hold):
+            if hold is not None:
+                hold.close()
 
 
 class LocalServing:
@@ -166,18 +204,30 @@ class LocalServing:
         if not POD_NAME_RE.match(name):
             raise ValueError(f"not a serving pod name: {name!r}")
         pod_id = f"local{secrets.token_hex(6)}"
-        pod = _LocalPod(
-            pod_id=pod_id,
-            name=name,
-            env=dict(env),
-            created_at=self.clock(),
-            ssh_port=next(self._ssh_ports),
-            proxy_port=_free_port(self.bind),
-            engine_port=_free_port("127.0.0.1"),
-            dir=self.root / pod_id,
-        )
-        pod.dir.mkdir(parents=True, mode=0o700)
-        self.pods[pod_id] = pod
+        created_at = self.clock()
+        ssh_port = next(self._ssh_ports)
+        # Both ports stay held until the pod is dropped (`_reserve`); a create that fails
+        # after reserving closes what it reserved.
+        with contextlib.ExitStack() as undo:
+            proxy_hold = _reserve(self.bind)
+            undo.callback(proxy_hold.close)
+            engine_hold = _reserve("127.0.0.1")
+            undo.callback(engine_hold.close)
+            pod = _LocalPod(
+                pod_id=pod_id,
+                name=name,
+                env=dict(env),
+                created_at=created_at,
+                ssh_port=ssh_port,
+                proxy_port=int(proxy_hold.getsockname()[1]),
+                engine_port=int(engine_hold.getsockname()[1]),
+                dir=self.root / pod_id,
+                proxy_hold=proxy_hold,
+                engine_hold=engine_hold,
+            )
+            pod.dir.mkdir(parents=True, mode=0o700)
+            self.pods[pod_id] = pod
+            undo.pop_all()  # the pod keeps both until `terminate`
         log.info("local pod %s (%s) created", pod_id, name)
         return self._info(pod)
 
@@ -194,7 +244,10 @@ class LocalServing:
             return
         # The proxy and the engine stop together: shutdown time stays one stop's.
         procs = [p for p in (pod.proxy, pod.engine) if p is not None]
-        await asyncio.to_thread(_stop_all, procs)
+        try:
+            await asyncio.to_thread(_stop_all, procs)
+        finally:
+            pod.release_ports()  # the pod is dropped: its ports are no longer held
         archived = await asyncio.to_thread(self._archive_proxy_log, pod)
         if archived:
             shutil.rmtree(pod.dir, ignore_errors=True)
