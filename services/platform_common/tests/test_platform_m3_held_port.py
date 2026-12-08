@@ -21,9 +21,10 @@ These tests check what the module relies on to close both:
 - R4: a SO_REUSEADDR listener on 0.0.0.0 binds and serves beside a 127.0.0.1 hold;
 - R5: a `refused_port` refuses connections, and no socket, with SO_REUSEADDR or without,
   can bind it;
-- R6: a port held by a bound, non-listening SO_REUSEADDR socket is never returned by a
-  `bind(0)` (with SO_REUSEADDR or without) nor picked by a `connect()` (the rule that
-  lets a socket bound to port 0 and kept open stand in for a reservation);
+- R6: a port held by a bound, non-listening SO_REUSEADDR socket, marked before its bind
+  or after it, is never returned by a `bind(0)` (with SO_REUSEADDR or without) nor picked
+  by a `connect()` (the rule that lets a socket bound to port 0 and kept open stand in
+  for a reservation);
 - R7: uvloop's `loop.create_server(host, port)` and a uvicorn `Server` (the gateway's
   loop="uvloop", http="httptools") bind and serve beside a hold;
 - the allocator: each number handed out once, inside this worker's block, a held port
@@ -378,11 +379,16 @@ def test_r6_bind0_never_returns_a_port_held_by_a_bound_reuseaddr_socket():
 
     Decisive for the probes with SO_REUSEADDR, the shape of a server socket bound to port
     0 (both sockets SO_REUSEADDR and the hold not listening, so an explicit bind could
-    share the port): Linux's autobind starts at a random port of the parity opposite to
-    the range's start and tries that half first, where the holds sit too (about 2,000 of
-    some 14,000 ports), so if autobind shared ports as an explicit bind does, about one
-    probe in seven, near 280, would land on a held port. The probes without SO_REUSEADDR
-    (a plain `bind(0)`) check that autobind skips bound ports at all."""
+    share the port). An estimate from Linux's `inet_csk_find_open_port`: a `bind(0)` tries
+    ports of the parity opposite to the range's start (odd for the default 32768) from a
+    random offset, and a socket with SO_REUSEADDR at its bind searches only the lower
+    half of the range first. For 32768-60999 that is the odd ports of 32768-46883, about
+    7,058 ports. The 1,000 holds marked before their bind all sit there; the 1,000 marked
+    after it searched the odd ports of the whole range, so about half of them, near 500,
+    sit there too: about 1,500 held of 7,058, one in five. If autobind shared ports as an
+    explicit bind does, about one probe with SO_REUSEADDR in five, near 400 of 2,000,
+    would land on a held port. The probes without SO_REUSEADDR (a plain `bind(0)`) check
+    only that autobind skips bound ports at all."""
     _ensure_fds(R6_HOLDS + 64)
     low, high = ephemeral_port_range()
     with _closing_all() as holds:
@@ -416,10 +422,16 @@ R6_CONNECTS = 400
 
 
 @linux_only
-def test_r6_connect_never_picks_a_port_held_by_a_bound_socket():
+@pytest.mark.parametrize("reuseaddr_set", ["before_bind", "after_bind"])
+def test_r6_connect_never_picks_a_port_held_by_a_bound_socket(reuseaddr_set):
     """Sockets bound explicitly (SO_REUSEADDR, not listening) on every port they can bind
     in a contiguous stretch of 2,000 in the ephemeral range, even and odd; then 400
     connections, each to its own listener: none may get a held port as its local port.
+
+    Both shapes of hold: SO_REUSEADDR set before the bind, and set after a bind without
+    it, the way `reserve_port` (and so `reserved_port` and `held_port`) makes its holds.
+    The kernel records the two differently (a bind without SO_REUSEADDR leaves the port's
+    bind bucket marked as not shareable), so each is tested on its own.
 
     Decisive: Linux starts each connect's search at a port of the range start's parity
     (even for the default 32768), picked through a keyed hash of the destination, so with
@@ -436,17 +448,23 @@ def test_r6_connect_never_picks_a_port_held_by_a_bound_socket():
         held: set[int] = set()
         for port in range(start, start + R6_STRETCH):
             s = socket.socket()
-            # SO_REUSEADDR before the bind: a port another test has just been handed (a
-            # `bind(0)` closed again) and whose service binds it with SO_REUSEADDR can
-            # still be bound and listened on beside this hold while the test runs.
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # The kernel reads SO_REUSEADDR at each conflict check, so in both shapes a
+            # service that binds a port in the stretch with SO_REUSEADDR (another test's
+            # `bind(0)` number, closed again) can still bind and listen beside this hold
+            # once it is marked. The shapes differ in what the hold itself can bind: only
+            # one marked before its bind can bind beside a TIME_WAIT or another
+            # SO_REUSEADDR socket; those ports are skipped in the other shape.
+            if reuseaddr_set == "before_bind":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind(("127.0.0.1", port))
             except OSError as e:
                 s.close()
                 if e.errno == errno.EADDRINUSE:
-                    continue  # a listener, or a socket without SO_REUSEADDR: skip it
+                    continue  # a port this hold cannot bind beside: skip it
                 raise
+            if reuseaddr_set == "after_bind":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             holds.append(s)
             assert s.getsockname()[1] == port
             held.add(port)
