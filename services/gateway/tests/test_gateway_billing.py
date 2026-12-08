@@ -15,6 +15,7 @@ import pytest
 from gateway_m3_kit import wait_until
 from gateway_testkit import HIGH_LIMITS, replica, set_ready
 
+from loom_platform import errors
 from loom_platform.limiter import org_key
 from loom_platform.pool import Replica
 from loom_platform.pricing import Price, cost_micros
@@ -303,21 +304,33 @@ async def test_plain_http_replica_is_never_used_outside_dev(make_stack):
 # ------------------------------------------------------------------ revocation
 
 
-async def _poll_until(stack, key: str, status: int, limit_s: float) -> float:
-    """Seconds until a request with `key` gets `status`."""
-    t0 = time.monotonic()
-    async with httpx.AsyncClient() as c:
-        while time.monotonic() - t0 < limit_s:
-            r = await c.post(
-                f"{stack.url}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"model": stack.small, "messages": MESSAGES, "max_tokens": 1},
-            )
-            if r.status_code == status:
-                return time.monotonic() - t0
-            assert r.status_code == 200, r.text
-            await asyncio.sleep(0.05)
+async def _auth_refuses(stack, key: str, status: int, t0: float, limit_s: float) -> float:
+    """Seconds from `t0` until the gateway refuses `key` with `status`.
+
+    The gateway runs in this event loop, so this calls its Authenticator's `authenticate`
+    (the first thing every request does, `app.py`) directly, every 10 ms, and returns
+    when a call that refused the key had returned: when the gateway stopped accepting
+    the key, to within one probe. Polling with whole requests instead (issue #69) also
+    counted each accepted poll's round trip through the gateway and the engine, and the
+    refusing request's own, which under `-n auto` CPU load passed 1 s by themselves."""
+    authorization = f"Bearer {key}"
+    while time.monotonic() - t0 < limit_s:
+        try:
+            await stack.gateway.auth.authenticate(authorization)
+        except errors.ApiError as e:
+            assert e.status == status, e
+            return time.monotonic() - t0
+        await asyncio.sleep(0.01)
     raise AssertionError(f"still not {status} after {limit_s} s")
+
+
+async def _refused_request(stack, key: str) -> httpx.Response:
+    async with httpx.AsyncClient() as c:
+        return await c.post(
+            f"{stack.url}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": stack.small, "messages": MESSAGES, "max_tokens": 1},
+        )
 
 
 async def _revoke(pg_url: str, sql: str, arg: uuid.UUID) -> None:
@@ -335,10 +348,15 @@ async def test_revoked_key_fails_within_5s(make_stack, listen):
     await client.chat.completions.create(model=stack.small, messages=MESSAGES, max_tokens=1)
     await client.chat.completions.create(model=stack.small, messages=MESSAGES, max_tokens=1)
     await _revoke(stack.pg_url, "UPDATE api_keys SET revoked_at = now() WHERE id = %s", t.key_id)
-    elapsed = await _poll_until(stack, t.key, 401, 6.0)
-    assert elapsed < 5.0
+    t0 = time.monotonic()
+    refused_s = await _auth_refuses(stack, t.key, 401, t0, 6.0)
+    assert refused_s < 5.0
     if listen:
-        assert elapsed < 1.0  # the NOTIFY dropped the cached record at once
+        assert refused_s < 1.0  # the NOTIFY dropped the cached record at once
+    # A request now gets the refusal, within 5 s of the commit (contracts §6).
+    r = await _refused_request(stack, t.key)
+    assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_api_key", r.text
+    assert time.monotonic() - t0 < 5.0
     # Other keys are untouched.
     await stack.openai(other).chat.completions.create(
         model=stack.small, messages=MESSAGES, max_tokens=1
@@ -351,8 +369,13 @@ async def test_suspended_org_fails_within_5s(stack):
         model=stack.small, messages=MESSAGES, max_tokens=1
     )
     await _revoke(stack.pg_url, "UPDATE orgs SET status = 'suspended' WHERE id = %s", t.org_id)
-    elapsed = await _poll_until(stack, t.key, 403, 6.0)
-    assert elapsed < 1.0
+    t0 = time.monotonic()
+    refused_s = await _auth_refuses(stack, t.key, 403, t0, 6.0)
+    assert refused_s < 1.0  # the NOTIFY dropped the org's cached records at once
+    # A request now gets the refusal, within 5 s of the commit (contracts §6).
+    r = await _refused_request(stack, t.key)
+    assert r.status_code == 403 and r.json()["error"]["code"] == "org_suspended", r.text
+    assert time.monotonic() - t0 < 5.0
 
 
 # ------------------------------------------------------------------ tenants
