@@ -8,9 +8,11 @@ file and the stop marker, and what it prints (never the token or a request's tex
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -35,13 +37,24 @@ def _event(obj: Any) -> bytes:
 class Server:
     """An HTTP/1.1 server on 127.0.0.1 in its own thread: chat streams with usage on
     every chunk, `[DONE]`, the chunked terminator, keep-alive. `refuse_salt` answers 400
-    to a body with `cache_salt`. Records accepted connections, headers and bodies."""
+    to a body with `cache_salt`. Records accepted connections, headers and bodies.
+
+    Leaving the `with` block shuts it down completely: the listener closed, every
+    connection's handler finished (a handler still waiting on its connection, as a
+    kept-alive one whose client has gone but whose EOF the loop has not yet delivered, is
+    cancelled, and its `finally` closes the connection), every connection closed, the loop
+    closed and the thread ended. A thread that has not ended, a failed shutdown or a
+    handler that died of an unexpected exception fails the test there, unless the block
+    already raised (that exception is the test's failure and goes on unchanged)."""
 
     def __init__(self, *, refuse_salt: bool = False) -> None:
         self.refuse_salt = refuse_salt
         self.accepted = 0
         self.bodies: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
+        self.handlers: list[asyncio.Task[None]] = []  # one per accepted connection
+        self.transports: list[asyncio.BaseTransport] = []
+        self.error: BaseException | None = None  # the server thread's own failure
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.port = 0
@@ -50,11 +63,20 @@ class Server:
     def __enter__(self) -> Server:
         self.thread.start()
         assert self.ready.wait(10)
+        if self.error is not None:  # the server did not start
+            raise self.error
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(10)
+        if exc_type is not None:
+            return  # the block's own exception is the test's failure
+        assert not self.thread.is_alive(), "the test server's loop did not shut down"
+        if self.error is not None:
+            raise self.error
+        failed = [t.exception() for t in self.handlers if not t.cancelled() and t.exception()]
+        assert not failed, f"a connection handler failed: {failed!r}"
 
     @property
     def url(self) -> str:
@@ -62,14 +84,41 @@ class Server:
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
-        server = self.loop.run_until_complete(asyncio.start_server(self._handle, "127.0.0.1", 0))
-        self.port = server.sockets[0].getsockname()[1]
-        self.ready.set()
-        self.loop.run_forever()
+        try:
+            server = self.loop.run_until_complete(
+                asyncio.start_server(self._handle, "127.0.0.1", 0)
+            )
+            self.port = server.sockets[0].getsockname()[1]
+            self.ready.set()
+            self.loop.run_forever()
+            self.loop.run_until_complete(self._shutdown(server))
+        except BaseException as e:  # raised by __exit__ in the test's thread
+            self.error = e
+        finally:
+            self.loop.close()
+            asyncio.set_event_loop(None)
+            self.ready.set()  # a failed start is told at once, not after the wait
+
+    async def _shutdown(self, server: asyncio.Server) -> None:
+        """Runs once `stop` has ended `run_forever`; a handler may then be finished, or
+        suspended in a read or a write (its wake-up possibly already due). Each one not
+        finished is cancelled and awaited, until none is left (a connection accepted
+        while stopping gets its handler late), so each ran its `finally`; then
+        `wait_closed` returns once every connection's transport is closed."""
         server.close()
+        me = asyncio.current_task()
+        while pending := asyncio.all_tasks() - {me}:
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        await server.wait_closed()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.accepted += 1
+        me = asyncio.current_task()
+        assert me is not None
+        self.handlers.append(me)
+        self.transports.append(writer.transport)
         try:
             while True:
                 head = (await reader.readuntil(b"\r\n\r\n")).decode()
@@ -145,6 +194,60 @@ def rep_data(url: str, n: int = 12, **over: Any) -> dict[str, Any]:
 
 
 RUN_ID = "c10-0123456789abcdef"
+
+
+# ---------------------------------------------------------------------------- the test server
+
+
+@pytest.mark.parametrize("client_closes_first", [False, True])
+def test_the_server_shuts_down_with_a_kept_alive_connection(client_closes_first: bool) -> None:
+    """One request on a kept-alive connection, then the block ends with the connection
+    still open (its handler waits for the next request, and nothing but the shutdown can
+    end it) or just closed by the client (its handler may not have seen the EOF yet).
+    Either way nothing of the server is left after the block: no handler pending to be
+    destroyed later by the garbage collector on a closed loop, no connection open."""
+    body = json.dumps(request(0)["payload"]).encode()
+    with contextlib.ExitStack() as stack, Server() as srv:
+        sock = stack.enter_context(socket.create_connection(("127.0.0.1", srv.port), 10))
+        sock.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nhost: pod1\r\n"
+            + f"content-length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        got = b""
+        while not got.endswith(b"data: [DONE]\n\n\r\n0\r\n\r\n"):
+            chunk = sock.recv(65536)
+            assert chunk, got
+            got += chunk
+        assert got.startswith(b"HTTP/1.1 200 OK\r\n")
+        if client_closes_first:
+            sock.close()
+        # Leaving the block: the server shuts down first, then the stack closes the
+        # client's socket (when it is still open).
+    assert srv.accepted == len(srv.handlers) == len(srv.transports) == 1
+    assert len(srv.bodies) == 1 and srv.bodies[0]["messages"]
+    assert all(t.done() for t in srv.handlers), srv.handlers
+    assert all(t.is_closing() for t in srv.transports)
+    assert not srv.thread.is_alive() and srv.loop.is_closed()
+
+
+def test_the_server_tells_a_failed_handler_and_keeps_the_blocks_own_failure() -> None:
+    """A handler that died of an unexpected exception fails the test when the block ends
+    (before, the loop only logged it); an exception raised in the block goes on unchanged,
+    and the server still shuts down."""
+    srv = Server()
+    failed = r"a connection handler failed: \[AttributeError\("
+    with pytest.raises(AssertionError, match=failed), srv:
+        srv.headers = None  # type: ignore[assignment]  # the handler's append fails
+        with socket.create_connection(("127.0.0.1", srv.port), 10) as sock:
+            sock.sendall(b"POST / HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}")
+            assert sock.recv(1) == b""  # the failed handler's connection was closed
+    assert not srv.thread.is_alive() and srv.loop.is_closed()
+    own = KeyError("the block's own")
+    with pytest.raises(KeyError) as raised, Server() as srv:
+        raise own
+    assert raised.value is own
+    assert not srv.thread.is_alive() and srv.loop.is_closed()
 
 
 # ---------------------------------------------------------------------------- the body
