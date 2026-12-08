@@ -33,6 +33,7 @@ from devstack_m4_c10_kit import (
 from loom_bench.client.openai_stream import PreparedRequest
 from loom_bench.loadgen.base import RunResult
 from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_c10_judge as judge
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_requests
 from loom_devstack.acceptance import AcceptanceError, ItemResult
@@ -754,6 +755,13 @@ def test_c10_rehearsal_runs_both_paths_at_a_low_rate_without_the_lab(
     attempt = res.numbers["attempts"][0]
     assert attempt["order"] == ["gateway 0", "direct 0"]
     assert attempt["gates"]["b"]["gated"] is False and attempt["gates"]["b"]["pass"] is False
+    # The report never says "pass" for a check the rehearsal did not make or gate.
+    assert attempt["rules"] == {
+        "c": judge.LAB_NOT_COMPARED,
+        "r": "pass",
+        "a": judge.LAB_NOT_COMPARED,
+        "b": judge.NOT_GATED,
+    }
     call = fake.calls[0]
     assert (call["duration_s"], call["warmup_s"]) == (90.0, 15.0)
     assert 20 < call["n"] < 80
