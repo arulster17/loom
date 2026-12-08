@@ -523,6 +523,17 @@ def test_rehearsal_labels_keep_a_gated_miss_and_an_invalid() -> None:
     assert only_gateway["rules"]["a"] == only_gateway["rules"]["b"] == "invalid"
 
 
+def test_rehearsal_b_label_says_not_recorded_when_a_path_has_no_ttft() -> None:
+    """Every gateway request failed: no gateway TTFT, so nothing is recorded for (b) and
+    its label says so (never "pass", never "recorded"); (c) still misses on errors."""
+    reps = [rep(p, 0) for p in ("direct", "gateway")]
+    a = attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None, g_fail=40)
+    assert "b" not in a["gates"]
+    assert a["rules"]["b"] == judge.B_NOT_RECORDED
+    assert a["rules"]["c"] == "miss" and a["verdict"] == "miss"
+    assert a["rules"]["a"] == judge.LAB_NOT_COMPARED and a["rules"]["r"] == "pass"
+
+
 @pytest.mark.parametrize(
     ("g_ttft", "d_ttft", "expected"),
     [
