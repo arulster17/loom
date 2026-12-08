@@ -44,11 +44,19 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
   not part of B4's pass rule.
 
   So M4's prerequisite P1 ("B1-B26 passed", `docs/phase1-m4-spec.md` §2) is not met until
-  B7 and B20 pass, as written. On 2026-12-07 the user changed P1 for B7 only ("why though.
-  can we continue dev assumign b7 behaves? i dont want to wait weeks for this";
-  `docs/PLAN.md`, Decisions, "P1 and B7 (2026-12-07)"): the paid M4 sessions wait for B20
-  only, and B7's row stays partly until Stripe's resend limit and retry schedule are
-  measured. On 2026-12-03 B3 passed (SES DKIM verified), and B24 passed: its
+  B7 and B20 pass, as written. On 2026-12-07 the user changed P1 for B7 only ("why
+  though. can we continue dev assumign b7 behaves? i dont want to wait weeks for this";
+  `docs/PLAN.md`, Decisions, "P1 and B7 (2026-12-07)"; the scope, as the operator told it
+  back to the user the same day, and no wider: M4 may run before B7 passes; B7 stays
+  recorded as partly until the B7 session actually measures it; B20 is still required
+  before the paid M4 runs; if B7's measurement later shows a problem, it is fixed in
+  billing, and M4's results don't change). B7's status: on 2026-12-07 the B7 session
+  measured the sandbox's retry schedule for one failing delivery, and B7 stays partly
+  until the resend limit and whether the sandbox always stops after 3 attempts are
+  measured, with no early pass. So P1 now waits for B20 only; the next M4 session also
+  still needs M4's other prerequisites and, since the 9cf1e8d session failed C10 and C11,
+  the rule for re-runs after a FAIL (CLAUDE.md, "Re-runs after a FAIL"). On 2026-12-03 B3
+  passed (SES DKIM verified), and B24 passed: its
   magic-link sign-in to a verified recipient, with the mail's sender and link checked (its
   Google half passed on 2026-12-02), and so did the cost check (spec §14 corrected to the
   measured log volume and metric count: about $68 a month, $68.04) and B21 (the optional
