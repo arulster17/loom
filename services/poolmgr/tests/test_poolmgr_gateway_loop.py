@@ -21,8 +21,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import socket
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -48,6 +50,7 @@ from poolmgr_fakes import (
     wait_until,
 )
 from redis.asyncio import Redis
+from redis.asyncio.connection import Connection
 
 from loom_bench.registry import Registry, load_registry
 from loom_billing.consumer import UsageConsumer
@@ -77,6 +80,14 @@ MESSAGES = [{"role": "user", "content": "Count slowly."}]
 # The gateway's own fallback estimate for these models: never what a 503 from a pool the
 # manager wrote may carry (proves Retry-After comes from the pool hash).
 GATEWAY_ESTIMATE_S = 999
+# The harness's gateways get this Redis connect timeout instead of the product's 1 s
+# (issue #86). redis-py's connect timeout is an asyncio timer, so it also counts the
+# time the event loop runs nothing else; here that loop is shared by the gateway, the
+# manager, the pods' proxies and the client, and under `-n auto` it can stall for over
+# a second while Redis has already answered: the product's 1 s then turns a stall into a
+# 503 `service_unavailable` ("redis unavailable"), which no test here is about.
+# `test_a_loop_stall_at_a_gateways_first_redis_connect` shows both sides.
+HARNESS_REDIS_CONNECT_TIMEOUT_S = 10.0
 
 
 # ------------------------------------------------------------------ gateway harness
@@ -205,18 +216,22 @@ async def make_gateway(
     async with contextlib.AsyncExitStack() as es:
         made: list[GatewayUnderTest] = []
 
-        async def build(models: list[str]) -> GatewayUnderTest:
+        async def build(models: list[str], **overrides: Any) -> GatewayUnderTest:
             registry = Registry(models=[base.model_copy(update={"id": m}) for m in models])
             settings = GatewaySettings(
-                database_url=pg_url,
-                redis_url=os.environ.get(REDIS_ENV) or DEFAULT_REDIS,
-                usage_stream=f"loom:test:usage:{uuid.uuid4().hex}",
-                pool_cache_ttl_s=0,
-                log_level="WARNING",
-                env="dev",
-                gateway_client_cert=str(pki_dir / f"{GATEWAY_CN}.crt"),
-                gateway_client_key=str(pki_dir / f"{GATEWAY_CN}.key"),
-                pod_ca_cert=str(env.pki.ca_cert_path),
+                **{
+                    "database_url": pg_url,
+                    "redis_url": os.environ.get(REDIS_ENV) or DEFAULT_REDIS,
+                    "redis_connect_timeout_s": HARNESS_REDIS_CONNECT_TIMEOUT_S,
+                    "usage_stream": f"loom:test:usage:{uuid.uuid4().hex}",
+                    "pool_cache_ttl_s": 0,
+                    "log_level": "WARNING",
+                    "env": "dev",
+                    "gateway_client_cert": str(pki_dir / f"{GATEWAY_CN}.crt"),
+                    "gateway_client_key": str(pki_dir / f"{GATEWAY_CN}.key"),
+                    "pod_ca_cert": str(env.pki.ca_cert_path),
+                    **overrides,
+                }
             )
             app = create_app(
                 settings,
@@ -719,3 +734,67 @@ async def test_served_request_counts_as_demand_after_billing_trims_its_usage_eve
     assert t_used + 60 <= env.clock() <= t_used + 65, env.clock() - t_used
     assert (await env.pool(model)).state != "ready"
     await gw.redis.delete(gw.stream + ":dead", last_request_key(model))
+
+
+# ------------------------------------------------------------------ the harness itself
+
+LOOP_STALL_S = 1.5
+
+
+async def test_a_loop_stall_at_a_gateways_first_redis_connect(
+    env: FakeServing, make_gateway: GatewayFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Issue #86, on purpose: the event loop runs nothing else for LOOP_STALL_S once a
+    gateway's first Redis connect has started (as a CPU-starved worker's loop does under
+    `-n auto`), while Redis itself answers at once. With the product's connect timeout
+    (1 s) the request fails 503 `service_unavailable`, logged "redis unavailable" with
+    `TimeoutError`, and nothing is reserved or billed; the harness's gateway
+    (HARNESS_REDIS_CONNECT_TIMEOUT_S) connects through every such stall and its request
+    gets to the pool lookup (a cold pool: 503 `model_unavailable`)."""
+    product_s = GatewaySettings.model_fields["redis_connect_timeout_s"].default
+    assert product_s < LOOP_STALL_S < HARNESS_REDIS_CONNECT_TIMEOUT_S
+    model = unique_model_id()
+    product = await make_gateway([model], redis_connect_timeout_s=product_s)
+    harness = await make_gateway([model])
+    connects: list[tuple[float | None, bool]] = []  # (its connect timeout, connected)
+
+    class StalledConnect(Connection):
+        async def _connect(self) -> None:
+            # Runs at the loop's next step, the connect's timeout already running.
+            asyncio.get_running_loop().call_soon(time.sleep, LOOP_STALL_S)
+            try:
+                await super()._connect()
+            except BaseException:
+                connects.append((self.socket_connect_timeout, False))
+                raise
+            connects.append((self.socket_connect_timeout, True))
+
+    def outcomes(timeout_s: float) -> set[bool]:
+        return {ok for s, ok in connects if s == timeout_s}
+
+    # Before any Redis call: the gateways open their connections lazily, so every one
+    # they open from here on stalls (auth invalidations from the new tenants included).
+    for gw in (product, harness):
+        gw.gateway.redis.connection_pool.connection_class = StalledConnect
+    t_product = await product.tenant()
+    t_harness = await harness.tenant()
+
+    with caplog.at_level(logging.WARNING, logger="loom_gateway"):
+        r = await product.post(t_product, model, max_tokens=8)
+    assert r.status_code == 503, r.text
+    assert error_of(r)["code"] == "service_unavailable"
+    assert outcomes(product_s) == {False}, connects  # each stalled connect timed out
+    refused = [
+        getattr(rec, "fields", {}).get("error")
+        for rec in caplog.records
+        if rec.name == "loom_gateway" and rec.getMessage() == "redis unavailable"
+    ]
+    assert refused == ["TimeoutError"], refused
+    await nothing_billed(product, t_product)
+
+    r = await harness.post(t_harness, model, max_tokens=8)
+    assert r.status_code == 503, r.text
+    assert error_of(r)["code"] == "model_unavailable"
+    assert r.headers["retry-after"] == str(GATEWAY_ESTIMATE_S)  # no pool hash: cold
+    assert outcomes(HARNESS_REDIS_CONNECT_TIMEOUT_S) == {True}, connects  # each got through
+    await nothing_billed(harness, t_harness)
