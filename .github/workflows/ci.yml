@@ -239,11 +239,11 @@ jobs:
         run: PYTHONPATH=services/podproxy/src python3 scripts/prefetch_podproxy_wheels.py
       # The builder must take every wheel from the prefetched cache: its own download would
       # go through a dead proxy and fail, so a cache it does not read fails this step
-      # instead of passing on a second download. uv itself was synced above.
+      # instead of passing on a second download. uv itself was synced above. One proxy key
+      # only: Actions env keys are case-insensitive, and urllib reads either case.
       - name: Build the bundle from the prefetched wheels only (no network)
         env:
           https_proxy: http://127.0.0.1:9
-          HTTPS_PROXY: http://127.0.0.1:9
           UV_NO_SYNC: "1"
           UV_OFFLINE: "1"
         run: uv run loom-podproxy-bundle --check --out "$RUNNER_TEMP/podproxy-bundle"

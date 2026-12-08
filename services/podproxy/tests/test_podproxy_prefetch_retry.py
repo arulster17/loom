@@ -407,7 +407,9 @@ def test_ci_prefetches_before_the_bundle_check_and_caches_nothing() -> None:
     # cache fails it (every locked wheel URL is https, checked in
     # test_it_lists_the_wheels_the_committed_lock_names, so the dead https proxy covers all).
     env = steps[check].get("env") or {}
-    assert env.get("https_proxy") == env.get("HTTPS_PROXY") == "http://127.0.0.1:9", env
+    # One key only: Actions rejects a workflow whose env repeats a key in another case.
+    assert env.get("https_proxy") == "http://127.0.0.1:9", env
+    assert len({k.lower() for k in env}) == len(env), env
     assert env.get("UV_OFFLINE") == env.get("UV_NO_SYNC") == "1", env
     uses = [str(s.get("uses", "")) for s in steps]
     assert not any("cache" in u for u in uses), uses
