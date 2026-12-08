@@ -17,24 +17,26 @@ sudo docker exec "$B" /app/.venv/bin/loom-billing stripe-event list --unapplied
 
 Facts the steps rely on:
 
-- Stripe retries a delivery that does not get a 2xx: in live mode for up to three days, **in
-  test mode only a few times over a few hours** (Stripe's documentation). Seen twice in B7
-  (2026-12-02, test mode): the first attempt got 502, Stripe retried on its own 14-16 s later
-  (21:05:06 → 21:05:20 and 22:42:57 → 22:43:13 UTC), and the dashboard then showed the next
-  retry in 50 and 51 minutes (Stripe's plan; that retry was not observed). Measured in B7 on
-  2026-12-07 (sandbox), for one failing delivery timed by our gateway's log: 3 attempts in
-  all, at 04:42:14.881, 04:42:31.486 (+16.6 s) and 05:42:37.651 UTC (+1 h 0 min 6 s), each
-  401, so the last attempt came about an hour after the first. The dashboard, read at about
-  23:16 UTC, listed exactly those 3 attempts, each "All delivery attempts have failed" with
-  no next retry, and no 4th attempt reached the gateway in the 17 h 35 min from the last one
-  to the endpoint's deletion. When Stripe gave up between 05:42:37 and that reading was not
-  observed. Not measured: how long Stripe still lets an event be resent (dashboard or
-  `stripe events resend`; one resend a day is running), whether the sandbox always stops
-  after 3 attempts, the attempt times at the first (`hooks.`) test endpoint, and live mode's
-  schedule. B7 stays partly until the first two, the B7 row's "To close" items, are
-  measured; the last two are recorded as not measured and are not close items
-  (`docs/phase1-m3-acceptance.md`, B7 row and "B7 in detail"). Each retry and each resend is
-  signed afresh.
+- Stripe retries a delivery that does not get a 2xx: in live mode for up to three days,
+  **in test mode only a few times over a few hours** (Stripe's documentation). Seen twice
+  in B7 (2026-12-02, test mode): the first attempt got 502, Stripe retried on its own
+  14-16 s later (21:05:06 → 21:05:20 and 22:42:57 → 22:43:13 UTC), and the dashboard then
+  showed the next retry in 50 and 51 minutes (Stripe's plan; that retry was not observed).
+  Measured in B7 on 2026-12-07 (sandbox), for one failing delivery timed by our gateway's
+  log: 3 attempts in all, at 04:42:14.881, 04:42:31.486 (+16.6 s) and 05:42:37.651 UTC
+  (+1 h 0 min 6 s), each 401, so the last attempt came about an hour after the first. The
+  dashboard, read at about 23:16 UTC, listed exactly those 3 attempts, each "All delivery
+  attempts have failed" with no next retry, and no 4th attempt reached the gateway in the
+  17 h 35 min from the last one to the endpoint's deletion. When Stripe gave up between
+  05:42:37 and that reading was not observed. Not measured: how long Stripe still lets an
+  event be resent (dashboard or `stripe events resend`; one resend a day is running),
+  whether a second failing delivery, timed the same way, also gets exactly 3 attempts and
+  Stripe's "All delivery attempts have failed", with no later attempt reaching the gateway
+  in the 24 h after its 3rd attempt, the attempt times at the first (`hooks.`) test
+  endpoint, and live mode's schedule. B7 stays partly until the first two, the B7 row's
+  "To close" items (1) and (2), are measured; the last two are recorded as not measured
+  and are not close items (`docs/phase1-m3-acceptance.md`, B7 row and "B7 in detail").
+  Each retry and each resend is signed afresh.
 - A Checkout Session expires 1 hour after it is created: billing sends `expires_at` = now +
   3600 s and `adaptive_pricing.enabled` = false
   (`services/billing/src/loom_billing/stripe_api.py:32`, `:124-126`). B7 checked both in
