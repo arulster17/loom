@@ -34,27 +34,58 @@ def _event(obj: Any) -> bytes:
     return f"{len(data):x}\r\n".encode() + data + b"\r\n"
 
 
+class Connection(asyncio.StreamReaderProtocol):
+    """One connection the test server accepted: the stream protocol `asyncio.start_server`
+    uses, plus a record of its transport and of its end. The server's protocol factory
+    makes it when the connection is accepted (before `connection_made`, so before its
+    handler task exists). `lost` is set when asyncio calls `connection_lost`, which it
+    does when it closes the transport; its result is the connection's error, or None (a
+    client's reset is a normal end here, not a failure)."""
+
+    def __init__(self, handle: Any) -> None:
+        super().__init__(asyncio.StreamReader(), handle)
+        self.transport: asyncio.BaseTransport | None = None
+        self.lost: asyncio.Future[Exception | None] = asyncio.get_running_loop().create_future()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport
+        super().connection_made(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        try:
+            super().connection_lost(exc)
+        finally:
+            # Once: after the proactor's failed close (see `Server._shutdown`) the transport
+            # still counts the connection as not lost, and an abort() calls this again.
+            if not self.lost.done():
+                self.lost.set_result(exc)
+
+
 class Server:
     """An HTTP/1.1 server on 127.0.0.1 in its own thread: chat streams with usage on
     every chunk, `[DONE]`, the chunked terminator, keep-alive. `refuse_salt` answers 400
-    to a body with `cache_salt`. Records accepted connections, headers and bodies.
+    to a body with `cache_salt`. Records every accepted connection (`connections`, from
+    its acceptance), each handler task, the headers and the bodies; `accepted` counts the
+    handlers that started.
 
     Leaving the `with` block shuts it down completely: the listener closed, every
-    connection's handler finished (a handler still waiting on its connection, as a
-    kept-alive one whose client has gone but whose EOF the loop has not yet delivered, is
-    cancelled, and its `finally` closes the connection), every connection closed, the loop
-    closed and the thread ended. A thread that has not ended, a failed shutdown or a
-    handler that died of an unexpected exception fails the test there, unless the block
-    already raised (that exception is the test's failure and goes on unchanged)."""
+    handler finished (one still waiting on its connection, as a kept-alive one whose
+    client has gone but whose EOF the loop has not yet delivered, is cancelled, and its
+    `finally` closes the connection), every accepted connection's `connection_lost` run
+    (asyncio's close of its transport), the loop closed and the thread ended. A failed
+    start fails `__enter__` at once with its error. A thread that has not ended, a failure
+    of the server thread (its shutdown or the loop's close included) or a handler that
+    died of an unexpected exception fails the test in `__exit__`, unless the block already
+    raised (that exception is the test's failure and goes on unchanged)."""
 
     def __init__(self, *, refuse_salt: bool = False) -> None:
         self.refuse_salt = refuse_salt
         self.accepted = 0
         self.bodies: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
-        self.handlers: list[asyncio.Task[None]] = []  # one per accepted connection
-        self.transports: list[asyncio.BaseTransport] = []
-        self.error: BaseException | None = None  # the server thread's own failure
+        self.connections: list[Connection] = []  # one per accepted connection
+        self.handlers: list[asyncio.Task[None]] = []  # one per handler that started
+        self.error: BaseException | None = None  # the server thread's first failure
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.port = 0
@@ -62,13 +93,17 @@ class Server:
 
     def __enter__(self) -> Server:
         self.thread.start()
-        assert self.ready.wait(10)
-        if self.error is not None:  # the server did not start
+        assert self.ready.wait(10), "the test server did not start"
+        if self.error is not None:  # the server did not start; the thread is ending
+            self.thread.join(10)
             raise self.error
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        # A closed loop here means the server thread already failed: its error is raised
+        # below, after the join.
+        with contextlib.suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(10)
         if exc_type is not None:
             return  # the block's own exception is the test's failure
@@ -82,43 +117,62 @@ class Server:
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def _connection(self) -> Connection:
+        conn = Connection(self._handle)
+        self.connections.append(conn)
+        return conn
+
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
         try:
             server = self.loop.run_until_complete(
-                asyncio.start_server(self._handle, "127.0.0.1", 0)
+                self.loop.create_server(self._connection, "127.0.0.1", 0)
             )
             self.port = server.sockets[0].getsockname()[1]
             self.ready.set()
             self.loop.run_forever()
             self.loop.run_until_complete(self._shutdown(server))
-        except BaseException as e:  # raised by __exit__ in the test's thread
+        except BaseException as e:  # raised by __enter__ or __exit__ in the test's thread
             self.error = e
         finally:
-            self.loop.close()
-            asyncio.set_event_loop(None)
-            self.ready.set()  # a failed start is told at once, not after the wait
+            self.ready.set()  # a failed start is told at once, whatever follows
+            try:
+                self.loop.close()
+            except BaseException as e:
+                if self.error is None:  # an earlier failure stays the one raised
+                    self.error = e
+            finally:
+                asyncio.set_event_loop(None)
 
     async def _shutdown(self, server: asyncio.Server) -> None:
-        """Runs once `stop` has ended `run_forever`; a handler may then be finished, or
-        suspended in a read or a write (its wake-up possibly already due). Each one not
-        finished is cancelled and awaited, until none is left (a connection accepted
-        while stopping gets its handler late), so each ran its `finally`; then
-        `wait_closed` returns once every connection's transport is closed."""
+        """Runs once `stop` has ended `run_forever`. Closes the listener. A handler may
+        then be finished, or suspended in a read or a write (its wake-up possibly already
+        due): each one not finished is cancelled and awaited, until no task is left (a
+        connection accepted while stopping gets its handler late), so each ran its
+        `finally` and closed its connection; a handler cancelled before its first step
+        never ran it, and asyncio's callback for the cancelled task closes the transport
+        instead. Then it waits for every accepted connection's `connection_lost`.
+
+        Not `server.wait_closed()`: on Windows' proactor loop (Python 3.12), when a
+        transport is closed after the client's reset arrived but before asyncio read it,
+        its `shutdown()` raises ConnectionResetError after `connection_lost` and before
+        the socket's close and the lowering of the server's count of open connections,
+        so that wait never ends (and that socket stays open until the transport is
+        finalized). A transport that never calls `connection_lost` keeps this wait, and
+        the thread, running: `__exit__` fails on the thread."""
         server.close()
         me = asyncio.current_task()
         while pending := asyncio.all_tasks() - {me}:
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-        await server.wait_closed()
+        await asyncio.gather(*(c.lost for c in self.connections))
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.accepted += 1
         me = asyncio.current_task()
         assert me is not None
         self.handlers.append(me)
-        self.transports.append(writer.transport)
         try:
             while True:
                 head = (await reader.readuntil(b"\r\n\r\n")).decode()
@@ -224,10 +278,19 @@ def test_the_server_shuts_down_with_a_kept_alive_connection(client_closes_first:
             sock.close()
         # Leaving the block: the server shuts down first, then the stack closes the
         # client's socket (when it is still open).
-    assert srv.accepted == len(srv.handlers) == len(srv.transports) == 1
+    assert srv.accepted == len(srv.connections) == len(srv.handlers) == 1
     assert len(srv.bodies) == 1 and srv.bodies[0]["messages"]
     assert all(t.done() for t in srv.handlers), srv.handlers
-    assert all(t.is_closing() for t in srv.transports)
+    _assert_all_closed(srv)
+
+
+def _assert_all_closed(srv: Server) -> None:
+    """Every accepted connection lost, its transport closing and its socket closed (the
+    client here never resets: see `Server._shutdown` for the proactor's reset case); the
+    thread ended and the loop closed."""
+    for c in srv.connections:
+        assert c.lost.done() and c.transport is not None and c.transport.is_closing(), c
+        assert c.transport.get_extra_info("socket").fileno() == -1, c.transport
     assert not srv.thread.is_alive() and srv.loop.is_closed()
 
 
@@ -242,12 +305,48 @@ def test_the_server_tells_a_failed_handler_and_keeps_the_blocks_own_failure() ->
         with socket.create_connection(("127.0.0.1", srv.port), 10) as sock:
             sock.sendall(b"POST / HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}")
             assert sock.recv(1) == b""  # the failed handler's connection was closed
-    assert not srv.thread.is_alive() and srv.loop.is_closed()
+    assert srv.accepted == len(srv.connections) == len(srv.handlers) == 1
+    _assert_all_closed(srv)
     own = KeyError("the block's own")
     with pytest.raises(KeyError) as raised, Server() as srv:
         raise own
     assert raised.value is own
+    assert srv.connections == []
+    _assert_all_closed(srv)
+
+
+def test_the_server_tells_a_failed_start_and_a_failed_loop_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed start fails `__enter__` with its own error (not after the wait for the
+    start, and not replaced by a later failure of the loop's close); a loop whose close
+    failed after a good run fails `__exit__` with that error."""
+    start_failed = OSError("the start failed")
+    close_failed = RuntimeError("the loop's close failed")
+
+    async def no_server(*args: Any, **kwargs: Any) -> asyncio.Server:
+        raise start_failed
+
+    def failing_close(real: Any) -> Any:
+        def close() -> None:
+            real()
+            raise close_failed
+
+        return close
+
+    srv = Server()
+    monkeypatch.setattr(srv.loop, "create_server", no_server)
+    monkeypatch.setattr(srv.loop, "close", failing_close(srv.loop.close))
+    with pytest.raises(OSError) as raised, srv:
+        pytest.fail("the block ran without a server")
+    assert raised.value is start_failed
     assert not srv.thread.is_alive() and srv.loop.is_closed()
+    srv = Server()
+    monkeypatch.setattr(srv.loop, "close", failing_close(srv.loop.close))
+    with pytest.raises(RuntimeError) as raised_close, srv:
+        pass
+    assert raised_close.value is close_failed
+    _assert_all_closed(srv)
 
 
 # ---------------------------------------------------------------------------- the body
