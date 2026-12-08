@@ -11,7 +11,7 @@ switch; PR #34) and the deploy side of P6-P10 with the serving modes and P8's bu
 CSVs in the image, and P13's `loom-m4-requests` (PR #38). With PR #39 (branch
 `m4-driver`): P12's driver, `loom-m4-acceptance` (§7), and its local rehearsal on the dev
 stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it after M2's).
-P1 (M3 Stage B) is not met: recorded done on 2026-12-03, it was reopened by the
+P1 as written (M3 Stage B) is not met: recorded done on 2026-12-03, it was reopened by the
 corrections of 2026-12-05 (B7, B20 and m3-a partly) and 2026-12-06 (B4 FAIL: the RDS
 master user secret was readable by `loom-admin`;
 [phase1-m3-acceptance.md](phase1-m3-acceptance.md)); m3-a passed on 2026-12-06 (P1a's,
@@ -1115,10 +1115,10 @@ user's own decisions, not questions). Answer 3 was changed by decision 11.
     against none. (2) The gateway's pool starts cold at each gateway repetition (it idles
     out during the direct one before it; no gateway repetition follows another), which
     counts against the gateway, as the direct generator's cold start counts against it.
-    (3) The gateway's own fix. **The user's yes on (1)** was given on 2026-12-07 (at about
-    00:20Z on 2026-12-08, with B20's delivery-control answer; [PLAN.md](PLAN.md), Decisions,
-    "B20 delivery control and C10's client connection (2026-12-07)"): the bench client keeps
-    its connection to the gateway.
+    (3) The gateway's own fix. **The user's yes on (1)** was given on 2026-12-07 (at
+    00:01:12Z on 2026-12-08, "Yes, approve (1)", with B20's delivery-control answer;
+    [PLAN.md](PLAN.md), Decisions, "B20 delivery control and C10's client connection
+    (2026-12-07)"): the bench client keeps its connection to the gateway.
 
     **Not adopted, for the user to choose.** (b) compares the means of 3 repetitions' p95s
     per path, and a repetition's p95 varies by about ±10-15 ms, so a true 0 ms overhead

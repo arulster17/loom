@@ -400,10 +400,16 @@ FULL_PASS_CLAIM = re.compile(
     r"|\bevery B item\b|\ball (?:the )?B items (?:passed|pass|done)\b"
     rf"|{_STAGE_B}[^.]{{0,60}}?\bevery (?:B )?item passed\b"
     r"|\bB4-B7\b[^.;]*?\b(?:passed|done)\b"
-    r"|\bM4(?:'s| spec §2's)? (?:prerequisite )?P1\b[^.;]{0,60}?\b(?:is|was) (?:now )?"
-    r"(?:met|done)\b",
+    # A bare "P1 ... is met"; "P1 as amended ... is met" is checked by AMENDED_P1_MET.
+    r"|\bP1\b(?! as amended\b)[^.;]{0,60}?\b(?:is|was) (?:now )?(?:met|done)\b",
     re.IGNORECASE,
 )
+# P1 as the user amended it on 2026-12-07 (docs/PLAN.md, Decisions, "P1 and B7"): every
+# B1-B26 item passed except B7, which may stay partly.
+AMENDED_P1_MET = re.compile(
+    r"\bP1 as amended\b[^.;]{0,80}?\b(?:is|was) (?:now )?met\b", re.IGNORECASE
+)
+AMENDED_P1_MAY_STAY_OPEN = {"B7"}
 # Quoted text (a rule's wording, the user's words) states no result.
 QUOTED = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
 
@@ -422,6 +428,8 @@ def test_full_pass_detector_is_tied_to_stage_b() -> None:
         "B1, B2, B4-B7 and B3's DNS done",
         "M4's P1 is met",
         "M4 spec §2's P1 is now met",
+        "so P1 is met",
+        "P1 (M3 Stage B) is now met",
     ):
         assert full_pass_claims(claim), claim
     for fine in (
@@ -432,8 +440,12 @@ def test_full_pass_detector_is_tied_to_stage_b() -> None:
         "M4's P1 is not met until they pass",
         "P1-P4 below are done in M3",
         "the user chose M3 Stage B first",
+        "so P1 as amended by the user on 2026-12-07 is met",
+        "P1 as written is not met",
     ):
         assert not full_pass_claims(fine), fine
+    assert AMENDED_P1_MET.search("so P1 as amended by the user on 2026-12-07 is met")
+    assert not AMENDED_P1_MET.search("P1 as amended: the B1-B26 items must pass")
 
 
 def stage_b_open_rows() -> list[str]:
@@ -453,3 +465,14 @@ def test_stage_b_not_recorded_as_fully_passed_while_a_row_is_open(rel: str) -> N
     text = normalized(ROOT / rel)
     claims = full_pass_claims(text)
     assert not claims, f"M3 Stage B rows {open_rows} are not passed, yet {rel} says {claims}"
+
+
+@pytest.mark.parametrize("rel", (*STAGE_B_RECORDS, "docs/phase1-m4-spec.md"))
+def test_amended_p1_met_only_while_b7_is_the_only_open_row(rel: str) -> None:
+    open_rows = set(stage_b_open_rows())
+    text = QUOTED.sub(" ", normalized(ROOT / rel))
+    claims = [m.group(0) for m in AMENDED_P1_MET.finditer(text)]
+    extra = open_rows - AMENDED_P1_MAY_STAY_OPEN
+    assert not (claims and extra), (
+        f"{rel} says {claims}, but Stage B rows {sorted(extra)} are open besides B7"
+    )

@@ -454,14 +454,18 @@ above:
      address on the compose network; 10.214.0.5 on 2026-12-08). Not loopback: in serving
      mode m3 each mock proxy admits only the compose subnet `10.214.0.0/24` and refuses
      127.0.0.1 before TLS (`refused connection from 127.0.0.1`), so a probe from loopback
-     never gives the control's line. The client sends no data (unread bytes at the
-     proxy's close would make it a reset race):
+     never gives the control's line. The probe stops as invalid unless `poolmgr`
+     resolves to one of the container's own addresses. The client sends no data (unread
+     bytes at the proxy's close would make it a reset race):
 
      ```bash
      docker exec -i "$PM" python3 - <<'EOF'
      import pathlib, socket, ssl
      src = socket.gethostbyname("poolmgr")  # the manager's compose address
-     print("probe source", src)
+     own = sorted(set(socket.gethostbyname_ex(socket.gethostname())[2]))
+     print(f"'poolmgr' resolves to {src}; its network address(es): {', '.join(own)}")
+     if src not in own:  # not this container's address: the probe would be invalid
+         raise SystemExit("probe invalid: 'poolmgr' is not this container's address")
      for d in pathlib.Path("/proc").iterdir():
          try:
              args = (d / "cmdline").read_bytes().split(b"\0")
