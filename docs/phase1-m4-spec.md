@@ -25,10 +25,13 @@ before B7 passes; B7 stays recorded as partly until the B7 session actually meas
 B20 is still required before the paid M4 runs; if B7's measurement later shows a problem,
 it is fixed in billing, and M4's results don't change; [PLAN.md](PLAN.md), Decisions, "P1
 and B7 (2026-12-07)"). B7's status and what closes it: its row in
-[phase1-m3-acceptance.md](phase1-m3-acceptance.md), with no early pass. B20 is still
-partly, so P1 is still not met; P1 now waits for B20 only; the next M4 session also still
-needs M4's other prerequisites and, since the 9cf1e8d session failed C10 and C11, the rule
-for re-runs after a FAIL (§3 stop rules; CLAUDE.md, "Re-runs after a FAIL"). Done since:
+[phase1-m3-acceptance.md](phase1-m3-acceptance.md), with no early pass. B20 passed on
+2026-12-08 (release 24324b4, mode m3: the rollover under load with both halves read over
+the whole window, both positive controls found, and every recreate window's failures
+recorded with step and cause), so P1 as amended by the user on 2026-12-07 is met (B7 stays
+partly, which that change allows); the next M4 session also still needs M4's other
+prerequisites and, since the 9cf1e8d session failed C10 and C11, the rule for re-runs after
+a FAIL (§3 stop rules; CLAUDE.md, "Re-runs after a FAIL"). Done since:
 P5 (the serving account: funded with $50 by the user, 2026-12-04, §9 Q8; auto-pay and
 auto-reload off, confirmed by the user 2026-12-04), P16 (the RunPod REST v2 migration,
 added 2026-12-03: merged as PR #53; v2 paths exercised one by one, no end-to-end smoke
@@ -94,7 +97,7 @@ all of them hold (C0 checks the ones it can see).
 
 | # | Prerequisite | Where it is tracked |
 |---|---|---|
-| P1 | M3 Stage B done: the box up on a release of `main`, B1-B26 passed; as amended by the user on 2026-12-07 ("why though. can we continue dev assumign b7 behaves? i dont want to wait weeks for this"): the B1-B26 items must pass, except B7, which may stay partly | Not met: recorded done 2026-12-03, corrected 2026-12-05 (B7, B20, m3-a partly) and 2026-12-06 (B4 FAIL: the RDS master user secret was readable by `loom-admin`); m3-a passed on 2026-12-06, and B4 the same day after its fix (PR #81, applied; all 15 secrets refuse both of the user's profiles, 30 of 30), so B7 and B20 (partly) remain. Under P1 as amended (2026-12-07; the scope, as the operator told it back to the user, and no wider: M4 may run before B7 passes; B7 stays recorded as partly until the B7 session actually measures it; B20 is still required before the paid M4 runs; if B7's measurement later shows a problem, it is fixed in billing, and M4's results don't change): B7's status and what closes it are in its row, with no early pass; P1 now waits for B20 only; the next M4 session also still needs M4's other prerequisites and, since the 9cf1e8d session failed C10 and C11, the rule for re-runs after a FAIL; [phase1-m3-acceptance.md](phase1-m3-acceptance.md), Stage B table; [PLAN.md](PLAN.md), Decisions, "P1 and B7 (2026-12-07)" |
+| P1 | M3 Stage B done: the box up on a release of `main`, B1-B26 passed; as amended by the user on 2026-12-07 ("why though. can we continue dev assumign b7 behaves? i dont want to wait weeks for this"): the B1-B26 items must pass, except B7, which may stay partly | Met as amended (2026-12-08), not as written (B7 partly): recorded done 2026-12-03, corrected 2026-12-05 (B7, B20, m3-a partly) and 2026-12-06 (B4 FAIL: the RDS master user secret was readable by `loom-admin`); m3-a passed on 2026-12-06, and B4 the same day after its fix (PR #81, applied; all 15 secrets refuse both of the user's profiles, 30 of 30), so B7 and B20 (partly) remained; B20 passed on 2026-12-08 (release 24324b4, mode m3). Under P1 as amended (2026-12-07; the scope, as the operator told it back to the user, and no wider: M4 may run before B7 passes; B7 stays recorded as partly until the B7 session actually measures it; B20 is still required before the paid M4 runs; if B7's measurement later shows a problem, it is fixed in billing, and M4's results don't change): B7's status and what closes it are in its row, with no early pass; with B20's pass P1 as amended is met; the next M4 session also still needs M4's other prerequisites and, since the 9cf1e8d session failed C10 and C11, the rule for re-runs after a FAIL; [phase1-m3-acceptance.md](phase1-m3-acceptance.md), Stage B table; [PLAN.md](PLAN.md), Decisions, "P1 and B7 (2026-12-07)" |
 | P2 | M4-1, the pod CA rollover | Done (PR #27); plan §13, "M4 prerequisites from M3" |
 | P3 | `openssh-client` in the poolmgr image (`OpenSshExec` runs `ssh`, `cli.py:209`) | Done (PR #30; `services/poolmgr/Dockerfile:17`) |
 | P4 | The gateway-to-pod RTT metric in the gateway's Prometheus endpoint | Done (PR #31; `loom_gateway_upstream_rtt_seconds`, `loom_gateway/metrics.py:129-130`) |
@@ -400,9 +403,9 @@ Why 15 s: the 8B's three C19 restarts on release 9cf1e8d (2026-12-05) took 3.8, 
 3.1 s from the new manager's first log line to its `adopted pod` line (the manager's log
 in CloudWatch). The manager now logs each adoption's time (`adopted pod <id> (<model>) in
 <s> s`) and C19 records it per step as `adoption_s` (information; no pass rule reads it).
-The 15 s answer itself is not yet measured live: it is on no release yet, and the first
-session on a release built from it (an `images` build with the user's yes, then a deploy)
-measures it in C19.
+The 15 s answer itself is not yet measured live: it is in release 24324b4 (on the box
+since 2026-12-07; B20's mock run there had no running pod to adopt, the mock pods dying
+with the old manager), and the first M4 session on a release with it measures it in C19.
 
 ## 5. Measurements
 
@@ -1112,7 +1115,10 @@ user's own decisions, not questions). Answer 3 was changed by decision 11.
     against none. (2) The gateway's pool starts cold at each gateway repetition (it idles
     out during the direct one before it; no gateway repetition follows another), which
     counts against the gateway, as the direct generator's cold start counts against it.
-    (3) The gateway's own fix. **Open for the user:** a yes on (1) before the paid 8B re-run.
+    (3) The gateway's own fix. **The user's yes on (1)** was given on 2026-12-07 (at about
+    00:20Z on 2026-12-08, with B20's delivery-control answer; [PLAN.md](PLAN.md), Decisions,
+    "B20 delivery control and C10's client connection (2026-12-07)"): the bench client keeps
+    its connection to the gateway.
 
     **Not adopted, for the user to choose.** (b) compares the means of 3 repetitions' p95s
     per path, and a repetition's p95 varies by about ±10-15 ms, so a true 0 ms overhead

@@ -258,10 +258,15 @@ def test_m3_stage_b_table_is_parsed_with_its_known_rows() -> None:
     assert len(results) >= 25, f"only {len(results)} Stage B rows parsed"
     for item in ("B1", "B2", "B3", "B5", "B6", "B26"):
         assert PASS_CELL.match(results[item]), f"{item}: {results[item]!r}"
-    # Corrected 2026-12-05: each names a check its pass rule needs that was not made. One
-    # of these changes only with the measurement that closes it, in the same commit.
-    for item in ("B7", "B20"):
-        assert results[item].lower().startswith("partly"), f"{item}: {results[item]!r}"
+    # Corrected 2026-12-05: it names a check its pass rule needs that was not made. It
+    # changes only with the measurement that closes it, in the same commit.
+    assert results["B7"].lower().startswith("partly"), f"B7: {results['B7']!r}"
+    # B20, partly from 2026-12-05, passed on 2026-12-08 (release 24324b4, mode m3): the
+    # rollover under load with both halves read over the whole window, both positive
+    # controls found, every pod's log complete, the delivery control at each step, and each
+    # recreate window's failures recorded with step and cause. Its row is scanned for gap
+    # words like every pass row.
+    assert PASS_CELL.match(results["B20"]), f"B20: {results['B20']!r}"
     # m3-a, partly from 2026-12-05, passed on 2026-12-06: P1a's, P1b's and H2's ALARM mails
     # arrived after the operator set each alarm to ALARM. Its row is scanned for gap words
     # like every pass row.
