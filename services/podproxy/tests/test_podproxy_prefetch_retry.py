@@ -403,6 +403,12 @@ def test_ci_prefetches_before_the_bundle_check_and_caches_nothing() -> None:
     check = index(lambda r: "loom-podproxy-bundle --check" in r)
     tests = index(lambda r: "pytest" in r and "-m network" in r)
     assert fetch < check < tests
+    # The check step cannot download: a wheel the builder did not find in the prefetched
+    # cache fails it (every locked wheel URL is https, checked in
+    # test_it_lists_the_wheels_the_committed_lock_names, so the dead https proxy covers all).
+    env = steps[check].get("env") or {}
+    assert env.get("https_proxy") == env.get("HTTPS_PROXY") == "http://127.0.0.1:9", env
+    assert env.get("UV_OFFLINE") == env.get("UV_NO_SYNC") == "1", env
     uses = [str(s.get("uses", "")) for s in steps]
     assert not any("cache" in u for u in uses), uses
     # No restored cache anywhere, so every run downloads every locked wheel.

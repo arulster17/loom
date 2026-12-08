@@ -237,7 +237,16 @@ jobs:
       - run: uv sync --frozen
       - name: Download the locked wheels (retried, checked against uv.lock)
         run: PYTHONPATH=services/podproxy/src python3 scripts/prefetch_podproxy_wheels.py
-      - run: uv run loom-podproxy-bundle --check --out "$RUNNER_TEMP/podproxy-bundle"
+      # The builder must take every wheel from the prefetched cache: its own download would
+      # go through a dead proxy and fail, so a cache it does not read fails this step
+      # instead of passing on a second download. uv itself was synced above.
+      - name: Build the bundle from the prefetched wheels only (no network)
+        env:
+          https_proxy: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          UV_NO_SYNC: "1"
+          UV_OFFLINE: "1"
+        run: uv run loom-podproxy-bundle --check --out "$RUNNER_TEMP/podproxy-bundle"
       - run: >-
           uv run pytest -q -m network services/podproxy/tests/test_podproxy_bundle.py
           services/podproxy/tests/test_podproxy_bundle_dirty.py
