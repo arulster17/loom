@@ -7,8 +7,10 @@ file and the stop marker, and what it prints (never the token or a request's tex
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
+import importlib
 import json
 import os
 import signal
@@ -249,6 +251,41 @@ def rep_data(url: str, n: int = 12, **over: Any) -> dict[str, Any]:
 
 RUN_ID = "c10-0123456789abcdef"
 
+# Every import inside m4_c10_direct's functions, as (module, names of `from module import
+# names`, or () for `import module`): the client's, done on first use so that a real run's
+# pid file comes first. A full-suite session has them loaded at collection (the bench's
+# tests import them); a session of this file alone does not, and on a fresh runner a first
+# import also compiles the bytecode (about 2 s for loom_bench.loadgen.native, its numpy and
+# scipy.stats, cold on a PC). `test_the_client_warm_up_is_every_lazy_import_of_the_module`
+# keeps this list equal to the module's.
+CLIENT_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("httpx", ()),  # _transport_classes, build_transport
+    ("ssl", ()),  # tls_context
+    ("loom_bench.client.openai_stream", ("PreparedRequest",)),  # prepared
+    ("loom_bench.metrics.summary", ("summarize_run",)),  # outcome, _preflight
+    ("loom_bench.stats", ("percentile",)),  # outcome
+    ("loom_bench.loadgen.native", ("run_open_loop",)),  # _rep
+    ("loom_bench.loadgen.native", ("run_closed_loop",)),  # _preflight
+    ("loom_bench.client", ("openai_stream",)),  # preflight
+    ("loom_bench.loadgen", ("native",)),  # preflight
+)
+# How far ahead a repetition test stamps `start_at_unix` (the driver: 20 s,
+# DIRECT_START_LEAD_S): the run's own setup (its requests and its transport, whose TLS
+# defaults load a CA bundle) falls inside it, and the run waits for its start.
+START_LEAD_S = 0.5
+
+
+def _load_the_client() -> None:
+    """Does the client's lazy imports (`CLIENT_IMPORTS`, as the `import` statements do),
+    so that a test that times the client takes its first time after them and times the
+    client, not a first import."""
+    for module, names in CLIENT_IMPORTS:
+        mod = importlib.import_module(module)
+        for name in names:  # an attribute of the module, else its submodule (as `from`)
+            if not hasattr(mod, name):
+                importlib.import_module(f"{module}.{name}")
+            getattr(mod, name)
+
 
 # ---------------------------------------------------------------------------- the test server
 
@@ -403,8 +440,10 @@ def test_upstream_payload_equals_what_the_gateway_sends(
 
 
 def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Path) -> None:
+    _load_the_client()
     with Server() as srv:
-        out = direct.run_rep(RUN_ID, rep_data(srv.url), pid_dir=str(tmp_path))
+        data = rep_data(srv.url, start_at_unix=time.time() + START_LEAD_S)
+        out = direct.run_rep(RUN_ID, data, pid_dir=str(tmp_path))
     assert "stopped" not in out, out
     s = out["summary"]
     assert s["counts"]["ok"] == len([a for a in range(12) if 0.1 * a >= 0.3])
@@ -416,7 +455,11 @@ def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Pa
     assert out["requests_in_window"] == 9 and len(out["headers_ms"]) >= 8
     assert len(out["first_byte_ms"]) == len(out["headers_ms"])
     assert all(f >= h for h, f in zip(out["headers_ms"], out["first_byte_ms"], strict=True))
+    # The start: how late after `start_at_unix` (the wait's wake-up; the setup was inside
+    # the lead), and never before it (t0_unix is taken after the wait and rounded to the
+    # ms, and rounding keeps the order).
     assert out["loop_lag_ms"]["n"] > 0 and out["start_late_s"] < 2
+    assert out["t0_unix"] >= round(data["start_at_unix"], 3)
     assert out["cached_prompt_fraction"] == 0.0
     # §9 Q11: what the driver needs to tell "measured" from "missing": the send lag (None
     # without samples, never 0.0) with its sample count, and each CPU slice's time.
@@ -449,6 +492,8 @@ def test_a_stop_marker_before_the_start_means_no_run(tmp_path: Path) -> None:
 
 
 def test_a_stop_marker_during_the_run_stops_it(tmp_path: Path) -> None:
+    _load_the_client()  # before the marker's 0.8 s and the bound's t0
+
     def mark() -> None:
         time.sleep(0.8)
         Path(direct.stop_path(RUN_ID, str(tmp_path))).write_text("stop\n")
@@ -549,3 +594,20 @@ def test_importing_the_module_reads_no_data() -> None:
     src = Path(direct.__file__).read_text(encoding="utf-8")
     main_block = src[src.index('if __name__ == "__main__":') :]
     assert 'globals().get("M4_DATA")' in main_block
+
+
+def test_the_client_warm_up_is_every_lazy_import_of_the_module() -> None:
+    """`CLIENT_IMPORTS` is exactly the module's imports inside its functions, so a test
+    that calls `_load_the_client` before its first time has no first import in what it
+    times."""
+    tree = ast.parse(Path(direct.__file__).read_text(encoding="utf-8"))
+    lazy: set[tuple[str, tuple[str, ...]]] = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Import):
+                    lazy |= {(a.name, ()) for a in node.names}
+                elif isinstance(node, ast.ImportFrom):
+                    assert node.level == 0 and node.module, ast.dump(node)
+                    lazy.add((node.module, tuple(a.name for a in node.names)))
+    assert lazy == set(CLIENT_IMPORTS)
