@@ -12,7 +12,8 @@ apart from the others sharing the Postgres and Redis servers:
   check are placeholders, and the manager is handed the real ones);
 - its admin queue is a key of its own;
 - its metrics endpoint binds a port the OS picks (`serve_metrics()`; the port is read
-  back from the server, so no other process can take it in between);
+  back from the server, so no other process can take it in between; `scrape()` fails if
+  the endpoint was not started through that wrapper);
 - optionally its clock is a `FakeClock` (`clock`/`sleep`, the manager's injected time).
   Everything the manager times by its injected clock follows it, including the gateway
   certificate's 24 h schedule and its 7-day validity (issued "now" on that clock).
@@ -42,7 +43,6 @@ import dataclasses
 import datetime as dt
 import os
 import re
-import socket
 import ssl
 import time
 import uuid
@@ -248,11 +248,13 @@ def sample(text: str, name: str, **labels: str) -> float | None:
 Scenario = Callable[[PoolManager, "PoolmgrRun"], Awaitable[None]]
 
 
-def free_port() -> int:
-    """A TCP port on 127.0.0.1 the OS reports free (released again at once)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+METRICS_ON = 1
+"""`LOOM_POOLMGR_METRICS_PORT` while a test serves metrics: any non-zero value turns the
+endpoint on (0 is off), and the wrapped `start_http_server` binds port 0 whatever the
+setting names, so this number is never bound. Port 1, not a number picked as free: a
+wrapper that did not run would leave `metrics_port` at it, and `scrape()` refuses that
+(as root or in a container port 1 could be bound, so the refusal does not rely on the
+bind failing)."""
 
 
 class PoolmgrRun:
@@ -331,15 +333,13 @@ class PoolmgrRun:
         self.mp.setenv("LOOM_POOLMGR_CLIENT_KEY", str(ca.client_key))
 
     def serve_metrics(self) -> None:
-        """Turn the metrics endpoint on (0 is off). The setting names a port the OS
-        reported free just now, and `scrape()` starts out using it; the wrapped
-        `start_http_server` still binds port 0 and `scrape()` then uses the port that
-        server got (no other process can take it in between). Should the manager start
-        its endpoint some way the wrapper does not see, it binds the setting's port and
-        scraping still mostly works."""
-        port = free_port()
-        self.metrics_port = port
-        self.mp.setenv("LOOM_POOLMGR_METRICS_PORT", str(port))
+        """Turn the metrics endpoint on (0 is off) with the setting `METRICS_ON`. The
+        wrapped `start_http_server` binds port 0 and records the port that server got
+        (no other process can take it in between); until it has run, `metrics_port` is
+        `METRICS_ON` and `scrape()` fails. So an endpoint started some way the wrapper
+        does not see fails the test, whether or not its own bind of port 1 succeeds."""
+        self.metrics_port = METRICS_ON
+        self.mp.setenv("LOOM_POOLMGR_METRICS_PORT", str(METRICS_ON))
 
     def live(self, pg_url: str) -> None:
         """Let `run` really start: the test's database (emptied of serving rows, as the
@@ -370,6 +370,10 @@ class PoolmgrRun:
 
     async def scrape(self) -> str:
         assert self.metrics_port, "no metrics endpoint started (serve_metrics() first)"
+        assert self.metrics_port != METRICS_ON, (
+            "the metrics endpoint was not started through the wrapped start_http_server "
+            "(metrics_port is still the setting's METRICS_ON)"
+        )
         async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
             r = await c.get(f"http://127.0.0.1:{self.metrics_port}/metrics")
         r.raise_for_status()

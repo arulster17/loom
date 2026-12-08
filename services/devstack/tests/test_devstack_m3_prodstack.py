@@ -79,6 +79,7 @@ from devstack_m3_kit import (
 )
 
 from loom_devstack.acceptance import visible
+from loom_platform.testing_ports import block_port
 
 pytestmark = pytest.mark.acceptance
 
@@ -202,12 +203,6 @@ def port_free(port: int) -> bool:
         except OSError:
             return False
     return True
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def caddy_network(doc: dict[str, Any]) -> str:
@@ -457,7 +452,10 @@ def set_up(st: Stack) -> None:
     pw.chmod(0o600)
     st.ca_bundle = base / "ca-bundle.pem"
     st.ca_bundle.write_text("")  # filled once Caddy has made its root; a file, not a dir
-    st.ports = {80: free_port(), 443: free_port()}
+    # Docker publishes these (it may bind without SO_REUSEADDR, so a held port could
+    # refuse it): probed and released, from below the ephemeral range, two distinct
+    # numbers no bind(0) or outgoing connection on the runner can take meanwhile.
+    st.ports = {80: block_port(), 443: block_port()}
     st.override = base / "override.yml"
     st.override.write_text(override_text(st, pg))
     images = {svc: tag(svc) for svc in BUILDS} | third_party_images(doc)

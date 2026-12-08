@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -35,6 +34,7 @@ from loom_bench.jobs import EvalJob, EvalJobResult
 from loom_bench.providers import build_wheel, export_requirements
 from loom_bench.providers.runpod import LMEVAL_EXTRA
 from loom_bench.quality.suite import EVALS_DIR, Suite, load_suite
+from loom_platform.testing_ports import reserved_port
 
 pytestmark = [pytest.mark.network, pytest.mark.timeout(3600)]
 
@@ -43,12 +43,6 @@ CLIENT_PYTHON = "3.12"  # the pinned python-build-standalone the pods use (runpo
 MOCK_MODEL = "mock-model"
 # Tokenizers behind a license gate need an HF token with the license accepted.
 GATED_PREFIXES = ("meta-llama/",)
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _run(argv: list[str | Path], **kw) -> subprocess.CompletedProcess[str]:
@@ -107,7 +101,7 @@ def harness_tasks(suite: Suite) -> set[tuple[str, str]]:
 
 @pytest.fixture(scope="module")
 def mock_backend():
-    port = _free_port()
+    port = reserved_port()  # held; uvicorn's listener (SO_REUSEADDR) binds beside it
     serve = "from loom_bench.cli import app; app()"
     proc = subprocess.Popen(
         [sys.executable, "-c", serve, "mock-server", "--port", str(port)],
