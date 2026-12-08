@@ -356,9 +356,10 @@ async def nothing_billed(gw: GatewayUnderTest, t: Tenant) -> None:
 
 class LoopLag:
     """While open: the largest event-loop lag, i.e. how much later than due a short sleep
-    in this loop woke up (issue #86: a loop that runs nothing else for over a second turns
-    the gateway's Redis timeouts into 503s). Diagnostic only: put it in a failed assert's
-    message next to the refusals; never assert on it."""
+    in this loop woke up (a loop that runs nothing else for over a second can turn the
+    gateway's Redis timeouts into 503s: one possible cause of issue #86, not found).
+    Diagnostic only: put it in a failed assert's message next to the refusals; never
+    assert on it."""
 
     PERIOD_S = 0.05
 
@@ -370,22 +371,27 @@ class LoopLag:
 
     async def __aenter__(self) -> LoopLag:
         self._loop = asyncio.get_running_loop()
+        # Due from the moment the recorder opens, so a stall before the watcher's first
+        # step counts too.
+        self._due = self._loop.time() + self.PERIOD_S
         self._task = asyncio.create_task(self._watch())
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         if self._task is not None:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            # wait() does not raise the watcher's cancellation, and does not swallow a
+            # cancellation of the test's own task.
+            await asyncio.wait([self._task])
             self._task = None
 
     async def _watch(self) -> None:
-        assert self._loop is not None
+        assert self._loop is not None and self._due is not None
         while True:
-            self._due = self._loop.time() + self.PERIOD_S
-            await asyncio.sleep(self.PERIOD_S)
-            self.max_s = max(self.max_s, self._loop.time() - self._due)
+            await asyncio.sleep(max(0.0, self._due - self._loop.time()))
+            now = self._loop.time()
+            self.max_s = max(self.max_s, now - self._due)
+            self._due = now + self.PERIOD_S
 
     def __repr__(self) -> str:
         # While open, a stall still under way (its sleep not woken yet) counts too.
