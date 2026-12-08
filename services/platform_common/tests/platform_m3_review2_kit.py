@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
-import errno
 import ipaddress
 import os
 import re
@@ -28,7 +27,6 @@ import ssl
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +42,14 @@ from platform_m3_roles import admin_url, drop_database
 from psycopg import sql
 
 from loom_platform.testing import DEFAULT_REDIS, REDIS_ENV
+
+# The held ports of issue #45 moved to loom_platform.testing_ports (shared by every test
+# directory); re-exported here so the kit's users keep working.
+from loom_platform.testing_ports import HELD_PORTS_FROM as HELD_PORTS_FROM
+from loom_platform.testing_ports import ephemeral_port_range as ephemeral_port_range
+from loom_platform.testing_ports import held_port as held_port
+from loom_platform.testing_ports import held_port_block as held_port_block
+from loom_platform.testing_ports import reserve_port as reserve_port
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -377,120 +383,6 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
-
-
-# ------------------------------------------------------------------ held ports (issue #45)
-
-HELD_PORTS_FROM = 27000
-"""The lowest port `held_port` hands out. The repo's fixed ports are all below it (the
-defaults 5432, 6379, 8080, 8090, 9100-9102, 12111; the CI acceptance job's 11025-26379),
-and the block ends below the kernel's ephemeral range (`ephemeral_port_range`)."""
-
-_MIN_BLOCK = 64
-_held_lock = threading.Lock()
-_held_cursor = 0
-_IN_USE = {
-    errno.EADDRINUSE,
-    errno.EACCES,
-    getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE),
-    getattr(errno, "WSAEACCES", errno.EACCES),
-}
-
-
-def ephemeral_port_range() -> tuple[int, int]:
-    """The range the kernel picks from for a `bind(0)` and for an outgoing connection's
-    local port (Linux: ip_local_port_range, 32768-60999 by default)."""
-    try:
-        low, high = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()
-    except OSError:
-        return 49152, 65535  # IANA's dynamic ports: the macOS and Windows default
-    return int(low), int(high)
-
-
-def held_port_block(worker: str | None = None, workers: int | None = None) -> range:
-    """This pytest-xdist worker's ports for `held_port`: its share of HELD_PORTS_FROM up to
-    the ephemeral range, disjoint from every other worker's (PYTEST_XDIST_WORKER `gwN`,
-    PYTEST_XDIST_WORKER_COUNT; one block without xdist)."""
-    name = worker if worker is not None else os.environ.get("PYTEST_XDIST_WORKER", "gw0")
-    count = (
-        workers if workers is not None else int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
-    )
-    m = re.fullmatch(r"gw(\d+)", name)
-    if m is None or not 0 <= int(m.group(1)) < count:
-        raise RuntimeError(f"held_port: unknown xdist worker {name!r} of {count}")
-    top = ephemeral_port_range()[0]
-    size = (top - HELD_PORTS_FROM) // count
-    if size < _MIN_BLOCK:
-        raise RuntimeError(
-            f"held_port: {count} workers leave {size} ports each between {HELD_PORTS_FROM} "
-            f"and the ephemeral range's start {top} (need {_MIN_BLOCK})"
-        )
-    first = HELD_PORTS_FROM + int(m.group(1)) * size
-    return range(first, first + size)
-
-
-def reserve_port(candidates: Iterable[int]) -> socket.socket:
-    """A socket bound to the first candidate port on 127.0.0.1 that no socket holds, then
-    marked SO_REUSEADDR, not listening.
-
-    The bind is made without SO_REUSEADDR, so it fails on a port any other socket holds:
-    a listener (with SO_REUSEADDR or not), a bound socket, another reservation (in this
-    process or any other), a TIME_WAIT left by an earlier service; such ports are skipped.
-    Marking it SO_REUSEADDR after the bind lets the service's own listener, which sets
-    SO_REUSEADDR before its bind, bind and listen on the port beside it (Linux compares
-    both sockets' SO_REUSEADDR at that bind; the reserved socket is not listening)."""
-    tried = 0
-    for port in candidates:
-        tried += 1
-        s = socket.socket()
-        try:
-            s.bind(("127.0.0.1", port))
-        except OSError as e:
-            s.close()
-            if e.errno in _IN_USE:
-                continue
-            raise
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        return s
-    raise RuntimeError(f"held_port: all {tried} candidate ports are in use")
-
-
-@contextlib.contextmanager
-def held_port() -> Iterator[int]:
-    """A port on 127.0.0.1 that stays reserved for a service subprocess while the block
-    runs (issue #45). Use it for a port the service binds itself.
-
-    `free_port` takes a port from `bind(0)` and closes its socket before the service binds
-    it. In that window the port is free in the kernel's ephemeral range, where every
-    `bind(0)` on the runner (other xdist workers' `free_port` and their services) and
-    every outgoing connection picks its port, and in CI's run 46879629755 another socket
-    held it when the gateway bound its metrics port: `OSError: [Errno 98] Address already
-    in use`. The reverse also happens: a port another worker's `free_port` has just
-    released, whose service has not bound it yet, can come back from our `bind(0)`.
-
-    Here the port comes from this worker's `held_port_block`, below the ephemeral range,
-    so no `bind(0)` and no outgoing connection anywhere on the runner can get it, and no
-    other helper in the repo hands it out; within the block, `reserve_port` skips any port
-    a socket holds, so two reservations (this process or another) never share a port and a
-    port someone listens on is never handed out. The reserved socket stays bound until the
-    block ends: a socket without SO_REUSEADDR cannot bind the port meanwhile. The service's
-    own listeners bind and listen beside it because they set SO_REUSEADDR: the Prometheus
-    endpoint's `http.server` (`allow_reuse_address`), and uvicorn's API socket, bound in
-    `Server.startup` by `loop.create_server(host=..., port=...)` under uvloop, whose
-    `reuse_address` defaults to on for POSIX. What this does not stop: a socket elsewhere
-    that names this port explicitly with SO_REUSEADDR could still bind it; nothing on the
-    runner names ports in this range."""
-    global _held_cursor
-    block = held_port_block()
-    with _held_lock:
-        start = _held_cursor % len(block)
-        s = reserve_port(block[(start + i) % len(block)] for i in range(len(block)))
-        port = int(s.getsockname()[1])
-        _held_cursor = port - block.start + 1
-    try:
-        yield port
-    finally:
-        s.close()
 
 
 def drop_role(info: dict[str, str], name: str) -> None:
