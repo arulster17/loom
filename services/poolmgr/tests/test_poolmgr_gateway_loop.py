@@ -80,14 +80,35 @@ MESSAGES = [{"role": "user", "content": "Count slowly."}]
 # The gateway's own fallback estimate for these models: never what a 503 from a pool the
 # manager wrote may carry (proves Retry-After comes from the pool hash).
 GATEWAY_ESTIMATE_S = 999
-# The harness's gateways get this Redis connect timeout instead of the product's 1 s
-# (issue #86). redis-py's connect timeout is an asyncio timer, so it also counts the
-# time the event loop runs nothing else; here that loop is shared by the gateway, the
-# manager, the pods' proxies and the client, and under `-n auto` it can stall for over
-# a second while Redis has already answered: the product's 1 s then turns a stall into a
-# 503 `service_unavailable` ("redis unavailable"), which no test here is about.
-# `test_a_loop_stall_at_a_gateways_first_redis_connect` shows both sides.
+# The harness's gateways get these Redis timeouts instead of the product's (connect 1 s,
+# each read 2 s; issue #86). redis-py measures both with an asyncio timer, so it also
+# counts the time the event loop runs nothing else; here that loop is shared by the
+# gateway, the manager, the pods' proxies and the client, and under `-n auto` it can
+# stall for over a second while Redis has already answered: the product's values then
+# turn a stall into a 503 `service_unavailable` ("redis unavailable", TimeoutError),
+# which no test here is about. The read timeout covers the handshake reads right after
+# a connect (CLIENT SETINFO, SELECT) and every command's reply. A Redis that is really
+# down still fails every test here. `test_a_loop_stall_at_a_gateways_first_redis_connect`
+# and `test_a_loop_stall_at_a_gateways_redis_read` show both sides.
 HARNESS_REDIS_CONNECT_TIMEOUT_S = 10.0
+HARNESS_REDIS_SOCKET_TIMEOUT_S = 10.0
+# The gateway's log lines for a request it refused because a store failed. The captured
+# log prints only the message, not the error class in its `fields` (issue #86 could not
+# tell a timeout from a reset), so the harness collects them as "<message>: <error>"
+# (`GatewayUnderTest.refusals`) and the status asserts print them.
+REFUSAL_LINES = ("redis unavailable", "postgres unavailable")
+
+
+class _Refusals(logging.Handler):
+    def __init__(self, out: list[str]) -> None:
+        super().__init__(logging.WARNING)
+        self.out = out
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        if message in REFUSAL_LINES:
+            fields = getattr(record, "fields", None) or {}
+            self.out.append(f"{message}: {fields.get('error')}")
 
 
 # ------------------------------------------------------------------ gateway harness
@@ -155,6 +176,9 @@ class GatewayUnderTest:
     database_url: str
     models: list[str]
     tenants: list[Tenant] = field(default_factory=list)
+    # Every refusal line ("redis unavailable: TimeoutError") of this test's gateways
+    # (they share one logger), in order: put it in a failed status assert's message.
+    refusals: list[str] = field(default_factory=list)
 
     @property
     def gateway(self) -> Gateway:
@@ -213,7 +237,16 @@ async def make_gateway(
     certificate `Pki.generate` wrote."""
     base = load_registry().get("qwen3-8b")
     pki_dir = env.root / "pki"
+    refusals: list[str] = []
+    gw_log = logging.getLogger("loom_gateway")
+    handler = _Refusals(refusals)
+    gw_log.addHandler(handler)
+    old_level = gw_log.level
+    if gw_log.getEffectiveLevel() > logging.WARNING:
+        gw_log.setLevel(logging.WARNING)
     async with contextlib.AsyncExitStack() as es:
+        es.callback(gw_log.setLevel, old_level)
+        es.callback(gw_log.removeHandler, handler)
         made: list[GatewayUnderTest] = []
 
         async def build(models: list[str], **overrides: Any) -> GatewayUnderTest:
@@ -223,6 +256,7 @@ async def make_gateway(
                     "database_url": pg_url,
                     "redis_url": os.environ.get(REDIS_ENV) or DEFAULT_REDIS,
                     "redis_connect_timeout_s": HARNESS_REDIS_CONNECT_TIMEOUT_S,
+                    "redis_socket_timeout_s": HARNESS_REDIS_SOCKET_TIMEOUT_S,
                     "usage_stream": f"loom:test:usage:{uuid.uuid4().hex}",
                     "pool_cache_ttl_s": 0,
                     "log_level": "WARNING",
@@ -246,6 +280,7 @@ async def make_gateway(
                 stream=settings.usage_stream,
                 database_url=pg_url,
                 models=list(models),
+                refusals=refusals,
             )
             made.append(gw)
             return gw
@@ -395,7 +430,7 @@ class GatewayStream:
                 json=body,
             ) as r,
         ):
-            assert r.status_code == 200, await r.aread()
+            assert r.status_code == 200, (await r.aread(), self.gw.refusals)
             async for line in r.aiter_lines():
                 if line.startswith("data: {") and content_of(sse(line)):
                     self.first.set()
@@ -451,7 +486,7 @@ async def test_engine_killed_mid_stream_bills_the_streamed_tokens_and_the_pod_is
             json=body,
         ) as r,
     ):
-        assert r.status_code == 200
+        assert r.status_code == 200, (await r.aread(), gw.refusals)
         async for line in r.aiter_lines():
             if not line.startswith("data: "):
                 continue
@@ -504,7 +539,7 @@ async def test_engine_killed_mid_stream_bills_the_streamed_tokens_and_the_pod_is
 
     # The replacement serves through the gateway, billed normally.
     r2 = await gw.post(t, model, max_tokens=8)
-    assert r2.status_code == 200, r2.text
+    assert r2.status_code == 200, (r2.text, gw.refusals)
     events2 = await gw.wait_events(2)
     assert len(events2) == 2 and events2[1].status == "ok"
     assert events2[1].completion_tokens == r2.json()["usage"]["completion_tokens"]
@@ -549,7 +584,7 @@ async def test_failure_before_first_byte_is_retried_once_on_the_second_replica(
         )
     finally:
         await busy.close()
-    assert r.status_code == 200, r.text
+    assert r.status_code == 200, (r.text, gw.refusals)
     request_id = r.headers["x-loom-request-id"]
     if stream:
         events = sse(r.text)
@@ -590,7 +625,7 @@ async def test_failure_before_first_byte_with_one_replica_is_502_and_unbilled(
     t = await gw.tenant()
 
     r = await gw.post(t, model, max_tokens=8, stream=stream)
-    assert r.status_code == 502, r.text
+    assert r.status_code == 502, (r.text, gw.refusals)
     assert error_of(r)["code"] == "upstream_lost"
     assert retries(gw, model) == 0.0
     await gw.wait_events(1)
@@ -621,7 +656,7 @@ async def test_cold_then_warming_is_503_with_the_pools_retry_after(
 
     r = await gw.post(t, model, max_tokens=8)
     assert r.status_code == 503, r.text
-    assert error_of(r)["code"] == "model_unavailable"
+    assert error_of(r)["code"] == "model_unavailable", (r.text, gw.refusals)
     assert r.headers["retry-after"] == "77"
     assert await gw.redis.exists(wake_key(model)), "the cold 503 did not wake the model"
     await nothing_billed(gw, t)
@@ -636,7 +671,7 @@ async def test_cold_then_warming_is_503_with_the_pools_retry_after(
 
     r = await gw.post(t, model, max_tokens=8)
     assert r.status_code == 503, r.text
-    assert error_of(r)["code"] == "model_unavailable"
+    assert error_of(r)["code"] == "model_unavailable", (r.text, gw.refusals)
     assert r.headers["retry-after"] == str(pool.retry_after_s)
     assert 15 <= pool.retry_after_s <= 77
     await nothing_billed(gw, t)
@@ -659,7 +694,8 @@ async def test_no_capacity_is_503_no_gpu_capacity_with_the_backoff_retry_after(
     t = await gw.tenant()
 
     r = await gw.post(t, model, max_tokens=8)
-    assert r.status_code == 503 and error_of(r)["code"] == "model_unavailable"
+    assert r.status_code == 503, (r.text, gw.refusals)
+    assert error_of(r)["code"] == "model_unavailable", (r.text, gw.refusals)
     assert await gw.redis.exists(wake_key(model))
 
     await tick(manager, env.clock, advance=1)
@@ -669,7 +705,7 @@ async def test_no_capacity_is_503_no_gpu_capacity_with_the_backoff_retry_after(
     r = await gw.post(t, model, max_tokens=8)
     assert r.status_code == 503, r.text
     err = error_of(r)
-    assert err["code"] == "model_unavailable"
+    assert err["code"] == "model_unavailable", (r.text, gw.refusals)
     assert "no GPU capacity" in err["message"]
     assert r.headers["retry-after"] == "10"
     await nothing_billed(gw, t)
@@ -701,7 +737,7 @@ async def test_served_request_counts_as_demand_after_billing_trims_its_usage_eve
 
     t = await gw.tenant()
     r = await gw.post(t, model, max_tokens=4)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 200, (r.text, gw.refusals)
     assert len(await gw.wait_events(1)) == 1
     db = await open_pool(pg_url, min_size=1, max_size=2)
     try:
@@ -738,11 +774,12 @@ async def test_served_request_counts_as_demand_after_billing_trims_its_usage_eve
 
 # ------------------------------------------------------------------ the harness itself
 
-LOOP_STALL_S = 1.5
+LOOP_STALL_S = 1.5  # at a connect: above the product's 1 s, below the harness's
+READ_STALL_S = 2.5  # at a read: above the product's 2 s, below the harness's
 
 
 async def test_a_loop_stall_at_a_gateways_first_redis_connect(
-    env: FakeServing, make_gateway: GatewayFactory, caplog: pytest.LogCaptureFixture
+    env: FakeServing, make_gateway: GatewayFactory
 ) -> None:
     """Issue #86, on purpose: the event loop runs nothing else for LOOP_STALL_S once a
     gateway's first Redis connect has started (as a CPU-starved worker's loop does under
@@ -750,9 +787,11 @@ async def test_a_loop_stall_at_a_gateways_first_redis_connect(
     (1 s) the request fails 503 `service_unavailable`, logged "redis unavailable" with
     `TimeoutError`, and nothing is reserved or billed; the harness's gateway
     (HARNESS_REDIS_CONNECT_TIMEOUT_S) connects through every such stall and its request
-    gets to the pool lookup (a cold pool: 503 `model_unavailable`)."""
+    gets to the pool lookup (a cold pool: 503 `model_unavailable`). Only the connect
+    timeout differs between the two gateways."""
     product_s = GatewaySettings.model_fields["redis_connect_timeout_s"].default
     assert product_s < LOOP_STALL_S < HARNESS_REDIS_CONNECT_TIMEOUT_S
+    assert LOOP_STALL_S < HARNESS_REDIS_SOCKET_TIMEOUT_S  # no read times out here
     model = unique_model_id()
     product = await make_gateway([model], redis_connect_timeout_s=product_s)
     harness = await make_gateway([model])
@@ -773,28 +812,109 @@ async def test_a_loop_stall_at_a_gateways_first_redis_connect(
         return {ok for s, ok in connects if s == timeout_s}
 
     # Before any Redis call: the gateways open their connections lazily, so every one
-    # they open from here on stalls (auth invalidations from the new tenants included).
+    # they open from here on stalls (auth invalidations from the new tenants included;
+    # a failed one logs "auth invalidation failed", not a refusal).
     for gw in (product, harness):
         gw.gateway.redis.connection_pool.connection_class = StalledConnect
     t_product = await product.tenant()
     t_harness = await harness.tenant()
 
-    with caplog.at_level(logging.WARNING, logger="loom_gateway"):
-        r = await product.post(t_product, model, max_tokens=8)
+    r = await product.post(t_product, model, max_tokens=8)
     assert r.status_code == 503, r.text
     assert error_of(r)["code"] == "service_unavailable"
     assert outcomes(product_s) == {False}, connects  # each stalled connect timed out
-    refused = [
-        getattr(rec, "fields", {}).get("error")
-        for rec in caplog.records
-        if rec.name == "loom_gateway" and rec.getMessage() == "redis unavailable"
-    ]
-    assert refused == ["TimeoutError"], refused
+    assert product.refusals == ["redis unavailable: TimeoutError"], product.refusals
     await nothing_billed(product, t_product)
 
     r = await harness.post(t_harness, model, max_tokens=8)
-    assert r.status_code == 503, r.text
-    assert error_of(r)["code"] == "model_unavailable"
+    assert r.status_code == 503, (r.text, harness.refusals)
+    assert error_of(r)["code"] == "model_unavailable", (r.text, harness.refusals)
     assert r.headers["retry-after"] == str(GATEWAY_ESTIMATE_S)  # no pool hash: cold
     assert outcomes(HARNESS_REDIS_CONNECT_TIMEOUT_S) == {True}, connects  # each got through
+    assert harness.refusals == ["redis unavailable: TimeoutError"]  # the product's only
+    await nothing_billed(harness, t_harness)
+
+
+@pytest.mark.parametrize("where", ["handshake", "command"])
+async def test_a_loop_stall_at_a_gateways_redis_read(
+    make_gateway: GatewayFactory,
+    pg_url: str,  # noqa: F811
+    where: str,
+) -> None:
+    """Issue #86's read side, on purpose: the event loop runs nothing else for
+    READ_STALL_S while a gateway's Redis read is pending, the read's timeout already
+    running, and Redis answers at once. The stalled read is the first one after each
+    connect (`handshake`: a CLIENT SETINFO reply, before the connection is usable) or the
+    first command reply after the handshake (`command`: the request's auth lookup). With
+    the product's read timeout (2 s) the request fails 503 `service_unavailable`, logged
+    "redis unavailable" with `TimeoutError`, and nothing is reserved or billed; the
+    harness's gateway (HARNESS_REDIS_SOCKET_TIMEOUT_S) reads through every such stall and
+    its request gets to the pool lookup (a cold pool: 503 `model_unavailable`). Only the
+    read timeout differs between the two gateways."""
+    product_s = GatewaySettings.model_fields["redis_socket_timeout_s"].default
+    assert product_s < READ_STALL_S < HARNESS_REDIS_SOCKET_TIMEOUT_S
+    assert READ_STALL_S < HARNESS_REDIS_CONNECT_TIMEOUT_S  # no connect times out here
+    model = unique_model_id()
+    # The tenants before the gateways: their auth listeners LISTEN after these commits,
+    # so no invalidation reaches them, and every Redis read below is a request's own.
+    t_product = await make_tenant(pg_url)
+    t_harness = await make_tenant(pg_url)
+    product = await make_gateway([model], redis_socket_timeout_s=product_s)
+    harness = await make_gateway([model])
+    product.tenants.append(t_product)
+    harness.tenants.append(t_harness)
+    reads: list[tuple[float | None, bool]] = []  # (its read timeout, read)
+
+    class StalledRead(Connection):
+        _stall_next = False
+
+        async def on_connect_check_health(self, check_health: bool = True) -> None:
+            self._stall_next = where == "handshake"
+            await super().on_connect_check_health(check_health=check_health)
+            self._stall_next = where == "command"
+
+        async def _read_response_from_parser(
+            self, disable_decoding: bool = False, push_request: bool | None = False
+        ) -> Any:
+            # `read_response` calls this inside its `socket_timeout` timer.
+            if not self._stall_next:
+                return await super()._read_response_from_parser(
+                    disable_decoding=disable_decoding, push_request=push_request
+                )
+            self._stall_next = False
+            try:
+                # Blocks the loop on purpose: it runs nothing else meanwhile.
+                time.sleep(READ_STALL_S)  # noqa: ASYNC251
+                # The next wait: a timer that expired during the stall fires before this
+                # one (it is due later), so an expired read is cancelled here.
+                await asyncio.sleep(0.01)
+                response = await super()._read_response_from_parser(
+                    disable_decoding=disable_decoding, push_request=push_request
+                )
+            except BaseException:
+                reads.append((self.socket_timeout, False))
+                raise
+            reads.append((self.socket_timeout, True))
+            return response
+
+    def outcomes(timeout_s: float) -> set[bool]:
+        return {ok for s, ok in reads if s == timeout_s}
+
+    # Before any Redis call: the gateways open their connections lazily.
+    for gw in (product, harness):
+        gw.gateway.redis.connection_pool.connection_class = StalledRead
+
+    r = await product.post(t_product, model, max_tokens=8)
+    assert r.status_code == 503, r.text
+    assert error_of(r)["code"] == "service_unavailable"
+    assert outcomes(product_s) == {False}, reads  # each stalled read timed out
+    assert product.refusals == ["redis unavailable: TimeoutError"], product.refusals
+    await nothing_billed(product, t_product)
+
+    r = await harness.post(t_harness, model, max_tokens=8)
+    assert r.status_code == 503, (r.text, harness.refusals)
+    assert error_of(r)["code"] == "model_unavailable", (r.text, harness.refusals)
+    assert r.headers["retry-after"] == str(GATEWAY_ESTIMATE_S)  # no pool hash: cold
+    assert outcomes(HARNESS_REDIS_SOCKET_TIMEOUT_S) == {True}, reads  # each got through
+    assert harness.refusals == ["redis unavailable: TimeoutError"]  # the product's only
     await nothing_billed(harness, t_harness)

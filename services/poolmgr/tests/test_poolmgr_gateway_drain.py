@@ -67,7 +67,7 @@ class FullStream:
         waiter = asyncio.ensure_future(self.first.wait())
         await asyncio.wait({waiter, self.task}, timeout=timeout_s, return_when="FIRST_COMPLETED")
         waiter.cancel()
-        assert self.first.is_set(), f"no first token: {self.status} {self.error}"
+        assert self.first.is_set(), f"no first token: {self.status} {self.error} {self.gw.refusals}"
         return self
 
     async def finish(self, timeout_s: float = 60.0) -> None:
@@ -148,7 +148,11 @@ async def test_a_stream_open_when_the_drain_starts_completes_and_is_billed_in_fu
     finally:
         await stream.cancel()
 
-    assert stream.status == 200 and stream.error is None, (stream.status, stream.error)
+    assert stream.status == 200 and stream.error is None, (
+        stream.status,
+        stream.error,
+        gw.refusals,
+    )
     assert stream.events and stream.events[-1] == "[DONE]"
     errors = [e for e in stream.events if isinstance(e, dict) and "error" in e]
     assert not errors, errors
