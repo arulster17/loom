@@ -25,6 +25,11 @@ from gateway_m3_kit import MESSAGES, sample
 
 from loom_platform.limiter import Limiter
 
+# A local port nobody listens on (connecting to it is refused) and nothing can bind, held
+# until the test process ends. It replaces the kit's `free_port` (bind 0, close, return),
+# whose number a listener elsewhere could take before the test connected (issue #45).
+from loom_platform.testing_ports import refused_port as refused_port
+
 SKIPPED = "loom_gateway_reserve_release_skipped_total"
 
 
@@ -140,15 +145,6 @@ def spy_release(
 
     monkeypatch.setattr(limiter, "release", release)
     return seen
-
-
-def free_port() -> int:
-    """A local port nobody listens on (connecting to it is refused)."""
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port: int = s.getsockname()[1]
-    s.close()
-    return port
 
 
 @contextlib.contextmanager

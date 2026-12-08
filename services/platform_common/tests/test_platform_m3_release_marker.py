@@ -8,13 +8,13 @@ is refused with ValueError before anything is sent to Redis."""
 
 from __future__ import annotations
 
-import socket
 import uuid
 
 import pytest
 from redis.asyncio import Redis
 
 from loom_platform.limiter import NO_LIMITS, Limiter, org_key
+from loom_platform.testing_ports import refused_port
 
 pytestmark = pytest.mark.redis
 
@@ -156,10 +156,7 @@ async def test_release_refuses_a_marker_ttl_below_one_second(limiter, org, ttl):
 async def test_release_refuses_a_ttl_below_one_second_without_contacting_redis():
     """Done-when G2a item 5: the check comes before anything is sent: with a Redis
     nobody listens on, the call raises ValueError, not a connection error."""
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = refused_port()
     redis = Redis(host="127.0.0.1", port=port, socket_connect_timeout=1)
     try:
         lim = Limiter(redis)

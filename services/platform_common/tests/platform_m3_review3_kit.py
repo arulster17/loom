@@ -12,7 +12,9 @@ Builds on platform_m3_review_proxy and platform_m3_review2_kit (imported, not ch
   service gets a production-shaped `rediss://:<password>@` URL (no static production
   problem) and still reaches Redis; the streams are deleted afterwards.
 - `worker_env` / `gateway_env`: production-shaped (`LOOM_ENV=prod`) environments with
-  every static production problem cleared, as in the review2 tests.
+  every static production problem cleared, as in the review2 tests. The gateway's metrics
+  port (and, from `service_env_for`, its API port) comes from `reserved_port()`, held
+  below the ephemeral range until the test process ends (issue #45).
 - `pg_unreachable_lines`: lines that call Postgres unreachable (a misconfiguration must
   not be reported, or handled, as an outage)."""
 
@@ -35,13 +37,14 @@ from platform_m3_review2_kit import (
     Certs,
     TlsRedis,
     drop_roles,
-    free_port,
     make_certs,
     redis_upstream,
 )
 from platform_m3_review_proxy import service_env
 from platform_m3_roles import admin_url, url_for
 from psycopg import sql
+
+from loom_platform.testing_ports import reserved_port
 
 GATEWAY = [sys.executable, "-m", "loom_gateway"]
 WORKER = [sys.executable, "-m", "loom_billing", "worker"]
@@ -206,7 +209,7 @@ def gateway_env(
         LOOM_SETTLE_SPOOL_PATH=str(spool),
         LOOM_GATEWAY_HOST="127.0.0.1",
         LOOM_GATEWAY_PORT=str(port),
-        LOOM_GATEWAY_METRICS_PORT=str(free_port()),
+        LOOM_GATEWAY_METRICS_PORT=str(reserved_port()),
         LOOM_USAGE_STREAM=usage_stream or rf.streams["LOOM_USAGE_STREAM"],
         LOOM_SHUTDOWN_GRACE_S=grace_s,
         LOOM_LOG_LEVEL="INFO",
@@ -218,5 +221,8 @@ def service_env_for(kind: str, rf: RedisFront, database_url: str, tmp_path: Path
     if kind == "worker":
         return worker_env(rf, database_url)
     return gateway_env(
-        rf, database_url, port=free_port(), spool=tmp_path / f"spool-{uuid.uuid4().hex[:8]}.jsonl"
+        rf,
+        database_url,
+        port=reserved_port(),
+        spool=tmp_path / f"spool-{uuid.uuid4().hex[:8]}.jsonl",
     )

@@ -23,7 +23,6 @@ from platform_m3_review2_kit import (
     PG_WARNING,
     QuietPgProxy,
     drop_all,
-    free_port,
     superuser_problem,
 )
 from platform_m3_review3_kit import Login, RedisFront, fresh_login, redis_front, worker_env
@@ -31,6 +30,7 @@ from platform_m3_review_proxy import Service, proxied_url, schema_object_names, 
 from platform_m3_roles import admin_info, admin_url, create_database
 
 from loom_platform.migrate import upgrade
+from loom_platform.testing_ports import reserved_port
 
 pytestmark = [pytest.mark.postgres, pytest.mark.redis]
 
@@ -87,7 +87,7 @@ def _api_env(rf: RedisFront, url: str) -> dict[str, str]:
     env = worker_env(rf, url)
     env.update(
         LOOM_BILLING_HOST="127.0.0.1",
-        LOOM_BILLING_PORT=str(free_port()),
+        LOOM_BILLING_PORT=str(reserved_port()),
         LOOM_BILLING_INTERNAL_TOKEN=secrets.token_hex(24),
         LOOM_STRIPE_MODE="stripe",
         STRIPE_SECRET_KEY="sk_test_" + secrets.token_hex(12),

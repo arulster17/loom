@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 from platform_m3_auth_kit import LISTED, MISCONFIG, POOLMGR, AuthPg, misconfig_error, prod_env
-from platform_m3_review2_kit import PG_WARNING, held_port
+from platform_m3_review2_kit import PG_WARNING
 from platform_m3_review3_kit import COMMANDS, RedisFront, pg_unreachable_lines, redis_front
 from platform_m3_review_proxy import Service
 
@@ -42,20 +42,18 @@ ALL_COMMANDS = {**COMMANDS, "poolmgr": POOLMGR}
 @contextlib.contextmanager
 def _started(kind: str, server: AuthPg, rf: RedisFront, tmp_path: Path) -> Iterator[Service]:
     """The service under test, stopped when the block ends. The gateway's API and metrics
-    ports are held for it until then (`held_port`, issue #45): with `free_port`, another
+    ports are held for it from before its start (issue #45): with `free_port`, another
     socket on the loaded runner took the metrics port before the gateway bound it, and the
     gateway died (`Address already in use`) right after its start warning, before Postgres
-    answered, so the gate check read that crash as "never tried Postgres"."""
-    with contextlib.ExitStack() as ports:
-        env = prod_env(kind, rf, server.url(), tmp_path)
-        if kind == "gateway":
-            env["LOOM_GATEWAY_PORT"] = str(ports.enter_context(held_port()))
-            env["LOOM_GATEWAY_METRICS_PORT"] = str(ports.enter_context(held_port()))
-        svc = Service(ALL_COMMANDS[kind], env)
-        try:
-            yield svc
-        finally:
-            svc.stop()
+    answered, so the gate check read that crash as "never tried Postgres". `prod_env`
+    takes both from `reserved_port()` (platform_m3_review3_kit's `service_env_for`):
+    held until the test process ends, longer than the `held_port` blocks used here
+    before, and each number handed out once."""
+    svc = Service(ALL_COMMANDS[kind], prod_env(kind, rf, server.url(), tmp_path))
+    try:
+        yield svc
+    finally:
+        svc.stop()
 
 
 @pytest.fixture

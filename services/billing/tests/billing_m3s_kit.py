@@ -36,6 +36,8 @@ elsewhere with `PYTHONPATH=services/billing/tests`). It offers:
     connection at its next COMMIT (before or after the COMMIT reaches the server), drop
     one inside a savepoint, and records every statement.
   * `Blackhole`: a TCP server that accepts and never answers (a frozen Redis).
+  * `refused_port()`: a local port that refuses connections (Postgres or Redis down),
+    from loom_platform.testing_ports.
 """
 
 from __future__ import annotations
@@ -69,6 +71,11 @@ from loom_platform.db import open_pool
 from loom_platform.ledger import STRIPE_CLEARING
 from loom_platform.migrate import upgrade
 from loom_platform.testing import create_org, create_user
+
+# A local port nothing listens on (connections refused) and nothing can bind, held until
+# the test process ends. It replaces the kit's `closed_port` (bind 0, close, return),
+# whose number a listener or a blackhole elsewhere could take (issue #45).
+from loom_platform.testing_ports import refused_port as refused_port
 
 UTC = dt.UTC
 TOKEN = "internal-test-token"
@@ -1005,12 +1012,3 @@ class Blackhole:
             clients = list(self._clients)
         for s in clients:
             _shut(s)
-
-
-def closed_port() -> int:
-    """A local port nothing listens on (bound, then released)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port

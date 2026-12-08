@@ -44,7 +44,9 @@ from psycopg import sql
 from loom_platform.testing import DEFAULT_REDIS, REDIS_ENV
 
 # The held ports of issue #45 moved to loom_platform.testing_ports (shared by every test
-# directory); re-exported here so the kit's users keep working.
+# directory); re-exported here so the kit's users keep working. The kit's `free_port`
+# (bind 0, close, return the number) is gone: a service's port comes from
+# `reserved_port()`, a port that must refuse connections from `refused_port()`.
 from loom_platform.testing_ports import HELD_PORTS_FROM as HELD_PORTS_FROM
 from loom_platform.testing_ports import ephemeral_port_range as ephemeral_port_range
 from loom_platform.testing_ports import held_port as held_port
@@ -377,12 +379,6 @@ class TlsRedis:
 
 
 # ------------------------------------------------------------------ cleanup
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def drop_role(info: dict[str, str], name: str) -> None:
