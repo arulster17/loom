@@ -486,15 +486,17 @@ The final verification at the branch head passed (2a2c23e) and Stage A was merge
 (`terraform apply`, DNS, deploy, the live acceptance B1-B26, teardown) has the user's yes
 (2026-12-02) with its cap ($25 over a 14-day window; a $75 a month AWS budget). The spec's
 estimate of the running cost is about $69 a month (its §14, recounted on 2026-12-02 after
-the CloudWatch metrics trim; first about $63). Stage B ran by 2026-12-03: B7 and B20 are
+the CloudWatch metrics trim; first about $63). Stage B ran by 2026-12-03: B7 and B20 were
 partly (corrected 2026-12-05: each row names a check its pass rule needs that was not made,
-and what closes it), B10-B19's m3-a, partly from 2026-12-05, passed on 2026-12-06 (P1a's,
+and what closes it), and B7 still is; B20 passed on 2026-12-08 on release 24324b4 in mode
+m3 (the rollover under load with both halves read over the whole window and both positive
+controls found); B10-B19's m3-a, partly from 2026-12-05, passed on 2026-12-06 (P1a's,
 P1b's and H2's ALARM mails arrived after the operator set each to ALARM with the user's
 yes), and B4, partly from 2026-12-05, failed on 2026-12-06 (the RDS-managed master user
 secret was readable by `loom-admin`) and passed the same day after its fix (PR #81, a
 resource policy on that secret, applied with the user's yes; all 15 secrets refuse both of
-the user's profiles, 30 of 30), so M4 spec §2's P1 ("B1-B26 passed") is not met until B7
-and B20 pass, as written. On 2026-12-07 the user changed P1 for B7 only: "why though. can
+the user's profiles, 30 of 30), so M4 spec §2's P1 ("B1-B26 passed") as written is not
+met while B7 is partly. On 2026-12-07 the user changed P1 for B7 only: "why though. can
 we continue dev assumign b7 behaves? i dont want to wait weeks for this" (P1 as amended:
 the B1-B26 items must pass, except B7, which may stay partly; the scope, as the operator
 told it back to the user the same day, and no wider: M4 may run before B7 passes; B7 stays
@@ -502,11 +504,13 @@ recorded as partly until the B7 session actually measures it; B20 is still requi
 the paid M4 runs; if B7's measurement later shows a problem, it is fixed in billing, and
 M4's results don't change; [PLAN.md](PLAN.md), Decisions, "P1 and B7 (2026-12-07)"). B7's
 status and what closes it: its row in [phase1-m3-acceptance.md](phase1-m3-acceptance.md),
-with no early pass. So P1 now waits for B20 only; the next M4 session also still needs
-M4's other prerequisites and, since the 9cf1e8d session failed C10 and C11, the rule for
-re-runs after a FAIL (CLAUDE.md, "Re-runs after a FAIL"). The other Stage B items passed
-(B22 is keep: the site stays up with no teardown); the cost check corrected §14 to about
-$68 a month; results are in [phase1-m3-acceptance.md](phase1-m3-acceptance.md).
+with no early pass. B20 passed on 2026-12-08 (release 24324b4, mode m3), so P1 as amended
+by the user on 2026-12-07 is met (B7 stays partly, which that change allows); the next M4
+session also still needs M4's other prerequisites and, since the 9cf1e8d session failed
+C10 and C11, the rule for re-runs after a FAIL (CLAUDE.md, "Re-runs after a FAIL"). The
+other Stage B items passed (B22 is keep: the site stays up with no teardown); the cost
+check corrected §14 to about $68 a month; results are in
+[phase1-m3-acceptance.md](phase1-m3-acceptance.md).
 P1-P4 below are done in M3 (spec §5.3, §6.6, §7): P1 by the alarms
 `loom-platform-p1a-serving-reaper-errors` and `loom-platform-p1b-serving-reaper-not-running`
 and the reaper role's `s3:ListBucket` on the lease bucket (with `s3:GetObject` on `serving/leases/*` only); P2 by the alarms

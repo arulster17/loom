@@ -438,7 +438,10 @@ above:
    the trust filter (`{ $.msg = "upstream attempt failed" && $.trust IS TRUE }`) and each
    of the four raw markers, then the manager's markers and the whole log group's, over
    the window, as in "Trust scan, every rollover". Nothing needs to be copied from the
-   pods before the next apply: the archive keeps what a recreate removes.
+   pods before the next apply: the archive keeps what a recreate removes. The scan is
+   valid only with its delivery control (the user's yes, 2026-12-07): a gateway reload
+   line after the step's apply start, and gateway `request` lines and the new manager's
+   pod lines after the step's `poolmgr started at`; without it, wait and scan again.
 3. After step 3's gate:
    - **Gateway control**: the trust probe ("Trust scan, every rollover"). The trust
      filter must then find exactly the probe's line(s) (`"probe":true`), with
@@ -446,12 +449,23 @@ above:
      that same line (same `request_id`); any other event of either search is a trust
      failure.
    - **Proxy visibility control**: one handshake without a client certificate against
-     each running proxy, from inside the manager's container (loopback, which every
-     proxy admits):
+     each running proxy, from inside the manager's container, with the manager's own
+     compose address as the source (the address `poolmgr` resolves to, the container's
+     address on the compose network; 10.214.0.5 on 2026-12-08). Not loopback: in serving
+     mode m3 each mock proxy admits only the compose subnet `10.214.0.0/24` and refuses
+     127.0.0.1 before TLS (`refused connection from 127.0.0.1`), so a probe from loopback
+     never gives the control's line. The probe stops as invalid unless `poolmgr`
+     resolves to one of the container's own addresses. The client sends no data (unread
+     bytes at the proxy's close would make it a reset race):
 
      ```bash
      docker exec -i "$PM" python3 - <<'EOF'
      import pathlib, socket, ssl
+     src = socket.gethostbyname("poolmgr")  # the manager's compose address
+     own = sorted(set(socket.gethostbyname_ex(socket.gethostname())[2]))
+     print(f"'poolmgr' resolves to {src}; its network address(es): {', '.join(own)}")
+     if src not in own:  # not this container's address: the probe would be invalid
+         raise SystemExit("probe invalid: 'poolmgr' is not this container's address")
      for d in pathlib.Path("/proc").iterdir():
          try:
              args = (d / "cmdline").read_bytes().split(b"\0")
@@ -463,18 +477,22 @@ above:
          ctx = ssl.create_default_context()
          ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
          try:
-             with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5)) as s:
-                 s.sendall(b"x"); s.recv(1)
+             with ctx.wrap_socket(socket.create_connection((src, port), timeout=5)) as s:
+                 s.recv(1)
          except OSError:
              pass
-         print("probed", port)
+         print("probed", port, "from", src)
      EOF
      ```
 
-     Each running proxy's log must then hold one new `TLS handshake with 127.0.0.1
+     Each running proxy's log must then hold one new `TLS handshake with <source>
      failed` line naming `PEER_DID_NOT_RETURN_A_CERTIFICATE`, found by the same marker
-     search as below. Those lines (source 127.0.0.1, at the probe's time) are the
-     control; record them apart.
+     search as below, and no `refused connection from <source>` line. Those lines (the
+     probe's source address, within 60 s of the probe's start, at most one per proxy per
+     probe run) are the control; record them apart. The manager's health checks and
+     `loom-poolmgr status` come from the same address but always present the manager's
+     client certificate, so they never give `PEER_DID_NOT_RETURN_A_CERTIFICATE`; a
+     handshake failure of theirs is a failure.
 4. At the end (after the load stopped and the controls), read every proxy log of the
    window: each `pod-logs/*-proxy.log` whose name time is after the window's start, and
    each `pods/*/proxy.log` still there. Count, in lines timed inside the window, `TLS

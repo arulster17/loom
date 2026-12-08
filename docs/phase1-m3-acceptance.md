@@ -13,9 +13,9 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
   acceptance passed B10-B19 apart from m3-a (one full box run at release 7b07406, plus m3-h
   from the laptop at 2b2c7fd and again at 7b07406); B25 and B26 earlier the same day at
   2b2c7fd; B23 across both (roll and apply at 2b2c7fd, last resend at 7b07406). B1, B2, B5
-  and B6 passed. Two items are **partly** (corrected 2026-12-05 under the user's rule of
+  and B6 passed. One item is **partly** (corrected 2026-12-05 under the user's rule of
   that day, "i am very against having explained misses if the test is not good": a row
-  whose pass rule names a check that was not made is not a pass); each row says what
+  whose pass rule names a check that was not made is not a pass); its row says what
   closes it:
   - B7: the sandbox's retry schedule was measured on 2026-12-07 for one failing delivery
     (3 attempts, then Stripe's "All delivery attempts have failed"). Its row's two close
@@ -23,10 +23,20 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
     running) and (2) a second failing delivery, timed the same way, also gets exactly 3
     attempts and Stripe's "All delivery attempts have failed", with no later attempt
     reaching the gateway in the 24 h after its 3rd attempt.
-  - B20 (7b07406): the proxy half was read only up to each gate, because each recreated
-    manager deleted its pods' `proxy.log`; and the gateway half could not show a trust
-    failure, because the gateway's `upstream attempt failed` line logs only the
-    exception's class (`ConnectError`), never the TLS reason.
+
+  B20 was partly from 2026-12-05 (its run of 2026-12-02 at 7b07406: the proxy half was
+  read only up to each gate, because each recreated manager deleted its pods' `proxy.log`;
+  and the gateway half could not show a trust failure, because the gateway's `upstream
+  attempt failed` line logged only the exception's class) and **passed on 2026-12-08** on
+  release 24324b4, serving mode m3 (mock pods), which has both evidence changes (the
+  gateway logs the TLS reason and has the trust probe; the manager archives each pod's
+  `proxy.log`): the rollover (add, switch, drop) ran under load, and over the whole window
+  (00:33:00Z to the final reads at 00:55Z) no trust failure was found in the gateway's
+  lines, the manager's or any of the window's 8 proxy logs; both positive controls were
+  found (the gateway's trust probe, and one provoked handshake per live proxy); every pod
+  of the window has one complete log; the delivery control held at each step; and every
+  failure in the three recreate windows is recorded with its step and cause ("B20 in
+  detail (2026-12-08, release 24324b4)" below the table).
 
   m3-a was partly from 2026-12-05 (P1a and P1b could send no mail in M3, their actions off
   by design, and H2's mail of 2026-12-02 was recorded as sent by SNS, not as received) and
@@ -44,28 +54,30 @@ webhooks and the pod PKI ([phase1-m3-spec.md](phase1-m3-spec.md); plan §13 in
   secret), applied about 21:28Z with the user's yes from main at 8e01d60; the re-check
   (box at 9cf1e8d) found all 15 secrets with a current version and refused by both
   profiles, 30 of 30 (the row has the evidence). The instance role's own read of the
-  master secret (`loom-deploy`'s migrate) is next exercised at the next deploy; that is
-  not part of B4's pass rule.
+  master secret (`loom-deploy`'s render and migrate) was exercised by the deploy of
+  24324b4 on 2026-12-07 (`render ok`, `migrate ok`; "B20 in detail (2026-12-08, release
+  24324b4)"); that is not part of B4's pass rule.
 
-  So M4's prerequisite P1 ("B1-B26 passed", `docs/phase1-m4-spec.md` §2) is not met until
-  B7 and B20 pass, as written. On 2026-12-07 the user changed P1 for B7 only ("why though.
+  So M4's prerequisite P1 ("B1-B26 passed", `docs/phase1-m4-spec.md` §2) as written is not
+  met while B7 is partly. On 2026-12-07 the user changed P1 for B7 only ("why though.
   can we continue dev assumign b7 behaves? i dont want to wait weeks for this";
   `docs/PLAN.md`, Decisions, "P1 and B7 (2026-12-07)"; the scope, as the operator told it
   back to the user the same day, and no wider: M4 may run before B7 passes; B7 stays
   recorded as partly until the B7 session actually measures it; B20 is still required
   before the paid M4 runs; if B7's measurement later shows a problem, it is fixed in
   billing, and M4's results don't change). B7's status and what closes it: its row below,
-  with no early pass. So P1 now waits for B20 only; the next M4 session also still needs
-  M4's other prerequisites and, since the 9cf1e8d session failed C10 and C11, the rule for
-  re-runs after a FAIL (CLAUDE.md, "Re-runs after a FAIL"). On 2026-12-03 B3 passed (SES
-  DKIM verified), and B24 passed: its magic-link sign-in to a verified recipient, with the
-  mail's sender and link checked (its Google half passed on 2026-12-02), and so did the
-  cost check (spec §14 corrected to the measured log volume and metric count: about $68 a
-  month, $68.04) and B21 (the optional RDS point-in-time restore drill, runbook-platform
-  §11). B22 is keep: the site stays up. Not a B item: SES production access was requested
-  by the user in the SES console and granted on 2026-12-03 (transactional; 50,000 mails a
-  day, 14 a second), so sign-in mail now reaches any address, not only verified ones. The
-  table at the end has each result.
+  with no early pass. B20 passed on 2026-12-08 (release 24324b4, mode m3), so P1 as
+  amended by the user on 2026-12-07 is met (B7 stays partly, which that change allows);
+  the next M4 session also still needs M4's other prerequisites and, since the 9cf1e8d
+  session failed C10 and C11, the rule for re-runs after a FAIL (CLAUDE.md, "Re-runs after
+  a FAIL"). On 2026-12-03 B3 passed (SES DKIM verified), and B24 passed: its magic-link
+  sign-in to a verified recipient, with the mail's sender and link checked (its Google
+  half passed on 2026-12-02), and so did the cost check (spec §14 corrected to the
+  measured log volume and metric count: about $68 a month, $68.04) and B21 (the optional
+  RDS point-in-time restore drill, runbook-platform §11). B22 is keep: the site stays up.
+  Not a B item: SES production access was requested by the user in the SES console and
+  granted on 2026-12-03 (transactional; 50,000 mails a day, 14 a second), so sign-in mail
+  now reaches any address, not only verified ones. The table at the end has each result.
 
 This note records the Stage A results and holds the places for Stage B. After this note,
 the final verification at the branch head (2a2c23e) passed and every CI job on PR #15
@@ -324,7 +336,7 @@ and CA folders were deleted; PR #51 (these results) was merged 2026-12-03 00:28:
 | B10-B19: m3-p | P4: gateway healthy before poolmgr; older gateway refused | pass (2026-12-02) | Deploy log: apply start at line 135, gateway ok at 147, poolmgr start at 148; `host.json` m3-p `ok: true`, the refusal of `apply --only poolmgr` (older gateway, `--p4-release 2b2c7fd`) naming the gateway, poolmgr not recreated. The plain-`aws` re-run is B26 | 7b07406 | automated |
 | B10-B19: m3-x | Containers cannot reach the instance metadata service | pass (2026-12-02) | IMDS blocked (`TimeoutError`) from the acceptance, gateway, billing and poolmgr containers; 13.0 s | 7b07406 | automated |
 | m3-a | Alarm routes: `set-alarm-state` on each alarm, its mail arrives; each metric present | pass (2026-12-06; reopened 2026-12-05) | Metrics (2026-12-02): 29 metrics in `Loom/Platform` at 21:23Z (the 27 at start plus 2 Stripe `result` series); the agent's log streams under `/loom/platform/prometheus` live. Mails, 2026-12-02 (2b2c7fd): all 25 alarms set to ALARM 21:23-21:27Z; the 22 others with actions each sent an ALARM mail, each found in Gmail. P1a and P1b sent none that day (their actions were off in M3 by design, spec §5.3). H2 (system status check), fired last at 21:27:18Z: SNS sent, and the recover action reported "completed successfully", but no recovery happened (same LaunchTime 2026-12-02T11:28:54Z, status checks ok, SSM online, the site answering 200); its mail that day was recorded only as sent by SNS. P3 last changed state at 21:24:24Z (this test) and S2a was OK from 21:28:05Z. Mails, 2026-12-06 (box 9cf1e8d; the operator, with the user's yes): P1a and P1b have had their actions on since M4's platform apply (2026-12-05). The operator ran `aws cloudwatch set-alarm-state --state-value ALARM` (us-east-1) on P1a, P1b and H2 at 19:49:20-22Z; the alarm history (read with `loom-readonly`) shows the OK→ALARM changes of P1a (`loom-platform-p1a-serving-reaper-errors`) at 19:49:21.486Z, P1b (`loom-platform-p1b-serving-reaper-not-running`) at 19:49:22.355Z and H2 (`loom-platform-h2-system-status-check`) at 19:49:23.256Z, and for each the SNS publish to `loom-platform-alerts` with actionState Succeeded, at 19:49:21.552Z, 19:49:22.386Z and 19:49:24.292Z. The ops inbox (ops@jacamar.dev, forwarded to the ops Gmail) received each alarm's ALARM mail from no-reply@sns.amazonaws.com: P1a's `ALARM: "loom-platform-p1a-serving-reaper-errors" in US East (N. Virginia)` at 19:49:21Z, P1b's `ALARM: "loom-platform-p1b-serving-reaper-not-running" in US East (N. Virginia)` at 19:49:22Z, and H2's `Status Check Alarm: "loom-platform-h2-system-status-check" in US East (N. Virginia)` (the form CloudWatch uses for status-check alarms) at 19:49:24Z, its body saying the alarm entered ALARM with the reason `m3-a mail test 2026-12-06 (operator, user yes)`. H2's second action, EC2 recover, is recorded as "Action completed successfully" at 19:49:24.269Z with no visible effect: instance i-07bd480ac77b290a8 kept LaunchTime 2026-12-02T11:28:54Z, so it was neither restarted nor migrated; at 19:52:01Z it was running with its system, instance and attached-EBS status checks all ok, no scheduled events, SSM Online (last ping 19:50:33Z), and https://jacamar.dev redirected (307) to /signin, which returned 200. The instance's real system status check was ok, so this shows the recover action attached and accepted, not a real recovery (a recovery is not part of m3-a's pass rule). Each alarm went back to OK at its next evaluation: P1a 19:50:15Z, P1b 19:50:27Z, H2 19:50:42Z. The pass rule (§10: "`set-alarm-state` on each alarm -> email arrives", and each metric present) holds for all 25 alarms: the metrics and the 22 others' ALARM mails on 2026-12-02, P1a's, P1b's and H2's ALARM mails on 2026-12-06. The OK mails are outside the pass rule and are not counted: most were found on 2026-12-02; on 2026-12-06 none was looked for. History: recorded "pass" on 2026-12-02; corrected 2026-12-05 from "pass" under the user's rule, because three ALARM mails had not arrived or had no inbox record (P1a's and P1b's, their actions off in M3, and H2's, recorded only as sent by SNS); closed on 2026-12-06 by the test above | 2b2c7fd (2026-12-02); box 9cf1e8d (2026-12-06) | manual: Claude on 2026-12-02 (`set-alarm-state` with `loom-admin`, metric and log checks, Gmail); the operator on 2026-12-06 (`set-alarm-state` with the user's yes, the alarm history read with `loom-readonly`, the ops Gmail) |
-| B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | partly (2026-12-02) | See "B20 in detail" below the table. Gateway half: 0 trust-reason lines over the whole run (CloudWatch), but that filter cannot match the gateway's failure line: `upstream attempt failed` carries only `type(e).__name__` (`services/gateway/src/loom_gateway/proxy.py`, `_failed`, called with the class name for every `httpx.HTTPError`), and a pod certificate the gateway rejects raises `httpx.ConnectError`, which reads the same as a refused connection; so the gateway half is not measured either, and the 252 `ConnectError` lines were ruled "not trust" by their timing, not by a reason. Proxy half: 0 handshake failures in what was read, but each pod set's `proxy.log` was read only from its start to the gate that read it, and the lines it wrote between that gate and the next recreate were deleted with its directory ("Caveat on the proxy half" below), so the proxy half is not measured for those spans. Three full applies, exit 0 each; the bundle went 1 CA (old) → 2 (old signs) → 2 (new signs) → 1 (new). Load: 32 batches, 3,200 requests: 1,540 × 200, 1,144 × 429, 264 × 503, 252 × 502; 3 of the 200s (one 70B stream per recreate) were cut mid-stream, so 1,537 completed; every failure falls in one of the three manager-recreate windows (pods die with the manager, then cold start), none for a trust reason. The new CA's key deleted from the laptop at 23:20:59Z. To close, both halves: (1) the gateway logs the TLS reason of an upstream failure (the exception's message and its cause chain, a gateway change), with a positive control in the same run: one handshake provoked against an untrusted CA and found by the same trust-reason filter; (2) a rollover under load whose proxy logs are read over the whole window, through either route: the manager keeps or archives a pod's `proxy.log` when it terminates the pod (a poolmgr change), or a follower per pod directory started as the directory appears (`tail -n +1 -f`, which follows the open file, so it keeps every line written before the directory is deleted), with a positive control: each copy holds its proxy's start line and its last line before the pod's termination. Corrected 2026-12-05 from "pass" | 7b07406 | manual, by the runbook: Claude (every secret put with `loom-admin`, step 2(a), the three applies and every gate by Run Command, the load from the laptop, CloudWatch checks), with the user's yes |
+| B20 | `docs/runbook-pod-ca.md` (M4-1: add, switch, drop) executed once under load; no request fails for a trust reason; failures after each manager recreate recorded with step and cause | pass (2026-12-08; reopened 2026-12-05) | See "B20 in detail (2026-12-08, release 24324b4)" below the table. Serving mode m3, mock pods; window from the baseline gate (t0 00:33:00Z) to the final reads (00:55Z), the gateway container the same throughout (38687e9c89b4). Three full applies, exit 0 each (Run Commands c481410f, 869638aa, f7964132); the bundle went 1 CA (`Loom pod CA 2026-12-05`, f67f8dce) → 2 (old signs) → 2 (new signs) → 1 (`Loom pod CA 2026-12-08`, 3bfca413). Trust failures 0. Gateway half: the trust filter found 1 event, the trust probe `trust-probe-bde755f3641b` (00:52:17.581Z, `tls` `verify_failed`, `tls_reason` `CERTIFICATE_VERIFY_FAILED`), which the raw `CERTIFICATE_VERIFY_FAILED` search also found; the four markers found that line or nothing; 0 marker events in the manager's stream and 0 uncounted in the whole log group; the other 203 `upstream attempt failed` lines are `ConnectError` with `tls` null. Proxy half: 8 pods in the window (2 at t0, 6 created), 8 logs, each complete (6 archived by the manager, each with its start line and the manager's archive line; 2 live, each with its start line and the control); `TOTAL hs=2 ctl=2 fail=0 refused=0`, the 2 handshake lines being the proxy control from the manager's compose address 10.214.0.5 (`PEER_DID_NOT_RETURN_A_CERTIFICATE`, 00:52:33Z, one per live proxy). Delivery control (the user's yes, 2026-12-07): at each step a gateway reload after the apply start (00:34:57.475Z, 00:42:01.257Z, 00:47:06.119Z) and gateway request lines and manager pod lines after `poolmgr started at`; 47 gateway request lines after the load stop. Load (keys `b20-8b`, `b20-70b`; 42 batches of 100 at concurrency 1): 2,403 × 200 (5 streams cut after the 200, so 2,398 completed), 1,272 × 429, 322 × 503, 203 × 502, all in or just after the three recreate windows, each recorded with step and cause: 502 = connection refused to the terminated old pods (202) and one `gaierror` at step 3; 503 `model_unavailable` while the pool was cold (12, step 2) or the new pods were starting; 429 = 1,124 at the gateway's per-key limit and 148 at Caddy's per-address limit (cause inferred: Caddy logs no line), both driven by the unpaced closed-loop load client after the fast 502s and 503s; none carries a TLS reason. Release scan first (runbook-platform §5): `SCAN pass: 0 hits, control found`, after a first search that was invalid by a tool bug. New CA's key deleted from the PC 00:40:41Z. Every alarm OK before and after. The first run (2026-12-02, 7b07406) has its own section | 24324b4 | manual, by the runbook and the session's run sheet: Claude (every secret put with `loom-admin`, step 2(a), the deploy, the three applies, every gate and both controls by Run Command, the load from the PC, the CloudWatch scans), with the user's yes; the API keys made by the user in the web app |
 | Cost | Spec §14 checked a day after the apply: `IncomingBytes` of `/loom/platform` and `/loom/platform/prometheus` (namespace `AWS/Logs`) and the metric count of `aws cloudwatch list-metrics --namespace Loom/Platform`; §14 corrected to match | pass (2026-12-03) | Read at about 18:45Z, hourly sums from 2026-12-02 13:00Z: `/loom/platform` 7,335,354 bytes in 29 h (~253 KB/h, ~182 MB a month), `/loom/platform/prometheus` 49,990,186 bytes in 28 h (~1.79 MB/h, ~1.29 GB a month); ~1.47 GB a month, $0.73 ingestion + under $0.05 storage (30-day retention) against §14's guessed ~$1. 29 metrics in `Loom/Platform` (the 27 at start plus 2 Stripe `result` series; five results seen: bad_signature, credited, duplicate, signature_mismatch, stale_timestamp), the only custom namespace; 25 alarms. §14 now $68.04 a month (was $67.66), at most $71.04. Budget: actual $0.00 (billing lag or credits), forecast $1.99. Cost Explorer not called (it bills per request) | 7b07406 | manual: Claude (read-only AWS CLI) |
 | B21 | (optional) RDS point-in-time restore | pass (2026-12-03) | By `docs/runbook-platform.md` §11, "Restore drill (B21, optional)". Restore window 2026-12-02T11:35:22Z to 2026-12-03T21:44:59Z (the latest restorable time); restore time 21:34:59Z. `loom-b21-restore-drill` requested 21:50:55Z (created 21:54:24Z), available 22:06:07Z: `db.t4g.micro`, 20 GB gp3, encrypted with the live instance's KMS key, subnet group `loom-platform`, security group `loom-platform-rds` (`sg-03352503953c5daa9`, the live instance's), parameter group `loom-platform-postgres16` in-sync, CA `rds-ca-rsa2048-g1`, private, single-AZ, deletion protection off, retention 0, Performance Insights and monitoring off, no managed secret, tags `loom:stack=platform`, `loom:drill=b21`, `Name`. Run Command `d1fb864b-9d0a-4f5c-8008-3640bb0ee71a` from the box, in the poolmgr container: session `loom_platform`, `loom_app`, PostgreSQL 16.13, read-only; TLSv1.3; rows (latest timestamp, each at or before the restore time): users 11 (2026-12-02T22:40:13Z), orgs 11 (22:40:13Z), api_keys 18 (22:36:22Z), ledger_transactions 53 (23:33:05Z), usage_events 3,281 (23:32:24Z), stripe_events 6 (22:52:55Z), serving_pods 11 (23:24:36Z); `B21 check: PASS`. Delete (no final snapshot, automated backups deleted) requested 22:06:50Z, wait ended 22:08:22Z. Step 9's events: restored from `loom-platform` to 2026-12-03 21:34:59 at 22:03:43Z, restarted 22:04:14Z, shutdown 22:06:55Z, deleted 22:08:17Z (no separate available event; available by the wait at 22:06:07Z). Afterwards: no `loom-b21*` instance or automated backup, no `loom:drill=b21` resource, the `loom:stack` RDS listing only `loom-platform`, which stayed `available` with deletion protection on. The instance existed about 17 min, from the request to the end of the wait (21:50:55Z to 22:08:22Z): about $0.006 at $0.019 an hour | 7b07406 (live) | manual: Claude, by the runbook, with the user's yes (2026-12-03) |
 | B22 | Teardown or keep (D8) | keep | The site stays up after Stage B, no teardown (user, 2026-11-30); M4 runs on this box | 7b07406 (live) | decision: user |
@@ -434,7 +446,267 @@ failing delivery was timed); the attempt times at the `hooks.` test endpoint; li
 retry schedule and resend limit (B7 is a sandbox item). B7 stays partly until its row's
 close items (1) and (2) are measured.
 
-### B20 in detail (2026-12-02, release 7b07406)
+### B20 in detail (2026-12-08, release 24324b4)
+
+The procedure was `docs/runbook-pod-ca.md` (the steps and gates, "With the mock backend"
+and "B20, how the next run reads both halves"), run from the session's run sheet (not in
+the repository) with the user's yes for its write steps. Claude ran it: every secret put
+from the PC with `loom-admin`, step 2(a), the deploy, the three full applies, every gate
+and both controls by Run Command on the box as root, one at a time; the load from the PC;
+the CloudWatch reads with the read-only profile. Release 24324b4 (the merge commit of PR
+#84; `images` run 47749585308), serving mode m3, the mock backend. All times UTC: the
+deploy and the release scan ran late on 2026-12-07, the rollover early on 2026-12-08.
+Numbers come from the evidence files on the PC (Run Command output, the load JSON, the
+scan output, and a CloudWatch pull of the gateway's and the manager's streams for
+00:27-00:55Z: 4,270 gateway events, 47 manager events) and on the box
+(`/var/lib/loom/b20/`). Independent readers checked each step against those files and the
+scan tools' code: steps 2 (the release scan), 6, 7, 8 and 9 two readers each, the final
+verdict three; each said pass.
+
+**Before.** `AWSCURRENT`: `pod-ca` 8a8fb3f6-4895-4d5a-a5a9-1506f64e3cb1, `poolmgr-client`
+ba9c2182-2d86-4ae6-9465-24c6f19ee433, `pod-ca-next` df9006c8-742b-40bb-90b9-83b9ee2c0712
+(from C19's drop of 2026-12-05). No alarm outside OK. Box read at 23:23:14Z (Run Command
+005d66b7-d6cd-4ff4-abae-7ea35ef51903): release 9cf1e8d, mode m3, `trust bundle: 1 CA:
+Loom pod CA 2026-12-05 (f67f8dce, signer, expires 2028-12-04Z)`, no in-progress marker.
+
+**Deploy of 24324b4** (sheet step 1; Run Command 33aee16f-deb9-471a-a38e-6b4aa732d39f):
+apply 23:23:47.465-23:26:06.260Z, exit 0; `render ok`, `pull ok`, `migrate ok`, `update
+ok` for billing, gateway, poolmgr, web, caddy, prometheus and grafana, `apply ok`; bundle
+printed: 1 CA (`Loom pod CA 2026-12-05` f67f8dce2ea631e9, signer), no rollover warning;
+`poolmgr started at 2026-12-07T23:25:13.138888912Z`. The render and the migrate read the
+RDS master user secret with the instance role (B4's resource policy, PR #81). Box read at
+23:26:33Z (Run Command 1869052a-9816-4ded-8816-ab993daa6857): every service at 24324b4,
+the poolmgr's `StopTimeout` 60, `LOOM_POOLMGR_MOCK_BACKEND` 1; the gateway container
+38687e9c89b4, started 23:25:01.162570557Z (image `sha256:a182c0f2...`), which is the
+container of every later gate and of the trust probe. Both box reads before the window
+ended `Failed, rc 2`: their last `ls` (the proxy-log archive directory, absent until a pod
+stops on a release with the archive, and the in-progress marker, absent) returned 2; every
+section of the read was printed.
+
+**Release scan** (sheet step 2; `docs/runbook-platform.md` §5, "Every release"), key
+`scan-24324b4` of the second Google account's org, qwen3-8b. Sends: 23:39:20.653Z HTTP 503
+(the model cold), 23:40:01.079Z HTTP 200. The first search (its output written 23:45:24Z)
+printed `SCAN NOT PASS` with 0 hits and the control found: **invalid, by a bug in the scan
+tool**, whose pass check compared the gateway `request` line's `status` (the usage status,
+the string `ok`) with the integer 200 and so could never pass; it also searched the last
+send's canary only and took the control by time. (That output and the corrected run's
+`search start` line come from the session's task outputs, copied to the evidence folder as
+`release-scan-first-invalid.txt` and `release-scan-corrected-run.txt`.) The corrected tool
+(the operator's, outside the repository; reviewed and tested offline before use) takes the
+control by the exact request id the gateway returned (`X-Loom-Request-Id`: exactly one
+gateway `request` line with that id, `status` `ok`, model qwen3-8b) and searches every
+send's canary. So a third send was made: 23:54:38.492Z, HTTP 200, request id
+9843e6e0-a19c-4032-93b6-318b72a0200b. The search started 23:59:48Z (310 s after it): in
+`/loom/platform` and in `/loom/platform/prometheus`, 0 events for each of the 3 sends'
+canaries and their 10-character prefixes, the two 200s' completion fragments, the key and
+the key's secret half (20 searches, 0 events each); 50+ unfiltered events in each group;
+the control, one gateway `request` line with that id at 23:54:39.187Z, `status` `ok`:
+`SCAN pass: 0 hits, control found`.
+
+**New CA**, made on the PC with `uv run loom-poolmgr new-ca`: `O=Loom, CN=Loom pod CA
+2026-12-08`, valid from 2026-12-08 00:21:09Z to 2028-12-07 00:26:09Z, sha256
+3B:FC:A4:13:26:FD:A0:AA:... (`loom-deploy status`: 3bfca41326fda0aa).
+
+**Load.** From the PC through `https://api.jacamar.dev/v1`, two keys of the second Google
+account's org: `b20-8b` for qwen3-8b and `b20-70b` for llama-3.3-70b-instruct-fp8. Wake:
+503 for each at 00:26:15Z (cold), 200 at 00:26:45Z (70B) and 00:26:46Z (8B). Calibration:
+qwen3-8b, 20 requests at concurrency 1 with `--max-tokens 300`: 20 × 200, 0.68 requests a
+second (about 41 a minute; the key's limit is 60). Then one loop per model, batch after
+batch, of `loom-loadtest --concurrency 1 --requests 100 --warmup 0 --max-tokens 300
+--timeout-s 120`: a closed loop that sends each request when the previous one ends, with
+no pacing, no retry and no `Retry-After` handling. Load start 00:27:21Z, stop file
+00:52:41Z, last batches ended 00:53:04Z (70B) and 00:53:13Z (8B): 42 batches (21 per
+model), 4,200 requests: 2,403 × 200 (5 streams cut after the 200, so 2,398 completed),
+1,272 × 429, 322 × 503, 203 × 502. The 6 batches started before the window
+(00:27:21-00:33:24Z; the third pair, 00:31:23-00:33:24Z, ran across t0) and the 12 batches
+of the window away from the recreates (8B from 00:35:53, 00:37:55, 00:42:37, 00:47:11,
+00:49:13 and 00:51:13Z; 70B from 00:36:06, 00:38:07, 00:42:29, 00:44:30, 00:49:03 and
+00:51:04Z) were each 100 × 200, all completed. The gateway's lines match the client batch
+by batch on 200, 502 and 503; its 2,409 `ok` and 5 `aborted` `request` lines are the
+client's 2,403 200s plus 11 calibration requests in the pull's first minute, so the pull
+lost no gateway line.
+
+**Baseline gate** (sheet step 6; window start t0 00:33:00Z; Run Command
+2cb758fb-9f30-44bd-bee2-cfb5c7226fab, 00:33:01Z): 1 CA (f67f8dce, signer);
+local7fbf7f110c7e (qwen3-8b) and localffe156a9479c (70B) ready, issued 00:26:35Z by `Loom
+pod CA 2026-12-05`, `(chains to the manager's CA)`; no manager failure lines;
+`loom_gateway_client_cert_expiry_seconds` 568,527, `loom_poolmgr_ca_expiry_seconds`
+6.286e7; no marker; the proxy-log archive held one file, of a pod stopped at 00:25:13Z,
+before the window.
+
+| Step | Secret put (VersionId) | Apply (start-end, exit; Run Command) | Bundle printed | poolmgr started; gateway reload | Gate (Run Command) |
+|---|---|---|---|---|---|
+| 1, add | 00:34:29.510Z `pod-ca-next` = new CA certificate → 2dc18760-d674-4ef1-81b5-fd7e61cb833e | 00:34:38.367-00:35:03.977Z, exit 0; c481410f-4edd-405e-93d2-1141119331ac | 2 CAs: `Loom pod CA 2026-12-08` 3bfca41326fda0aa, `Loom pod CA 2026-12-05` f67f8dce2ea631e9 signer; `warning: CA rollover in progress` | 00:34:56.565956528Z; 00:34:57.475Z | 00:35:56Z (b78dcf76-7c3f-4347-b211-5a3a209899d3): `trust bundle: 2 CAs, rollover in progress`; local505c30cb1d4c (8B) and local94b9e512f170 (70B) issued 00:35:19Z by `Loom pod CA 2026-12-05`, chaining; no manager failure lines; `loom-deploy status`: signer f67f8dce2ea631e9, bundle 3bfca41326fda0aa, f67f8dce2ea631e9, client 650704f8b1b5194d, `CA rollover in progress`; no marker |
+| 2, switch | (a) Run Command 17c76d98-8dfa-46f9-adf8-20ec1fa0c859: printed `subject=O=Loom, CN=Loom pod CA 2026-12-05` (the old CA, sha256 F6:7F:8D:CE...), `pod-ca-next` = the old certificate, no key → 60c8b902-8fe0-4803-8e0b-8aaa2f87e2a2. (b) 00:40:41.720Z `pod-ca` → 6b8567e7-93a4-4163-8e0f-1dae98afd859. (c) 00:40:41.858Z `poolmgr-client` → a5731d9d-24ff-4340-b7e9-47be86668dfe. The new CA's key folder deleted from the PC 00:40:41Z | 00:40:49.955-00:41:14.998Z, exit 0; 869638aa-6c7b-4907-8507-c52f54ba8a5e | 2 CAs: 3bfca41326fda0aa now signer, f67f8dce2ea631e9; rollover warning | 00:41:07.537745462Z; new `loom-gateway.pem` 00:41:10.71Z, reload 00:42:01.257Z | 00:41:59Z (73584aa8-71ca-426c-8a54-43b298d51920): 2 CAs, `Loom pod CA 2026-12-08` signer; local55877ebcf4f0 (8B) and localc9187a8f0b8c (70B) issued 00:41:31Z by `Loom pod CA 2026-12-08`, chaining; no manager failure lines; client certificate expiry 604,747 s; `loom-deploy status`: signer 3bfca41326fda0aa, bundle 3bfca41326fda0aa, f67f8dce2ea631e9, client 2414b45917ac51a0; no marker |
+| 3, drop | 00:46:14.868Z `pod-ca-next` = `{}` → 1b1afa93-70ab-4065-8e3a-9ec040dffb67 | 00:46:22.507-00:46:46.952Z, exit 0; f7964132-aad4-4e7a-a255-f4a9610f65dc | 1 CA: `Loom pod CA 2026-12-08` 3bfca41326fda0aa signer; no rollover warning | 00:46:39.52703146Z; 00:47:06.119Z | 00:47:34Z (1889cd8c-c1a6-4f36-8f38-97fb50b9510f): `trust bundle: 1 CA: Loom pod CA 2026-12-08 (3bfca413, signer, expires 2028-12-07Z)`; local7fc987f9e3cb (8B) and local72219433370a (70B) issued 00:47:02Z, chaining; no manager failure lines; `loom_poolmgr_ca_expiry_seconds` 6.307e7; `loom-deploy status`: signer 3bfca41326fda0aa, bundle 3bfca41326fda0aa, client 2414b45917ac51a0; no marker |
+
+In each apply every deploy record is `ok` (render, migrate, then the updates in order);
+the gateway was not recreated (container 38687e9c89b4 throughout); the poolmgr update
+took 7-8 s (00:34:54-00:35:02Z, 00:41:05-00:41:13Z, 00:46:38-00:46:45Z). The old
+manager's stop terminated both mock pods and archived each one's `proxy.log` (00:34:55Z,
+00:41:06Z, 00:46:38Z); the new manager logged them `went away while no manager ran` and
+created two new pods, each `ready 26 s after its create`.
+
+**Delivery control per step** (pass rule 4). The run sheet's check was changed with the
+user's yes, given on 2026-12-07 (answered at 00:01:12Z on 2026-12-08, before the window).
+The operator's question proposed: "require the reload line after the step began, and ADD a
+new check that the gateway is still logging requests after the manager restart"; the user
+chose "Yes, change it (Recommended)". So each step's scan needs a gateway reload line
+after that step's apply start and, new, gateway `request` lines after `poolmgr started
+at`, besides the new manager's pod lines. The reason given for the change (the operator's,
+before the run): the gateway re-reads its files on its own timer, so its reload could come
+before `poolmgr started at`. In this run every reload came after `poolmgr started at` (0.9
+s after at step 1, 53.7 s at step 2, 26.6 s at step 3), and `poolmgr started at` came
+4.5-6.6 s after `render ok` (logged truncated to the whole second), so the old check would also
+have held. Interim scans, each
+over the window from t0 and each on its first try: step 1 at about 00:38Z, step 2 at
+00:44:31Z, step 3 at 00:50:09Z. Each: delivery control `yes` on all three parts; trust
+filter 0 events; each of the four markers 0 on the gateway's stream, the manager's and the
+whole group; other TLS failures (`peer_alert`, `tls_error`) 0; `upstream attempt failed`
+48, then 127 (48 + 79), then 203 (48 + 79 + 76), all `ConnectError` with `tls` null;
+`INTERIM VERDICT no check failed`.
+
+**The two positive controls** (sheet step 10, after step 3's gate, the load running).
+Gateway trust probe (Run Command a41eba0d-6ffe-4619-9411-7e06d3031c8d): sent
+00:52:16.744Z; line at 00:52:17.581Z, `upstream attempt failed`, `request_id`
+`trust-probe-bde755f3641b`, `replica` `trust-probe`, `tls` `verify_failed`, `tls_reason`
+`CERTIFICATE_VERIFY_FAILED` ("unable to get local issuer certificate"), `trust` true,
+`probe` true; the probe file was gone (the gateway deletes it); no `accepted the server's
+certificate` line. Proxy visibility control (Run Command
+00438745-7697-412e-ba81-8cd2ad7a0a7d), from inside the poolmgr container 711e9036c404,
+with the manager's compose address as the source: `poolmgr` resolves to 10.214.0.5, the
+container's own address. Not loopback: the m3 proxies admit only the compose subnet
+`10.214.0.0/24` and refuse loopback before TLS (the runbook said loopback until this
+change). The control is as strict as before: the same `PEER_DID_NOT_RETURN_A_CERTIFICATE`
+line, at most one per proxy per probe run, from the probe's source address, within 60 s of
+the probe's start. Probe 00:52:32-00:52:33Z: port 54161 (local7fc987f9e3cb) and port
+48873 (local72219433370a), each `handshake done result closed-after-handshake`; `proxies
+probed: 2 not as expected: 0`; lines `TLS handshake with 10.214.0.5 failed: SSLError:
+[SSL: PEER_DID_NOT_RETURN_A_CERTIFICATE]` at 00:52:33,100 (local7fc987f9e3cb) and
+00:52:33,104 (local72219433370a); no `refused connection from` line.
+
+**Whole-window reads** (sheet step 12, after the load stop at 00:52:41Z). Proxy read (Run
+Command 582e4ea2-5bcf-46e5-a336-f931efabb77b; window 00:33:00 to 00:54:56): `files 8`, 8
+`FILE` lines, `TOTAL hs=2 ctl=2 fail=0 refused=0 CERTIFICATE_VERIFY_FAILED=0
+TLSV1_ALERT_UNKNOWN_CA=0 PEER_DID_NOT_RETURN_A_CERTIFICATE=0 certificate_required=0` (the
+two controls counted apart), `END files=8`. Each pod's log:
+
+| Pod | Model | Pods of | Log file | Start line | Last line | Lines | hs, ctl, fail, refused |
+|---|---|---|---|---|---|---|---|
+| local7fbf7f110c7e | qwen3-8b | t0 | archived `20261208T003455Z-local7fbf7f110c7e-proxy.log` | 00:26:35,340 | 00:34:55,468 | 862 | 0, 0, 0, 0 |
+| localffe156a9479c | 70B | t0 | archived `20261208T003455Z-localffe156a9479c-proxy.log` | 00:26:35,303 | 00:34:55,377 | 822 | 0, 0, 0, 0 |
+| local505c30cb1d4c | qwen3-8b | step 1 | archived `20261208T004106Z-local505c30cb1d4c-proxy.log` | 00:35:19,943 | 00:41:06,356 | 610 | 0, 0, 0, 0 |
+| local94b9e512f170 | 70B | step 1 | archived `20261208T004106Z-local94b9e512f170-proxy.log` | 00:35:19,966 | 00:41:06,388 | 608 | 0, 0, 0, 0 |
+| local55877ebcf4f0 | qwen3-8b | step 2 | archived `20261208T004638Z-local55877ebcf4f0-proxy.log` | 00:41:31,734 | 00:46:38,402 | 538 | 0, 0, 0, 0 |
+| localc9187a8f0b8c | 70B | step 2 | archived `20261208T004638Z-localc9187a8f0b8c-proxy.log` | 00:41:31,713 | 00:46:38,467 | 537 | 0, 0, 0, 0 |
+| local7fc987f9e3cb | qwen3-8b | step 3 | live `pods/local7fc987f9e3cb/proxy.log` | 00:47:03,139 | 00:54:43,122 | 669 | 1, 1, 0, 0 |
+| local72219433370a | 70B | step 3 | live `pods/local72219433370a/proxy.log` | 00:47:03,113 | 00:54:43,120 | 651 | 1, 1, 0, 0 |
+
+Every marker count is 0 in each file. Each archived file starts with its proxy's
+`listening on` line and ends with the manager's `proxy stopped; log archived by the
+manager` naming its pod; each live file holds its start line and its control line. The
+archive held 7 files, far under its 200-file prune. Box read at 00:55:03Z (Run Command
+187b0a57-f6da-4a04-8884-395d04c58059): 1 CA (3bfca413, signer), the step 3 pods ready and
+chaining, the same gateway container, no marker.
+
+Final scan, 00:55:44Z (window t0 to then): the gateway trust filter found 1 event, the
+probe, `other 0`; `CERTIFICATE_VERIFY_FAILED`: gateway 1 (the probe), manager 0, whole
+group 1, 0 not counted above; `TLSV1_ALERT_UNKNOWN_CA`, `PEER_DID_NOT_RETURN_A_CERTIFICATE`
+and `certificate required`: 0 on the gateway, 0 on the manager, 0 in the whole group;
+`probe control (trust-probe-bde755f3641b): found by both searches`; other TLS failures 0;
+`upstream attempt failed` 204 (00:34 48, 00:41 79, 00:46 76, all `ConnectError`, `tls`
+null; 00:52 1, the probe); gateway reload lines 3 (00:34:57.475Z, 00:42:01.257Z,
+00:47:06.119Z); end-of-window delivery control: 47 gateway `request` lines after the load
+stop at 00:52:41Z (the last 00:53:13.463Z); manager `proxy.log not archived` lines 0;
+`proxy half: pods of the window 8 ... files 8`, each pod `complete`; `VERDICT no check
+failed`. Alarms at 00:56:52Z: none outside OK (P3 and G3 OK, neither changed during the
+run).
+
+**Failures in each recreate window** (pass rule 5). A window here runs from the step's
+apply start to its new pods' `ready` lines in the manager's log; the 429s just after the
+`ready` lines are recorded with their step too. Counts are 8B + 70B; the times are the
+gateway's, but the Caddy column's, which are bounds from the batches.
+
+| Recreate | Window (apply start → new pods ready) | 502 | Cut after a 200 | 503 `model_unavailable` | 429, gateway per key | 429 at Caddy (cause inferred) |
+|---|---|---|---|---|---|---|
+| Step 1 | 00:34:38.367Z → 00:35:25.840Z (8B), 00:35:25.845Z (70B); old pods terminated 00:34:55.38/.47Z, poolmgr started 00:34:56.566Z, old pods gone 00:34:59.55Z, new pods created 00:34:59.62/.64Z | 48 (24 + 24), 00:34:55.526-00:34:58.810Z: `ConnectionRefusedError [Errno 111]` to localffe156a9479c and local7fbf7f110c7e | 2 (8B, 70B), 00:34:55.250Z | 132 (66 + 66), all `warming`, 00:35:00.544-00:35:25.568Z | 372 (186 + 186), 00:35:04.494-00:35:27.330Z; 7 of them (4 + 3) after their own model's `ready` line, 00:35:25.844-00:35:27.330Z (6 after both lines, from 00:35:25.924Z) | 43 (26 + 17): 8B between 00:35:26.02 and 00:35:28.94Z, 70B between 00:35:26.52 and 00:35:28.15Z, all after the `ready` lines |
+| Step 2 | 00:40:49.955Z → 00:41:37.584Z (70B), 00:41:37.592Z (8B); old pods terminated 00:41:06.36/.39Z, poolmgr started 00:41:07.538Z, old pods gone 00:41:10.70Z, new pods created 00:41:11.35/.40Z | 79 (40 + 39), 00:41:06.503-00:41:11.244Z: `ConnectionRefusedError [Errno 111]` to local505c30cb1d4c and local94b9e512f170 | 2: 00:41:06.228Z (8B), 00:41:06.234Z (70B) | 97 (49 + 48): 12 `cold` (1 + 11), from 00:41:11.331Z, after the new manager marked the old pods gone (00:41:10.70Z), to 00:41:12.268Z: the 8B's one (00:41:11.348Z) and the 70B's first (00:41:11.331Z) before their model's `created` line, the 70B's other 10 (00:41:11.428-00:41:12.268Z) 0.08-0.92 s after its `created` line (00:41:11.350Z), its first `warming` at 00:41:12.353Z; 85 `warming` (48 + 37), 00:41:12.353-00:41:35.616Z | 368 (182 + 186), 00:41:15.401-00:41:36.532Z | 56 (21 + 35): 8B between 00:41:36.49 and 00:41:39.2Z, 70B between 00:41:36.53 and 00:41:40.08Z, from 1.1 s before to 2.5 s after the `ready` lines |
+| Step 3 | 00:46:22.507Z → 00:47:08.990Z (8B), 00:47:09.000Z (70B); old pods terminated 00:46:38.40/.47Z, poolmgr started 00:46:39.527Z, old pods gone 00:46:42.68Z, new pods created 00:46:42.77/.78Z | 76 (34 + 42), 00:46:38.352-00:46:43.343Z: 75 `ConnectionRefusedError [Errno 111]` to local55877ebcf4f0 and localc9187a8f0b8c, and 1 (70B, 00:46:39.146Z, localc9187a8f0b8c) `ConnectError: [Errno -2] Name or service not known <- gaierror` | 1 (8B), 00:46:38.288Z | 93 (50 + 43), all `warming`, 00:46:43.351-00:47:07.898Z | 384 (188 + 196), 00:46:45.223-00:47:07.390Z | 49 (27 + 22): 8B after 00:47:07.39Z until its batch ended at 00:47:11Z; 70B 15 after 00:47:07.81Z until 00:47:08Z and 7 in the batch that started at 00:47:09Z, after the `ready` line, before 00:47:13.02Z |
+
+Causes:
+- **502**: each of the 203 gateway `request` lines with `status` `error` has an `upstream
+  attempt failed` line with the same request id (203 of 203), naming that step's old pod;
+  all have `tls` null and `trust` false. The old manager's stop terminates the mock pods;
+  the gateway kept routing to them, connection refused, until about when the new manager
+  marked them gone (4.1-4.35 s after the terminations): in step 1 the last 502
+  (00:34:58.810Z) came 0.7 s before the `went away` lines (00:34:59.55Z), in steps 2 and 3
+  0.5-0.7 s after them (00:41:11.244Z against 00:41:10.70Z; 00:46:43.343Z against
+  00:46:42.68Z); why the gateway still routed to them after those lines is not logged
+  (inferred: the gateway's view of the pool follows the manager's log line by a moment).
+  Each model has one replica, so there was none to retry on. The one `gaierror` (name not
+  resolved) at step 3: cause inferred, not logged: the gateway reaches the mock pods by
+  the compose name `poolmgr`, and it fell in the second between the old manager
+  container's stop (00:46:38Z) and the new one's start (00:46:39.527Z).
+- **Cut after a 200**: the gateway logs them `aborted` (00:34:55.250Z twice, 00:41:06.228
+  and .234Z, 00:46:38.288Z), 0.12-0.22 s before the manager's `terminated` line for
+  each stream's own pod; the client counts them as HTTP 200 with the error
+  "The model server stopped responding.". Cause inferred from that timing, not
+  logged: streams in flight on the old pods when the old manager's stop ended them.
+- **503**: the new pods starting (`warming`; created to ready in 26 s), and step 2's 12
+  `cold`; every 503 ended before its model's `ready` line. Step 2's `cold` came from
+  00:41:11.331Z, after the new manager marked the old pods gone, to 00:41:12.268Z; 2 came
+  before their model's `created` line, the 70B's other 10 up to 0.92 s after it. Why the
+  gateway still read `cold` after the create is not logged (inferred: the manager
+  publishes the pool's `warming` state a moment after its `created` log line). Their
+  `Retry-After` (in the client's error strings; the gateway's line does not log it): 8B
+  240 s, counting down to 225 and 220; 70B 450, 435 and 430: the cold-start estimate,
+  counted down from the create. Release 24324b4 includes PR #84; its 15 s is for a
+  restarted manager adopting a running pod, and here no pod outlived the old manager (the
+  mock pods die with it), so the pool was truly cold, for which #84 keeps the cold-start
+  estimate. This is not part of B20's rule and does not measure M4's C19.
+- **429 at the gateway**: `rejected` 429 `rate_limit_exceeded` ("Rate limit reached for
+  requests per minute on this API key. Retry in 1 s."); the key's bucket holds 60 and
+  refills 1 a second (`loom_platform/lua/reserve.lua`). The closed-loop client answers a
+  fast 502 or 503 (a few ms) with its next request at once, about 11-12 requests a second
+  per key against about 0.8 normally, so each recreate's fast failures emptied both keys'
+  buckets; after that about 1 request in 11 was admitted.
+- **429 at Caddy, cause inferred** (no Caddy log line exists for them): the client counted
+  1,272 429s and the gateway logged 1,124; the client's 200, 502 and 503 counts match the
+  gateway's per batch, so the other 148 never reached the gateway. Caddy's `rate_limit`
+  zone `api_per_client` (600 a minute per client address, `deploy/Caddyfile`) is the only
+  other 429 source in front of the gateway (no WAF or load balancer), and the requests of
+  both keys (one client address) reaching the gateway in a trailing 60 s hold at 600 (601
+  at most, from rounding) from 00:35:26.0Z, 00:41:36.5Z and 00:47:07.4Z, where the gaps in
+  each model's gateway sequence open. Caddy writes no access log on the box (the
+  `loom-caddy-1` stream's last event is from about 23:17Z on 2026-12-07) and its 429 has an
+  empty body, so their exact times and any `Retry-After` are not in the evidence.
+- Both 429 kinds were driven by the unpaced load client against limits working as
+  configured; neither limit was changed. None of the 502s, 503s, 429s or cut streams
+  carries a TLS or trust reason. No other failure occurred in the window: no 502, 503 or
+  cut stream away from the recreates, and no 429 away from a recreate's tail.
+
+**After.** The new CA's key folder was deleted from the PC at 00:40:41Z (`puts.log`: `new
+CA dir deleted from the PC: gone`), right after the step 2 puts. Secrets now
+(`AWSCURRENT`): `pod-ca` 6b8567e7-93a4-4163-8e0f-1dae98afd859, `poolmgr-client`
+a5731d9d-24ff-4340-b7e9-47be86668dfe, `pod-ca-next` 1b1afa93-70ab-4065-8e3a-9ec040dffb67
+(`{}`). The pod CA is `Loom pod CA 2026-12-08` (3bfca413), expiring 2028-12-07. The key
+files of `scan-24324b4`, `b20-8b` and `b20-70b` were removed from the PC; revoking the
+three keys in the web app is the user's cleanup step and is outside this record.
+
+**Against the pass rule** (`docs/phase1-m3-spec.md` B20, with the runbook's checks): (1)
+no request failed for a trust reason: the gateway's only trust-true line is the probe, the
+four markers found nothing else on the gateway, the manager or the whole group, and the
+proxies' handshake-failure lines are the two controls only; (2) the gateway half was
+measured: the probe's line, on the same gateway container, found by the trust filter and
+by the raw `CERTIFICATE_VERIFY_FAILED` search, same `request_id`, `tls` `verify_failed`;
+(3) the proxy half was measured: 8 pods, 8 complete logs, no `proxy.log not archived`, no
+leftover file; (4) the delivery control held at each step and at the end; (5) the failures
+of each recreate window are recorded above with their step and cause. So B20 passes.
+
+### B20 in detail: the first run (2026-12-02, release 7b07406)
+
+Recorded partly from 2026-12-05 for the reasons at the end of this section; the run of
+2026-12-08 above passed.
 
 The procedure was `docs/runbook-pod-ca.md`, with its "With the mock backend" section.
 Claude ran it end to end with the user's yes: every secret put from the laptop with
