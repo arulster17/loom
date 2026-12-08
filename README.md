@@ -108,7 +108,7 @@ narratives are in [docs/benchmark-lab.md](docs/benchmark-lab.md#phase-0-experime
   point drop beyond the margin is a FAIL; anything else is INCONCLUSIVE and blocks the
   config. Teacher-forced logprob divergence (KL, top-1 agreement) and output sanity checks
   run alongside. [docs/quality-gate.md](docs/quality-gate.md)
-- **The gate in practice:** it blocked TensorRT-LLM 1.4.0rc2 (benchmarked in November 2026, since removed from Loom) on strict tool calling alone, and the cause was an upstream parser bug: its grammar forbids the spaces Qwen3's chat template writes before the function name ([NVIDIA/TensorRT-LLM#21903](https://github.com/NVIDIA/TensorRT-LLM/issues/21903), fix in [PR #21906](https://github.com/NVIDIA/TensorRT-LLM/pull/21906)).
+- **The gate in practice:** it blocked TensorRT-LLM 1.4.0rc2 (benchmarked in November 2026, since removed from Loom), where strict tool calling was the only failing task (IFEval was inconclusive), and the cause of that failure was an upstream parser bug: its grammar forbids the spaces Qwen3's chat template writes before the function name ([NVIDIA/TensorRT-LLM#21903](https://github.com/NVIDIA/TensorRT-LLM/issues/21903), fix in [PR #21906](https://github.com/NVIDIA/TensorRT-LLM/pull/21906)).
 - **Provenance.** Each config is hashed over model revision, engine image digest, launch
   args and hardware; each run stores the git SHA, CUDA and driver versions, GPU topology
   and dataset versions, so
