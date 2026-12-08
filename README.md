@@ -223,6 +223,8 @@ including aborted streams and a killed pod.
   step against the hardware floor, and where the rest goes (GPU traces, 14d959e5).
 - [docs/perf/speculative-decoding.md](docs/perf/speculative-decoding.md): n-gram vs EAGLE3
   drafts on chat and code edits.
+- [docs/archive/tensorrt-llm.md](docs/archive/tensorrt-llm.md): TensorRT-LLM results from
+  November 2026 (engine since removed).
 - [docs/PLAN.md](docs/PLAN.md): the overall plan and decisions.
 
 ## License
