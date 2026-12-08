@@ -24,13 +24,17 @@ Facts the steps rely on:
   retry in 50 and 51 minutes (Stripe's plan; that retry was not observed). Measured in B7 on
   2026-12-07 (sandbox), for one failing delivery timed by our gateway's log: 3 attempts in
   all, at 04:42:14.881, 04:42:31.486 (+16.6 s) and 05:42:37.651 UTC (+1 h 0 min 6 s), each
-  401; then the dashboard said "All delivery attempts have failed", and no 4th attempt came
-  in the 17 h 35 min after: that delivery was given up about an hour after its first
-  attempt. Not measured: whether the sandbox always stops after 3 attempts, live mode's
-  schedule, and how long Stripe still lets an event be resent (dashboard or `stripe events
-  resend`; one resend a day is running). B7 stays partly until both of the sandbox ones are
-  measured (`docs/phase1-m3-acceptance.md`, B7 row and "B7 in detail"). Each retry and each
-  resend is signed afresh.
+  401, so the last attempt came about an hour after the first. The dashboard, read at about
+  23:16 UTC, listed exactly those 3 attempts, each "All delivery attempts have failed" with
+  no next retry, and no 4th attempt reached the gateway in the 17 h 35 min from the last one
+  to the endpoint's deletion. When Stripe gave up between 05:42:37 and that reading was not
+  observed. Not measured: how long Stripe still lets an event be resent (dashboard or
+  `stripe events resend`; one resend a day is running), whether the sandbox always stops
+  after 3 attempts, the attempt times at the first (`hooks.`) test endpoint, and live mode's
+  schedule. B7 stays partly until the first two, the B7 row's "To close" items, are
+  measured; the last two are recorded as not measured and are not close items
+  (`docs/phase1-m3-acceptance.md`, B7 row and "B7 in detail"). Each retry and each resend is
+  signed afresh.
 - A Checkout Session expires 1 hour after it is created: billing sends `expires_at` = now +
   3600 s and `adaptive_pricing.enabled` = false
   (`services/billing/src/loom_billing/stripe_api.py:32`, `:124-126`). B7 checked both in
