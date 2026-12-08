@@ -26,14 +26,23 @@ cannot read or parse is a finding, never a skip. It fails, naming file:line, on:
     `finally` closes it (the socket is closed on the way out);
   - stored where it outlives the function (an attribute, a subscript, a global, a
     container the function did not make) inside such a block, or on a path on which
-    `s.close()` runs after the store.
+    `s.close()` runs after the store;
+  - for a socket never closed explicitly that only the function's local name holds (made
+    there by `socket.socket(...)` or `socket.create_server(...)`, and used only through
+    plain socket calls such as `s.bind`, `s.setsockopt`, `s.listen`, `s.getsockname`:
+    never passed, returned, yielded, stored, aliased, kept as a bound method or named by
+    a nested function), so that CPython closes it when the function returns: returned,
+    or stored where it outlives the function, anywhere in the function; and after
+    `del s`, which closes it there, used as after `s.close()` (`yield`ed included).
   Not flagged (each has a self-test below): the port read and checked while the socket
   is open (inside the `with` block, before `s.close()`), or `yield`ed from inside the
-  block (the socket stays open while the caller holds the number); a socket kept open
-  (on an object, in a list, returned) however its port is used; a bound socket handed to
-  a server (`serve(sockets=[s])`) and closed only after the server stopped; port 0 passed
-  to a server that binds it and reports its port (`asyncio.start_server(..., 0)`, then
-  `server.sockets[0].getsockname()`); the host half of `getsockname()`.
+  block or from a generator that still holds the socket (the socket stays open while the
+  caller holds the number); a socket kept open (on an object, in a list, returned, handed
+  to a thread, kept by a bound method or a closure) however its port is used; a bound
+  socket handed to a server (`serve(sockets=[s])`) and closed only after the server
+  stopped; port 0 passed to a server that binds it and reports its port
+  (`asyncio.start_server(..., 0)`, then `server.sockets[0].getsockname()`); the host
+  half of `getsockname()`.
 - G2, the held block: a literal port in [HELD_PORTS_FROM, 32768), testing_ports' block up
   to the start of Linux's default ephemeral range (the block's end on CI), given to
   something that binds it: `x.bind((host, N))`, `socket.create_server((host, N))`, an
@@ -44,8 +53,8 @@ cannot read or parse is a finding, never a skip. It fails, naming file:line, on:
   `"--metrics-port=27001"`). Such a number could be the one testing_ports hands to
   another test.
 - G3, the old helpers: a function, class, variable, import or pytest fixture named
-  `free_port`, `_free_port` or `closed_port` (deleted by the port PRs; G1 catches the
-  same shape under any other name).
+  `free_port`, `_free_port` or `closed_port` (deleted by the port PRs). Under any other
+  name, G1 catches the shapes it describes above, and only those: see below.
 
 What it cannot see (it is a floor, not a proof; review catches these):
 - a stop and restart on one port: a process stopped and the same number bound again
@@ -53,8 +62,18 @@ What it cannot see (it is a floor, not a proof; review catches these):
 - a port picked by a subprocess, a shell script or another language, or by code outside
   services/, bench/ and scripts/;
 - a socket bound to port 0 in one function and closed in another, or closed through an
-  `ExitStack`, a callback or a helper; a port passed to a call that stores it (e.g.
-  `monkeypatch.setenv`) inside the block;
+  `ExitStack`, a callback or a helper;
+- the port handed, inside the block that closes the socket (or before `s.close()`, or in
+  a function that drops a never-closed socket), to any call whose result is not used
+  after that point: a subprocess started on it (`subprocess.Popen([..., "--port",
+  str(port)])` not kept), a thread or server started on it
+  (`threading.Thread(target=uvicorn.run, kwargs={"port": port}).start()`), a call that
+  stores it (`monkeypatch.setenv`, `os.environ.update`). The process or thread binds
+  after the close, the same race, but the scan only follows the number through names,
+  containers, returns and stores, not into what a call does with it;
+- a never-closed socket that something other than its local name may hold (made by
+  another factory, passed anywhere, aliased); a socket dropped by reassigning its name
+  (the scan sees only the function's end and `del`);
 - port 0 bound through a variable (`addr = (host, 0); s.bind(addr)`), or a socket reached
   by anything other than a name or an attribute chain;
 - a loop's back edge (a close late in a loop body, the port read earlier in the next
@@ -147,6 +166,27 @@ _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _TERMINATORS = (ast.Return, ast.Raise)
 _MUTATORS = frozenset(
     {"append", "add", "extend", "insert", "update", "setdefault", "appendleft", "extendleft"}
+)
+# A socket made by one of these and held only by a local name is closed when the
+# function returns (CPython's reference counting).
+_SOCKET_FACTORIES = frozenset({"socket", "create_server"})
+# Calls on a socket that keep no reference to it: a socket used only through these
+# stays held by the local name alone. Anything else (`detach`, `dup`, `makefile`,
+# `fileno`, a bound method kept) is treated as keeping it open.
+_PLAIN_SOCKET_METHODS = frozenset(
+    {
+        "bind",
+        "getsockname",
+        "getpeername",
+        "setsockopt",
+        "getsockopt",
+        "listen",
+        "setblocking",
+        "settimeout",
+        "connect",
+        "connect_ex",
+        "shutdown",
+    }
 )
 
 
@@ -565,24 +605,100 @@ class _PickAndClose:
                 closes.append(_Close(sock, parent, node.lineno, region))
         return closes
 
+    def _dropped(self, sock: _Def) -> bool:
+        """True when nothing but this function's own local name holds the socket, so
+        it is closed when the function returns (or at `del`): a socket the function
+        made (`socket.socket(...)`, `socket.create_server(...)`) and only ever called
+        a plain socket method on (`s.bind(...)`, `s.getsockname()`, ...). Any other
+        use (an argument, a return, a yield, a store, an alias, a bound method kept,
+        a nested function or lambda naming it) may keep it open: not dropped."""
+        if not isinstance(self.scope, ast.FunctionDef | ast.AsyncFunctionDef):
+            return False  # a module's or class's names outlive the code that runs
+        if not sock.local or "." in sock.key or sock.index is not None:
+            return False
+        if sock.with_stmt is not None:
+            return False
+        if not (isinstance(sock.value, ast.Call) and _call_name(sock.value) in _SOCKET_FACTORIES):
+            return False
+        for node in self._nodes():
+            if not (
+                isinstance(node, ast.Name)
+                and node.id == sock.key
+                and isinstance(node.ctx, ast.Load)
+                and self.reaching(sock.key, _pos(node)) is sock
+            ):
+                continue
+            attr = self.parent.get(node)
+            call = self.parent.get(attr) if attr is not None else None
+            if not (
+                isinstance(attr, ast.Attribute)
+                and attr.attr in _PLAIN_SOCKET_METHODS
+                and isinstance(call, ast.Call)
+                and call.func is attr
+            ):
+                return False
+        nested = (
+            node
+            for node in ast.walk(self.scope)
+            if node is not self.scope and isinstance(node, _SCOPE_NODES)
+        )
+        return not any(
+            isinstance(n, ast.Name) and n.id == sock.key for node in nested for n in ast.walk(node)
+        )
+
+    def _dels(self, sock: _Def) -> list[_Close]:
+        """`del s` of a dropped socket: the socket is closed there."""
+        closes: list[_Close] = []
+        for stmt in self.loc:
+            if isinstance(stmt, ast.Delete):
+                for target in stmt.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == sock.key
+                        and self.reaching(sock.key, _pos(target)) is sock
+                    ):
+                        closes.append(_Close(sock, stmt, stmt.lineno, None))
+        return closes
+
     def findings(self) -> Iterator[Finding]:
         sockets = [d for defs in self.defs.values() for d in defs if d.socket0_line is not None]
         if not sockets:
             return
         self._propagate()
         for sock in sockets:
-            for close in self._closes(sock):
+            closes = self._closes(sock)
+            if not closes and self._dropped(sock):
+                closes = self._dels(sock)
+                yield from self._check_dropped(sock)
+            for close in closes:
                 yield from self._check(sock, close)
 
-    def _finding(self, node: ast.AST, sock: _Def, close: _Close, how: str) -> Finding:
+    def _finding(self, node: ast.AST, sock: _Def, close: _Close | None, how: str) -> Finding:
+        closed = (
+            f"the socket is closed at line {close.line}"
+            if close is not None
+            else "nothing else holds the socket, so it is closed when the function returns"
+        )
         return Finding(
             "G1",
             self.path,
             _pos(node)[0],
             f"the port of the socket bound to port 0 at line {sock.socket0_line} {how} "
-            f"(the socket is closed at line {close.line}); take it from "
-            "loom_platform.testing_ports or keep the socket open",
+            f"({closed}); take it from loom_platform.testing_ports or keep the socket open",
         )
+
+    def _check_dropped(self, sock: _Def) -> Iterator[Finding]:
+        """A socket closed when the function returns: its port must not be returned or
+        stored where it outlives the function (yielding it while the socket lives is
+        fine; after `del s`, `_check` sees the `del` as the close)."""
+        for node in self._nodes():
+            if isinstance(node, ast.Return) and sock in self.carries(node.value):
+                yield self._finding(node, sock, None, "is returned")
+        for store in self.stores:
+            if self._local_container(store) is None and sock in self.carries(store.value):
+                yield self._finding(
+                    store.stmt, sock, None, "is stored where it outlives the function"
+                )
 
     def _check(self, sock: _Def, close: _Close) -> Iterator[Finding]:
         after = self._after(close.stmt)
@@ -744,8 +860,11 @@ def _banned_names(tree: ast.Module, path: str) -> Iterator[Finding]:
 def test_no_code_picks_a_port_and_closes_it() -> None:
     files = python_files()
     rels = {p.relative_to(REPO).as_posix() for p in files}
-    # The scan saw the tree (a wrong root would pass on nothing).
-    assert len(files) > 300, len(files)
+    # The scan saw the tree (a wrong root would pass on nothing, a lost half of a root
+    # on half). On this commit: services 360, bench 276, scripts 4.
+    per_root = {root: sum(r.startswith(f"{root}/") for r in rels) for root in ROOTS}
+    for root, floor in (("services", 330), ("bench", 250), ("scripts", 1)):
+        assert per_root[root] >= floor, per_root
     for expected in (
         "services/platform_common/src/loom_platform/testing_ports.py",
         "services/platform_common/tests/test_platform_m3_held_port.py",
@@ -898,6 +1017,57 @@ G1_FLAGGED = {
         _s.close()
         URL = f"http://127.0.0.1:{PORT}"  # FLAG
     """,
+    # Never closed explicitly: only the local name holds the socket, so it is closed
+    # when the function returns (or at `del`), and the number leaves without it.
+    "never_closed_port_returned": """
+        def pick():
+            s = socket.socket()
+            s.bind(("", 0))
+            return s.getsockname()[1]  # FLAG
+    """,
+    "never_closed_port_stored_on_the_object": """
+        class Pod:
+            def __init__(self):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", 0))
+                self.port = s.getsockname()[1]  # FLAG
+    """,
+    "never_closed_port_in_a_fixture": """
+        @pytest.fixture
+        def port():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            return port  # FLAG
+    """,
+    "never_closed_port_in_a_returned_process": """
+        def start():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            return subprocess.Popen(["srv", "--port", str(s.getsockname()[1])])  # FLAG
+    """,
+    "never_closed_create_server_port_returned": """
+        def pick():
+            srv = socket.create_server(("127.0.0.1", 0))
+            return srv.getsockname()[1]  # FLAG
+    """,
+    "deleted_then_returned": """
+        def pick():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            del s
+            return port  # FLAG
+    """,
+    "deleted_then_yielded": """
+        def pick():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            del s
+            yield port  # FLAG
+    """,
 }
 
 G1_NOT_FLAGGED = {
@@ -1010,6 +1180,43 @@ G1_NOT_FLAGGED = {
             with socket.create_connection(("127.0.0.1", 80)) as out:
                 port = out.getsockname()[1]
             return port
+    """,
+    # Never closed explicitly, but held while the number is in use.
+    "never_closed_port_yielded_while_the_generator_holds_it": """
+        @pytest.fixture
+        def refused():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            yield s.getsockname()[1]
+    """,
+    "never_closed_socket_kept_by_a_bound_method": """
+        def pick():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            atexit.register(s.close)
+            return s.getsockname()[1]
+    """,
+    "never_closed_socket_handed_to_a_thread": """
+        def start():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            threading.Thread(target=serve, args=(s,), daemon=True).start()
+            return s.getsockname()[1]
+    """,
+    "never_closed_socket_kept_by_a_closure": """
+        def start():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            def stop():
+                s.close()
+            return s.getsockname()[1], stop
+    """,
+    "never_closed_socket_from_an_unknown_factory": """
+        def pick(pool):
+            s = pool.socket_for("x")
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
     """,
 }
 
