@@ -371,7 +371,28 @@ R6_HOLDS = 2000
 R6_PROBES = 2000
 
 
+@pytest.fixture
+def r6_alone() -> Iterator[None]:
+    """Runs the R6 tests one at a time across xdist workers (an exclusive flock on a file
+    in the temp dir, Linux only like the tests). Each holds about 2,000 ephemeral ports;
+    run side by side, the bind half's holds (odd ports, dense in the lower half of the
+    range) take the odd ports of a connect stretch that a hold bound without SO_REUSEADDR
+    cannot share, and the connect test's floor of held ports fails (CI, PR 99's first
+    flake check: 1,000 even but 764-792 odd held). The lock changes no assertion."""
+    import fcntl
+    import tempfile
+
+    path = os.path.join(tempfile.gettempdir(), "loom-test-platform-r6.lock")
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 @linux_only
+@pytest.mark.usefixtures("r6_alone")
 def test_r6_bind0_never_returns_a_port_held_by_a_bound_reuseaddr_socket():
     """2,000 sockets bound to port 0 and marked SO_REUSEADDR, not listening (half marked
     before the bind, half after it, as `reserve_port` does), then 2,000 `bind(0)` probes
@@ -422,6 +443,7 @@ R6_CONNECTS = 400
 
 
 @linux_only
+@pytest.mark.usefixtures("r6_alone")
 @pytest.mark.parametrize("reuseaddr_set", ["before_bind", "after_bind"])
 def test_r6_connect_never_picks_a_port_held_by_a_bound_socket(reuseaddr_set):
     """Sockets bound explicitly (SO_REUSEADDR, not listening) on every port they can bind
