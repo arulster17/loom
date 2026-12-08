@@ -332,12 +332,15 @@ def test_it_stores_each_wheel_where_the_builder_reads_it(
     (stored,) = prefetch.prefetch([(wheel, len(BODY))], cache, opener=OPEN, log=quiet)
     assert stored == cache / wheel.sha256 / FILENAME
     assert stored.read_bytes() == BODY
-    # The builder's own fetch() takes it from the cache: pointed at a closed port, it
-    # would fail if it went to the network.
+    # The builder's own fetch() takes it from the cache: pointed at a port that refuses
+    # connections (bound, never listening, and held until both fetches are done, so no
+    # other socket can take it), it fails when it goes to the network.
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        dead = f"http://127.0.0.1:{s.getsockname()[1]}/{FILENAME}"
-    assert bundle.fetch(wheel_at(dead), cache) == BODY
+        dead = wheel_at(f"http://127.0.0.1:{s.getsockname()[1]}/{FILENAME}")
+        assert bundle.fetch(dead, cache) == BODY
+        with pytest.raises(urllib.error.URLError):
+            bundle.fetch(dead, None)
 
 
 def test_it_downloads_every_wheel_even_when_cached(
