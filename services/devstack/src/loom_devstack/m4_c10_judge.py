@@ -311,6 +311,31 @@ def judged(missed: Sequence[str], invalid: Sequence[str], easier: Sequence[str] 
     return "invalid" if (invalid or easier) else "pass"
 
 
+# The report's labels for rules whose check was not made (the user, 2026-12-08, "C10
+# rehearsal labels"): with no Lab (the rehearsal), (a) and (c) check only their error
+# rates; in the rehearsal (b) is recorded, not gated, or not recorded when a path has no
+# TTFT. Labels only: the verdict is judged on `judged`'s states before they are
+# relabelled.
+LAB_NOT_COMPARED = "not measured: no Lab comparison (errors within 1%)"
+NOT_GATED = "recorded, not gated"
+B_NOT_RECORDED = "not recorded: no TTFT on a path (not gated)"
+
+
+def rule_labels(
+    rules: dict[str, str], *, lab_compared: bool, b_gated: bool, b_recorded: bool
+) -> dict[str, str]:
+    """The labels the report shows: `rules` with "pass" replaced where the check was not
+    made or not gated. "miss" and "invalid" stay as they are."""
+    out = dict(rules)
+    if not lab_compared:
+        for key in ("a", "c"):
+            if out.get(key) == "pass":
+                out[key] = LAB_NOT_COMPARED
+    if not b_gated and out.get("b") == "pass":
+        out["b"] = NOT_GATED if b_recorded else B_NOT_RECORDED
+    return out
+
+
 def verdict(*, product: Sequence[str], rules: dict[str, str]) -> str:
     """§9 Q11: a product event is a miss; a rule missed on valid inputs is a miss; else
     any invalid input makes the attempt invalid; else pass."""
@@ -335,11 +360,12 @@ def judge_attempt(
     rehearsal: bool,
 ) -> None:
     """Fill the attempt's `estimates`, `gates`, `misses`, `invalid_reasons`, `product`,
-    `rules`, `pairs`, `verdict` and `observations`. `attempt["reps"]` holds the
-    repetitions' records, each with `path`, `rep`, `product` (product events), `invalid`
-    (the gateway path's test client and missing measurements) and `invalid_new` (the
-    direct path's, and a (r) count not read); `attempt["product_events"]` the
-    attempt's own (the pod changed). `rtt_hist_p95_ms` is (c)'s RTT term, R_c."""
+    `rules` (labels, `rule_labels`), `pairs`, `verdict` and `observations`.
+    `attempt["reps"]` holds the repetitions' records, each with `path`, `rep`, `product`
+    (product events), `invalid` (the gateway path's test client and missing measurements)
+    and `invalid_new` (the direct path's, and a (r) count not read);
+    `attempt["product_events"]` the attempt's own (the pod changed). `rtt_hist_p95_ms`
+    is (c)'s RTT term, R_c."""
     reps = attempt["reps"]
     gws = {r["rep"]: r for r in reps if r["path"] == "gateway"}
     directs = {r["rep"]: r for r in reps if r["path"] == "direct"}
@@ -474,7 +500,9 @@ def judge_attempt(
         gates=gates,
         pairs=pairs,
         product=product,
-        rules=rules,
+        rules=rule_labels(
+            rules, lab_compared=lab is not None, b_gated=not rehearsal, b_recorded="b" in gates
+        ),
         invalid_reasons=sorted(set(invalid)),
         misses=misses,
     )

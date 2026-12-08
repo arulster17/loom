@@ -1981,7 +1981,9 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     res.numbers["verdict"] = final["verdict"]
     if ctx.rehearsal:
         res.notes.append(
-            "rehearsal: the mock backend is not compared with the Lab; (b) is recorded, not gated"
+            "rehearsal: the mock backend is not compared with the Lab, so (a) and (c) check"
+            " only their error rates (labelled not measured, never pass); (b) is recorded,"
+            " not gated"
         )
     check(
         final["verdict"] == "pass",

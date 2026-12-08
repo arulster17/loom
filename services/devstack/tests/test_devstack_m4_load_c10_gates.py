@@ -487,6 +487,72 @@ def test_the_rehearsal_gates_errors_and_reuse_and_records_b() -> None:
     assert only_gateway["verdict"] == "invalid"
 
 
+def test_rehearsal_labels_never_say_pass_for_a_check_not_made() -> None:
+    """The rehearsal has no Lab: (a) and (c) check only their error rates, and (b) is
+    recorded, not gated. Their labels never say "pass"; (r), which the rehearsal gates,
+    keeps "pass"; the verdict and every other field are as before (the user, 2026-12-08,
+    "C10 rehearsal labels")."""
+    reps = [rep(p, n) for n in range(1) for p in ("direct", "gateway")]
+    a = attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None)  # (b) far over its bound
+    assert a["verdict"] == "pass" and a["misses"] == [] and a["invalid_reasons"] == []
+    assert a["rules"] == {
+        "c": judge.LAB_NOT_COMPARED,
+        "r": "pass",
+        "a": judge.LAB_NOT_COMPARED,
+        "b": judge.NOT_GATED,
+    }
+    for key in ("a", "b", "c"):
+        assert "pass" not in a["rules"][key]
+    assert a["gates"]["b"] == {"value": 300.0, "bound": 110.0, "pass": False, "gated": False}
+    assert "a" not in a["gates"] and "c" not in a["gates"]
+
+
+def test_rehearsal_labels_keep_a_gated_miss_and_an_invalid() -> None:
+    """A rehearsal miss on a check it does gate still misses, under its own label."""
+    reps = [rep(p, n, new=30 if p == "gateway" else 2) for n in range(1)
+            for p in ("direct", "gateway")]  # fmt: skip
+    a = attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None)
+    assert a["verdict"] == "miss" and a["rules"]["r"] == "miss"
+    errors = attempt(300.0, 100.0, reps=[rep(p, 0) for p in ("direct", "gateway")],
+                     rehearsal=True, lab=None, g_fail=10)  # fmt: skip
+    assert errors["verdict"] == "miss" and errors["rules"]["c"] == "miss"
+    assert any("error rate" in m for m in errors["misses"])
+    # A direct path that did not run: (a) and (b) invalid, labelled so, the attempt invalid.
+    only_gateway = attempt(300.0, 100.0, reps=[rep("gateway", 0)], rehearsal=True, lab=None)
+    assert only_gateway["verdict"] == "invalid"
+    assert only_gateway["rules"]["a"] == only_gateway["rules"]["b"] == "invalid"
+
+
+def test_rehearsal_b_label_says_not_recorded_when_a_path_has_no_ttft() -> None:
+    """Every gateway request failed: no gateway TTFT, so nothing is recorded for (b) and
+    its label says so (never "pass", never "recorded"); (c) still misses on errors."""
+    reps = [rep(p, 0) for p in ("direct", "gateway")]
+    a = attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None, g_fail=40)
+    assert "b" not in a["gates"]
+    assert a["rules"]["b"] == judge.B_NOT_RECORDED
+    assert a["rules"]["c"] == "miss" and a["verdict"] == "miss"
+    assert a["rules"]["a"] == judge.LAB_NOT_COMPARED and a["rules"]["r"] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("g_ttft", "d_ttft", "expected"),
+    [
+        (300.0, 295.0, {"c": "pass", "r": "pass", "a": "pass", "b": "pass"}),
+        (320.0, 295.0, {"c": "pass", "r": "pass", "a": "pass", "b": "miss"}),
+        (500.0, 295.0, {"c": "miss", "r": "pass", "a": "pass", "b": "miss"}),
+        (500.0, 495.0, {"c": "miss", "r": "pass", "a": "miss", "b": "pass"}),
+    ],
+)
+def test_paid_session_labels_are_unchanged(
+    g_ttft: float, d_ttft: float, expected: dict[str, str]
+) -> None:
+    """A paid session (the Lab set, not a rehearsal) keeps the plain labels."""
+    a = attempt(g_ttft, d_ttft)
+    assert a["rules"] == expected
+    assert a["verdict"] == ("pass" if set(expected.values()) == {"pass"} else "miss")
+    assert a["gates"]["b"]["gated"] is True
+
+
 def test_the_generator_cpu_rule_needs_three_slices_in_a_row() -> None:
     assert judge.gen_cpu_at_limit([96, 97, 99]) and not judge.gen_cpu_at_limit([96, 50, 97, 99])
 
