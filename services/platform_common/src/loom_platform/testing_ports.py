@@ -70,7 +70,7 @@ from pathlib import Path
 
 HELD_PORTS_FROM = 27000
 """The lowest port handed out here. The repo's fixed ports are all below it (the
-defaults 5432, 6379, 8080, 8090, 9100-9102, 12111; the CI acceptance job's 11025-26379),
+defaults 5432, 6379, 8080, 8090, 9100-9102, 12111; the CI acceptance suites' 11025-26379),
 and the block ends below the kernel's ephemeral range (`ephemeral_port_range`)."""
 
 _MIN_BLOCK = 64
