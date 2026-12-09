@@ -206,8 +206,13 @@ shows no live pod.
    manager; the 70B's failed-bootstrap worst case is priced in §6.
 4. **70B session** in mode `m4-70b`, only if every 8B gate and the FP8 smoke passed, on the
    same release. C6 is its last step and doubles as the teardown.
-5. **Final teardown** (C18), then `loom-deploy apply --serving m3`: the box rests in the
-   mock mode, where no request can wake a paid pod, and C18 checks it. Any later real-pod
+5. **Final teardown** (C18, §9 Q17): `teardown-money` while the box is still in the M4
+   mode (the money step: RunPod's pods, the lease prefix and M4's settled money, within 2 h
+   of the last pod), then `loom-deploy apply --serving m3`, then `teardown`: the box rests
+   in the mock mode, where no request can wake a paid pod, and C18 checks it and the money
+   step's record. Then the console look over M4's billed hours and, at least 25 h after
+   the last pod, M4's late re-read (`c18-look --phase teardown`, `--kind look` and
+   `--kind late`). Any later real-pod
    serving needs the user's yes or M5's approval. Then the results note
    `docs/phase1-m4-acceptance.md`.
 
@@ -337,7 +342,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 
 | ID | Check | How | Pass | Recorded |
 |---|---|---|---|---|
-| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run that got a pod, the failed one too (refused without; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), and the RunPod serving balance ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7) with auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, see C18) | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
+| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run that got a pod, the failed one too (refused without; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). **The balance** (§9 Q16, rule 6): the driver reads the RunPod serving balance itself, from the poolmgr container (`m4_billing_ops`: GraphQL `clientBalance` and REST `/v2/billing/pods`), and takes it only settled: its drop since M4's baseline equals RunPod's per-pod GPU + disk + CPU bill for every pod created since, within $0.0001, read every minute up to 2 h after M4's last pod was gone (a C0 long after the last session reads once); unsettled, unreadable, or a billed pod no `serving_pods` row holds: refused. Then ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, at most $50 and at least today's balance, which the settled read then checks against RunPod's bill; with no baseline at all, M4 has spent nothing and this read is the baseline, recorded as not checked against a bill (`settled: null`): the session's C18 identity checks it). RunPod's per-pod bill answers about one month back only (`metadata.query.startTime`; the driver sends no start), so once M4's baseline is older than that C0 refuses, never passes | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
 | C1 | mTLS path through the real gateway, per model | Wake with one request (503 `model_unavailable` + `Retry-After`), wait until ready, then the SDK's four calls (chat and completions, streamed and not) through `https://api.<domain>/v1` | All 200. Pool hash URL is `https://<public_ip>:<mapped 8443>` and `server_name` = pod id, equal to the `serving_pods` row. A TLS connection from the poolmgr container with SNI = pod id sees a certificate whose SAN is the pod id; one expecting another name fails. The proxy logs no peer for accepted connections (`proxy.py:240,262,266` are its only peer lines), so the source address is proven by C2's log lines (the proxy sees the EIP), C13's `allow` file (exactly `<EIP>/32`) and these calls passing that allowlist | Pod id, data center, URL |
 | C2 | Refused without our client certificate, per model | From the poolmgr container (the EIP passes the allowlist): TLS with no client certificate; with a certificate from a throwaway CA; with a valid client certificate but no `X-Loom-Pod-Token`. The first two send an HTTP request after the handshake and read until EOF or the alert (TLS 1.3 checks the client certificate after the client's Finished) | No HTTP response in the first two, and the proxy log has `TLS handshake with <EIP> failed` (WARNING, `proxy.py:266`) for each, not the DEBUG close (`:262`); the third gets 403 (`proxy.py:374`) | Log lines (counts only) |
 | C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the operator writes its JSON report to the box (`manual/<phase>-c3.json`), which the box run requires; the box run polls the proxy log. Since 2026-12-05 the other-IP host is the operator EC2 instance `loom-m4-operator` (or a laptop); "laptop" below means that host | The whole pass row (§9 Q11): without the other-IP host's report within the wait C3 is NOT RUN, and the session does not pass. Laptop: TCP connects, zero bytes back, no ServerHello, its own `pass`, its `laptop_ip` equal to `--other-ip` (a probe that could not read its address does not pass), key and certificate deleted. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe. The proxy log neither rotated nor the proxy restarted during the probe (a lost `TLS handshake with` line would pass unseen) | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
@@ -355,7 +360,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 | C15 | The pod terminates itself at its lease (README 4c), 8B only, the session's last pod step | On C6's replacement: stop the trickle, delete the wake key, `docker stop` the poolmgr container (as m3-s does with billing, `m3_acceptance.py:399-409`; the `acceptance` image has the docker CLI only, no compose plugin, `Dockerfile:8-10`). Before the stop, from the poolmgr container over the manager's pinned SSH, `m4_pod_checks pod-clock` measures θ = the pod's clock − the box's: six rounds of one line each over one session, the round with the smallest round trip bounding θ in [θ_lo, θ_hi]. With no key in the container, the driver detects the end by TCP connects to the pod's public SSH and 8443 ports every 10 s, then every second from 30 s before the epoch (both ports at once, 1 s timeout), until three rounds in a row are refused or time out. Then `docker start` poolmgr and confirm with `list_pods()` in it. If the pod still answers at lease epoch + 120 s: `docker start` poolmgr, `loom-poolmgr stop`, `RunpodApi.terminate_pod` from the poolmgr container, and C15 fails | The pod is gone at or after its lease epoch, judged in its own time and conservatively (§9 Q11, no fixed allowance): the last answer + θ_lo ≥ the integer epoch the pod holds (a sufficient condition, not a necessary one: a pod that terminated itself within about a second plus the round trip of its epoch can fail it although it acted correctly; such a fail is a fail, never explained away, and the rule changes only to one that measures this at least as strictly); also gone ≥ epoch − 5 s (box time; the old rule's inequality, kept as a necessary condition); gone before epoch + 120 s in box time and gone + θ_hi before it in the pod's. θ not measured: C15 fails. After the restart, adoption marks the row terminated by `runpod` and deletes its lease record; no new pod. H1 fires while poolmgr is down: expected, noted | Lease epoch (and the pod's integer epoch), θ_lo, θ_hi, the round trip, last answer and gone times |
 | C16 | Metric names and GPU fields (README 5), per model | `/metrics` through the proxy; `nvidia-smi` over SSH | `vllm:num_requests_running`, `vllm:generation_tokens_total`, `vllm:prompt_tokens_total`, `vllm:num_requests_waiting`, `vllm:time_to_first_token_seconds`, `vllm:e2e_request_latency_seconds` exist; GPU name, count, driver and CUDA version parse and match the pod's `gpu_type_id` and count. The manager checks `engine_isolation` and drops the other `loom-sys` lines (`start_engine` in `bootstrap.py`), so the driver reads gpus, driver and CUDA version itself | KV-cache and prefix-cache metric names present (for M5) |
 | C17 | SIGHUP during a stream (README 6), per model | Over SSH read `/opt/loom/proxy-venv.pid` (`serve_bootstrap.sh:132`). A stream with `min_tokens` = `max_tokens` = 2000 (about 50-60 s; the manager pops the command on its next 15 s tick, then delivers over SSH); after 5 chunks `loom-poolmgr rekey --model <m>`. Read the pid file again after `[DONE]` | The stream reaches `[DONE]` with no error, row `ok`; the pid is unchanged and the process alive; `/opt/loom/proxy-venv.log` has `reloaded certificate, key, client CA, token and allowlist` (`proxy.py:545-548`) timed between the stream's first chunk and its `[DONE]`; the manager logs `admin rekey: new server certificate on pod <id>` (`manager.py:1004`; it does not log the proxy's pid: `deliver` in `bootstrap.py`); a fresh TLS connection sees a new serial and `notBefore`; a new request returns 200 | Serials, first chunk, reload and `[DONE]` times |
-| C18 | Teardown verified, after each session | `loom-poolmgr stop`, then from the poolmgr container `list_pods()`; `serving_pods`; the lease prefix. After the last session, mode `m3` deployed (§3 step 5). **Manual**: the operator checks network volumes in the RunPod console (`RunpodApi` lists none), invokes the serving reaper with `{"dry_run": true}`, checks P1a/P1b, and gives the RunPod balance now and the billing line items | Pods `[]` and volumes none (the account is serving only); every row terminated with `terminated_by` and `terminated_at`; no record under `serving/leases/`; the reaper run has no error and 0 targets; the driver computes the balance drop (from this session's C0 balance; for the teardown from M4's start, `m4-start.json`'s baseline, with M4's spend since then: the balance the first paid C0 recorded; when M4 started before a C0 recorded one, as the box's 8B of 2026-12-04 did, the next paid C0 takes the balance the C0 of the session that set `started_at` recorded in its report, moved-aside reports included, else asks the operator for it from RunPod's billing history, between today's balance and $50, and dates it at `started_at`, so the teardown's window always covers all of M4) and \|drop − spend − line items\| ≤ max($0.05, 2%), else C18 fails and the accrual is fixed (§9 Q11). Line items are typed: only `earlier_session_lag` (an earlier session's report, a positive amount, in all at most the shortfall that session's own passed C18 recorded, less what every other session report on the box claimed from it, moved-aside and `--only` ones included, whatever their verdict: a late charge posts once); none in the teardown; no data-transfer line (plan §3, "to verify in M4"); after the last session the poolmgr runs the mock backend | Spend per session, balance drop, shortfall, line items, gap |
+| C18 | Teardown verified, after each session and in the teardown | `loom-poolmgr stop`, then from the poolmgr container `list_pods()`; `serving_pods`; the lease prefix; the serving balance and RunPod's per-pod bill (`m4_billing_ops`). The teardown is two runs (§9 Q17, D9): `teardown-money` in the M4 mode right after the last session (C18's money step for all of M4), then, after `loom-deploy apply --serving m3`, `teardown` in mode m3 (§3 step 5). **Manual**, at the stop (300 s; in the teardown, at the m3 run): the operator checks network volumes in the RunPod console (`RunpodApi` lists none), invokes the serving reaper with `{"dry_run": true}`, checks P1a/P1b. **Manual, later** (`loom-m4-acceptance c18-look --phase 8b\|70b\|teardown`, §9 Q16 and Q17, D7 and D8): a look at the serving account's billing page once it lists the hours RunPod billed; for the teardown also M4's late re-read (`--kind late`) | Pods `[]` and volumes none (the account is serving only); every row terminated with `terminated_by` and `terminated_at`; no record under `serving/leases/`; the reaper run has no error and 0 targets. **Money** (§9 Q16, D4-D6): the window is this session's C0 (its settled balance) or, for the teardown's money step, M4's baseline (`m4-start.json`). The driver reads every minute until the window is **settled**: the balance's drop equals RunPod's GPU + disk + CPU bill for the window's pods within $0.0001 (two separate RunPod pipelines agreeing; a spend rate of 0 or equal repeated reads are not settlement); still unsettled 2 h after the window's last pod was gone (the latest `terminated_at` of a pod RunPod can bill; a mock-backend row, data center `local`, never moves it, §9 Q17): FAIL, and a read taken after that bound never counts as settled, even when it agrees (its time is taken when the read has returned). On the settled drop: over-count (the driver's accrual − the drop) ≤ max($0.05, 2% of the accrual) (D4), else C18 fails and the accrual is fixed (§9 Q11); under-count (the drop − the accrual) ≤ max($0.005, 0.5%) (D5). A pod RunPod billed in the window that no `serving_pods` row holds fails. Every read's summary and each distinct RunPod answer whole (the per-pod records; no key or token) go into the report. The `earlier_session_lag` line items are retired: every C0 reads a settled balance, so no earlier charge lands in a window. **The look** (D8, "When the page shows the hours", §9 Q17): its answer gives who looked, when, the hourly rows the page showed (each UTC hour start with its Total as shown; never the date picker's range: a row for an hour that starts after the look refuses the answer), and whether a data-transfer line is there. `look_needed` names `hours` (each UTC hour in which RunPod's per-pod records hold an amount, not 0, for the window's pods, with RunPod's bill for that hour, every pod), `not_before` (the settled read) and `from`/`to` (the first such hour and the end of the last). A look decides C18 only if (i) the money half has settled and passed (C18 is `PENDING` only then; the look is from `not_before` on), (ii) every hour in `hours` is among the rows it lists, and (iii) each such hour's Total as shown is within $0.001 of `hours`: then PASS. A look made before the page shows those hours in full (an hour missing, or a Total below the bill by more than $0.001) is "not made yet": it decides nothing and a later look may be made. A Total above the bill by more than $0.001 is a charge the bill does not explain: FAIL, and so is a data-transfer line, on any look after C18. No look, ever: C18 stays `PENDING` and the session is incomplete (exit 4; the 70B's C0 and `verdict` take it as incomplete), never a pass. Every look is kept. **The teardown** (D9, §9 Q17): `teardown-money` (`loom-deploy` refuses it outside the m4 modes) checks no live row, every terminated row marked, RunPod's pods and the lease prefix empty, then the money half over all of M4 (from M4's baseline, the same settled rule, D4, D5 and the 2 h bound D6), and passes or fails; its report `m4-teardown-money.json` is the money step's record. `teardown` in mode m3 checks the mode m3 (else FAIL), no live row, every terminated row marked, and that record: it exists, is the driver's `teardown-money` report of this release and of this M4 start and baseline, passed, saw RunPod's pods and the lease prefix empty, was made after the last `serving_pods` row ended, and no row was created after it or is missing from its window (a row created later makes it stale). A failed record fails C18; none, or one that does not cover the teardown, leaves C18 NOT RUN (never a pass). Then the MANUAL half, and C18 waits `PENDING` for the look over the hours billed in M4's window and for **M4's late re-read**: made at least 25 h after the last pod of the last session was gone (the Global Volumes tab says its usage is billed about a day after it happens: 24 h, plus the page's hour of lag), showing no data-transfer line and no Global Volumes amount in M4's window, and the account balance unchanged from the money step's settled balance to the cent the page shows (the settled balance within half a unit of the last digit shown: the page rounds, it showed $47.56 for 47.5586753462). A late re-read showing any of those charges is a FAIL, whenever it is made after C18; one showing none before the 25 h is "not made yet". The teardown's C18 passes only when a look and the late re-read both passed, and `verdict` checks both again. After the last session the poolmgr runs the mock backend | Spend per session, every read, the settled balance and drop, RunPod's per-pod bill, over- and under-count with their limits, the hours the look needs, each look; for the teardown the money step's record and each late re-read |
 | C19 | One pod CA rollover against a real pod, per model (§9 Q5: both models; the user approved $5 more for it, §6) | **Manual**: step 0 of [runbook-pod-ca.md](runbook-pod-ca.md) (make the new CA) is done before each session, free and off the clock: one new CA for the 8B's rollover and another for the 70B's, which starts from the CA the 8B's left in use. Steps 1-3 run in the session, after C10 (§3), while the driver keeps a light canaried request loop running; each `loom-deploy apply` in them passes the session's `--serving m4-<phase>` (P10) | A failed request passes only if it is a 503 `model_unavailable` sent and answered inside its step's measured restart window [S_n, E_n] (§9 Q11; the user chose M4-1's option A on 2026-12-06, §9 Q12) and carrying a `Retry-After` header whose value is an integer of seconds from 1 to 240 (the user, 2026-12-06, §9 Q12: a missing header, a value that is not an integer, 0 or over 240 fails C19, and the failure names the step and the value): S_n the recreated poolmgr container's `StartedAt` (after the step's prompt, a new container), E_n the last pool read before the pod showed up under a new token, plus the gateway's 1 s pool cache (the pool is read every 0.25 s through C19). Anything else fails C19: a failure before step 1 or after the last adoption, a 429, an exception, another code, a 503 outside its window, a 503 inside its window without a valid `Retry-After`, a step whose window was not measured. 30 s of the loop before step 1 and after the last adoption, every request 200, each stretch running on until it also holds 15 requests (slow answers space the sends out: at 0.45 s a send lands every 2.25 s, 14 in 30 s), and failing on its count after 90 s; each window holds a request; the loop never idles over 30 s. Each apply exits 0 with its gate true; the manager adopts the running pod after each restart (no new `serving_pods` row); the pod is re-keyed by the new CA; after the drop the manager trusts one CA (an unread trust fails). B20's logs: no trust marker in any manager's log or the gateway's: each manager's log is read after its step's adoption and again, from its step's prompt, just before the next step's prompt (the first manager's from C19's start), and the last manager's again after the final steady 30 s; a read that fails fails C19 (lines a manager writes between the next prompt and its recreation are not read: compose removes the old container); no gateway `upstream attempt failed` line for the model outside a window (it counts failed attempts, not their TLS reason, until the gateway logs the reason: a follow-up); no `TLS handshake with <EIP> failed` or `reload failed` line in the pod proxy's log, which neither rotated nor restarted | Requests and failures per step with send and answer times and each failure's `Retry-After`, each window, step times, log counts |
 
 **C3's throwaway certificate (§9 Q6).** No private key that the platform trusts beyond
@@ -932,7 +937,10 @@ loom-m4-acceptance rehearse                  # mode m3, mock backend, free (§3 
 loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> [--only c1,c4] [--json <path>]
 loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \
     --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
-loom-m4-acceptance teardown                  # C18's automated half
+loom-m4-acceptance teardown-money            # C18's money step, in the M4 mode (§9 Q17)
+loom-m4-acceptance teardown                  # C18 in mode m3, after the switch
+loom-m4-acceptance c18-look --phase 8b|70b|teardown [--kind look|late]
+    # C18's later console look (§9 Q16, Q17); --kind late: M4's late re-read (teardown)
 loom-m4-acceptance verdict                   # M4's verdict from the reports (§9 Q11)
 # laptop, C3: print its public IPv4, make a key in <dir> (0600) and print its CSR
 loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
@@ -950,9 +958,15 @@ stock is not given, §3 step 3).
 planned `N/A`) and no stop rule fired; 1: an item failed or a stop rule fired (a signal
 stop included); 2: a usage error; 3: `plan` refused; 4: incomplete, nothing failed but an
 item is NOT RUN (a MANUAL step's timeout, C19 left mid-rollover, C3 without the other-IP
-host's report), an unplanned `N/A`, or missing (an `--only` run): never a pass. The report
-records `passed`, `complete`, `not_run` and `missing`. `teardown` in an m4 mode exits 1 by
-design (C18 checks the mode m3): run it again after `loom-deploy apply --serving m3`.
+host's report), PENDING (C18 before its console look, or the teardown's before its late
+re-read, §9 Q16, Q17), an unplanned `N/A`, or missing (an `--only` run): never a pass. The
+report records `passed`, `complete`, `not_run`, `pending` and `missing`. `c18-look` exits
+with the report's code after the look (2 when its C18 cannot take it);
+`loom-deploy acceptance --driver m4 -- c18-look --phase P [--kind late]` runs it in any
+mode and keeps each look's record in `m4-c18-look-P.json` (`m4-c18-look-teardown-late.json`
+for the late re-read). `loom-deploy` runs `teardown-money` only in an m4 mode (§9 Q17).
+`teardown` in an m4 mode exits 1 by design (C18 checks the mode m3): run it again after
+`loom-deploy apply --serving m3`.
 
 **C10's rule labels.** Each C10 attempt in the report has `rules`, one label per rule:
 "pass", "miss", "invalid", or in the rehearsal one of the labels below. In `rules`, a
@@ -976,7 +990,8 @@ from the gateway's log; the 70B's own report is re-checked, not only the 8B's be
 70B), all of one release, the last `m4-teardown.json` (C18 PASS in mode m3, its C18 checked
 after both sessions' own C18, and its balance window starting at `m4-start.json`'s
 baseline: a teardown run before the 70B, or left from an earlier attempt, is no evidence of
-the last one, exit 4), and `m4-start.json` (M4's start, a passed FP8 smoke run). Exit 0
+the last one, exit 4; its C18 holds the money step's record and a passed late re-read made
+at least 25 h after the last pod was gone, §9 Q17, else exit 4), and `m4-start.json` (M4's start, a passed FP8 smoke run). Exit 0
 passed, 1 failed, 4 incomplete. It records the deploy's current release beside the reports' (a later apply
 does not fail it).
 
@@ -1033,7 +1048,9 @@ for, in `step_need_micros` and `plan` (§6, "Lost manager").
 `infra/aws/platform/README.md`; it prints the caller as `user/loom-poolmgr-lease-writer`,
 never the account id). The items are in `m4_items_tls.py` (C1, C2,
 C3 and its `--external` side, C17), `m4_items_usage.py` (C4's window, C5a, C5b, C6, C15),
-`m4_items_pod.py` (C7, C9, C12, C13, C14 and its renewal half, C16, C18) and
+`m4_items_pod.py` (C7, C9, C12, C13, C14 and its renewal half, C16), `m4_c18.py` (C18,
+C0's settled balance and `c18-look`; its RunPod reads are the piped `m4_billing_ops.py`,
+the balance and `/v2/billing/pods` with the manager's key, numbers as RunPod's exact text) and
 `m4_items_load.py` (C8, C10, C11, C19; C10's verdict is `m4_c10_judge.py`, pure functions
 of what an attempt measured). Three more scripts are piped into the poolmgr
 container, so the CA key, the client certificate, the SSH key, the pod tokens and the
@@ -1084,7 +1101,7 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   from another commit than the release (`sets.json`'s `source_commit`; C0 checks the sets
   with `m4_requests.verify`, C10 reads them with `m4_requests.load_set`); no `--elastic-ip`.
   `run` refuses `--manual-timeout-s` over 300 (the steps' planned lengths assume it).
-- One driver at a time: `run` and `teardown` take an exclusive, non-blocking `flock` on
+- One driver at a time: `run`, `teardown-money`, `teardown` and `c18-look` take an exclusive, non-blocking `flock` on
   `/var/lib/loom/acceptance/m4.lock`. A second `run` after a dropped SSM session would
   otherwise stop the first session's model and terminate its pod. `loom-deploy
   acceptance --driver m4` refuses the dev stack's options after `--` (`--local`,
@@ -1114,7 +1131,8 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   grace (`M4_STOP_TIMEOUT_S`, PR #38). On a signal stop the
   driver's exit path fits it: at most `drain_max_s` + 2 × `reconcile_every_s` (630 s)
   to the fallback terminate, then `SIGNAL_SETTLE_S` (45 s) for the rows, the report saved,
-  the tenant revoked; C18 is recorded NOT RUN and left to `loom-m4-acceptance teardown`.
+  the tenant revoked; C18 is recorded NOT RUN and left to `loom-m4-acceptance
+  teardown-money` (in the same mode) and `teardown`.
   A signal stop is a stop: the session exits 1 and does not pass. Only the first signal
   raises; later ones are recorded and never interrupt a cleanup.
 - C7 not PASS with no ready replica ends the session (`error`): every later item's
@@ -1148,18 +1166,23 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   certificate the box run prints; its JSON report is handed to the box run (written to
   `manual/<phase>-c3.json` while it waits, required: without it C3 is NOT RUN) and goes
   into the results note.
-- C0's balance (≤ $50, P5's backstop, §9 Q8, and ≥ the session's plan), no top-up since
-  the $50 funding (P5), and auto-pay and auto-reload check, and before the 70B that P11 is live and the FP8 smoke
+- C0's no top-up since the $50 funding (P5), and auto-pay and auto-reload check (the
+  balance itself the driver reads, settled, §9 Q16), and before the 70B that P11 is live and the FP8 smoke
   passed; watching the RunPod console during the 70B session, and terminating by hand
   any pod not yet at `ssh_online` if the box is lost (§6, "Lost manager").
 - The FP8 smoke (§3 step 3): `bench plan`, then `bench run` of `runpod-smoke-fp8` on the
   release's commit with a clean tree, from the operator's machine with the bench account,
   and its checks per [runbook-runpod.md](runbook-runpod.md), "Smoke test". It runs in US
   datacenters only; a run that got no pod is not one of its two runs (§9 Q9).
-- C18's volume check, reaper dry-run invoke, P1a/P1b, the RunPod balance now (the
-  driver computes the drop) and any line items, typed (operator's credentials and
-  console). The lease prefix is listed by the driver from the
-  poolmgr container with the lease writer's `ListBucket` (P9).
+- C18's volume check, reaper dry-run invoke and P1a/P1b at the stop (operator's
+  credentials and console), and later its console look at the billing page, once the
+  money half has settled (`c18-look`, §9 Q17, D8): the hourly rows the page listed, with
+  each Total as shown, and whether a data-transfer line is there; for the teardown also
+  M4's late re-read, at least 25 h after the last pod (`c18-look --kind late`). The
+  look may be the operator's own read of the console in the user's Chrome (the user,
+  2026-12-09, §9 Q17); the record says who looked. The balance and RunPod's per-pod bill
+  are read by the driver; the lease prefix is listed by the driver from the poolmgr
+  container with the lease writer's `ListBucket` (P9).
 - `CPUCreditBalance` and `NetworkOut` at C0 and after C10.
 - Revoking other orgs' API keys before the first session.
 - A glance at RunPod's console log for each pod (PID 1's stdout should hold only
@@ -1174,10 +1197,10 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
 2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06 and
-decisions (13, 14) of 2026-12-09 added, and applied to §1-§8 above. The answers are the
+decisions (13 to 17) of 2026-12-09 added, and applied to §1-§8 above. The answers are the
 record; the questions as first asked follow them (8, 10 and 11 were the user's own
 decisions, not questions; 12 was asked in
-[m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 and 14 in the question form,
+[m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 to 17 in the question form,
 so they are not in that list). Answer 3 was changed by decision 11.
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
@@ -1491,6 +1514,188 @@ so they are not in that list). Answer 3 was changed by decision 11.
       re-run rule asks. The engine pause's cause is not known; it may come back in that
       session, and if it does, C10 fails again ((c) keeps counting it: it is on the
       customer's path).
+15. **Decided 2026-12-09: a new release.** After the 8B session on 24324b4 failed C10 and
+    C18 (2026-12-09), the user chose "Allow a new release (Recommended)" (D1, the question
+    form, about 09:25Z): fix pull requests may be written for a new release from `main`;
+    each merge and the `images` build still need the user's own yes. The question was
+    asked because of the user's decision of 2026-12-08 (no build or deploy before M4 is
+    done, M4 on 24324b4) and because every fix of this diagnosis changes the devstack
+    image. The FAIL of C10 and C18 on 24324b4 stands; under "Re-runs after a FAIL" the next
+    8B session runs on a release that changes the measured cause.
+16. **Decided 2026-12-09: C18's money check on a settled balance, and a later console
+    look.** On 2026-12-09 the operator read the balance 93 s after the last pod was gone,
+    while $0.0449 of the session's charge had not yet been taken from it; C18 failed on
+    that read (drop $1.1908 against the accrual $1.2434). Three later reads gave the
+    settled drop $1.2356692204, and RunPod's per-pod bill reached it only by 02:40:20Z,
+    78 min after the stop. The console look at the billing page could not show the
+    session's hours at C18 or 78 min later. The user's answers, each chosen in the
+    question form about 09:25Z, with the option labels as given:
+    - **D4, over-count side** (the driver counted more than RunPod charged): "Keep
+      max($0.05, 2%) (Recommended)".
+    - **D5, under-count side** (RunPod charged more than the driver counted): "max($0.005,
+      0.5%) (Recommended)". Tighter than before, when one limit of max($0.05, 2%) held on
+      both sides.
+    - **D6, not settled**: "FAIL after 2 hours (Recommended)". Settled means the balance's
+      drop equals RunPod's own per-pod bill within $0.0001; still unsettled 2 hours after
+      the last pod is gone is a FAIL.
+    - **D7, the data-transfer half**: "Later look + money identity (Recommended)". The
+      console look at the RunPod billing page is made later, when the page shows the
+      session's UTC day, and C18's verdict waits for it; the money identity (balance drop
+      = per-pod bill) is added as a second check, never a replacement. Both must be clean
+      for a pass.
+
+    Built (§4 C0 and C18, §7; `m4_c18.py`, `m4_billing_ops.py`): (1) the driver reads the
+    balance itself through RunPod's API (the operator no longer types it); (2) settled as
+    D6 says, two separate RunPod pipelines agreeing (a spend rate of 0 or equal repeated
+    reads are not settlement); (3) the driver reads every minute until settled, at most 2 h
+    after the last pod is gone (its latest `terminated_at`, the manager's record, a few
+    seconds after RunPod's own end: the driver reads no RunPod end time), then FAIL; a
+    read taken after that bound never counts as settled, even when it agrees, so a C18
+    that starts more than 2 h after its window's last pod cannot pass; (4) D4; (5) D5;
+    (6) C0 reads a settled balance the same way (against M4's baseline; there the bound
+    only ends the wait, since C0 needs a settled base, not a timely one), and refuses an
+    unsettled one; with no baseline at all (M4 not started) its one read is recorded as
+    not checked and C18's identity checks it; (7) the
+    `earlier_session_lag` line items are retired, since both C0 and C18 now read settled
+    balances. The full RunPod answers (the per-pod records, no key or token) go into the
+    report. C18 then ends `PENDING`, never a pass, and `loom-m4-acceptance c18-look` takes
+    the look's answer and writes PASS or FAIL. As first built, D7's "when the page shows
+    the session's UTC day" was read as the whole UTC day (a look counted only from that
+    day's end plus the page's hour of lag); the user's D8 replaced that (17). The 70B
+    session and the teardown use the same rule.
+
+    **Why it is at least as strict.** The over-count limit is unchanged; the under-count
+    limit is tighter; an unsettled balance never passes (before, a read at any moment was
+    judged as it stood); the identity adds a check that fails on any charge outside the
+    per-pod bill, a data-transfer charge included; the look keeps its pass rule and moves
+    only in time (17). Line items are gone, so no gap can be explained away. On the
+    2026-12-09 session's stored reads the rule settles at 02:40:20Z (gap 6.2e-9, 78.3 min
+    after the last pod, inside the 2 h bound), with the accrual $0.0077 above the drop
+    (within $0.05) and RunPod charging nothing above it: the money half would pass. The
+    looks on the corrected rule: 17. The recorded FAIL of C18 (and of C10) on 24324b4
+    stands: a later judgement or look never turns a recorded FAIL into a pass ("Re-runs
+    after a FAIL"). The accrual gap (the driver 0.6% to 1.4% high, the safe side) is not
+    changed: the user kept the over-count limit.
+17. **Decided 2026-12-09: who looks, when the look counts, M4's late re-read, and the
+    teardown's money before the switch.** Three answers in the question form, with the
+    option labels as given:
+    - **Who makes the look** (about 11:01Z): "Yes, for all M4 checks (Recommended)" (option
+      text: "My read of the billing page in your Chrome counts as the C18 look for today's
+      teardown and for every later M4 session and teardown, until you say otherwise. Chrome
+      and the PC must be on and signed in at those times."). The look and the late re-read
+      may be the operator's own read of the RunPod console in the user's Chrome; each
+      record says who looked (`looked_by`). This answer came after the teardown's look of
+      09:36Z and after that teardown's driver had written PASS on the old rule.
+    - **D8, look timing** (about 11:15Z). Asked: C18's later look counted only after the
+      session's whole UTC day had ended plus 1 hour, so a session at 00:15 UTC would wait
+      about 25 hours, and the 70B and the FP8 smoke with it. The user chose "When the page
+      shows the hours (Recommended)" (option text: "The look counts once the page lists
+      every hour RunPod billed for the session, each hour's total matching RunPod's own bill
+      within $0.001, after the money has settled. Usually 1 to 9 hours. M4's final teardown
+      adds one re-read a day later for items that post late (Global Volumes).").
+    - **D9, teardown money** (about 11:15Z). Asked: the teardown runs with the box in mock
+      mode, where the driver has no RunPod key, so C18 cannot read the balance there. The
+      user chose "Check money before the switch (Recommended)" (option text: "The driver
+      makes the settled money check while the box is still in M4 mode, then the box goes to
+      mock mode and the teardown checks nothing is live. A driver change only.").
+
+    Built (§3 step 5, §4 C18, §7, §8; `m4_c18.py`, `m4_acceptance.py`, `deploy.py`; no
+    secret, key, Terraform or deploy-config change):
+    1. **The look (D8).** A look decides C18 only if (i) the money half has settled and
+       passed (C18 is `PENDING` only then, and the look is from the settled read on); (ii)
+       it lists the hourly rows the page showed (UTC hour start and Total as shown, never
+       the date picker's range: a row for an hour that starts after the look refuses the
+       answer), and every hour for which RunPod's per-pod records hold an amount (not 0)
+       for the window's pods is among them; (iii) each such hour's Total is within $0.001
+       of RunPod's bill for that hour (every pod). Then PASS. A look before the page shows
+       those hours in full (an hour missing, or a Total below the bill by more than $0.001)
+       is "not made yet": it decides nothing, and a later look may be made. A Total above
+       the bill by more than $0.001 is a charge the bill does not explain: FAIL, and so is
+       a data-transfer line, on any look after C18. The first build's "mismatch" is mapped
+       onto these two (below: not made yet; above: FAIL), with no third outcome that could
+       pass; "refused" (an incomplete answer) decides nothing. No look, ever: C18 stays
+       `PENDING` and the session is incomplete, never a pass.
+    2. **M4's late re-read (D8).** A named part of the teardown's C18, which passes only
+       when a look and the late re-read both passed (`c18-look --phase teardown --kind
+       late`; `verdict` checks it again). It counts only if made at least 25 h after the
+       last pod of the last session was gone (the Global Volumes tab says its usage is
+       billed about a day after it happens: 24 h, plus the page's stated hour of lag), and
+       shows no data-transfer line and no Global Volumes amount in M4's window, and the
+       account balance unchanged from the money step's settled balance to the cent the page
+       shows (the settled balance within half a unit of the last digit shown; the page
+       rounds: on 2026-12-09 it showed $47.56 for 47.5586753462, which a cut would show as
+       $47.55). A late re-read that shows a charge, or a changed balance, is a FAIL
+       whenever it is made after the teardown's C18; one that shows none before the 25 h is
+       "not made yet".
+    3. **The teardown's money before the switch (D9).** `loom-m4-acceptance
+       teardown-money`, its own recorded step (`m4-teardown-money.json`), runs while the box
+       is still in an M4 mode (`loom-deploy` refuses it in any other mode; it checks the
+       serving mode itself too): the stop, no live row, every terminated row marked,
+       RunPod's pods and the lease prefix empty, then the settled money check for M4's
+       whole window from `m4-start.json`'s baseline, with the same settled rule, limits D4
+       and D5 and the 2 h bound D6, the driver reading the balance and the per-pod bill
+       itself. The 2 h bound means it must start within 2 h of the last pod of the last
+       session (the 70B's own C18 settles within that bound; run it right after); started
+       later, no read counts and it fails, and the teardown then has no passed money step.
+       The bound runs from the last pod RunPod can bill: a `serving_pods` row of the mock
+       backend or the local provider (data center `local`, or a pod id `local` + 12 hex
+       digits; either mark is enough) never moves it, so a rehearsal in mode m3 after the
+       last session cannot make a late `teardown-money` pass (the record lists the window's
+       mock rows under `mock_rows`). The same holds for every C18 money half and C0's wait.
+       The late re-read's 25 h (2) runs from the later of that pod and the last row of any
+       kind, which can only make it later.
+       `teardown` in mode m3 then checks: mode m3; no live row; every terminated row has
+       its `terminated_by` and `terminated_at`; the money step's record exists, is the
+       driver's `teardown-money` report of this release and of this M4 start and baseline,
+       passed, saw RunPod's pods and the lease prefix empty, and was made after the last
+       pod row ended; and no `serving_pods` row was created after it or is missing from its
+       window (a later row makes it stale). A failed record fails C18; none, or a record
+       that does not cover the teardown, leaves C18 NOT RUN (never a pass). The teardown's
+       look follows 1 for the hours billed in M4's window. The m3 run no longer takes
+       RunPod's pods and the lease prefix from an earlier session's C18.
+
+    **Why it is at least as strict.** Against 16 as first built: the look's pass rule is
+    the same (every billed hour shown, each Total within $0.001, no data-transfer line) and
+    may now be met before the UTC day ends (the user's choice); a Total above the bill is
+    now a FAIL, not a `PENDING` "mismatch"; the late re-read adds a check a day later; the
+    teardown's money is now checked (before: NOT RUN) and its RunPod and lease listings are
+    made right before the switch, not taken from an earlier session's C18.
+
+    **The stored data on the corrected rule.** The recorded FAIL of 24324b4 (C10 and C18,
+    2026-12-09) stands whatever the corrected rule says.
+    - The 8B session (window from C0 at 00:14:10Z, its last pod gone 01:21:59.68Z): the
+      money half settles on the 02:40:20Z read (16). Its looks: 01:23:05Z and 02:39:29Z
+      were before the settled read and listed none of the session's hours, 02:50:20Z
+      listed none either: each "not made yet". At 09:30:30Z (`console-c18-look3.txt`) the
+      page listed 00:00Z $0.824 and 01:00Z $0.412, and no data-transfer line. RunPod's
+      per-hour bills are known from the first stored bill body that was not cut
+      (`teardown-1/balance-v2-first.capture.json`, read 11:19:39Z): 00:00Z 0.8244366, 01:00Z
+      0.4112326, both within $0.001 of the page. So this look meets (i)-(iii) and would
+      have passed C18. Not known: the per-hour split at the settled read itself (the
+      02:40:20Z body was cut at 800 characters); the 11:19Z split sums to the 02:40:20Z
+      session sum within 1e-15, so it is inferred, not read.
+    - The teardown of 2026-12-09 (09:35Z, mode m3, the old code, recorded PASS by the old
+      rule; M4's verdict exited 1 on the 8B's FAIL): no money step was made in an M4 mode
+      (the box went to m3 at 02:41Z, 79 min after the last pod, with no driver money
+      step), and its own read at 09:36:41Z came 8 h 15 min after the last pod, past the 2 h
+      bound. On the corrected rule its C18 is NOT RUN: not a pass. What can be computed: at
+      02:40:20Z (mode m4-8b, an operator script's read, 78.3 min after the last pod) M4's
+      window was settled (gap 9.7e-9) with the accrual $0.0249 above the drop (within
+      $0.05); that read listed no lease prefix and is no money step. Its look at 09:36:06Z
+      listed M4's five billed hours (2026-12-05 08:00Z $0.007, 13:00Z $0.822, 14:00Z
+      $0.377; 2026-12-09 00:00Z $0.824, 01:00Z $0.412), each within $0.001 of the 11:19Z
+      per-hour bill, and no data-transfer line: (ii) and (iii) hold, (i) does not, so it
+      decides nothing. Its late read at 10:55:07Z (`console-c18-late.txt`) came 9 h 33 min
+      after the last pod, before the 25 h mark (2026-12-10T02:21:59Z): "not made yet". It
+      showed no data-transfer line, no Global Volumes row and $47.56, the API balance
+      47.5586753462 to the cent, so no FAIL either. Not known: whether Global Volumes posts
+      anything for 2026-12-09 (a re-read after 2026-12-10T02:22Z would show it), and the
+      2026-12-05 sessions' per-hour bills at their own settled reads (none stored within
+      2 h).
+
+    **For the user.** The 25 h is the page's own "about a day" plus its hour of lag; the
+    user may set it longer (never shorter). The money step's 2 h bound (D6, as the
+    question named it) makes `teardown-money` a step to run right after the last session.
 
 The questions as first asked:
 

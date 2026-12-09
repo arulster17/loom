@@ -25,9 +25,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from devstack_m4_c18_kit import FakeBilling
 from devstack_m4_driver_kit import T0, Kit, answer_manual, make_ctx
 
 from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_c18 as c18m
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_lab, m4_local, m4_requests
 from loom_devstack.acceptance import AcceptanceError
@@ -58,9 +60,10 @@ def report_doc(phase: str, cut: dict[str, Any] | None = None, **status: str) -> 
     """A session report as the driver writes it: every item PASS unless `status` says
     otherwise, `passed` as the driver computes it, the C5b record of the gate."""
     items = items_of(phase, **status)
-    for i in items:  # the session that started M4 at T0 recorded its balance there
+    for i in items:  # the session that started M4 at T0 recorded its balance there (the
+        # billing fake's balance: nothing billed since, so a C0 baselined on it settles)
         if i["item"] == "c0" and phase in ("8b", "70b"):
-            i["numbers"] = {"m4_started_at": T0.isoformat(), "balance_usd": "30.00"}
+            i["numbers"] = {"m4_started_at": T0.isoformat(), "balance_usd": "23.5"}
     return {
         "driver": "loom-m4-acceptance",
         "phase": phase,
@@ -399,6 +402,7 @@ def box_ready(
     k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(GOOD_FLAGS)
     k.runner.scripts["list-pods"] = lambda args, stdin: "[]"
     k.runner.scripts["lease-check"] = lambda args, stdin: json.dumps(LEASE_OK)
+    FakeBilling(k, balance="23.5")  # §9 Q16: C0 reads the balance itself
     k.platform.orgs = [("org-old", "m4 acceptance 1a2b")]  # the driver's own tenant
     monkeypatch.setattr(m4, "fetch_text", lambda url: "\n".join(m4.GATEWAY_METRICS))
     ctx.args.release = RELEASE
@@ -408,7 +412,6 @@ def box_ready(
 
 CONFIRM = {
     "cap_usd": 35,
-    "balance_usd": 23.5,
     "auto_pay_off": True,
     "auto_reload_off": True,
     "no_top_up": True,
@@ -428,7 +431,10 @@ def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.Mon
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     assert ctx.c5b_enabled and ctx.report.session["c5b_gate"]["enabled"]
-    assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == 23.5
+    assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == "23.5"
+    # No baseline yet: this read becomes it, recorded as not checked (C18's identity is).
+    assert res.numbers["balance_read"]["settled"] is None
+    assert res.numbers["balance_read"]["basis"] == c18m.NO_BASELINE
     assert res.numbers["runpod_pods"] == 0 and res.numbers["c3_csr"]["key"] == "EC P-256"
     assert res.numbers["plan"]["ok"] is True
     # The lease writer as the user: its name, never the ARN with the account id.
@@ -667,8 +673,6 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
         ({**CONFIRM, "cap_usd": 25}, "cap_usd is $25"),
         # §9 Q11: the user's $48 covers all of M4; the driver's own cap stays $35.
         ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $35"),
-        ({**CONFIRM, "balance_usd": "50.01"}, "balance $50.01 > $50"),
-        ({**CONFIRM, "balance_usd": 1}, "balance $1 < the session's plan"),
         ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
         # P5: a top-up would make the $50 bound per session, not for M4.
         ({**CONFIRM, "no_top_up": False}, "not confirmed"),
@@ -689,17 +693,20 @@ def test_c0_refuses_on_the_operators_answer(
     assert not (ctx.acceptance_dir / START_FILE).exists()
 
 
-@pytest.mark.parametrize("balance", [50, 40, "32.50"])
+@pytest.mark.parametrize("balance", ["50", "40", "32.50"])
 def test_c0_takes_a_serving_balance_up_to_50(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: str
 ) -> None:
     # The user's decision of 2026-12-04 (spec §9 Q8, P5): the balance may be up to $50, above
-    # M4's open cap ($32.50 before the first session); it is a backstop, not the bound.
+    # M4's open cap ($32.50 before the first session); it is a backstop, not the bound. The
+    # driver reads it (§9 Q16), the operator no longer types it.
     ctx, k = make_ctx(tmp_path, phase="8b")
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
-    answer_manual(ctx, k.clock, "c0", {**CONFIRM, "balance_usd": balance}, at=10)
+    FakeBilling(k, balance=balance)
+    answer_manual(ctx, k.clock, "c0", CONFIRM, at=10)
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
+    assert res.numbers["balance_usd"] == balance
     assert res.numbers["plan"]["open_cap_usd"] == "32.5000"
     assert (ctx.acceptance_dir / START_FILE).exists()
 
@@ -711,11 +718,13 @@ def test_the_70b_c0_needs_a_balance_of_at_least_the_sessions_plan(
     # P5: RunPod stops the pods when the balance runs out, so C0 takes no less than the
     # session's own plan: on the 70B its box and a lease, 9300 s x $8.42/h = $21.7517
     # (§6; above the reaper's tail, $21.05).
-    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    start = M4Start(started_at=T0, balance_baseline_usd=Decimal(balance), balance_baseline_at=T0)
+    ctx, k = make_ctx(tmp_path, phase="70b", start=start)
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    FakeBilling(k, balance=balance)  # nothing billed since the baseline: settled
     ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
     confirm = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
-    answer_manual(ctx, k.clock, "c0", {**confirm, "balance_usd": balance}, at=5)
+    answer_manual(ctx, k.clock, "c0", confirm, at=5)
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.numbers["plan"]["estimate_usd"] == "21.7517"
     if ok:
@@ -1154,7 +1163,7 @@ def test_c0_takes_the_baseline_from_the_session_that_started_m4(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
-    assert start.balance_baseline_usd == Decimal("30.00") and start.balance_baseline_at == T0
+    assert start.balance_baseline_usd == Decimal("23.5") and start.balance_baseline_at == T0
     assert res.numbers["balance_baseline"]["from"] == "m4-8b.json"
     assert not any(m.get("prompt", "").count("m4_start_balance_usd") for m in ctx.report.manual)
 
@@ -1171,7 +1180,7 @@ def test_c0_reads_a_moved_aside_report_for_the_baseline(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
-    assert start.balance_baseline_usd == Decimal("30.00") and start.balance_baseline_at == T0
+    assert start.balance_baseline_usd == Decimal("23.5") and start.balance_baseline_at == T0
 
 
 def test_c0_never_takes_a_later_sessions_balance_as_m4s_start(
@@ -1191,13 +1200,22 @@ def test_c0_never_takes_a_later_sessions_balance_as_m4s_start(
 
 
 @pytest.mark.parametrize(
-    ("given", "ok"),
-    [(None, False), ("40.00", True), ("10.00", False), ("60", False), ("lots", False)],
+    ("given", "why"),
+    [
+        (None, "lacks ['m4_start_balance_usd']"),
+        ("23.5", None),  # nothing billed since M4's start: it settles
+        # §9 Q16: the operator's start balance must settle against RunPod's bill too.
+        ("40.00", "not settled"),
+        ("10.00", "not settled"),
+        ("60", "m4_start_balance_usd"),
+        ("lots", "m4_start_balance_usd"),
+    ],
 )
 def test_c0_asks_the_operator_for_m4s_start_balance_when_no_report_holds_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str | None, ok: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str | None, why: str | None
 ) -> None:
-    """Between today's balance (23.5) and $50, from RunPod's billing history."""
+    """From RunPod's billing history, at most $50; the driver's settled read then checks
+    it: its drop to today's balance (23.5) must equal RunPod's per-pod bill since then."""
     ctx, k = make_ctx(tmp_path, phase="8b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
     (ctx.acceptance_dir / "m4-8b.json").unlink()
@@ -1205,11 +1223,11 @@ def test_c0_asks_the_operator_for_m4s_start_balance_when_no_report_holds_it(
     answer_manual(ctx, k.clock, "c0", answer, at=10)
     res = m4.run_item(ctx, "c0", m4.c0)
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
-    if ok:
+    if why is None:
         assert res.status == "PASS", res.notes
         assert start.balance_baseline_usd == Decimal(given or "0")
         assert start.balance_baseline_at == T0
         assert res.numbers["balance_baseline"]["from"].startswith("the operator")
     else:
-        assert res.status == "FAIL" and "m4_start_balance_usd" in " ".join(res.notes)
+        assert res.status == "FAIL" and why in " ".join(res.notes), res.notes
         assert start.balance_baseline_usd is None
