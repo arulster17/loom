@@ -179,10 +179,38 @@ def client_summary(run: Path, gw: list[dict[str, Any]]) -> dict[str, Any]:
             s["join"] = f"{len(outside)} of {len(ok)} by shape index"
         else:
             pairs = join_gateway(ok, doc["load_t0_unix"], gw)
+            parts = []
             for r, g in pairs:
                 pod.append(g["upstream_first_token_ms"])
                 outside.append(r["ttft_ms"] - g["upstream_first_token_ms"])
+                if g["_own"] is not None:
+                    parts.append(
+                        {
+                            "outside": outside[-1],
+                            "pre_dispatch": g["pre_dispatch_ms"],
+                            "sent_after_pre": g["upstream_sent_ms"] - g["pre_dispatch_ms"],
+                            "wait": g["upstream_wait_ms"],
+                            "relay": g["_relay"],
+                            "client_and_gateway_edges": outside[-1] - g["_own"],
+                            "new_connection": 1.0 if g.get("upstream_new_connection") else 0.0,
+                        }
+                    )
             s["join"] = f"{len(pairs)} of {len(ok)} by tokens and start time"
+            cut = pct([p["outside"] for p in parts], 90)
+            reused = [p for p in parts if not p["new_connection"]]
+            cut_r = pct([p["outside"] for p in reused], 90)
+            for name, rows in (
+                ("all", parts),
+                ("slowest 10% by outside_pod", [p for p in parts if cut and p["outside"] >= cut]),
+                (
+                    "slowest 10% of reused connections",
+                    [p for p in reused if cut_r and p["outside"] >= cut_r],
+                ),
+            ):
+                if rows:
+                    s[f"outside_pod parts, mean ms, {name}"] = {
+                        k: round(statistics.fmean(p[k] for p in rows), 3) for k in rows[0]
+                    } | {"n": len(rows)}
         s["pod_round_trip_ms (wire -> first byte or token)"] = stats(pod)
         s["outside_pod_ms (client ttft - pod round trip)"] = stats(outside)
         out[path] = s

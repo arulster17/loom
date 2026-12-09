@@ -2,7 +2,8 @@
 
 An OpenAI-style `/v1/chat/completions` that streams like vLLM under C10's load: every
 running stream gets one token per engine step (one global step clock, so the chunks of
-all streams leave together, as a batched decode step sends them), each chunk carries
+all streams leave together, as a batched decode step sends them; a first token leaves
+with the first step after the request's prefill time), each chunk carries
 usage (`continuous_usage_stats`), then a final usage-only chunk and `[DONE]`. Each
 request's first token waits the time the 8B session's pod took for that request
 (`pod_first_token_ms` in the shape file), read from a marker at the start of the prompt:
@@ -21,6 +22,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import random
 import re
 import time
 import uuid
@@ -54,6 +56,8 @@ class Stream:
         self.n = max(1, n)
         self.sent = 0
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.ready = asyncio.Event()  # the first token is queued
+        self.first_at = 0.0
 
     def _chunk(self, delta: dict[str, Any], finish: str | None) -> bytes:
         return sse(
@@ -112,17 +116,33 @@ class Engine:
     def __init__(self, step_s: float, log_path: str) -> None:
         self.step_s = step_s
         self.active: set[Stream] = set()
+        self.waiting: dict[Stream, float] = {}  # prefill done at (unix s)
         self.log = open(log_path, "a", buffering=1)  # noqa: SIM115 (lives with the process)
 
     async def steps(self) -> None:
-        """The global decode clock: every step, one token for every running stream."""
+        """The global decode clock: every step, one token for every running stream, and
+        the first token of every stream whose prefill time has passed (continuous
+        batching: a first token leaves with the step's other tokens, not on its own).
+        The order within a step is shuffled."""
         loop = asyncio.get_running_loop()
         due = loop.time()
+        rng = random.Random(0)
         while True:
             due += self.step_s
             await asyncio.sleep(max(0.0, due - loop.time()))
-            for s in list(self.active):
-                if s.token():
+            now = time.time()
+            batch = [(s, False) for s in self.active]
+            batch += [(s, True) for s, at in self.waiting.items() if at <= now]
+            rng.shuffle(batch)
+            for s, first in batch:
+                if first:
+                    del self.waiting[s]
+                    ended = s.first()
+                    s.first_at = time.time()
+                    s.ready.set()
+                    if not ended:
+                        self.active.add(s)
+                elif s.token():
                     self.active.discard(s)
 
     async def chat(self, request: Request) -> Response:
@@ -140,13 +160,11 @@ class Engine:
         rid = request.headers.get("x-loom-request-id")
 
         async def events() -> AsyncIterator[bytes]:
-            await asyncio.sleep(first_ms / 1000)
-            if not stream.first():
-                self.active.add(stream)
-            first_at = time.time()
+            self.waiting[stream] = recv + first_ms / 1000
+            await stream.ready.wait()
             self.log.write(
                 json.dumps(
-                    {"i": i, "rid": rid, "recv": round(recv, 6), "first": round(first_at, 6)}
+                    {"i": i, "rid": rid, "recv": round(recv, 6), "first": round(stream.first_at, 6)}
                 )
                 + "\n"
             )
