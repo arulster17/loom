@@ -18,6 +18,7 @@ import ast
 import datetime as dt
 import json
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -264,15 +265,24 @@ def test_c19_rollover_with_the_request_loop(tmp_path: Path) -> None:
     assert "tok-" not in json.dumps(n, default=str)
 
 
+# Factories, not instances: the ConnectionError raised here would keep its traceback (and
+# with it the session's frames and fakes) alive in the pytest mark for the rest of the
+# process (issues #74, #86). A partial has no __name__, so the ids stay force0..force2.
 @pytest.mark.parametrize(
     "force",
-    [Resp(503, "model_unavailable"), Resp(429, "rate_limited"), ConnectionError("reset")],
+    [
+        partial(Resp, 503, "model_unavailable"),
+        partial(Resp, 429, "rate_limited"),
+        partial(ConnectionError, "reset"),
+    ],
 )
-def test_c19_fails_on_any_failure_before_the_rollover(tmp_path: Path, force: Any) -> None:
+def test_c19_fails_on_any_failure_before_the_rollover(
+    tmp_path: Path, force: Callable[[], Any]
+) -> None:
     """Before step 1 nothing changed: the old rule recorded such a failure and passed."""
     ctx, k = ready(tmp_path)
     box = Rollover(ctx, k)
-    box.http.force = [Resp(200), force]
+    box.http.force = [Resp(200), force()]
     res = run(ctx)
     assert res.status == "FAIL" and "step 0: a request failed outside" in res.notes[-1]
 

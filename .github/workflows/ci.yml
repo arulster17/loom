@@ -37,7 +37,30 @@ jobs:
       - run: uv run mypy services/platform_common/src services/gateway/src services/billing/src
       - run: uv run mypy services/platform_common/src services/podproxy/src services/devstack/src
       - run: uv run mypy services/platform_common/src services/poolmgr/src
+      # The gc watch's full report (end of the log) and its JSON, uploaded even when the
+      # suite fails (issues #74, #86; services/platform_common/.../testing_gcwatch.py).
+      # LOOM_TEST_GC_HEAP_LIMIT, the heap gate (user's decision of 2026-12-09, "gate on
+      # heap size"): the run fails if any xdist worker's heap, tracked plus frozen objects
+      # read at the first test boundary after a full collection, passes this number, or
+      # if a worker has no such reading. Measured on this job without the freeze (each
+      # worker's largest reading; the range over the 4 workers): 0.58M-0.78M at e7920fa
+      # and 0.59M-0.86M at f804244 (one run each), 0.64M-1.78M before the heap fixes
+      # (#106 at 8e43db9). 1.2M was the operator's proposal; the owner confirmed it on
+      # 2026-12-09. Only this step is gated.
       - run: uv run pytest -q -n auto
+        env:
+          LOOM_TEST_GC_REPORT: "1"
+          LOOM_TEST_GC_JSON: gc-watch.json
+          LOOM_TEST_GC_HEAP_LIMIT: "1200000"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        # A diagnostic upload that fails never fails the job.
+        continue-on-error: true
+        with:
+          name: gc-watch
+          path: gc-watch.json
+          if-no-files-found: warn
+          retention-days: 14
       # Timing benchmarks (marker `perf`, deselected by default) run alone after the suite,
       # in one process: one measurement each, no retries, no other tests sharing the CPU.
       # The report fails unless every selected test ran and passed (a skip is not a pass);
