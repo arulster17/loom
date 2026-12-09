@@ -85,6 +85,9 @@ PASS_ROW_FLOOR = {
     "phase1-m1-acceptance.md": 10,
     "phase1-m2-acceptance.md": 5,
     "phase1-m3-acceptance.md": 20,
+    # Added 2026-12-09 with the record of the failed M4 run on 24324b4: 31 pass rows (the
+    # stages table 2, the rehearsal 9, the 8B session 19, the teardown 1).
+    "phase1-m4-acceptance.md": 31,
 }
 
 

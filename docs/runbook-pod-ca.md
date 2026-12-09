@@ -186,8 +186,16 @@ GW=$(docker ps -q -f "label=com.docker.compose.project=${LOOM_DEPLOY_PROJECT:-lo
    again. The gateway reloads the bundle {new}; every pod serves the new CA already. The
    recreated manager re-keys every pod with {new}. **Gate**: `apply` exited 0 and printed
    one CA (`signer`), no rollover warning; `status` shows `trust bundle: 1 CA`;
-   `loom_poolmgr_ca_expiry_seconds` shows the new CA's validity (P3 returns to OK within
-   its next 1-hour period). The old secret versions need no cleanup: Secrets Manager has no
+   `loom_poolmgr_ca_expiry_seconds` shows the new CA's validity. P3 (returns to OK within
+   its next 1-hour period) cannot be checked inside this gate: its period is 3600 s,
+   longer than any gate's wait. Check it with a read-only alarm read made at least an hour
+   after step 3: P3 `OK`, its alarm history showing the change to `OK` after step 3 if it
+   was in ALARM before the rollover (or no state change since before step 1 if it was
+   `OK`), and the metric's data points carrying the new CA's validity after step 3's
+   manager restart (M4's 8B session of
+   2026-12-09 made this read at 02:05:40Z, 70 min after step 3;
+   [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "C19 in detail"). The rollover is
+   not done until that read is made. The old secret versions need no cleanup: Secrets Manager has no
    per-version delete; the previous version keeps `AWSPREVIOUS` until the next put.
 
 Gateway keep-alive connections authenticated with the old CA's client certificate survive
