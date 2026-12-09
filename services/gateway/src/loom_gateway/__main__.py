@@ -36,11 +36,24 @@ _PR_SET_PDEATHSIG = 1
 _children: list[int] = []
 
 
+def _listen(settings: GatewaySettings) -> socket.socket:
+    """This worker's own listening socket on the shared port (`SO_REUSEPORT`: the kernel
+    spreads new connections over the workers' sockets by a hash of the 4-tuple)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    sock.bind((settings.gateway_host, settings.gateway_port))
+    sock.listen(2048)
+    return sock
+
+
 def _fork_workers(settings: GatewaySettings) -> tuple[int, list[socket.socket] | None]:
-    """Bind the API port once, then fork N-1 children before the app exists (no thread,
-    loop or connection yet); every process serves the same listening socket. Returns
-    (worker number, sockets for uvicorn). Each child gets SIGTERM when the parent dies
-    (`PR_SET_PDEATHSIG`) and the parent forwards its own SIGTERM at once
+    """Fork N-1 children before the app exists (no thread, loop or connection yet); each
+    process then binds its own `SO_REUSEPORT` socket on the API port. (The first
+    measurement shared one listening socket between the processes; one process then took
+    about three quarters of the connections, so this one lets the kernel spread them.)
+    Returns (worker number, sockets for uvicorn). Each child gets SIGTERM when the parent
+    dies (`PR_SET_PDEATHSIG`) and the parent forwards its own SIGTERM at once
     (`GatewayServer.handle_exit`), so they drain together.
 
     What would have to change for this to be correct (each is wrong here):
@@ -58,11 +71,6 @@ def _fork_workers(settings: GatewaySettings) -> tuple[int, list[socket.socket] |
     n = int(os.environ.get(WORKERS_ENV, "1"))
     if n <= 1:
         return 0, None
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((settings.gateway_host, settings.gateway_port))
-    sock.listen(2048)
-    sock.set_inheritable(True)
     parent = os.getpid()
     for worker in range(1, n):
         pid = os.fork()
@@ -72,9 +80,9 @@ def _fork_workers(settings: GatewaySettings) -> tuple[int, list[socket.socket] |
             libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
             if os.getppid() != parent:  # the parent died before the prctl
                 os._exit(1)
-            return worker, [sock]
+            return worker, [_listen(settings)]
         _children.append(pid)
-    return 0, [sock]
+    return 0, [_listen(settings)]
 
 
 def freeze_startup_heap() -> int:
