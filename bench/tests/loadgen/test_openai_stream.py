@@ -165,3 +165,29 @@ async def test_cancel_mid_stream_marks_record_aborted_and_propagates():
             await task
     assert rec.status is RequestStatus.ABORTED
     assert rec.first_token_at_s is not None and rec.finished_at_s is not None
+
+
+async def test_the_transport_sees_the_record_being_sent():
+    """`CURRENT_RECORD` is the record `send` fills while it sends (a transport that times
+    each request puts its times next to it), and None again after `send`, also after a
+    failure."""
+    from loom_bench.client.openai_stream import CURRENT_RECORD
+
+    seen = []
+    inner = scripted([chat_chunk("a", "stop"), DONE])
+
+    async def handler(request):
+        seen.append(CURRENT_RECORD.get())
+        return await inner(request)
+
+    rec = await run(handler)
+    assert rec.status is RequestStatus.OK and seen == [rec]
+    assert CURRENT_RECORD.get() is None
+
+    def refused(request):
+        seen.append(CURRENT_RECORD.get())
+        raise httpx.ConnectError("refused")
+
+    rec2 = await run(refused, req=chat_req(request_id="r2"))
+    assert seen[-1] is rec2 and rec2.status is RequestStatus.ERROR
+    assert CURRENT_RECORD.get() is None

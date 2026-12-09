@@ -19,6 +19,10 @@ one JSON object of what is not secret: counts, ids, times, sizes, booleans, metr
     python - gpu-runtime      # M4_DATA {pod_id}: RunPod GraphQL runtime.gpus (C9)
     python - pod-clock        # M4_DATA {pod_id, host, port}: the pod's clock against the
                               # box's over one SSH session (C15): theta_lo, theta_hi
+    python - pod-logs         # M4_DATA {pod_id, host, port, label, timeout_s}: the pod's
+                              # engine log, proxy log and sampler files into the box's pod-log
+                              # archive (`loom_poolmgr.podlogs`, M4 decision D2) -> the
+                              # files written (name, bytes, sha256) and the problems
 
 The pod scripts the driver sends print only what the items record (counts, sizes,
 versions, modes, epochs): their stdout comes back whole, their stderr as a short tail.
@@ -32,6 +36,7 @@ process. Standard library plus what the poolmgr image has (`loom_bench`, `httpx`
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import json
 import os
@@ -128,8 +133,10 @@ def ssh(
     key: Path | None = None,
     known_hosts: Path | None = None,
     timeout_s: float = 60,
+    max_stdout: int = STDOUT_MAX,
 ) -> dict[str, Any]:
-    """`script` on the pod as root (`bash -s`); exit 255 = no connection or refused."""
+    """`script` on the pod as root (`bash -s`); exit 255 = no connection or refused. Its
+    stdout is cut at `max_stdout` characters."""
     from loom_bench.providers.runpod_ssh import SshTarget, ssh_argv
 
     pod_id = check_pod_id(data.get("pod_id"))
@@ -146,7 +153,7 @@ def ssh(
         return {"rc": None, "stdout": "", "stderr_tail": f"timed out after {timeout_s:.0f} s"}
     return {
         "rc": r.returncode,
-        "stdout": r.stdout[:STDOUT_MAX],
+        "stdout": r.stdout[:max_stdout],
         "stderr_tail": r.stderr[-STDERR_TAIL:],
     }
 
@@ -505,6 +512,48 @@ def pod_clock(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# `pod-logs`: the fetch's whole output is read here (gzip'd, base64'd: a few MB), never
+# printed; only the archived files' names, sizes and hashes leave the container.
+POD_LOGS_STDOUT_MAX = 256 * 1024 * 1024
+POD_LOG_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def pod_logs(data: dict[str, Any]) -> dict[str, Any]:
+    """M4 decision D2 (2026-12-09): the pod's logs into the manager's pod-log archive
+    (`$LOOM_POOLMGR_STATE_DIR/pod-logs`, on the box `/var/lib/loom/poolmgr/pod-logs`),
+    named `<UTC time>Z-<pod id>-m4-<label><suffix>`, by the manager's own fetch script
+    and archive writer (`loom_poolmgr.podlogs`), so the driver's copies and the manager's
+    look alike."""
+    pod_id = check_pod_id(data.get("pod_id"))
+    label = str(data.get("label") or "")
+    if not POD_LOG_LABEL_RE.match(label):
+        raise SystemExit(f"m4_pod_checks: bad label {label!r}")
+    state = os.environ.get("LOOM_POOLMGR_STATE_DIR") or ""
+    if not state:
+        raise SystemExit("m4_pod_checks: LOOM_POOLMGR_STATE_DIR is not set")
+    podlogs = importlib.import_module("loom_poolmgr.podlogs")
+    timeout_s = float(data.get("timeout_s") or 120)
+    r = ssh(data, podlogs.FETCH_SCRIPT, timeout_s=timeout_s, max_stdout=POD_LOGS_STDOUT_MAX)
+    out: dict[str, Any] = {"rc": r["rc"], "files": [], "problems": []}
+    if r["rc"] != 0:
+        out["stderr_tail"] = r["stderr_tail"]
+        return out
+    written, problems = podlogs.archive_fetched(
+        Path(state) / "pod-logs",
+        pod_id,
+        r["stdout"],
+        why=f"the M4 driver's copy at {label}",
+        label=f"m4-{label}",
+    )
+    for p in written:
+        body = p.read_bytes()
+        out["files"].append(
+            {"name": p.name, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        )
+    out["problems"] = problems
+    return out
+
+
 def main(argv: list[str]) -> None:
     cmd = argv[0] if argv else ""
     data: Any = globals().get("M4_DATA")
@@ -524,6 +573,8 @@ def main(argv: list[str]) -> None:
         out = gpu_runtime(data)
     elif cmd == "pod-clock":
         out = pod_clock(data)
+    elif cmd == "pod-logs":
+        out = pod_logs(data)
     else:
         raise SystemExit(f"m4_pod_checks: unknown command {cmd!r}")
     print(json.dumps(out))
