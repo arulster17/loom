@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import httpx
@@ -23,19 +24,25 @@ async def _post(stack: Any, key: str) -> httpx.Response:
         )
 
 
+# Factories, not instances: an instance raised inside the gateway would keep its traceback
+# (and with it the frames of this test's gateway stack) alive in the pytest mark for the
+# rest of the process (issues #74, #86).
 @pytest.mark.parametrize(
-    "error",
+    "make_error",
     [
-        psycopg.OperationalError("server closed the connection unexpectedly"),
-        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
-        PoolTimeout("couldn't get a connection after 30.00 sec"),
+        partial(psycopg.OperationalError, "server closed the connection unexpectedly"),
+        partial(psycopg.errors.QueryCanceled, "canceling statement due to statement timeout"),
+        partial(PoolTimeout, "couldn't get a connection after 30.00 sec"),
     ],
     ids=["operational", "query_canceled", "pool_timeout"],
 )
-async def test_g3_postgres_error_after_noinit_is_503_balance_unavailable(stack, monkeypatch, error):
+async def test_g3_postgres_error_after_noinit_is_503_balance_unavailable(
+    stack, monkeypatch, make_error
+):
     """Any Postgres error in `load_from_postgres` after a `noinit` reserve answers 503
     `balance_unavailable` with `Retry-After: 1`, never a 500. Nothing is reserved."""
     t = await stack.tenant()  # a new org: its balance is not in Redis yet (noinit)
+    error = make_error()  # one instance, raised at every load as before
     calls = 0
 
     async def failing_load(*args: Any, **kw: Any) -> Any:
@@ -112,19 +119,21 @@ async def test_g3_exhausted_pool_when_loading_the_balance_is_503(stack, monkeypa
 
 
 @pytest.mark.parametrize(
-    "error",
+    "make_error",
     [
-        psycopg.OperationalError("connection to server failed: Connection refused"),
-        PoolTimeout("couldn't get a connection after 30.00 sec"),
+        partial(psycopg.OperationalError, "connection to server failed: Connection refused"),
+        partial(PoolTimeout, "couldn't get a connection after 30.00 sec"),
     ],
     ids=["operational", "pool_timeout"],
 )
-async def test_postgres_error_during_auth_is_503_service_unavailable(stack, monkeypatch, error):
+async def test_postgres_error_during_auth_is_503_service_unavailable(
+    stack, monkeypatch, make_error
+):
     """Contracts §6: a Postgres error during auth, for a key not cached in Redis, is 503
     `service_unavailable` with `Retry-After: 1` (not the balance load's
     `balance_unavailable`). Nothing is reserved, nothing reaches an engine."""
     t = await stack.tenant()  # a new key: not cached, auth must ask Postgres
-    failing = _FailingPool(stack.gateway.auth.pg_pool, error)
+    failing = _FailingPool(stack.gateway.auth.pg_pool, make_error())
     monkeypatch.setattr(stack.gateway.auth, "pg_pool", failing)
 
     r = await _post(stack, t.key)
