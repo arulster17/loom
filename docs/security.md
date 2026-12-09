@@ -285,6 +285,45 @@ egress and no credentials.
   by per-item content hashes instead) and the tokenizer of the wrapped `vllm bench` /
   `sglang` tools.
 
+### CI service images
+
+The Postgres and Redis `services:` containers of `.github/workflows/ci.yml` (jobs `bench`,
+`flake-session`, `web`) and `.github/workflows/flake-hunt.yml` (job `suite`) come from ECR
+Public's copy of Docker Hub's official images (`public.ecr.aws/docker/library/...`, pulled
+anonymously, no secret), pinned by the multi-arch index digest, with the tag kept for the
+reader: `<image>:<tag>@sha256:<index digest>`. A tag can move under CI; a digest cannot.
+Every copy of a reference is the same, and
+`services/devstack/tests/test_devstack_ci_service_images.py` fails a bare tag, another
+registry, or copies that differ.
+
+| Image | Version inside | Index digest | Read |
+|---|---|---|---|
+| `postgres:16` | `PG_VERSION=16.16-1.pgdg13+1` | `sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a` | 2026-12-09 |
+| `redis:7.4-alpine` | `REDIS_VERSION=7.4.12` | `sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | 2026-12-09 |
+
+Nothing bumps them on its own (no Dependabot or Renovate), so Postgres 16.x and Redis
+7.4.x fixes reach CI only when someone refreshes the digests. To refresh one, read the
+tag's index digest anonymously with the registry API (no Docker needed; send nothing
+personal):
+
+```bash
+name=postgres tag=16   # or: name=redis tag=7.4-alpine
+token=$(curl -s "https://public.ecr.aws/token/?scope=repository:docker/library/$name:pull" \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+curl -sI -H "Authorization: Bearer $token" \
+  -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+  "https://public.ecr.aws/v2/docker/library/$name/manifests/$tag" | grep -i docker-content-digest
+```
+
+Use a HEAD (`-I`): ECR Public answers a GET of a manifest with no `Docker-Content-Digest`.
+Check the digest against Docker Hub's (token from
+`https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/$name:pull`,
+then the same HEAD of `https://registry-1.docker.io/v2/library/$name/manifests/$tag`),
+read the version from the linux/amd64 image's config (`PG_VERSION`, `REDIS_VERSION`), and
+change every copy in both workflow files, their comments and this table in one commit.
+On 2026-12-09 the Redis index was also `deploy/compose.prod.yml`'s; that file is a release
+input, and moving it needs the owner's yes.
+
 ## Competitor APIs
 
 No Loom code calls, benchmarks or ships credentials for third-party inference APIs.
