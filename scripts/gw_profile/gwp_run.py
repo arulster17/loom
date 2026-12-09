@@ -313,6 +313,7 @@ def run(args: argparse.Namespace) -> None:
         "box_cpus": box,
         "pod_cpus": podc,
         "burn": args.burn,
+        "scale": args.scale,
         "spy": bool(args.spy),
         "machine": platform.machine(),
         "nproc": os.cpu_count(),
@@ -414,7 +415,7 @@ def run_path(
     load_at = time.time() + BASELINE_BUDGET_S
     argv = [py, str(HERE / "gwp_client.py"), "--path", path, "--shape", str(SHAPE),
             "--out", str(out / f"client-{path}.json"), "--load-at", str(load_at),
-            "--baseline", str(BASELINE_REQUESTS)]  # fmt: skip
+            "--baseline", str(BASELINE_REQUESTS), "--scale", str(args.scale)]  # fmt: skip
     if path == "gateway":
         argv += ["--url", f"http://127.0.0.1:{c['gw_port']}", "--api-key", c["api_key"]]
     else:
@@ -466,6 +467,7 @@ def main() -> None:
     r.add_argument("--spy", help="path of the py-spy binary (run with sudo)")
     r.add_argument("--burn", type=float, default=0.0)
     r.add_argument("--netem-ms", type=float, default=0.0)
+    r.add_argument("--scale", type=int, default=1, help="k times C10's request rate")
     args = p.parse_args()
     if args.cmd == "prepare":
         prepare(args.dir)

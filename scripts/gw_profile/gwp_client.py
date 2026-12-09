@@ -56,6 +56,17 @@ def body(item: dict[str, Any], i: int, max_tokens: int | None = None) -> dict[st
     }
 
 
+def scaled(shape: list[dict[str, Any]], k: int, rate: float) -> list[dict[str, Any]]:
+    """`k` copies of the shape, copy c shifted by c / (k x rate) seconds, in arrival order:
+    k times C10's request rate with the same request mix."""
+    out = [
+        {**item, "arrival_s": round(float(item["arrival_s"]) + c / (k * rate), 3)}
+        for c in range(k)
+        for item in shape
+    ]
+    return sorted(out, key=lambda x: x["arrival_s"])
+
+
 def prepared(shape: list[dict[str, Any]], path: str, max_tokens: int | None = None) -> list[Any]:
     out = []
     for i, item in enumerate(shape):
@@ -134,7 +145,7 @@ def sample_doc(s: Any, t0: float) -> dict[str, Any]:
 
 
 async def run(args: argparse.Namespace, doc: dict[str, Any]) -> dict[str, Any]:
-    shape: list[dict[str, Any]] = doc["shape"]
+    shape = scaled(doc["shape"], args.scale, float(doc["rate_req_s"]))
     transport: Any = None
     tagging: Tagging | None = None
     base = args.url.rstrip("/") + "/v1"
@@ -218,6 +229,7 @@ def main() -> None:
     p.add_argument("--out", required=True)
     p.add_argument("--load-at", type=float, required=True)
     p.add_argument("--baseline", type=int, default=40)
+    p.add_argument("--scale", type=int, default=1, help="k times C10's request rate")
     p.add_argument("--model", default="qwen3-8b")
     p.add_argument("--api-key")
     p.add_argument("--certs", type=Path)

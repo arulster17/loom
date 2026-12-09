@@ -28,6 +28,10 @@ jobs:
           - { setting: pinned, pin: "1", spy: "1", burn: "0" }
           - { setting: pinned-burn, pin: "1", spy: "1", burn: "0.25" }
           - { setting: pinned-nospy, pin: "1", spy: "", burn: "0" }
+          # Twice C10's request rate (the same mix): the gateway's loop about as busy as
+          # the box's slower cores were at C10's rate (scale), with and without the burner.
+          - { setting: pinned-2x, pin: "1", spy: "1", burn: "0", scale: "2" }
+          - { setting: pinned-burn-2x, pin: "1", spy: "1", burn: "0.25", scale: "2" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     services:
@@ -46,6 +50,7 @@ jobs:
       PIN: ${{ matrix.pin }}
       SPY: ${{ matrix.spy }}
       BURN: ${{ matrix.burn }}
+      SCALE: ${{ matrix.scale || '1' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -80,7 +85,7 @@ jobs:
         run: |
           args=(--dir "$RUNNER_TEMP/gwp" --out "$RUNNER_TEMP/out/$SETTING" --setting "$SETTING"
                 --pg-url postgresql://loom:loom@127.0.0.1:5432/loom_gwp --redis-port 6379
-                --burn "$BURN" --netem-ms 17)
+                --burn "$BURN" --netem-ms 17 --scale "$SCALE")
           if [ -n "$PIN" ]; then args+=(--pin); fi
           if [ -n "$SPY" ]; then args+=(--spy "$SPY_BIN"); fi
           uv run python scripts/gw_profile/gwp_run.py run "${args[@]}"
