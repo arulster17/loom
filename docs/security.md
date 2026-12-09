@@ -285,6 +285,65 @@ egress and no credentials.
   by per-item content hashes instead) and the tokenizer of the wrapped `vllm bench` /
   `sglang` tools.
 
+### CI service images
+
+The Postgres and Redis `services:` containers of `.github/workflows/ci.yml` (jobs `bench`,
+`flake-session`, `web`) and `.github/workflows/flake-hunt.yml` (job `suite`) are Docker
+Hub's official images, pinned by the multi-arch index digest, with the tag kept for the
+reader: `<image>:<tag>@sha256:<index digest>`, the form of the repository's other Docker
+Hub pins (`TRIVY_IMAGE` in `ci.yml`, Redis in `deploy/compose.prod.yml`). Why pinned: a tag
+can move, so a run could test against an image nobody chose; a digest cannot move. Every
+copy of a reference is the same, and
+`services/devstack/tests/test_devstack_ci_service_images.py` fails a bare tag, a registry
+prefix, copies that differ, a job that lost its services, or a digest this section does
+not list.
+
+Why Docker Hub and no mirror (owner, 2026-12-09), from the vendors' documentation:
+
+- GitHub's "Workflow syntax for GitHub Actions", in its note under
+  `jobs.<job_id>.container.image`: "Docker Hub normally imposes rate limits on both push
+  and pull operations which will affect jobs on self-hosted runners. However, GitHub-hosted
+  runners are not subject to these limits based on an agreement between GitHub and
+  Docker." These jobs run on GitHub-hosted runners (`ubuntu-latest`).
+- Amazon ECR Public's service quotas page lists "Rate of unauthenticated image pulls" as
+  1 per second in each supported Region, not adjustable.
+
+| Image | Version inside | Index digest | Read from Docker Hub |
+|---|---|---|---|
+| `postgres:16` | `PG_VERSION=16.16-1.pgdg13+1` | `sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a` | 2026-12-09 |
+| `redis:7.4-alpine` | `REDIS_VERSION=7.4.12` | `sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | 2026-12-09 |
+
+Nothing bumps them automatically (no Dependabot or Renovate), so Postgres 16.x and Redis
+7.4.x fixes reach CI only when someone refreshes the digests. To refresh one, read the
+tag's index digest and the version inside anonymously with Docker Hub's registry API (no
+Docker needed; send nothing personal):
+
+```bash
+name=postgres tag=16   # or: name=redis tag=7.4-alpine
+reg=https://registry-1.docker.io/v2/library/$name
+token=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/$name:pull" \
+  | sed -E 's/.*"token":"([^"]+)".*/\1/')
+index='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+# The index digest: a HEAD of the tag.
+curl -sI -H "Authorization: Bearer $token" -H "Accept: $index" "$reg/manifests/$tag" \
+  | grep -i docker-content-digest
+# The version inside: the index's linux/amd64 manifest, then its config's environment.
+amd64=$(curl -s -H "Authorization: Bearer $token" -H "Accept: $index" "$reg/manifests/$tag" \
+  | grep -oE '"digest":"sha256:[0-9a-f]{64}","mediaType":"[^"]*","platform":\{"architecture":"amd64","os":"linux"' \
+  | grep -oE 'sha256:[0-9a-f]{64}')
+config=$(curl -s -H "Authorization: Bearer $token" \
+  -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+  "$reg/manifests/$amd64" | grep -oE 'sha256:[0-9a-f]{64}' | head -n1)
+curl -sL -H "Authorization: Bearer $token" "$reg/blobs/$config" | grep -oE '"(PG|REDIS)_VERSION=[^"]*"'
+```
+
+On 2026-12-09 this printed the table's digests and `"PG_VERSION=16.16-1.pgdg13+1"` for
+Postgres and `"REDIS_VERSION=7.4.12"` for Redis. The `grep`s rely on the JSON
+layout Docker Hub served that day; if `amd64` or `config` comes out empty, read the
+bodies by hand. Change every copy in both workflow files, their comments and this table
+in one commit. On 2026-12-09 the Redis index was also `deploy/compose.prod.yml`'s; that
+file is a release input, and moving it needs the owner's yes.
+
 ## Competitor APIs
 
 No Loom code calls, benchmarks or ships credentials for third-party inference APIs.
