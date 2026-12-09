@@ -1,4 +1,5 @@
-"""Clears moto's class-level caches after each test (pytest plugin; issues #74 and #86).
+"""Keeps moto's EC2 world small and drops it after each test (pytest plugin; issues #74
+and #86).
 
 Why: moto (5.2.3 in uv.lock) keeps, in two caches on classes, a strong reference to
 every EC2 region backend a test used, after that test's `mock_aws()` has ended:
@@ -26,17 +27,45 @@ active across tests (a module-scoped `with mock_aws(): yield`) keeps its caches.
 dropped backends are reference cycles (their objects point back to them) and go at the
 next ordinary collection; this plugin never calls the garbage collector.
 
-It imports nothing from moto: in a process that never imported moto it does nothing.
+The clearing imports nothing from moto: in a process that never imported moto it does
+nothing.
 If moto renames or uncaches either method, clearing raises a RuntimeError naming it, so
 the teardown of every test that used moto errors rather than the heap growing unseen.
+
+Default AMIs: an EC2 region backend's `__init__` loads moto's base AMI list
+(`ec2/resources/amis.json`, 44 images, the same in every region) and then, per region,
+`latest_amis/<region>.json` and `ecs/optimized_amis/<region>.json` (about 1,130 more),
+each AMI with a Volume and a Snapshot. A backend is built at its first use and again
+when its mock stops (the reset above), so every EC2 test built and threw away about
+2 x 1,177 AMIs per region: most of what each slow full collection had to free. The
+tests need only one of them, the amazon-owned `amzn2-ami-hvm-*` image of the base list
+(`bench/tests/aws/conftest.amazon_ami()`), and nothing reads the per-region lists (no
+test or provider code asks for those images or their SSM `/aws/service/...` names).
+moto's own setting `MOTO_AMIS_PATH` loads only the named file in every region and skips
+the per-region lists (`AmiBackend._load_amis`, read from `os.environ` at each backend
+init; the file itself is read when `moto.ec2.models.amis` is imported). At
+`pytest_configure`, before any test (collection imports `moto` but no EC2 model), this
+plugin writes the installed moto's own base list to a temporary file, points
+`MOTO_AMIS_PATH` at it, and removes both at the end of the session. Nothing is
+committed that could go stale, and moto is not imported for it (`find_spec` finds the
+file). If the environment already sets `MOTO_AMIS_PATH` or
+`MOTO_EC2_LOAD_DEFAULT_AMIS=false`, moto is left as the user set it. An xdist worker
+inherits the controller's setting, which `LOOM_TEST_MOTO_AMIS_PATH` marks as this
+plugin's, and writes its own file.
 
 Loaded for the whole suite by `-p loom_platform.testing_moto` in pytest.ini.
 """
 
 from __future__ import annotations
 
+import gzip
+import importlib.util
+import json
+import os
 import sys
+import tempfile
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -46,6 +75,61 @@ CACHES = (
     ("moto.core.base_backend", "AccountSpecificBackend", "_generate_regions"),
     ("moto.ec2.models.subnets", "Subnet", "_base_avail_ip_iterator"),
 )
+
+
+AMIS_ENV = "MOTO_AMIS_PATH"
+# Set to the same path as MOTO_AMIS_PATH when this plugin set it, so a process that
+# inherits it (an xdist worker) can tell it from the user's own.
+OWN_AMIS_ENV = "LOOM_TEST_MOTO_AMIS_PATH"
+
+
+def base_amis_json() -> bytes | None:
+    """The installed moto's base AMI list (`ec2/resources/amis.json`, gzipped or not, as
+    moto's `load_resource` reads it), without importing moto; None if moto is not
+    installed."""
+    spec = importlib.util.find_spec("moto")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for location in spec.submodule_search_locations:
+        resources = Path(location) / "ec2" / "resources"
+        if (resources / "amis.json.gz").is_file():
+            return gzip.decompress((resources / "amis.json.gz").read_bytes())
+        if (resources / "amis.json").is_file():
+            return (resources / "amis.json").read_bytes()
+    raise RuntimeError(
+        "moto changed: no ec2/resources/amis.json(.gz) in the installed moto; update "
+        "loom_platform.testing_moto (issues #74, #86)"
+    )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    env = os.environ
+    if env.get(AMIS_ENV) and env.get(AMIS_ENV) != env.get(OWN_AMIS_ENV):
+        return  # the user's own AMI file
+    if env.get("MOTO_EC2_LOAD_DEFAULT_AMIS", "true").lower() == "false":
+        return  # the user turned the default AMIs off
+    data = base_amis_json()
+    if data is None:
+        return
+    fd, path = tempfile.mkstemp(prefix="loom-moto-amis-", suffix=".json")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    saved = {k: env.get(k) for k in (AMIS_ENV, OWN_AMIS_ENV)}
+    env[AMIS_ENV] = env[OWN_AMIS_ENV] = path
+    amis = sys.modules.get("moto.ec2.models.amis")
+    if amis is not None:  # imported already (not by this suite's collection): the same list
+        amis.AMIS = json.loads(data)
+
+    def restore() -> None:
+        for k, v in saved.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        Path(path).unlink(missing_ok=True)
+
+    config.add_cleanup(restore)
 
 
 def _cache(module: Any, cls_name: str, method: str) -> Any:
