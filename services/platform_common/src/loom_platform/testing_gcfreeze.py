@@ -4,7 +4,8 @@ issues #74 and #86).
 Why: on CI, every xdist worker holds about 447k tracked objects as soon as it has
 collected the tests (imported modules, test items, their parametrize values), and every
 generation-2 collection walked all of them again: about 0.24 s of each full collection
-on the runner (fit from CI's gc watch data: about 0.545 us per live or freed object).
+on the runner (a fit to one CI run's gc watch data: about 0.545 us per object examined,
+plus about 1.12 us more per object freed).
 The user decided on 2026-12-09 to "add gc.freeze": after collection, mark the objects
 that already exist as permanent so later collections skip them; in the test process
 only, no product code, no timeout changed.
@@ -38,9 +39,9 @@ What CPython 3.12 does (`Modules/gcmodule.c`, checked on 3.12.15):
   collections sooner than before; each examines the unfrozen heap only. It is not the
   only condition (a full collection is due only once more than 10 generation-1
   collections have run since the last one), and on bench/tests/aws/test_aws_ec2.py in
-  one process (the PC, 2026-12-09) there were 20 generation-2 collections with the
-  freeze (its own `gc.collect()` included) and 20 without it, against 218 and 219
-  generation-1 collections.
+  one process (the PC, 2026-12-09, one run each) there were 21 generation-2 collections
+  with the freeze (its own `gc.collect()` included) and 21 without it, and 226
+  generation-1 collections in each.
 
 Hook: `pytest_collection_finish` rather than the first `pytest_runtest_protocol`: both
 come after collection (deselection and pytest-repeat's `--count` copies included, since
