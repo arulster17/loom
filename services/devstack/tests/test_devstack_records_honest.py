@@ -46,9 +46,11 @@ RESULT_HEADERS = ("result", "status")
 PASS_CELL = re.compile(r"^(?:pass|passed|met|done|ok)\b", re.IGNORECASE)
 # Every other verdict a verdict table may hold. A table is a verdict table when at least
 # half its verdict cells start with a known word; then every cell must (an unknown word,
-# "verified" or "complete" say, could be a pass the gap scan never reads).
+# "verified" or "complete" say, could be a pass the gap scan never reads). "recorded" is
+# for an item with no pass rule ("recorded, not gated"): never a pass.
 NON_PASS_CELL = re.compile(
-    r"^(?:partly|fail|failed|not met|not run|keep|changed|deferred)\b", re.IGNORECASE
+    r"^(?:partly|fail|failed|not met|not run|keep|changed|deferred|recorded)\b",
+    re.IGNORECASE,
 )
 # Words with which a row says that something its pass rule needs was not made or not seen.
 # A bare "never" is not one ("never reached billing" is a result), so "never" counts only
@@ -85,6 +87,10 @@ PASS_ROW_FLOOR = {
     "phase1-m1-acceptance.md": 10,
     "phase1-m2-acceptance.md": 5,
     "phase1-m3-acceptance.md": 20,
+    # Added 2026-12-09 with the record of the failed M4 run on 24324b4: 28 pass rows (the
+    # stages table 1, the rehearsal 9, the 8B session 18; the teardown's C18 is partly, and
+    # C8, which has no pass rule, is "recorded, not gated").
+    "phase1-m4-acceptance.md": 28,
 }
 
 
@@ -174,8 +180,16 @@ def test_gap_words_catch_the_ways_a_row_names_a_missing_check() -> None:
 
 
 def test_verdict_words() -> None:
-    for v in ("pass (2026-12-02)", "met", "PASS: cold 503", "partly (2026-12-02)", "keep"):
+    for v in (
+        "pass (2026-12-02)",
+        "met",
+        "PASS: cold 503",
+        "partly (2026-12-02)",
+        "keep",
+        "recorded, not gated (no pass rule)",
+    ):
         assert known_verdict(v), v
+    assert not PASS_CELL.match("recorded, not gated (no pass rule)")
     for v in ("verified", "complete", "yes", "✓", "1891 pass, 2 known skips"):
         assert not known_verdict(v), v
 
