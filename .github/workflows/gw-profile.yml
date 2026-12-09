@@ -1,22 +1,186 @@
-# Gateway profile under C10's load shape (measurement only; scripts/gw_profile). Runs only
-# by hand, or on a pull request that changes the harness or this file, so it never slows
-# the normal CI. Each setting is one job on an arm64 runner (the box, a t4g.medium, is
-# arm64): the gateway, a stand-in pod behind the real pod proxy, TLS Redis with
-# deploy/redis.conf, Postgres; py-spy and a loop-lag recorder on the gateway. Results are
-# the artifacts `gw-profile-<setting>` and each job's summary.
+# Gateway profile under C10's load shape (measurement only; scripts/gw_profile, see its
+# README.md). Never part of `ci` and never required. Two jobs:
+#
+# - `ab` (pull requests, and workflow_dispatch with mode ab): a candidate gateway (the
+#   ref under test) and a base gateway (default main) measured one after the other on the
+#   same runner, order base, candidate, candidate, base, one job per setting. Each gateway
+#   runs from its own checkout and virtual environment; the harness, pod, clients, Redis
+#   and Postgres come from the ref under test and are the same for both. Summary: the job
+#   summary, and the artifact `gw-ab-<setting>` (ab-summary.md, ab-summary.json, raw runs).
+# - `profile` (workflow_dispatch with mode profile): the original single-gateway profile,
+#   six settings, artifacts `gw-profile-<setting>`.
+#
+# The base for pull requests is scripts/gw_profile/ab_base.txt (a branch, tag or commit;
+# `self` = the ref under test, an A/A run); a dispatch's `base_ref` input overrides it.
 name: gw-profile
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "ab (base vs candidate) or profile (one gateway, six settings)"
+        type: choice
+        options: [ab, profile]
+        default: ab
+      base_ref:
+        description: "A/B base: branch, tag or commit; self = the dispatched ref (A/A). Empty: scripts/gw_profile/ab_base.txt"
+        type: string
+        default: ""
   pull_request:
     paths:
       - "scripts/gw_profile/**"
       - ".github/workflows/gw-profile.yml"
+      - "services/gateway/**"
+      - "uv.lock"
 
 permissions:
   contents: read
 
 jobs:
+  ab:
+    if: github.event_name == 'pull_request' || inputs.mode == 'ab'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # C10's rate. The box's processes (gateway, clients, Redis, scrapers, burner) on
+          # CPUs 0-1 (its 2 vCPUs); the pod, Postgres and py-spy on 2-3.
+          - { setting: pinned, burn: "0", scale: "1" }
+          # The target's setting (results.md section 9): twice C10's rate with a 25% CPU
+          # burner beside the gateway.
+          - { setting: pinned-burn-2x, burn: "0.25", scale: "2" }
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: loom
+          POSTGRES_PASSWORD: loom
+          POSTGRES_DB: loom
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U loom" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      SETTING: ${{ matrix.setting }}
+      BURN: ${{ matrix.burn }}
+      SCALE: ${{ matrix.scale }}
+      CAND: ${{ github.workspace }}/cand
+      BASE: ${{ github.workspace }}/base
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: cand
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Base tree (a second worktree of the same clone)
+        env:
+          INPUT_BASE: ${{ inputs.base_ref }}
+          EVENT: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        working-directory: cand
+        run: |
+          ref="$INPUT_BASE"
+          if [ -z "$ref" ]; then ref="$(tr -d '[:space:]' < scripts/gw_profile/ab_base.txt)"; fi
+          cand_sha="$(git rev-parse HEAD)"
+          if [ "$ref" = self ]; then
+            base_sha="$cand_sha"
+          else
+            git fetch --no-tags --depth 1 origin "$ref"
+            base_sha="$(git rev-parse FETCH_HEAD)"
+          fi
+          git worktree add --detach "$BASE" "$base_sha"
+          # What uv sync installs: the same in both trees means the gateways are the same.
+          installed=(pyproject.toml uv.lock bench services)
+          if [ "$base_sha" = "$cand_sha" ]; then
+            kind="A/A: base and candidate are the same commit"
+          elif git diff --quiet "$base_sha" "$cand_sha" -- "${installed[@]}"; then
+            kind="A/A in effect: the commits differ, but not in what uv sync installs (${installed[*]})"
+          else
+            n="$(git diff --name-only "$base_sha" "$cand_sha" -- "${installed[@]}" | wc -l)"
+            kind="A/B: the installed code differs in $n files"
+          fi
+          if [ "$EVENT" = pull_request ]; then
+            desc="merge of PR head $PR_HEAD into $PR_BASE"
+          else
+            desc="dispatched ref $REF_NAME"
+          fi
+          jq -n --arg kind "$kind" --arg cand "$cand_sha" --arg base "$base_sha" \
+            --arg ref "$ref" --arg desc "$desc" --arg pr_head "$PR_HEAD" --arg event "$EVENT" \
+            --arg run_url "$RUN_URL" --arg cand_dir "$CAND" --arg base_dir "$BASE" \
+            '{kind: $kind, candidate_sha: $cand, base_sha: $base, base_ref: $ref,
+              candidate_desc: $desc, pr_head_sha: $pr_head, event: $event, run_url: $run_url,
+              candidate_dir: $cand_dir, base_dir: $base_dir}' > "$RUNNER_TEMP/ab-info.json"
+          cat "$RUNNER_TEMP/ab-info.json"
+          echo "CAND_SHA=$cand_sha" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$base_sha" >> "$GITHUB_ENV"
+      - name: One virtual environment per tree
+        run: |
+          (cd "$CAND" && uv sync --frozen)
+          (cd "$BASE" && uv sync --frozen)
+      - name: py-spy (a tool, never a project dependency)
+        run: |
+          uv tool install py-spy
+          echo "SPY_BIN=$(uv tool dir --bin)/py-spy" >> "$GITHUB_ENV"
+      - name: Certificates, TLS Redis (deploy/redis.conf), Postgres placement, runner CPU
+        working-directory: cand
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          uv run python scripts/gw_profile/gwp_run.py prepare --dir "$RUNNER_TEMP/gwp"
+          docker run -d --name gwp-redis --network host --cpuset-cpus 0,1 \
+            -v "$RUNNER_TEMP/gwp/redis:/run/loom/secrets/redis:ro" \
+            -v "$PWD/deploy/redis.conf:/usr/local/etc/redis/redis.conf:ro" \
+            --tmpfs /data \
+            redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe \
+            redis-server /usr/local/etc/redis/redis.conf
+          ok=""
+          for _ in $(seq 1 60); do
+            if docker exec gwp-redis sh -c 'REDISCLI_AUTH="$(cat /run/loom/secrets/redis/password)" redis-cli --tls --cacert /run/loom/secrets/redis/ca.crt -h 127.0.0.1 ping' | grep -q PONG; then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then docker logs gwp-redis; exit 1; fi
+          docker update --cpuset-cpus 2,3 "$PG_ID"
+          nproc; uname -m; lscpu | head -20
+      - name: A/B runs (base, candidate, candidate, base)
+        working-directory: cand
+        run: |
+          uv run python scripts/gw_profile/gwp_ab.py run --setting "$SETTING" \
+            --dir "$RUNNER_TEMP/gwp" --out-root "$RUNNER_TEMP/ab" \
+            --pg-server postgresql://loom:loom@127.0.0.1:5432 --redis-port 6379 \
+            --base-python "$BASE/.venv/bin/python" --candidate-python "$CAND/.venv/bin/python" \
+            --base-sha "$BASE_SHA" --candidate-sha "$CAND_SHA" \
+            --pin --spy "$SPY_BIN" --burn "$BURN" --scale "$SCALE" --netem-ms 17
+      - name: Summary
+        if: always()
+        working-directory: cand
+        run: |
+          mkdir -p "$RUNNER_TEMP/ab/$SETTING"
+          docker logs gwp-redis > "$RUNNER_TEMP/redis.log" 2>&1 || true
+          sudo chmod -R a+r "$RUNNER_TEMP/ab" || true
+          for d in "$RUNNER_TEMP/ab/$SETTING"/*/; do
+            uv run python scripts/gw_profile/gwp_analyze.py "$d" \
+              --json "$d/summary.json" --md "$d/summary.md" > /dev/null || true
+          done
+          rc=0
+          uv run python scripts/gw_profile/gwp_ab.py summary --info "$RUNNER_TEMP/ab-info.json" \
+            --out-root "$RUNNER_TEMP/ab" --json "$RUNNER_TEMP/ab-summary.json" \
+            --md "$RUNNER_TEMP/ab-summary.md" > /dev/null || rc=$?
+          cp "$RUNNER_TEMP/redis.log" "$RUNNER_TEMP/ab-info.json" "$RUNNER_TEMP/ab-summary.json" \
+            "$RUNNER_TEMP/ab-summary.md" "$RUNNER_TEMP/ab/$SETTING/" || true
+          cat "$RUNNER_TEMP/ab-summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gw-ab-${{ matrix.setting }}
+          path: ${{ runner.temp }}/ab/${{ matrix.setting }}
+          retention-days: 30
+
   profile:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'profile'
     strategy:
       fail-fast: false
       matrix:

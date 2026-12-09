@@ -3,7 +3,8 @@ nothing here is a test). Runs on a Linux CI runner; see .github/workflows/gw-pro
 
     python gwp_run.py prepare --dir D
     python gwp_run.py run --dir D --out OUT --setting pinned --pg-url URL --redis-port 6379 \\
-        [--pin] [--spy PATH] [--burn 0.25] [--netem-ms 17]
+        [--pin] [--spy PATH] [--burn 0.25] [--netem-ms 17] [--scale 2] \\
+        [--gateway-python PY] [--side base|candidate] [--order N] [--code-sha SHA]
 
 `prepare` writes the throwaway certificates: the pod CA, the pod's server certificate and
 token and the gateway's client certificate (`loom_devstack.devcerts`), and Redis' TLS
@@ -26,6 +27,13 @@ certificate and password (`<D>/redis`, for deploy/redis.conf, as on the box).
    the gateway (100 Hz, `--nonblocking`, threads, idle frames off, raw format) for the
    gateway path's measured window;
 6. `/proc` every second: per-CPU times, the gateway's process and per-thread CPU.
+
+`--gateway-python` runs the gateway (only the gateway) with another interpreter, the
+python of another checkout's virtual environment: that is how `gwp_ab.py` measures a base
+and a candidate gateway with the same harness, pod, clients and data stores. Everything
+else (this script, the pod, the clients, the side processes) runs with this interpreter.
+Each run starts with an empty Redis (FLUSHALL), its own database (`--pg-url` names it)
+and no `tc` rule left on loopback.
 
 With `--pin`, the box's processes (gateway, client, Redis (its container is started
 pinned by the workflow), scrapers, burner) run on CPUs 0-1, as the box's 2 vCPUs, and
@@ -161,6 +169,7 @@ async def make_tenant(pg_url: str) -> str:
 async def point_pool(redis_url: str, proxy_port: int, token: str) -> None:
     redis = Redis.from_url(redis_url)
     try:
+        await redis.flushall()  # each run starts from the same empty Redis
         replica = Replica(
             id=POD, url=f"https://127.0.0.1:{proxy_port}", server_name=POD, token=token
         )
@@ -288,6 +297,27 @@ def netem_off() -> None:
     subprocess.run(["sudo", "-n", "tc", "qdisc", "del", "dev", "lo", "root"], capture_output=True)
 
 
+def gateway_identity(py: str) -> dict[str, Any]:
+    """Which loom_gateway the gateway's interpreter imports, and from where."""
+    code = (
+        "import json, sys, importlib.metadata as m, loom_gateway, loom_platform\n"
+        "def v(d):\n"
+        "    try:\n"
+        "        return m.version(d)\n"
+        "    except m.PackageNotFoundError:\n"
+        "        return None\n"
+        "print(json.dumps({'python': sys.version, 'loom_gateway': loom_gateway.__file__,\n"
+        "    'loom_platform': loom_platform.__file__, 'versions': {d: v(d) for d in (\n"
+        "    'loom-gateway', 'loom-platform', 'httpx', 'httpcore', 'h11', 'anyio', 'uvicorn',\n"
+        "    'starlette', 'fastapi', 'uvloop', 'httptools', 'orjson')}}))\n"
+    )
+    r = subprocess.run([py, "-c", code], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"gateway interpreter {py} cannot import the gateway: {r.stderr[-500:]}")
+    info: dict[str, Any] = json.loads(r.stdout)
+    return info
+
+
 def run(args: argparse.Namespace) -> None:
     d: Path = args.dir
     out: Path = args.out
@@ -307,8 +337,15 @@ def run(args: argparse.Namespace) -> None:
 
     engine_port, proxy_port, gw_port, gw_metrics = (reserved_port() for _ in range(4))
     shape = json.loads(SHAPE.read_text())
+    gw_py = args.gateway_python or sys.executable
     meta: dict[str, Any] = {
         "setting": args.setting,
+        "side": args.side,
+        "order": args.order,
+        "code_sha": args.code_sha,
+        "gateway_python": gw_py,
+        "gateway_identity": gateway_identity(gw_py),
+        "pg_url_db": pg_url.rsplit("/", 1)[-1],
         "pin": args.pin,
         "box_cpus": box,
         "pod_cpus": podc,
@@ -330,6 +367,8 @@ def run(args: argparse.Namespace) -> None:
     if args.spy:
         v = subprocess.run([args.spy, "--version"], capture_output=True, text=True)
         meta["py_spy"] = v.stdout.strip()
+    if args.netem_ms:
+        netem_off()  # a rule left by an earlier run would make `add` fail
     meta["netem"] = netem(proxy_port, args.netem_ms) if args.netem_ms else "off"
 
     procs = Procs(out)
@@ -363,11 +402,11 @@ def run(args: argparse.Namespace) -> None:
             "LOOM_GATEWAY_CLIENT_CERT": str(certs / "gateway.crt"),
             "LOOM_GATEWAY_CLIENT_KEY": str(certs / "gateway.key"),
             "LOOM_POD_CA_CERT": str(certs / "ca.crt"),
-            "LOOM_SETTLE_SPOOL_PATH": str(d / f"spool-{args.setting}.jsonl"),
+            "LOOM_SETTLE_SPOOL_PATH": str(d / f"spool-{args.setting}-{out.name}.jsonl"),
             "LOOM_LOG_LEVEL": "INFO",
             "GWP_LAG_LOG": str(out / "gateway-lag.txt"),
         }
-        gateway = procs.start("gateway", [py, str(HERE / "gwp_gateway.py")], box, env)
+        gateway = procs.start("gateway", [gw_py, str(HERE / "gwp_gateway.py")], box, env)
         wait_until(lambda: http_ok(f"http://127.0.0.1:{gw_port}/ready"), "gateway")
         meta["gateway_pid"] = gateway.pid
         sampler = ProcSampler(out / "proc.jsonl", gateway.pid)
@@ -468,6 +507,10 @@ def main() -> None:
     r.add_argument("--burn", type=float, default=0.0)
     r.add_argument("--netem-ms", type=float, default=0.0)
     r.add_argument("--scale", type=int, default=1, help="k times C10's request rate")
+    r.add_argument("--gateway-python", help="interpreter for the gateway (default: this one)")
+    r.add_argument("--side", help="A/B: base or candidate (recorded only)")
+    r.add_argument("--order", type=int, help="A/B: position in the job's run order (recorded)")
+    r.add_argument("--code-sha", help="A/B: the gateway checkout's commit (recorded)")
     args = p.parse_args()
     if args.cmd == "prepare":
         prepare(args.dir)

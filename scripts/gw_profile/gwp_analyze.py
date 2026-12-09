@@ -386,9 +386,23 @@ def proc_summary(run: Path, w: tuple, box: list[str]) -> dict[str, Any]:
 _LINE = re.compile(r":\d+\)$")
 
 
+def frame_file(frame: str) -> str:
+    """The file of a py-spy frame `func (file)` (line numbers already removed), `/` only."""
+    m = re.search(r"\(([^()]*)\)$", frame)
+    return (m.group(1) if m else "").replace("\\", "/")
+
+
+def is_stdlib_ssl(path: str) -> bool:
+    """py-spy writes the standard library's ssl module as `ssl.py`, with no directory, so
+    a test for `/ssl.py` misses it (the path-match miss in the first `layers.py`)."""
+    return path == "ssl.py" or path.endswith("/ssl.py")
+
+
 def package(frame: str) -> str:
     m = re.search(r"\(([^()]*)\)$", frame)
     f = (m.group(1) if m else frame).replace("\\", "/")
+    if is_stdlib_ssl(f):
+        return "ssl"
     for key, name in (
         ("loom_gateway", "loom_gateway"),
         ("loom_platform", "loom_platform"),
@@ -403,7 +417,6 @@ def package(frame: str) -> str:
         ("prometheus_client", "prometheus_client"),
         ("anyio", "anyio"),
         ("pydantic", "pydantic"),
-        ("/ssl.py", "ssl"),
         ("asyncio", "asyncio"),
         ("uvloop", "uvloop"),
         ("json", "json"),
@@ -418,6 +431,61 @@ def package(frame: str) -> str:
     return f.rsplit("/", 1)[-1] or "other"
 
 
+# Layers of the gateway's relay stack, tested innermost frame first: each sample goes to
+# the layer of the innermost frame that names one (results.md section 6). Each test gets
+# the frame's function and its file.
+LAYERS: tuple[tuple[str, Any], ...] = (
+    ("event loop C code (uvloop; attributed to Runner.run)",
+     lambda fn, f: fn.startswith("Runner.run")),
+    ("asyncio Python (tasks, Event, queues)", lambda fn, f: "asyncio/" in f),
+    ("TLS in Python (ssl.SSLObject, anyio TLSStream)",
+     lambda fn, f: is_stdlib_ssl(f) or "anyio/streams/tls.py" in f),
+    ("anyio (sockets, cancel scopes, timeouts)", lambda fn, f: "anyio/" in f),
+    ("upstream HTTP/1.1 (httpcore, h11, httpx)",
+     lambda fn, f: any(k in f for k in ("httpcore/", "h11/", "httpx/"))),
+    ("gateway SSE parse and rewrite (sse.py, json)",
+     lambda fn, f: "loom_gateway/sse.py" in f or "json/" in f),
+    ("gateway stream relay (proxy.py, routing.py, upstream_timing.py)",
+     lambda fn, f: any(
+         k in f for k in ("loom_gateway/proxy.py", "loom_gateway/routing.py",
+                          "loom_gateway/upstream_timing.py")
+     )),
+    ("downstream send (uvicorn, starlette, fastapi)",
+     lambda fn, f: any(k in f for k in ("uvicorn/", "starlette/", "fastapi/"))),
+    ("metrics (prometheus_client)", lambda fn, f: "prometheus_client/" in f),
+    ("redis-py, psycopg", lambda fn, f: "redis/" in f or "psycopg" in f),
+    ("logging", lambda fn, f: "logging/" in f),
+    ("other gateway code", lambda fn, f: "loom_" in f),
+)  # fmt: skip
+
+
+def layer_of(names: list[str]) -> str | None:
+    for frame in reversed(names):
+        fn, f = frame.split(" (", 1)[0], frame_file(frame)
+        for name, test in LAYERS:
+            if test(fn, f):
+                return name
+    return None
+
+
+def spy_errors(run: Path) -> dict[str, Any]:
+    """py-spy's own count of samples and failed reads (`--nonblocking`: a read fails when
+    the stack changes under it). The failed share is missing from every profile share."""
+    p = run / "py-spy.log"
+    if not p.exists():
+        return {}
+    m = re.findall(r"Samples: (\d+) Errors: (\d+)", p.read_text(errors="replace"))
+    if not m:
+        return {}
+    samples, errors = int(m[-1][0]), int(m[-1][1])
+    total = samples + errors
+    return {
+        "samples": samples,
+        "errors": errors,
+        "error_pct_of_attempts": round(errors / total * 100, 1) if total else None,
+    }
+
+
 def spy_summary(run: Path, top: int = 25) -> dict[str, Any]:
     p = run / "gateway-spy.raw.txt"
     if not p.exists():
@@ -427,6 +495,8 @@ def spy_summary(run: Path, top: int = 25) -> dict[str, Any]:
     pkg_self: Counter[str] = Counter()
     thread_c: Counter[str] = Counter()
     loop_self: Counter[str] = Counter()
+    layer_c: Counter[str] = Counter()
+    other_c: Counter[str] = Counter()
     n = 0
     threads_total: dict[str, Counter[str]] = defaultdict(Counter)
     for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -444,6 +514,10 @@ def spy_summary(run: Path, top: int = 25) -> dict[str, Any]:
         names = [_LINE.sub(")", f) for f in frames]
         self_c[names[-1]] += count
         pkg_self[package(names[-1])] += count
+        layer = layer_of(names)
+        layer_c[layer or "other (no frame named a layer)"] += count
+        if layer is None:
+            other_c[names[-1]] += count
         for name in set(names):
             total_c[name] += count
             threads_total[thread][name] += count
@@ -459,6 +533,9 @@ def spy_summary(run: Path, top: int = 25) -> dict[str, Any]:
         "top_self": table(self_c),
         "top_total": table(total_c),
         "self_by_package": table(pkg_self),
+        "self_by_layer": table(layer_c),
+        "other_layer_top_self": table(other_c)[:10],
+        "py_spy_log": spy_errors(run),
     }
 
 
@@ -535,7 +612,14 @@ def markdown(results: list[dict[str, Any]]) -> str:
         if spy:
             lines += [f"### py-spy ({spy['samples']} samples)", ""]
             lines.append(f"threads: {json.dumps(spy['threads'])}")
-            for key in ("self_by_package", "top_self", "top_total"):
+            lines.append(f"py-spy log: {json.dumps(spy.get('py_spy_log'))}")
+            for key in (
+                "self_by_layer",
+                "other_layer_top_self",
+                "self_by_package",
+                "top_self",
+                "top_total",
+            ):
                 lines += ["", f"{key}:", ""]
                 lines += [f"- {pct_:5.1f}%  {name}" for name, _, pct_ in spy[key]]
             lines.append("")
