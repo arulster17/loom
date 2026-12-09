@@ -71,7 +71,9 @@ METRICS: tuple[tuple[str, str], ...] = (
     ("client_lag_max_gateway", "client loop lag max, gateway path (ms)"),
     ("client_lag_p99_direct", "client loop lag p99, direct path (ms)"),
     ("requests_measured", "requests in the window, gateway path"),
+    ("calib_kops", "speed probe, CPUs 0-1, before and after the run (k ops/s, higher = faster)"),
 )
+CALIB_CPUS = ("0", "1")
 
 
 # ------------------------------------------------------------------------------ run
@@ -104,11 +106,41 @@ def run(args: argparse.Namespace) -> int:
         if args.spy:
             argv += ["--spy", args.spy]
         print(f"== {args.setting}: run {n} of {len(ORDER)}, {side}", flush=True)
+        out.mkdir(parents=True, exist_ok=True)
+        calib: dict[str, Any] = {"before": calibrate()}
         code = subprocess.run(argv).returncode
+        calib["after"] = calibrate()
+        (out / "calib.json").write_text(json.dumps(calib, indent=1))
         if code != 0:
             print(f"run {n} ({side}) exited {code}", flush=True)
             failed.append(n)
     return 1 if failed else 0
+
+
+def calibrate() -> dict[str, Any]:
+    """gwp_calib.py on each of the gateway's CPUs, with this interpreter (the same for
+    every run of the job). A failed probe is recorded as its error, never as a number."""
+    res: dict[str, Any] = {}
+    for cpu in CALIB_CPUS:
+        argv = ["taskset", "-c", cpu, sys.executable, str(HERE / "gwp_calib.py")]
+        p = subprocess.run(argv, capture_output=True, text=True)
+        try:
+            res[cpu] = json.loads(p.stdout) if p.returncode == 0 else {"error": p.stderr[-500:]}
+        except ValueError:
+            res[cpu] = {"error": f"not JSON: {p.stdout[-200:]!r}"}
+    return res
+
+
+def calib_kops(run_dir: Path) -> float | None:
+    """Mean of the probe's medians, CPUs 0 and 1, before and after; n/a if any failed."""
+    try:
+        c = json.loads((run_dir / "calib.json").read_text())
+        vals = [
+            c[when][cpu]["median_kops_per_s"] for when in ("before", "after") for cpu in CALIB_CPUS
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return round(statistics.fmean(vals), 2)
 
 
 # ------------------------------------------------------------------------------ summary
@@ -155,6 +187,7 @@ def metrics(run_dir: Path, r: dict[str, Any]) -> dict[str, float | None]:
         "client_lag_max_gateway": _get(gw, "client_loop_lag_ms", "max"),
         "client_lag_p99_direct": _get(di, "client_loop_lag_ms", "p99"),
         "requests_measured": float(gw["measured"]) if gw.get("measured") is not None else None,
+        "calib_kops": calib_kops(run_dir),
     }
 
 

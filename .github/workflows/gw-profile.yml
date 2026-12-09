@@ -6,7 +6,8 @@
 #   same runner, order base, candidate, candidate, base, one job per setting. Each gateway
 #   runs from its own checkout and virtual environment; the harness, pod, clients, Redis
 #   and Postgres come from the ref under test and are the same for both. Summary: the job
-#   summary, and the artifact `gw-ab-<setting>` (ab-summary.md, ab-summary.json, raw runs).
+#   summary, and the artifact `gw-ab-<setting>-a<attempt>` (ab-summary.md, ab-summary.json,
+#   raw runs).
 # - `profile` (workflow_dispatch with mode profile): the original single-gateway profile,
 #   six settings, artifacts `gw-profile-<setting>`.
 #
@@ -203,7 +204,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: gw-ab-${{ matrix.setting }}
+          # One artifact per attempt: a re-run of the job (for another runner) keeps the
+          # first attempt's files.
+          name: gw-ab-${{ matrix.setting }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/ab/${{ matrix.setting }}
           retention-days: 30
 
