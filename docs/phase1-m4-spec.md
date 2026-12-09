@@ -7,7 +7,8 @@ bootstrap on directory permissions, fixed by PR #71), 9cf1e8d (2026-12-05: the 8
 failed C10 and C11, and no PASS of it carries over) and 24324b4 (rehearsal passed
 2026-12-08; the 8B session of 2026-12-09 failed C10 and C18, driver exit 1, 20 PASS and 2
 FAIL, C19 PASS by the driver and partly in the record; the teardown's C18 PASS by the
-driver and partly in the record (the lease prefix not read at the teardown);
+driver and partly in the record (the lease prefix not read at the teardown), and NOT RUN
+under C18's rule merged since with PR #109 (§9 Q17);
 `loom-m4-acceptance verdict` exited 1, "M4 FAILED"). No FP8 smoke and no 70B session has
 run. M4 to date $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the driver's cap
 $35). The FAIL stands for 24324b4; the next 8B session needs a new release that changes the

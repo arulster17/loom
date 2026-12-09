@@ -43,7 +43,7 @@ and PR #84 (a restarted manager answers `warming` / `adopting` with `Retry-After
 | 8B session, attempt 1 (mode m4-8b) | 2026-12-09 00:13:37Z to 01:23:42Z | FAIL: C10 and C18 (driver exit 1) | $1.2434 by the driver; $1.2357 settled by RunPod |
 | FP8 smoke (bench account) | none | not run: spec §3 allows it only after every 8B gate passed | $0 |
 | 70B session | none | not run: spec §3 needs every 8B gate and the FP8 smoke passed | $0 |
-| Teardown (mode m3) | 2026-12-09 09:35:08Z to 09:36:51Z | partly: its C18 PASS by the driver (exit 0), but the lease prefix was not read at the teardown and the network volumes came from the API, not the console; not M4's final teardown (below) | $0 |
+| Teardown (mode m3) | 2026-12-09 09:35:08Z to 09:36:51Z | partly: its C18 PASS by the driver (exit 0), but the lease prefix was not read at the teardown and the network volumes came from the API, not the console; not M4's final teardown (below); NOT RUN under C18's rule merged since with PR #109 (spec §9 Q17) | $0 |
 | Verdict (`loom-m4-acceptance verdict`) | 2026-12-09 09:38:01Z | FAIL: "M4 FAILED (exit 1)" | $0 |
 
 ## The rehearsal (2026-12-08, free)
@@ -250,7 +250,7 @@ teardown driver ran 09:35:08Z to 09:36:51Z, exit 0.
 
 | Item | Driver | Result | Numbers (`m4-teardown.json`) |
 |---|---|---|---|
-| C18 (teardown) | PASS | partly: PASS by the driver, but the `serving/leases/` prefix was not read at the teardown (the driver took `m4-8b.json`'s 01:22:11Z read; facts 5 and 8 below), and the network volumes came from the API, not from the console the spec's C18 names; not M4's final teardown | 33 rows, 0 live; volumes 0 (the API's `/v2/network-volumes` [] at 09:36:41Z); reaper dry run 09:36:06Z, 0 targets; P1a and P1b OK 09:36:17Z; balance $47.5586753462 (09:36:41Z); drop since the baseline ($50 at 2026-12-05T07:50:53Z) $2.4413 against the serving spend since then $2.4661: gap -0.0248 (the driver counted more), within $0.05; line items 0; console look 09:36:06Z to 09:36:40Z inside the wait: the hours of both M4 sessions, each with GPU cloud and Storage amounts and no data-transfer line |
+| C18 (teardown) | PASS | partly: PASS by the driver, but the `serving/leases/` prefix was not read at the teardown (the driver took `m4-8b.json`'s 01:22:11Z read; facts 5 and 8 below), and the network volumes came from the API, not from the console the spec's C18 names; not M4's final teardown; NOT RUN under C18's rule merged since with PR #109 (spec §9 Q17) | 33 rows, 0 live; volumes 0 (the API's `/v2/network-volumes` [] at 09:36:41Z); reaper dry run 09:36:06Z, 0 targets; P1a and P1b OK 09:36:17Z; balance $47.5586753462 (09:36:41Z); drop since the baseline ($50 at 2026-12-05T07:50:53Z) $2.4413 against the serving spend since then $2.4661: gap -0.0248 (the driver counted more), within $0.05; line items 0; console look 09:36:06Z to 09:36:40Z inside the wait: the hours of both M4 sessions, each with GPU cloud and Storage amounts and no data-transfer line |
 
 Facts the two readers of the teardown (run `wf_dc08b6e1-88d`, about 11:00Z) found (1 to
 7), and one the record's own fact-check found (8); none changes the driver's verdict, and
@@ -383,7 +383,8 @@ shape on the mock): "Record, and stop to ask (Recommended)" (as the session's no
 it: it may be merged as built when green; if the rehearsal's (b) or c2 number is over its
 paid 10 ms limit, the paid 8B does not start, and the operator stops and shows the user
 the numbers first). The operator EC2 as a test bed for the gateway was asked the same
-time; the user answered "why do this", and it is not approved: no change to that instance.
+time; the user asked "why do this", the operator explained and recommended skipping it, and
+it is not approved: the instance is not changed unless the user says yes.
 
 Spec §9 holds these decisions: Q13 (D2) merged with PR #111 (06e766f, 2026-12-09
 11:16:19Z); Q14 (D3, C10's c3 and c2) with PR #110 (d8297be, 12:26:29Z); Q15 (D1), Q16
