@@ -345,8 +345,8 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 | C6 | Exact usage when the pod is terminated mid-stream, per model | M2's `pod_kill_replaced` (`m2_acceptance.py:236-306`) with a real terminate and a longer stream: `min_tokens` = `max_tokens` = 4000 (under `LOOM_MAX_TOKENS_CAP` 16,384 and the 32,768 context), so it outlasts RunPod's asynchronous stop (M2's 200 tokens end in about 5 s on the 8B). After 10 content chunks the driver calls `RunpodApi.terminate_pod` in the poolmgr container (`runpod_api.py`, `RunpodApi.terminate_pod`: REST `DELETE /v2/pods/{id}`, GraphQL on 401/403). Driver-side stream timeout 660 s (the gateway's upstream read timeout is `request_timeout_s` 600, `routing.py:312-317`). 70B: before the kill the warm loop and trickle stop and the wake key is deleted (a live wake makes the next tick create a replacement, `manager.py:1061-1079`); `loom-poolmgr stop` as soon as the stream ends | Stream ends with an `upstream_lost` error chunk and `[DONE]`; row `aborted` with (prompt, completion) = the last per-chunk usage the client saw; within 2 × `pod_state_every_s` + `reconcile_every_s` + 30 s (105 s; a first miss triggers a GET, `manager.py:775-791`) the row is terminated with `terminated_by='runpod'`, failure `pod_lost`; the pool leaves `ready`. 8B: one request then gets 503 and a replacement becomes ready; `loom-poolmgr reset` after. 70B: no new `serving_pods` row for the model after the kill | Terminate-to-error-chunk time, whether the end was a reset or the read timeout, detection delay, replacement's cold start (8B) |
 | C7 | Cold start recorded, per model | `serving_pods.stages` and `ready_at`, `loom_poolmgr_cold_start_seconds` at `http://poolmgr:9102/metrics`, the gateway's `Retry-After` while warming | Recorded, not gated; the pod is ready before `bootstrap_timeout_s` | §5 |
 | C8 | Gateway-to-pod RTT recorded, per model | The RTT metric (P4) during C1 and C10's gateway windows (a histogram: quantiles interpolated in its buckets), the direct path's raw per-request and per-connection TCP_INFO min_rtt over C10's direct windows (exact), plus 20 TCP connects from the poolmgr container | Recorded, not gated | p50, p95, data center |
-| C9 | GPU metrics recorded, per model | During C10: `nvidia-smi` over SSH every 5 s (bench's `NVIDIA_SMI_ARGS`, `parse_nvidia_smi`), and the RunPod GraphQL pod runtime (`runtime.gpus[].gpuUtilPercent`, `memoryUtilPercent`) every 15 s | `nvidia-smi` parses and shows utilisation > 0 on every GPU under load. The API half is recorded; if its fields do not exist it is recorded as not available (plan §9 said "to verify the fields in M4") | Per-GPU samples, API vs `nvidia-smi` |
-| C10 | Load test against the Lab and against the pod itself, per model (§9 Q3, Q10) | §5: each of the 3 repetitions on two paths, on the same pod, in pairs with the same requests at the same times (gateway, direct; direct, gateway; direct, gateway: never two gateway repetitions in a row): through the gateway from the `acceptance` container, and straight to the pod from the poolmgr container with the manager's client certificate. Before any load, a preflight on each path: 3 short streams one after the other | G and D: the gateway and direct paths' combined figures. **(c)** the rule of §9 Q3 on the gateway path: TTFT p95 ≤ Lab high + RTT p95 + 10 ms, the RTT term never a value placed inside a histogram bucket (§9 Q11): the smaller of the gateway histogram's interpolated p95 and the exact p95 of its log's raw `upstream_min_rtt_us` (when the log holds every sample the histogram counted) or else that bucket's lower edge; TPOT p95 ≤ Lab high; tok/s ≥ Lab low; errors ≤ 1%. **(a)** D TTFT p95 ≤ Lab high + the exact p95 of the direct connections' min_rtt (the smaller of its per-request and per-connection figures); D TPOT p95 ≤ Lab high; D tok/s ≥ Lab low; D errors ≤ 1%. **(b)** G TTFT p95 ≤ D TTFT p95 + 10 ms. **(r)** per pair, the gateway's new upstream connections in its window ≤ the direct path's + max(5, 2% of the requests). Preflights: each path one connection for its 3 streams, the gateway at most one new upstream connection, TCP_INFO read, `cache_salt` accepted, and on a paid pod the cached prompt tokens reported; each preflight runs once, and a failed one (a 5xx included) fails C10 before any load. Verdict (§5, §9 Q11): a product event is a miss (the gateway at its CPU limit, "gateway CPU-bound"; a gateway restart or TLS reload in a window; the gateway not answering its metrics page; the pod changed or missing; gateway 5xx over 1%); a rule missed on valid inputs is a miss; otherwise an invalid input (the test client fell behind, send lag, `acceptance` at its CPU limit, a missing measurement, the direct path's like-for-like rules) makes the attempt invalid; else pass. The `acceptance` container is the driver's, `<project>-m4-acceptance` on the box (`loom-deploy acceptance --driver m4`); under `rehearse --local` the driver runs on the host and its own process's CPU (all threads, per 5 s sample) stands in for it, under the same rules. "A miss is a fail" (the user, 2026-12-05): a miss is never re-run; only an invalid attempt is, once; if both attempts are invalid, C10 is "not measured", a failure. The rehearsal gates errors, (r) and the preflights, and records (b); its rule labels (`rules`) never say "pass" for a check it did not make or gate: (a) and (c), with no Lab, read "not measured: no Lab comparison (errors within 1%)" and (b) "recorded, not gated" (§7) | §5; per path and repetition: new connections, requests, peak in flight, loop lag, cached prompt fraction; the direct path's raw RTT, headers and first-byte times; the gateway's per-request split from its log or "not available"; the paired TTFT differences; observations (measured differences only, no inferred cause) |
+| C9 | GPU metrics recorded, per model | During C10: `nvidia-smi` over SSH every 5 s (bench's `NVIDIA_SMI_ARGS`, `parse_nvidia_smi`), and the RunPod GraphQL pod runtime (`runtime.gpus[].gpuUtilPercent`, `memoryUtilPercent`) every 15 s | `nvidia-smi` parses and shows utilisation > 0 on every GPU under load. The API half is recorded; if its fields do not exist it is recorded as not available (plan §9 said "to verify the fields in M4") | Per-GPU samples, API vs `nvidia-smi`; each sample stamped when its SSH call started (`t_s`) and returned (`t_end_s`), every call listed with both (`smi_calls`, failed ones too; §9 Q13); the pod's log copy at C9's end (§5 "Pod-side records") |
+| C10 | Load test against the Lab and against the pod itself, per model (§9 Q3, Q10) | §5: each of the 3 repetitions on two paths, on the same pod, in pairs with the same requests at the same times (gateway, direct; direct, gateway; direct, gateway: never two gateway repetitions in a row): through the gateway from the `acceptance` container, and straight to the pod from the poolmgr container with the manager's client certificate. Both paths' load client is the same program, `m4_c10_direct`, a process of its own for every repetition: on the gateway path a child process of the driver, on the direct path piped into the poolmgr container (c3, §9 Q14). Before any load, a preflight on each path: 3 short streams one after the other, by that same program | G and D: the gateway and direct paths' combined figures. **(c)** the rule of §9 Q3 on the gateway path: TTFT p95 ≤ Lab high + RTT p95 + 10 ms, the RTT term never a value placed inside a histogram bucket (§9 Q11): the smaller of the gateway histogram's interpolated p95 and the exact p95 of its log's raw `upstream_min_rtt_us` (when the log holds every sample the histogram counted) or else that bucket's lower edge; TPOT p95 ≤ Lab high; tok/s ≥ Lab low; errors ≤ 1%. **(a)** D TTFT p95 ≤ Lab high + the exact p95 of the direct connections' min_rtt (the smaller of its per-request and per-connection figures); D TPOT p95 ≤ Lab high; D tok/s ≥ Lab low; D errors ≤ 1%. **(b)** G TTFT p95 ≤ D TTFT p95 + 10 ms. **(c2)**, next to (b), never instead of it (§9 Q14): per request, the time outside the pod round trip = client TTFT − the pod round trip's first byte from the wire (gateway path: the gateway log's `upstream_first_byte_ms` for the request id the gateway answered with; direct path: the direct client's own first byte); each repetition's exact p95, combined over the 3 repetitions as (b) is (geometric mean): G2 ≤ D2 + 10 ms. A measured request (not warm-up, ok, with a first token) without its value on either path makes c2 not run: C10 is then NOT RUN, never a pass, and not re-run. **(r)** per pair, the gateway's new upstream connections in its window ≤ the direct path's + max(5, 2% of the requests). Preflights: each path one connection for its 3 streams, the gateway at most one new upstream connection, TCP_INFO read, `cache_salt` accepted, and on a paid pod the cached prompt tokens reported; on both paths each request's times joined to its bench record, and through the gateway the gateway's request id read for each stream and found in the gateway's log with its `upstream_first_byte_ms` (c2 joins on it); each preflight runs once, and a failed one (a 5xx included) fails C10 before any load. Verdict (§5, §9 Q11): a product event is a miss (the gateway at its CPU limit, "gateway CPU-bound"; a gateway restart or TLS reload in a window; the gateway not answering its metrics page; the pod changed or missing; gateway 5xx over 1%); a rule missed on valid inputs is a miss; otherwise an invalid input (the test client fell behind, send lag, `acceptance` at its CPU limit, a missing measurement, the direct path's like-for-like rules) makes the attempt invalid; else c2 not run makes it not run (C10 NOT RUN); else pass. The `acceptance` container is the driver's, `<project>-m4-acceptance` on the box (`loom-deploy acceptance --driver m4`); under `rehearse --local` the driver runs on the host and its own process's CPU (all threads, per 5 s sample), plus its gateway-path client's CPU slice covering that sample (a child process since §9 Q14), stands in for it, under the same rules. "A miss is a fail" (the user, 2026-12-05): a miss is never re-run; only an invalid attempt is, once; if both attempts are invalid, C10 is "not measured", a failure. The rehearsal gates errors, (r) and the preflights, and records (b); its rule labels (`rules`) never say "pass" for a check it did not make or gate: (a) and (c), with no Lab, read "not measured: no Lab comparison (errors within 1%)" and (b) and c2 "recorded, not gated" (§7); c2's per-request data must still be complete in the rehearsal, else C10 is NOT RUN there too | §5; per path and repetition: new connections, requests, peak in flight, loop lag, cached prompt fraction; the direct path's raw RTT, headers and first-byte times; the gateway's per-request split from its log or "not available"; the paired TTFT differences; each repetition's c2 record (requests measured, joined, missing by reason, exact figures) and the pooled-p95 form of c2 (information, not gated); observations (measured differences only, no inferred cause). Beside the report, the records file `c10/c10-<phase>-<UTC>.json.gz`: every request's client times on both paths and the docker-stats timeline of every container over the whole item (§5) |
 | C11 | Gateway p50 added overhead, per model | M1 item d's `overhead_probe.py` in the poolmgr container against the real pod (as m3-d), 400 pairs in 20 epochs of 20 (§9 Q10): each epoch on new connections on both paths (a new direct client; the gateway's pod connection replaced by a hang-up, checked on its connection counter), then 2 unmeasured pairs; which path goes first alternates. A counter window (no trickle). Nothing is subtracted from either path. The probe stops after the first epoch whose rotation was not verified (C11 fails then) | p50 < 10 ms (median of all gateway times − median of all direct times), the gateway's rotation verified in every epoch, the direct path one new connection per epoch | p50, p90, p99 of each path and of the paired difference, the direct connection's min_rtt per epoch, each epoch's p50 overhead, the gateway's overhead histograms and per-request split |
 | C12 | No prompt text in any log, per model | Every prompt the driver writes carries a fresh canary (C1-C5, C17, C19's request loop, the trickle, and one request the engine refuses with a 4xx). C10's prompts are the Lab's, unchanged (a canary would change token counts), so the driver also samples 20 distinctive 40-character substrings from the C10 prompts it sent. Over SSH, `grep -r -c -F -f -` with all of them on stdin over `/var/log/loom/*.log`, `/opt/loom/proxy-venv.log`, `/var/lib/loom/*.log` and the `/var/lib/loom/ctl` directory; then M3's container-log scan (m3-i) on the box | 0 matches in every file; the refused request got a 4xx; `engine.log` is not empty and grew from C13's size on this pod (no size from C13: not measured, a failure; `--only` refuses C12 without C13). Only counts and sizes come back, never log text | File sizes, counts |
 | C13 | Pod setup (README 1-3), per model | Over SSH: `python3` on sshd's `PATH` and on PID 1's (read with a filter that prints only `PATH=`; `/proc/1/environ` holds the pod-scoped key); `/opt/loom/proxy-venv/bin/loom-podproxy --help` as `loomproxy` (root passes any directory mode); `id loomproxy loomengine`; `stat` of `/etc/loom/proxy/*` and of `/opt/loom`, `/etc/loom`, `/etc/loom/proxy`; `ss -ltnp`; `HF_HUB_OFFLINE=1` in the engine's environ (filtered); the `allow` file | Both `python3`s are CPython 3.12 (the bundle is cp312, `bundle.py:63-72`), or the report says why the difference is harmless; uids 10002/10003; files 600 `loomproxy`; `/etc/loom/proxy` 700 `loomproxy`, `/opt/loom` and `/etc/loom` root's with o+x and no group or other write; engine as `loomengine` on `127.0.0.1:8000` only, proxy on `0.0.0.0:8443`; `allow` holds exactly `<EIP>/32`; `engine.log`'s size is read (C12 judges its growth from it). Implied by readiness, and recorded: `engine_isolation ok` (the bootstrap fails without it: `start_engine` in `bootstrap.py`) and the venv install (the proxy runs from `/opt/loom/proxy-venv`) | Versions, paths |
@@ -426,6 +426,62 @@ The TCP connect median from the poolmgr container is the cross-check.
 **GPU (C9).** Per GPU and per sample: utilisation, memory used and total, power, from
 `nvidia-smi`; `nvidia-smi topo -m` once on the 70B. The RunPod API figures next to them,
 with the difference. The 70B should show about 0.95 of memory used (`gpu_memory_utilization`).
+Each sample carries when its SSH call started (`t_s`) and when it returned (`t_end_s`), and
+`smi_calls` lists every call with both (a failed one with no samples) and the pod's own
+clock just before and after `nvidia-smi` ran (`date +%s.%N` in the same script), so a slow
+SSH call shows as a gap instead of hiding inside the 5 s spacing, the pod sampler's lines
+(same clock) line up with each call, and `pod_clock_offset` bounds the pod's clock against
+the driver's (§9 Q13). Not a pass rule.
+
+**Pod-side records (no gate; §9 Q13).** The user's decision D2 of 2026-12-09: the next 8B
+session records on the pod why the engine paused (release 24324b4's session saw two
+engine pauses of about 7.5 s and 3.3-4 s in gateway windows G0 and G1, with no engine log
+kept). None of this is read by a pass rule, and none of it changes C9's, C10's or C12's.
+- **The pod sampler** (`services/poolmgr/src/loom_poolmgr/scripts/pod_sampler.py`),
+  started by serve_engine next to the engine as `loomengine`, `nice -n 19`: one JSON line a
+  second in `/var/log/loom/podstats/podstats.jsonl` with every line of one long-running
+  `nvidia-smi --query-gpu=... -lms 1000` loop since the last (utilisation, memory,
+  temperature, power, SM and memory clocks, pstate, the clock event (throttle) reasons
+  bitmask; persistence mode once), the engine's own `/metrics` (`vllm:num_requests_running`,
+  `_waiting`, `num_preemptions_total`, `kv_cache_usage_perc`, token counters, and the `_sum`
+  and `_count` of the TTFT, inter-token, end-to-end, queue, per-request preemption and
+  per-step token histograms; with when each scrape started and how long it took; every
+  `vllm:` name once), the engine cgroup's `cpu.stat` (`nr_throttled`, `throttled_usec`),
+  memory and pressure, the CPU quota and CPU set once, the host's pressure, CPU line and
+  load, each engine process's CPU ticks, state, threads, memory and major faults, each of
+  their threads that ran, waited or changed (CPU ticks, ns on CPU and ns waiting to run, from
+  `schedstat`), and every 5 s the files written under the engine's home and /tmp (compile
+  caches). Each line also carries the sampler's own cost: its CPU so far, its ended
+  children's and its `nvidia-smi` loop's ticks (`self`), the line's scheduled time
+  (`slot`), how late it woke for it (`late_ms`) and how long the line took (`took_ms`), so
+  its share of the pod's CPU and of the cgroup's quota can be told apart from the
+  engine's. serve_engine says once the first token is served whether it still runs
+  (`loom-sys sampler_alive`). At most about 2 x 32 MiB on the pod. What it records
+  follows the read-only research on vLLM 0.30.0 pauses of 2026-12-09 (operator notes,
+  not in the repository);
+  its per-thread `py-spy` dump and `VLLM_GC_DEBUG` are not done (the second changes the
+  pinned engine environment: the user's call).
+- **The pod's logs on the box**, in `/var/lib/loom/poolmgr/pod-logs` beside the proxy
+  logs (`loom_poolmgr.podlogs`): the engine log, the proxy log, the sampler's files and,
+  when the pod lets `dmesg` be read, its GPU driver (`NVRM`, `Xid`) lines,
+  copied by the driver at the end of C9 and of C12 (C12 is the last item on the 8B's first
+  pod before C6 terminates it from outside the manager, which then cannot reach it), and
+  by the manager before it terminates a pod it can still reach. A copy is never known to
+  be complete (the pod ran on); C9 and C12 record each copy's files, sizes and sha256, and
+  a failed copy is a note, never a failure. C9's copy runs after C10 has ended, inside the
+  driver's wait for C9 (`manual_timeout_s` + 120 s): it is cut to what is left of that
+  wait less 30 s, and not made when too little is left, so it can never make C9 "did not
+  return". Only regular files are read (a link, FIFO or device in their place is refused
+  and named), each read bounded by its cap. Pods RunPod loses (C6's kill, C15's lease
+  end) are not copied by the manager; C15's pod's logs are not copied at all.
+- **The gateway's event-loop lag** (`loom_gateway.loop_lag`): one `event loop lag` log
+  line every 10 s with the p50, p95 and max of how late a 100 ms sleep woke, when the
+  worst tick ended, the process's CPU over the window and its garbage collections.
+
+What these read is the 8B's evidence for a cause; C10's verdict stays its pass rules'
+(§4). The sampler's 1 s `/metrics` scrape and its `nvidia-smi` loop run on the pod during
+C10 too. Its own CPU is recorded in each line; what its scrape costs vLLM's API server
+loop (which serves both of C10's paths) is not measured.
 
 **Load test (C10).** Open loop, Poisson arrivals, the Lab's workload, seed, windows and 3
 repetitions, so the 95% intervals are computed the Lab's way (bench's stats: geometric
@@ -529,7 +585,9 @@ own inputs, in this order:
    reason; a figure a rule needs missing on either path (a new-connection count, a
    loop-lag p99, on paid runs the cached prompt share): a rule that cannot be checked is
    never passed.
-4. Else pass.
+4. **Otherwise c2 without its per-request data makes the attempt not run** (§9 Q14): C10
+   is NOT RUN, never a pass, and not re-run (c2 adds no invalid trigger).
+5. Else pass.
 
 So a pass needs every rule passed on valid inputs and no product event: everything the old
 rule needed on the same data (the tests check it on 1,536 combinations of raw facts, and
@@ -542,7 +600,7 @@ change the pinned pod proxy bundle).
 
 The gateway path's generator runs in the `acceptance` container against
 `http://gateway:8080/v1`, so the Caddy hop (m3-d measures it) stays out of the gated
-figure. It shares the t4g.medium's 2
+figure; since §9 Q14 as a child process of the driver, not inside it. It shares the t4g.medium's 2
 vCPUs and 4 GiB with every service. A run where the client fell behind
 (`client_saturated_count` > 0, or send lag p99 above 50 ms) or the `acceptance` container
 sat at its CPU limit is invalid, not failed; the gateway at its CPU limit is a miss (§9
@@ -551,6 +609,78 @@ overhead histogram over each window; a missing stats sample makes the attempt in
 M2's `_tenant`, `m2_acceptance.py:98-125`) gets $20 of ledger credit (no real money) and
 raised limits (`Db.raise_limits`): the defaults (120 rpm and 16 in flight per org) refuse
 the 8B's 133 rpm and the 70B's ~60 streams in flight. The load uses about $2 of credit.
+
+**One client program on both paths (§9 Q14, c3).** Until 2026-12-09 the gateway path's
+open loop ran inside the driver's process, next to its observer threads (docker stats,
+metrics snapshots, the 1 s checkpoints), while the direct path's ran as its own process.
+Now both paths run `m4_c10_direct`, the same program, a new process for every
+repetition and preflight: the same bench open loop, the same transport
+(`TimingTransport`: when each request went on the wire, its headers, its first byte, its
+connection's TCP_INFO min_rtt), the same 60 s keep-alive and pool size, the same pacing
+(the arrival schedule from a `start_at_unix` the driver sets) and the same send-lag and
+loop-lag accounting. The gateway path's is the driver's child (`python -` with the
+program and its data on stdin, the tenant's key in the data, never in argv), with a 10 s
+start lead (the direct path keeps its 20 s: its program text goes through `docker exec`
+into another container); the lead is counted inside its repetition's 30 s overhead, so
+C10's planned length is unchanged (§6). The gateway path's invalid rules are the ones it
+had: its client's saturation and send lag, the `acceptance` container's CPU (the child
+is in that container's cgroup; under `rehearse --local` its CPU slices are added to the
+driver's), the docker-stats record; its CPU slices are recorded only. A client that fails
+or prints none of the figures the in-process generator always had fails C10, as that
+generator's crash did; it is never an invalid attempt (D3 adds no invalid trigger). So
+does a gateway client whose t0 came more than 0.5 s after its planned start: the window's
+observer (docker stats, the metrics snapshots behind (r) and (c)'s RTT term, the CPU and
+restart checks) is anchored to the planned start, and the in-process generator shared
+its t0, so the two could not drift apart before. The order, the windows, the observers
+and every other rule are unchanged.
+
+**Rule c2 (§9 Q14).** (b) compares TTFT p95s, which hold the engine's time; c2 compares
+the part of each request's TTFT outside the pod round trip. Per request: the client's
+TTFT (first content chunk minus the send) minus the pod round trip's first byte, timed
+from when the request went on the wire: on the gateway path the gateway's own
+`upstream_first_byte_ms` from its request log, joined by the request id the gateway
+answers with (`X-Loom-Request-Id`); on the direct path the direct client's first byte
+minus its wire time. The requests are those behind the client's TTFT p95 (not warm-up,
+ok, with a first token). Each repetition's exact p95 (bench `percentile`), combined over
+the repetitions as (b) combines TTFT p95s (bench `log_mean_ci`, geometric mean): gateway
+≤ direct + 10 ms. The log is read up to the window's end + the drain + 30 s, so a request
+sent in the window and settled in the drain is joined; the gateway split and (c)'s RTT
+samples keep the lines settled by the window's end + 30 s, as before. A request id not in
+that read is looked for once more in the same range 5 s later (Docker's log copier may
+lag): the same evidence read again, not a new measurement. The gateway path's preflight
+checks both halves of the join before any load: the client read the gateway's request id
+for each of its 3 streams, and each of those ids is in the gateway's log with its
+`upstream_first_byte_ms` (an unreadable log, or a release whose gateway does not log the
+field, fails C10 there, not after a paid load). c2's inputs'
+validity is (b)'s (the same clients, the same pairs): it adds a miss or nothing, never an
+invalid attempt; the tests check this over every combination of raw facts. A measured
+request without its value on either path (not in the gateway's log, no request id, no
+wire or first-byte time) makes c2 not run, and C10 NOT RUN. The report also records the
+other aggregation, every repetition's requests pooled into one p95 per path, as
+information only (not gated). In the rehearsal c2 is recorded, not gated, as (b); its
+data must be complete there too. Applied to the 8B session of 2026-12-09 (release
+24324b4) by `scripts/m4_c10_c2_stored_data.py`: its report holds no per-request client
+records, so c2's p95 form cannot be computed; the mean form (client TTFT mean minus pod
+first-byte mean, gateway minus direct) is 12.15 / 11.13 / 11.16 ms against 10, which is
+not c2's verdict. The FAIL of 24324b4 stands.
+
+**What C10 stores.** Beside the report, `c10/c10-<phase>-<UTC>.json.gz` in the
+acceptance directory (mode 0600; not `m4-*.json`, which the verdict reads as reports):
+every repetition's per-request rows on both paths (send, wire, headers, first byte, first
+token, last token, end, prompt, completion and cached tokens, status, HTTP status,
+warm-up, new connection, the request id: the gateway's on its path, the client's own on
+the direct path), in ms from the repetition's t0 (the transport's times converted with
+the open loop's t0 bounded from the sends, within µs), and the whole item's
+`docker stats` timeline of every container on the host (time-stamped CPU % and memory):
+the window observers' samples (one every 5 s in each measured window), and between
+repetitions (preflights, log reads) a sample every 5 s. A repetition holds the gap
+sampler from before its client starts until it exits (a gap sample in flight ends first):
+no `docker stats` runs in a repetition's start lead, warm-up or drain, and never two at
+once, so C10 adds no load to the box under test beyond the window observer's, as before
+2026-12-09. Those spans are listed in the file (`held`): not sampled, by design. No prompt, key or token. The report
+holds the file's name, sha256, size and counts; a failed write is noted and leaves the
+verdict as it is. Its size is estimated at about 1 MB uncompressed for the 8B's six
+repetitions (not measured yet).
 
 ## 6. Cost and cap
 
@@ -767,7 +897,9 @@ and (c) with no miss and no invalid input read "not measured: no Lab comparison 
 within 1%)": only their error rates were checked. (b) with no invalid input reads
 "recorded, not gated" (`gates.b` keeps its value, bound, `pass` and `gated: false`), or
 "not recorded: no TTFT on a path (not gated)" when a path had no TTFT and `gates.b` is
-absent. This "not measured" is a rule's label, not C10's "not measured" outcome (§4).
+absent. c2 (§9 Q14) is labelled as (b) in the rehearsal ("recorded, not gated"), and
+anywhere it could not be computed "not run: per-request data missing or not joined (never
+a pass)". This "not measured" is a rule's label, not C10's "not measured" outcome (§4).
 Labels only: the verdict, the exit code and the gates are as before, and a paid
 session's labels are unchanged (`m4_c10_judge.rule_labels`; PLAN.md, Decisions, "C10
 rehearsal labels (2026-12-08)").
@@ -845,15 +977,18 @@ lease writer's credentials stay in it: `m4_tls_ops.py` (C1-C3, C17: TLS probes, 
 signing, the proxy log read over SSH from a byte offset) and `m4_pod_checks.py` (C9, C12-C14,
 C16, C18: SSH to the pod with the pinned known_hosts, the proxy's and the manager's
 metrics, the lease record and prefix, RunPod's GPU runtime) and `m4_c10_direct.py` (C10's
-direct path: a repetition, the preflight, and the stop: the driver runs it on any exit
-during a direct repetition, a signal, the time box or a failed exec, since killing `docker
-exec` would leave the generator running; it also stops at its own deadline and on a stop marker, and
-signals only a process whose command line holds its run id); `m4_items_usage.py` and
+load client, both paths since §9 Q14: a repetition, the preflight, and the stop: the
+driver runs it on any exit during a repetition, a signal, the time box or a failed exec,
+since killing `docker exec` would leave the generator running; it also stops at its own
+deadline and on a stop marker, and signals only a process whose command line holds its
+run id; on the gateway path the driver runs the same program as its own child process); `m4_items_usage.py` and
 `m4_items_load.py` pipe their own small scripts (engine counters, lease record, the
 overhead probe, TCP connects, the pod's certificate). `SessionCtx.shared` keys beyond
 `m4_session`'s list: `c1_stream_usage` (C1 -> C4), `c10_rtt` (C10 -> C8),
 `c10_direct_rtt` (C10 -> C8: the direct path's raw min_rtt per window; `c10_windows` holds
-both paths' windows, for C9),
+both paths' windows, for C9), `c10_requests`, `c10_timeline` and `c10_oop_values` (C10's
+own: the per-request rows, the docker-stats timeline and c2's values, for its records
+file),
 `pod_engine_log_bytes` (C13 -> C12). C6 on the 70B sends `loom-poolmgr stop` once the
 manager has detected the loss (and on every exit path), not as soon as the stream ends as
 §4's table says: a stop drains the ready pod (`manager.py` `_admin_remove`), and a drained
@@ -973,9 +1108,12 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 ## 9. Open questions for the user
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
-2026-12-04 and decisions (10, 11) of 2026-12-05 added, and applied to §1-§8 above. The
-answers are the record; the questions as first asked follow them (8, 10 and 11 were the
-user's own decisions, not questions). Answer 3 was changed by decision 11.
+2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06 and
+decisions (13, 14) of 2026-12-09 added, and applied to §1-§8 above. The answers are the
+record; the questions as first asked follow them (8, 10 and 11 were the user's own
+decisions, not questions; 12 was asked in
+[m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 and 14 in the question form,
+so they are not in that list). Answer 3 was changed by decision 11.
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
    alarms stay live after M4.
@@ -1246,6 +1384,48 @@ user's own decisions, not questions). Answer 3 was changed by decision 11.
       Lowering the 70B's `cold_start_estimate_s` is not a fix: a real 70B cold start
       takes 5-13.5 min ([phase1-runpod-plan.md](phase1-runpod-plan.md) §11), so a cold
       wake would then be told to retry too soon.
+13. **Decided 2026-12-09 (D2): engine pause evidence, "Next full 8B session
+    (Recommended)".** After the 8B session on release 24324b4 failed C10 and C18
+    (2026-12-09 00:13Z to 01:23Z), with two engine pauses in gateway windows and no
+    engine log kept, the user chose, in the question form, about 09:25Z: the next gate
+    session runs on a release with a gateway fix (the measured cause, named before the
+    run) plus logging on the pod; no separate diagnostic pod run. If the pause comes
+    back, C10 fails again. Applied in §5 ("GPU (C9)", "Pod-side records"): the pod
+    sampler, the engine and proxy logs and the sampler's files copied to the box (by the
+    driver at the end of C9 and C12, by the manager before a termination it can reach),
+    the gateway's event-loop lag line, and C9's samples stamped after their SSH call as
+    well as before. They change no pass rule, no limit and no item's verdict, and they
+    do nothing to the stored data of the 24324b4 session (its FAIL of C10 and C18
+    stands). The gateway fix itself is a separate change.
+14. **Decided 2026-12-09 (about 09:25Z), after the 8B session on release 24324b4 failed
+    C10: C10's test (D3).** Chosen by the user in the question form, at the same time as
+    D2 (answer 13); the option label as given.
+    - **D3, the C10 test: "Both c3 and c2 (Recommended)".** c3: the gateway path's load
+      client runs as its own process, the same program as the direct path's. c2: an
+      extra rule next to (b), never replacing it: the time outside the pod round trip on
+      the gateway path must be within 10 ms of the direct path's at p95. Rules (a), (b)
+      and (c) stay as they are. Applied in §4 C10 and §5 ("One client program on both
+      paths", "Rule c2", "What C10 stores"): both are at least as strict as before. c3
+      adds no invalid trigger and changes none: the gateway path keeps its own invalid
+      rules (its client's saturation and send lag, the `acceptance` container's CPU, the
+      docker-stats record), and its client failing, printing no figure or starting more
+      than 0.5 s after its planned start fails C10. c2
+      adds a miss or nothing: its inputs' validity is (b)'s, and missing per-request data
+      makes it not run (C10 NOT RUN), never a pass and never a re-run. c2 combines the
+      repetitions as (b) does (the geometric mean of each repetition's p95); the other
+      aggregation, every request pooled into one p95 per path, is recorded only. Neither
+      is stricter in general: which one is depends on the data (a question for the
+      user, not decided here). On the stored data of the 24324b4 session c2's p95 form
+      cannot be computed (no per-request client records); the mean form is 12.15 /
+      11.13 / 11.16 ms against 10 (`scripts/m4_c10_c2_stored_data.py`), which is not a
+      c2 verdict. The FAIL of C10 (and of C18) on 24324b4 stands: nothing here touches
+      it.
+    - **What D2 (answer 13) means for C10.** The next gate session's gateway fix is for
+      the measured cause (the gateway path's time outside the pod round trip, 11.1-12.2
+      ms over the direct path's at the mean in every pair), named before the run as the
+      re-run rule asks. The engine pause's cause is not known; it may come back in that
+      session, and if it does, C10 fails again ((c) keeps counting it: it is on the
+      customer's path).
 
 The questions as first asked:
 

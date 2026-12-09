@@ -23,13 +23,16 @@ A pod's `proxy.log` outlives the pod (acceptance B20, docs/runbook-pod-ca.md "Wi
 mock backend"): `terminate` (the manager's drain or replacement, and `aclose` on the
 manager's shutdown) stops the proxy, appends the manager's own last line
 (`ARCHIVED_MARK`) and moves the file to `log_archive` as
-`<UTC time>-<pod id>-proxy.log`, before it deletes the pod's directory. `aclose` stops all
-pods at once, so the shutdown fits compose's `stop_grace_period` (60 s on the box). A
-manager killed before that (SIGKILL) leaves pod directories behind: the next manager,
-once it holds its lock, archives their logs ended by `LEFTOVER_MARK` instead
-(`archive_leftovers`), kept but not known to be complete. A file that cannot be archived
-keeps its directory. The archive keeps the newest `ARCHIVE_KEEP_FILES` files
-within `ARCHIVE_KEEP_BYTES` (the newest file always). In compose the archive is
+`<UTC time>-<pod id>-proxy.log`, before it deletes the pod's directory. Its `engine.log`
+goes the same way, the same moment, as `<UTC time>-<pod id>-engine.log` ended by
+`ENGINE_ARCHIVED_MARK` (M4 decision D2, 2026-12-09: a pod's engine log is kept as its
+proxy log is). `aclose` stops all pods at once, so the shutdown fits compose's
+`stop_grace_period` (60 s on the box). A manager killed before that (SIGKILL) leaves pod
+directories behind: the next manager, once it holds its lock, archives their logs ended
+by `LEFTOVER_MARK` (`ENGINE_LEFTOVER_MARK`) instead (`archive_leftovers`), kept but not
+known to be complete. A file that cannot be archived keeps its directory. The archive
+keeps, per kind, the newest `ARCHIVE_KEEP_FILES` files within `ARCHIVE_KEEP_BYTES` (the
+newest file always; `loom_poolmgr.podlogs`). In compose the archive is
 `$LOOM_POOLMGR_STATE_DIR/pod-logs`, on the box `/var/lib/loom/poolmgr/pod-logs` (a host
 directory: it survives the manager container's recreate).
 """
@@ -61,6 +64,14 @@ import httpx
 from loom_bench.providers.runpod_ssh import SSH_UNREACHABLE, ExecResult, SshTarget
 from loom_poolmgr import scripts
 from loom_poolmgr.bootstrap import PAYLOAD_FILES, SSH_PROBE, split_payload
+from loom_poolmgr.podlogs import (
+    ARCHIVE_KEEP_BYTES,
+    ARCHIVE_KEEP_FILES,
+    ENGINE_SUFFIX,
+    PROXY_SUFFIX,
+    log_stamp,
+    prune_archive,
+)
 from loom_poolmgr.provider import (
     POD_NAME_RE,
     Deployment,
@@ -78,9 +89,23 @@ ARCHIVED_MARK = "proxy stopped; log archived by the manager"
 # A pod directory left by a killed manager (`LocalServing.archive_leftovers`): kept, but
 # its proxy was never stopped by the manager, so the file is not known to be complete.
 LEFTOVER_MARK = "found at the manager's start; the manager did not stop this proxy"
-ARCHIVE_SUFFIX = "-proxy.log"
-ARCHIVE_KEEP_FILES = 200
-ARCHIVE_KEEP_BYTES = 256 * 1024 * 1024
+# The engine's log, the same way (M4 decision D2, 2026-12-09).
+ENGINE_ARCHIVED_MARK = "engine stopped; log archived by the manager"
+ENGINE_LEFTOVER_MARK = "found at the manager's start; the manager did not stop this engine"
+ARCHIVE_SUFFIX = PROXY_SUFFIX
+__all__ = [
+    "ARCHIVED_MARK",
+    "ARCHIVE_KEEP_BYTES",
+    "ARCHIVE_KEEP_FILES",
+    "ARCHIVE_SUFFIX",
+    "ENGINE_ARCHIVED_MARK",
+    "ENGINE_LEFTOVER_MARK",
+    "ENGINE_SUFFIX",
+    "LEFTOVER_MARK",
+    "LocalPodExec",
+    "LocalServing",
+    "prune_archive",
+]
 _HEREDOC_START = "<<'LOOM_RUN_EOF'\n"
 _HEREDOC_END = "\nLOOM_RUN_EOF\n"
 
@@ -248,20 +273,26 @@ class LocalServing:
             await asyncio.to_thread(_stop_all, procs)
         finally:
             pod.release_ports()  # the pod is dropped: its ports are no longer held
-        archived = await asyncio.to_thread(self._archive_proxy_log, pod)
+        archived = await asyncio.to_thread(self._archive_logs, pod)
         if archived:
             shutil.rmtree(pod.dir, ignore_errors=True)
         log.info("local pod %s terminated", pod_id)
 
-    def _archive_proxy_log(self, pod: _LocalPod) -> bool:
-        """Move the stopped pod's `proxy.log` into the archive, ended by the manager's
-        mark. False (the directory is kept) when it could not be."""
+    def _archive_logs(self, pod: _LocalPod) -> bool:
+        """Move the stopped pod's `proxy.log` and `engine.log` into the archive, each
+        ended by the manager's mark. False (the directory is kept) when either could not
+        be."""
         rc = None if pod.proxy is None else pod.proxy.returncode
         last = f"pod {pod.pod_id} ({pod.name}): proxy exit code {rc}; {ARCHIVED_MARK}"
-        return self._archive(pod.dir, pod.pod_id, last)
+        proxy = self._archive(pod.dir, pod.pod_id, last)
+        rc = None if pod.engine is None else pod.engine.returncode
+        last = f"pod {pod.pod_id} ({pod.name}): engine exit code {rc}; {ENGINE_ARCHIVED_MARK}"
+        engine = self._archive(pod.dir, pod.pod_id, last, kind="engine")
+        return proxy and engine
 
     def archive_leftovers(self) -> int:
-        """Archive the `proxy.log` of every pod directory this instance does not know:
+        """Archive the `proxy.log` and `engine.log` of every pod directory this instance
+        does not know (a directory holding either):
         pods of a manager killed before its shutdown archived them (compose's SIGKILL
         after `stop_grace_period`). Their proxies died with that manager's container,
         never stopped by it, so the file ends with `LEFTOVER_MARK`, never
@@ -274,19 +305,29 @@ class LocalServing:
             return 0  # no pods directory yet
         done = 0
         for d in dirs:
-            if d.name in self.pods or not (d / "proxy.log").exists():
+            if d.name in self.pods:
                 continue
-            if self._archive(d, d.name, f"pod {d.name}: {LEFTOVER_MARK}"):
+            # Either log: a directory an earlier pass half archived (its proxy.log moved,
+            # its engine.log not) is finished here, never left behind.
+            if not ((d / "proxy.log").exists() or (d / "engine.log").exists()):
+                continue
+            proxy = self._archive(d, d.name, f"pod {d.name}: {LEFTOVER_MARK}")
+            engine = self._archive(
+                d, d.name, f"pod {d.name}: {ENGINE_LEFTOVER_MARK}", kind="engine"
+            )
+            if proxy and engine:
                 shutil.rmtree(d, ignore_errors=True)
                 done += 1
         return done
 
-    def _archive(self, pod_dir: Path, pod_id: str, last: str) -> bool:
-        """Append `last` (the manager's line) to `pod_dir`'s `proxy.log` and move it into
-        the archive. False (the directory is kept) when it could not be."""
-        src = pod_dir / "proxy.log"
+    def _archive(self, pod_dir: Path, pod_id: str, last: str, *, kind: str = "proxy") -> bool:
+        """Append `last` (the manager's line) to `pod_dir`'s `<kind>.log` (`proxy`,
+        `engine`) and move it into the archive. False (the directory is kept) when it
+        could not be."""
+        src = pod_dir / f"{kind}.log"
+        suffix = ENGINE_SUFFIX if kind == "engine" else PROXY_SUFFIX
         if not src.exists():
-            return True  # never bootstrapped: no proxy ran
+            return True  # never bootstrapped: no proxy (engine) ran
         now = dt.datetime.now(dt.UTC)
         try:
             self.log_archive.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -296,23 +337,23 @@ class LocalServing:
                     f.seek(-1, os.SEEK_END)
                     if f.read(1) != b"\n":
                         f.write(b"\n")  # a line the proxy did not finish
-                stamp = now.strftime("%Y-%m-%d %H:%M:%S,") + f"{now.microsecond // 1000:03d}"
-                f.write(f"{stamp} INFO {__name__} {last}\n".encode())
+                f.write(f"{log_stamp(now)} INFO {__name__} {last}\n".encode())
                 f.flush()
                 os.fsync(f.fileno())
-            dest = self.log_archive / f"{now:%Y%m%dT%H%M%S}Z-{pod_id}{ARCHIVE_SUFFIX}"
+            dest = self.log_archive / f"{now:%Y%m%dT%H%M%S}Z-{pod_id}{suffix}"
             shutil.move(src, dest)  # a rename on one file system
             dest.chmod(0o600)
         except OSError as e:
             log.warning(
-                "local pod %s: proxy.log not archived (%s); its directory %s is kept",
+                "local pod %s: %s.log not archived (%s); its directory %s is kept",
                 pod_id,
+                kind,
                 e,
                 pod_dir,
             )
             return False
-        prune_archive(self.log_archive, keep=dest)
-        log.info("local pod %s: proxy log archived to %s", pod_id, dest)
+        prune_archive(self.log_archive, keep=dest, suffix=suffix)
+        log.info("local pod %s: %s log archived to %s", pod_id, kind, dest)
         return True
 
     def endpoints(self, pod: PodInfo) -> Endpoints | None:
@@ -331,44 +372,6 @@ class LocalServing:
         for pod_id, res in zip(ids, results, strict=True):
             if isinstance(res, BaseException):
                 log.warning("local pod %s: not terminated cleanly: %r", pod_id, res)
-
-
-def prune_archive(
-    archive: Path,
-    *,
-    keep: Path | None = None,
-    max_files: int = ARCHIVE_KEEP_FILES,
-    max_bytes: int = ARCHIVE_KEEP_BYTES,
-) -> list[Path]:
-    """Delete the oldest archived proxy logs (by name: the termination time comes first)
-    beyond `max_files` or `max_bytes`; `keep` (the file just archived) and the newest
-    file are never deleted. Returns the deleted files."""
-    try:
-        files = sorted(
-            (p for p in archive.iterdir() if p.name.endswith(ARCHIVE_SUFFIX) and p.is_file()),
-            key=lambda p: p.name,
-            reverse=True,
-        )
-    except OSError as e:
-        log.warning("proxy log archive %s not pruned: %s", archive, e)
-        return []
-    deleted: list[Path] = []
-    count = total = 0
-    for i, p in enumerate(files):
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
-        count += 1
-        total += size
-        if i == 0 or p == keep or (count <= max_files and total <= max_bytes):
-            continue
-        with contextlib.suppress(OSError):
-            p.unlink()
-            deleted.append(p)
-            count -= 1
-            total -= size
-    return deleted
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:

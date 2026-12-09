@@ -602,6 +602,40 @@ for a release without; `loom-m4-requests verify` checks them against their own m
 The Lab figures C10 is compared with are in the devstack image at their repository paths
 under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default).
 
+C10 since the user's decision D3 (2026-12-09; docs/phase1-m4-spec.md §5, §9 Q14): the
+gateway path's load client is a child process of the driver inside
+`loom-m4-acceptance` (`python - c10-gateway <run id>`, the same program the direct path
+pipes into the poolmgr container), so `ps` in that container shows it during a gateway
+repetition; stopping the driver stops it too (the driver writes its stop marker and
+SIGTERMs it, as it does the direct one). Rule c2 joins each gateway request to the
+gateway's `request` log line by its request id, so it needs the gateway container's log
+through `docker logs` for each window plus its drain. The gateway path's preflight looks
+up its 3 streams' request ids in that log before any load and fails C10 there if the log
+cannot be read or lacks `upstream_first_byte_ms`; a log that stops being readable later
+ends C10 NOT RUN, never a pass. The gateway client must start within 0.5 s of its planned
+start (10 s after the driver starts it), else C10 fails: on a slow box, check the
+rehearsal's `start_late_s` in each gateway repetition's record. Next to the report, the driver writes
+`/var/lib/loom/acceptance/c10/c10-<phase>-<UTC>.json.gz` (0600, gzipped JSON: every
+request's client times on both paths and a time-stamped `docker stats` timeline of every
+container over the whole of C10, except inside each repetition, where only the window
+observer's samples are taken; the spans are listed as `held`); the report's C10 numbers
+name it with its sha256 and
+size. Copy it off the box with the report; it holds request ids and times, no prompt,
+key or token.
+
+**The pod's own records** (spec §5 "Pod-side records", decision D2 of 2026-12-09; no gate
+reads them). On a release with them, a paid session leaves in
+`/var/lib/loom/poolmgr/pod-logs` (root, 0700; read it with a Run Command) the first pod's
+engine log, proxy log and sampler files as `<UTC time>Z-<pod id>-m4-c9-*` (copied when
+C10's windows end) and `-m4-c12-*` (just before C6 terminates that pod), and the files of
+any pod the manager itself terminated while it could reach it, as `<UTC time>Z-<pod
+id>-{engine,proxy,sampler,kernel}.log` and `-podstats.jsonl`. C9's and C12's report entries
+(`pod_logs`) list each copy's names, sizes and sha256: copy the files off the box the
+same day (the archive keeps per kind the newest 200 files within 256 MiB) and check them
+against those hashes. The gateway logs one `event loop lag` line every 10 s (`docker logs`
+of the gateway, with the request lines). A copy that failed is a note in the item, never
+its failure; it means that pod's evidence was not kept.
+
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS

@@ -21,6 +21,13 @@ over the 3 repetitions) on the gateway and direct paths:
   p95 of the direct connections' kernel min RTT, the smaller of the per-request and the
   per-connection figure); D TPOT p95 <= Lab high; D tok/s >= Lab low; errors <= 1%.
 - (b) the gateway's budget: G TTFT p95 <= D TTFT p95 + 10 ms.
+- (c2) next to (b), never instead of it (the user's decision D3, 2026-12-09): per request,
+  the time outside the pod round trip (client TTFT minus the pod round trip's first byte:
+  on the gateway path the gateway log's `upstream_first_byte_ms` joined by the request
+  id, on the direct path the direct client's own first byte), its exact p95 per
+  repetition, combined as (b) combines TTFT p95s: G2 <= D2 + 10 ms (`out_of_pod`,
+  `c2_figures`). Its inputs' validity is (b)'s. A measured request without its value
+  (not joined, a field missing) makes c2 "not run": never a pass, never re-run.
 - (r) connection reuse, per pair: the new gateway-to-pod connections in the gateway
   repetition's window exceed the direct repetition's by at most `reuse_slack`.
 
@@ -37,8 +44,9 @@ judged on its own inputs:
    `acceptance` container at its CPU limit, a missing measurement (a docker-stats sample,
    send-lag samples, the generator's CPU slices, a figure the direct script must print);
    and the like-for-like rules of the direct path (its generator, loop lag, cache share,
-   connections), which only judge (a), (b) and (r).
-4. Else pass.
+   connections), which only judge (a), (b), (c2) and (r).
+4. Else, c2 without its per-request data makes the attempt "not run" (C10 NOT RUN).
+5. Else pass.
 
 A (b) or (r) miss stands when its only invalid inputs make it easier to pass (a slow
 direct generator, a gateway with more cache hits, a direct path with more new
@@ -105,13 +113,136 @@ RULES = {
     "b": f"gateway TTFT p95 <= direct TTFT p95 + {GATEWAY_BUDGET_MS:g} ms",
     "r": f"per pair: gateway new upstream connections in the window <= direct's +"
     f" max({REUSE_SLACK_MIN}, {REUSE_SLACK_FRACTION:g} x requests)",
+    "c2": "next to (b), never instead of it (the user's decision D3, 2026-12-09): per"
+    " request, out of pod = client TTFT - the pod round trip's first byte (gateway path:"
+    " the gateway log's upstream_first_byte_ms joined by its request id; direct path: the"
+    " direct client's own first byte from the wire); each repetition's exact p95, combined"
+    " over the repetitions as (b) (geometric mean); gateway p95 <= direct p95 +"
+    f" {GATEWAY_BUDGET_MS:g} ms. A measured request (not warm-up, ok, with a first token)"
+    " without its value on either path: c2 not run, never a pass",
     "order": "product event (gateway CPU-bound, gateway restart or TLS reload, gateway"
     " metrics page unanswered, pod changed or missing, gateway 5xx > 1%) = miss; a rule"
     " missed on valid inputs = miss; any invalid input (test client: fell behind, send lag,"
     " acceptance at its CPU limit; missing measurement: stats sample, send lag, generator"
     " CPU slices, direct figures; direct-path like-for-like) = invalid, re-run once;"
+    " c2 not run (its per-request data missing) = not run, never re-run, C10 NOT RUN;"
     " else pass. A miss is a fail (§9 Q11)",
 }
+
+
+NOT_RUN = "not run"  # a rule's state and an attempt's verdict: c2 without its data
+C2_NOT_RUN = "not run: per-request data missing or not joined (never a pass)"
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def out_of_pod(
+    table: Any, first_byte_by_id: dict[str, float] | None, *, path: str
+) -> tuple[list[float], dict[str, Any]]:
+    """Rule c2's per-request values (ms) from a repetition's client rows
+    (`m4_c10_direct.REQUEST_FIELDS`): for each measured request (not warm-up, ok, with a
+    first token: the requests behind the client's TTFT p95) its client TTFT (first token
+    - send) minus the pod round trip's first byte, from the wire: on the gateway path the
+    gateway log's `upstream_first_byte_ms` for the row's request id (`first_byte_by_id`),
+    on the direct path the row's own first byte - wire. Returns the values and a record:
+    the population, the joined count, the missing ones by reason, the exact figures, and
+    `not_measured` (why c2 cannot use this repetition) when any measured request has no
+    value, or there is none."""
+    rec: dict[str, Any] = {"path": path}
+    fields = table.get("fields") if isinstance(table, dict) else None
+    rows = table.get("rows") if isinstance(table, dict) else None
+    need = ("status", "warmup", "sent_ms", "first_token_ms", "wire_ms", "first_byte_ms",
+            "x_request_id")  # fmt: skip
+    if not isinstance(fields, list) or not isinstance(rows, list):
+        rec["not_measured"] = "no per-request rows"
+        return [], rec
+    if any(f not in fields for f in need):
+        rec["not_measured"] = "the per-request rows lack a field c2 needs"
+        return [], rec
+    at = {f: fields.index(f) for f in need}
+    values: list[float] = []
+    population = 0
+    missing: Counter[str] = Counter()
+    for row in rows:
+        if not isinstance(row, list) or len(row) < len(fields):
+            missing["a short row"] += 1
+            continue
+
+        def get(f: str, row: list[Any] = row) -> Any:
+            return row[at[f]]
+
+        warmup = get("warmup")
+        if not isinstance(warmup, bool):  # not known to be outside the window: counted
+            population += 1
+            missing["no warm-up flag"] += 1
+            continue
+        if warmup or get("status") != "ok" or get("first_token_ms") is None:
+            continue
+        population += 1
+        sent, first_token = get("sent_ms"), get("first_token_ms")
+        if not (_num(sent) and _num(first_token)):
+            missing["no send or first-token time"] += 1
+            continue
+        if path == "gateway":
+            rid = get("x_request_id")
+            fb = (first_byte_by_id or {}).get(rid) if isinstance(rid, str) and rid else None
+            if not isinstance(rid, str) or not rid:
+                missing["no request id"] += 1
+                continue
+            if fb is None:
+                missing["not in the gateway's log"] += 1
+                continue
+        else:
+            wire, first = get("wire_ms"), get("first_byte_ms")
+            if not (_num(wire) and _num(first)):
+                missing["no wire or first-byte time"] += 1
+                continue
+            fb = float(first) - float(wire)
+        values.append(float(first_token) - float(sent) - float(fb))
+    rec.update(
+        population=population,
+        joined=len(values),
+        missing=sum(missing.values()),
+        missing_by_reason=dict(sorted(missing.items())),
+        ms=exact(values),
+    )
+    if missing:
+        why = ", ".join(f"{k}: {v}" for k, v in sorted(missing.items()))
+        rec["not_measured"] = (
+            f"{sum(missing.values())} of {population} measured requests have no value ({why})"
+        )
+    elif not values:
+        rec["not_measured"] = "no measured request with a first token"
+    return values, rec
+
+
+def c2_figures(
+    gws: dict[int, dict[str, Any]], directs: dict[int, dict[str, Any]]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
+    """Each path's combined c2 figure (bench `log_mean_ci` of the repetitions' exact p95s,
+    as (b) combines TTFT p95s), and the reasons c2 is not run (missing data)."""
+    why: list[str] = []
+    out: list[dict[str, Any] | None] = []
+    for name, reps in (("gateway", gws), ("direct", directs)):
+        p95s: list[float | None] = []
+        for rep_no in sorted(reps):
+            o = reps[rep_no].get("out_of_pod")
+            if not isinstance(o, dict):
+                why.append(f"rep {rep_no} ({name}): no out-of-pod record")
+                p95s.append(None)
+                continue
+            if o.get("not_measured"):
+                why.append(f"rep {rep_no} ({name}): {o['not_measured']}")
+            p95s.append((o.get("ms") or {}).get("p95"))
+        if not reps:
+            why.append(f"no {name} repetition")
+        e = estimate(p95s) if p95s else None
+        if e is None and p95s and not why:
+            why.append(f"{name}: a repetition's p95 is not positive")
+        out.append(e)
+    return out[0], out[1], why
 
 
 def reuse_slack(requests: int) -> int:
@@ -333,12 +464,18 @@ def rule_labels(
                 out[key] = LAB_NOT_COMPARED
     if not b_gated and out.get("b") == "pass":
         out["b"] = NOT_GATED if b_recorded else B_NOT_RECORDED
+    # c2 as (b): recorded, not gated, in the rehearsal; and never "pass" when not run.
+    if not b_gated and out.get("c2") == "pass":
+        out["c2"] = NOT_GATED
+    if out.get("c2") == NOT_RUN:
+        out["c2"] = C2_NOT_RUN
     return out
 
 
 def verdict(*, product: Sequence[str], rules: dict[str, str]) -> str:
     """§9 Q11: a product event is a miss; a rule missed on valid inputs is a miss; else
-    any invalid input makes the attempt invalid; else pass."""
+    any invalid input makes the attempt invalid; else a rule not run (c2 without its
+    per-request data) makes it not run (never a pass, never re-run); else pass."""
     if product:
         return "miss"
     states = set(rules.values())
@@ -346,6 +483,8 @@ def verdict(*, product: Sequence[str], rules: dict[str, str]) -> str:
         return "miss"
     if "invalid" in states:
         return "invalid"
+    if NOT_RUN in states:
+        return NOT_RUN
     return "pass"
 
 
@@ -481,14 +620,38 @@ def judge_attempt(
     # way, so (b)'s verdict is unknown: invalid, re-run once (§9 Q11, the test client).
     d_easier_b = [x for x in d_invalid if x.endswith(GEN_CPU_LIMIT_REASON)]
     d_unknown_b = [x for x in d_invalid if not x.endswith(GEN_CPU_LIMIT_REASON)]
+    # c2 (the user's decision D3, 2026-12-09), next to (b): the time outside the pod round
+    # trip, per request, at p95, gateway within 10 ms of direct. Its inputs' validity is
+    # (b)'s (the same clients on the same pairs), so it adds a miss or nothing: a c2 on
+    # an invalid input is invalid only where (b)'s inputs already make the attempt so.
+    # Missing per-request data: c2 not run (never a pass, never re-run).
+    c2_misses: list[str] = []
+    g2, d2, c2_missing = c2_figures(gws, directs)
+    if not c2_missing and g2 is not None and d2 is not None:
+        bound_c2 = float(d2["mean"]) + GATEWAY_BUDGET_MS
+        gate_c2, miss_c2 = _check("c2 gateway out-of-pod p95", g2, bound_c2, "<=")
+        gates["c2"] = {**gate_c2, "direct": d2["mean"], "gated": not rehearsal}
+        if miss_c2 and not rehearsal:
+            c2_misses.append(miss_c2)
+    else:
+        gates["c2"] = {"value": None, "pass": False, "gated": not rehearsal,
+                       "not_run": c2_missing or ["no figure"]}  # fmt: skip
+    c2_measured = "value" in gates["c2"] and gates["c2"]["value"] is not None
     rules = {
         "c": judged(c_misses, c_invalid),
         "r": judged(r_misses, r_invalid, r_easier),
         "a": judged(a_misses, d_invalid),
         "b": judged(b_misses, b_invalid + c_invalid + d_unknown_b, b_easier + d_easier_b),
+        "c2": (
+            judged(c2_misses, b_invalid + c_invalid + d_unknown_b, b_easier + d_easier_b)
+            if c2_measured
+            else NOT_RUN
+        ),
     }
     misses = list(product)
-    for key, found in (("c", c_misses), ("r", r_misses), ("a", a_misses), ("b", b_misses)):
+    for key, found in (
+        ("c", c_misses), ("r", r_misses), ("a", a_misses), ("b", b_misses), ("c2", c2_misses),
+    ):  # fmt: skip
         if rules[key] == "miss":
             misses += found
     invalid = c_invalid + d_invalid + r_invalid + b_invalid
@@ -507,7 +670,7 @@ def judge_attempt(
         misses=misses,
     )
     attempt["verdict"] = verdict(product=product, rules=rules)
-    if attempt["verdict"] == "pass" and invalid:
+    if attempt["verdict"] in ("pass", NOT_RUN) and invalid:
         attempt["verdict"] = "invalid"  # an attempt-level reason (never a pass on it)
     attempt["observations"] = observations(attempt, lab)
 
@@ -528,6 +691,14 @@ def observations(attempt: dict[str, Any], lab: Any) -> list[str]:
     if b and not b["pass"] and b["value"] is not None:
         over = b["value"] - b["bound"] + GATEWAY_BUDGET_MS
         out.append(f"(b): the gateway path's TTFT p95 is {over:.1f} ms over the direct path's")
+    c2 = gates.get("c2")
+    if c2 and c2.get("value") is not None and not c2["pass"]:
+        out.append(
+            "(c2): the gateway path's time outside the pod round trip (p95) is"
+            f" {c2['value'] - c2['direct']:.1f} ms over the direct path's"
+        )
+    elif c2 and c2.get("not_run"):
+        out.append(f"(c2) not run: {'; '.join(c2['not_run'][:5])}")
     for p in attempt.get("pairs") or []:
         out.append(
             f"rep {p['rep']}: new connections in the window: gateway upstream"
@@ -598,12 +769,18 @@ def gateway_log_split(
     stream: bool,
     window: tuple[dt.datetime, dt.datetime],
     rtt_sink: list[float] | None = None,
+    first_byte_sink: dict[str, float] | None = None,
+    settled_by: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Exact figures of the gateway's request lines for `model` whose request started
-    (`ts` - `latency_ms`) inside `window`: per field n, p50, p95, p99, mean, or "not
-    available". Counts and numbers only: never a line, an id or an org. `rtt_sink`, when
-    given, receives every such line's `upstream_min_rtt_us` in ms, streamed or not (the
-    raw samples behind (c)'s RTT term; kept in memory, never in the report)."""
+    (`ts` - `latency_ms`) inside `window` (and, with `settled_by`, settled by then): per
+    field n, p50, p95, p99, mean, or "not available". Counts and numbers only: never a
+    line, an id or an org. `rtt_sink`, when given, receives every such line's
+    `upstream_min_rtt_us` in ms, streamed or not (the raw samples behind (c)'s RTT term;
+    kept in memory, never in the report). `first_byte_sink`, when given, receives the
+    `upstream_first_byte_ms` of every request line of `model` with this `stream`, by its
+    `request_id`, whatever its times (rule c2 joins the client's rows to it; in memory,
+    never in the report)."""
     values: dict[str, list[float]] = {f: [] for f in LOG_FIELDS}
     n = 0
     new_conn = 0
@@ -619,9 +796,15 @@ def gateway_log_split(
             continue
         if doc.get("model") != model:
             continue
+        if first_byte_sink is not None and bool(doc.get("stream")) == stream:
+            rid, fb = doc.get("request_id"), doc.get("upstream_first_byte_ms")
+            if isinstance(rid, str) and isinstance(fb, int | float) and not isinstance(fb, bool):
+                first_byte_sink[rid] = float(fb)
         end = _ts(doc.get("ts"))
         lat = doc.get("latency_ms")
         if end is None or not isinstance(lat, int | float):
+            continue
+        if settled_by is not None and end > settled_by:
             continue
         start = end - dt.timedelta(milliseconds=float(lat))
         if not window[0] <= start < window[1]:
