@@ -50,7 +50,7 @@ from loom_devstack.acceptance import AcceptanceError, ItemResult, Report, say
 
 # ---------------------------------------------------------------------------- constants
 
-Phase = Literal["8b", "70b", "rehearse", "teardown"]
+Phase = Literal["8b", "70b", "rehearse", "teardown", "teardown-money"]
 PAID_PHASES: tuple[Phase, ...] = ("8b", "70b")
 MODEL_OF: dict[str, str] = {
     "8b": "qwen3-8b",
@@ -86,10 +86,11 @@ PLANNED_NA: dict[str, dict[str, str]] = {"70b": {"c15": "§4 C15: the 8B only"}}
 
 def expected_items(phase: str) -> frozenset[str]:
     """Every item a complete report of `phase` holds as PASS: the phase's items, plus
-    C14's renewal half in a paid session; `teardown` is C18 alone."""
+    C14's renewal half in a paid session; `teardown` and `teardown-money` (C18's money step,
+    made in an M4 mode before the switch to m3, §9 Q17) are C18 alone."""
     if phase == "rehearse":
         return REHEARSE_ITEMS
-    if phase == "teardown":
+    if phase in ("teardown", "teardown-money"):
         return frozenset({"c18"})
     return PAID_ITEMS[phase] | {RENEWAL}
 
@@ -169,6 +170,7 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
     "70b": Decimal("8.42"),
     "rehearse": Decimal("0"),  # the mock backend's pods cost nothing
     "teardown": Decimal("0"),
+    "teardown-money": Decimal("0"),
 }
 # §3 "Time boxes from the first create": 8B 157 min, 70B 135 min (§9 Q10: C10 runs each
 # repetition on two paths). Each holds the session's steps and one C10 re-run, with the
@@ -178,7 +180,13 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
 # planned at the worst, 13.5 min, and still varies). Its 8100 s and a 1200 s lease are
 # above the reaper's tail (9000 s), so `plan`'s 70B estimate is the box's, $21.75. The
 # rehearsal is free; its box only bounds a hung run.
-TIME_BOX_S: dict[str, float] = {"8b": 9420, "70b": 8100, "rehearse": 3600, "teardown": 3600}
+TIME_BOX_S: dict[str, float] = {
+    "8b": 9420,
+    "70b": 8100,
+    "rehearse": 3600,
+    "teardown": 3600,
+    "teardown-money": 3600,
+}
 MANUAL_TIMEOUT_S = 300.0  # §3: MANUAL steps in paid sessions wait at most 300 s
 NO_CAPACITY_WAIT_S = 1800.0  # §3: "waits up to 30 min with the manager's backoff"
 TRICKLE_EVERY_S = 60.0  # §3: "one short canaried request a minute"
@@ -234,6 +242,18 @@ class NotRun(Exception):
     """An item that did not run, with the reason (a MANUAL step's timeout, C19 left
     mid-rollover). The session goes on, but it does not pass: NOT RUN makes the report
     incomplete (`M4Report.passed` false, exit 4, §3, §7)."""
+
+
+# §4 C18, §9 Q16 and Q17 (the user's D7 and D8, 2026-12-09): an item whose own checks all
+# passed but whose verdict waits for a step made later (C18's console look at the billing
+# page, made once the page lists the hours RunPod billed; for the teardown also the late
+# re-read a day later; `loom-m4-acceptance c18-look`). Never a pass: the report is
+# incomplete (exit 4) until that step writes PASS or FAIL.
+PENDING = "PENDING"
+
+
+class Pending(Exception):
+    """Raised by an item whose verdict waits for a later step (status `PENDING`)."""
 
 
 # ---------------------------------------------------------------------------- the clock
@@ -900,6 +920,11 @@ class M4Report(Report):
         ]
 
     @property
+    def pending(self) -> list[str]:
+        """Items whose verdict waits for a later step (`PENDING`: C18's console look)."""
+        return [i.item for i in self.items if i.status == PENDING]
+
+    @property
     def missing(self) -> list[str]:
         """Items of the phase the report does not hold at all (an `--only` run, a stop)."""
         got = {i.item for i in self.items}
@@ -907,7 +932,7 @@ class M4Report(Report):
 
     @property
     def complete(self) -> bool:
-        return not self.missing and not self.not_run
+        return not self.missing and not self.not_run and not self.pending
 
     @property
     def failed(self) -> bool:
@@ -929,11 +954,11 @@ class M4Report(Report):
     @property
     def exit_code(self) -> int:
         """0 passed; 1 an item failed or a stop rule fired; 4 incomplete (an item NOT
-        RUN, an unplanned N/A or missing, and nothing failed)."""
+        RUN, PENDING, an unplanned N/A or missing, and nothing failed)."""
         if self.passed:
             return 0
         if self.failed or not all(
-            self._ok(i) or i.status in ("NOT RUN", "N/A") for i in self.items
+            self._ok(i) or i.status in ("NOT RUN", "N/A", PENDING) for i in self.items
         ):
             return 1
         return 4
@@ -956,9 +981,28 @@ class M4Report(Report):
             passed=self.passed,
             complete=self.complete,
             not_run=self.not_run,
+            pending=self.pending,
             missing=self.missing,
         )
         return doc
+
+    @classmethod
+    def judged(cls, doc: dict[str, Any]) -> M4Report:
+        """A written report's phase, items and stop read back, for its verdict (`passed`,
+        `complete`, `not_run`, `pending`, `missing`, `exit_code`): `c18-look` rewrites a
+        report and recomputes these from its items, never from the stored values."""
+        r = cls(str(doc.get("phase")), str(doc.get("model")))
+        r.items = [
+            ItemResult(
+                item=str(i.get("item")),
+                title=str(i.get("title") or ""),
+                status=str(i.get("status")),
+            )
+            for i in doc.get("items") or []
+            if isinstance(i, dict)
+        ]
+        r.stop = doc.get("stop")
+        return r
 
 
 # ---------------------------------------------------------------------------- the context
