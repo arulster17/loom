@@ -14,10 +14,16 @@ Cost. Measured on the PR's machine (an x86 laptop, Windows, CPython 3.12; not on
 the monitor's bookkeeping plus one trip through the loop is 2.2 µs a tick (2.2 million
 ticks of `sleep(0)` in 4.94 s of CPU). A timer sleep adds a timer-heap push and pop and,
 when the loop has nothing else to do, one `select` call; Windows' 15.6 ms timer and CPU
-clock could not resolve that part, so it is not measured. Estimated: under 20 µs a tick,
-so 10 ticks a second stay under 0.02% of one core, plus one log line every 10 s. It is
-always on: a cost that small cannot be told apart from a load test's run-to-run noise,
-and a switch would be one more setting in docs/phase1-contracts.md §2.
+clock could not resolve that part, so it is not measured. Estimated, not measured: under
+20 µs a tick, so 10 ticks a second stay under 0.02% of one core, plus one log line every
+10 s. The garbage-collection hook (`GcTimer` in `gc.callbacks`) runs twice per
+collection, generation 0 included: measured on the same machine, 0.69 µs per collection
+(200,000 `gc.collect(0)` calls, median of 7 runs: 0.068 µs without the hook, 0.760 µs
+with it). How many collections the gateway runs a second under C10's load is not known;
+each line's `gc_collections` gives it, so the hook's cost in a window is that count times
+about 0.7 µs (at 1,000 collections a second, 0.07% of one core). Neither part was
+measured on the box. It is always on: a switch would be one more setting in
+docs/phase1-contracts.md §2.
 """
 
 from __future__ import annotations

@@ -41,6 +41,11 @@ It writes one JSON object per line to `<out>/podstats.jsonl`:
   - `new_files`: every `WATCH_EVERY_S`, files under the watched directories (the
     engine's home and /tmp: compile caches) written since the last look: their count,
     bytes and the newest `WATCH_LIST` as `[mtime, size, path]`;
+  - the sampler's own cost, so a pause can be told apart from it: `self` (its CPU so far,
+    its ended children's, and its running nvidia-smi loop's ticks: `self_cost`), `slot`
+    (the line's scheduled time, monotonic: `next_slot`), `late_ms` (how late it woke for
+    the line: a starved sampler shows here) and `took_ms` (how long the line took to
+    gather);
 - a `stop` line when the engine is gone (the sampler then exits) or on SIGTERM.
 
 Bounded: past `max_bytes` the file becomes `podstats.jsonl.1` (the one before is
@@ -720,7 +725,37 @@ def sample(
     files = watch.take()
     if files is not None:
         line["new_files"] = files
+    line["self"] = self_cost(gpu)
     return line
+
+
+def self_cost(gpu: GpuReader, proc: str = "/proc") -> dict[str, Any]:
+    """The sampler's own CPU so far, so its share of the pod's CPU (and of the cgroup's
+    quota, `cg_cpu`) can be told apart from the engine's: `cpu_s` its own threads (user +
+    system), `children_cpu_s` its ended children (the field-set probes, nvidia-smi loops
+    that were restarted), `smi_ticks` the running nvidia-smi loop's utime + stime (clock
+    ticks, `clk_tck` in the start line; None when none runs)."""
+    t = os.times()
+    smi_ticks = None
+    p = gpu.proc
+    if p is not None:
+        text = read(f"{proc}/{p.pid}/stat")
+        got = None if text is None else parse_proc_stat(text)
+        if got is not None:
+            smi_ticks = got[3]
+    return {
+        "cpu_s": round(t.user + t.system, 3),
+        "children_cpu_s": round(t.children_user + t.children_system, 3),
+        "smi_ticks": smi_ticks,
+    }
+
+
+def next_slot(slot: float, now: float, every: float = EVERY_S) -> float:
+    """The next line's scheduled time (monotonic) after the line scheduled at `slot`,
+    written at `now`: a second on; when that is already past, a second from `now`. So two
+    lines are always scheduled at least `every` apart: never a burst after a late line."""
+    nxt = slot + every
+    return nxt if nxt > now else now + every
 
 
 def start_line(engine_pid: int, port: int, cg: dict[str, str], max_bytes: int) -> dict[str, Any]:
@@ -776,15 +811,21 @@ def run(
     procs = Procs(engine_pid)  # the engine leads its session (setsid)
     out.write(start_line(engine_pid, port, cg, max_bytes))
     why = "stopped"
-    next_at = time.monotonic()
+    slot = time.monotonic()
     fields_said = names_said = False
     try:
         while not stop.is_set():
             if not alive(engine_pid):
                 why = "the engine is gone"
                 break
+            woke = time.monotonic()
             try:
                 line = sample(cg, gpu, metrics, procs, watch)
+                # The line's scheduled time (monotonic), how late the sampler woke for it
+                # (a starved sampler shows here) and how long the line took to gather.
+                line["slot"] = round(slot, 3)
+                line["late_ms"] = round((woke - slot) * 1000, 1)
+                line["took_ms"] = round((time.monotonic() - woke) * 1000, 1)
                 if not fields_said and gpu.fields is not None and line["gpu"]:
                     line["smi_fields"] = list(gpu.fields)
                     line["smi_persistence"] = gpu.persistence
@@ -795,11 +836,9 @@ def run(
                 out.write(line)
             except OSError as e:
                 complain("write", e)
-            next_at += EVERY_S
             now = time.monotonic()
-            if next_at <= now:
-                next_at = now + EVERY_S  # late: the next line a second on, never a burst
-            stop.wait(next_at - now)
+            slot = next_slot(slot, now)
+            stop.wait(slot - now)
     finally:
         gpu.stop()
         metrics.stopping.set()

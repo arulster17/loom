@@ -7,7 +7,8 @@ and retention; `loom_poolmgr.local`, `loom_poolmgr.podlogs`).
   unchanged (`test_poolmgr_b20_proxy_log_archive.py`).
 - A pod directory a killed manager left: both logs archived, the engine's ended by
   `ENGINE_LEFTOVER_MARK`, never `ENGINE_ARCHIVED_MARK`.
-- An engine log that cannot be archived keeps the pod's directory.
+- An engine log that cannot be archived keeps the pod's directory; the next manager
+  finishes a directory left half archived (its engine.log alone).
 - Retention per kind: engine logs never push out proxy logs.
 """
 
@@ -105,6 +106,28 @@ def test_leftover_engine_logs_are_archived_as_not_stopped(tmp_path: Path) -> Non
     text = copy.read_text()
     assert text.startswith("INFO: started\n")
     assert ENGINE_LEFTOVER_MARK in text.splitlines()[-1] and ENGINE_ARCHIVED_MARK not in text
+
+
+def test_a_half_archived_leftover_directory_is_finished(tmp_path: Path) -> None:
+    """A directory whose proxy.log an earlier pass archived but whose engine.log it could
+    not: the next manager archives the engine log and removes the directory."""
+    local = local_serving(tmp_path)
+    left = tmp_path / "pods" / "local0123456789ac"
+    left.mkdir(parents=True)
+    (left / "engine.log").write_bytes(b"INFO: started\n")
+    assert local.archive_leftovers() == 1
+    assert not left.exists()
+    [copy] = sorted(local.log_archive.glob(f"*{ENGINE_SUFFIX}"))
+    assert ENGINE_LEFTOVER_MARK in copy.read_text().splitlines()[-1]
+    assert list(local.log_archive.glob(f"*{ARCHIVE_SUFFIX}")) == []
+
+
+def test_a_leftover_directory_without_either_log_is_left_alone(tmp_path: Path) -> None:
+    local = local_serving(tmp_path)
+    left = tmp_path / "pods" / "local0123456789ad"
+    left.mkdir(parents=True)
+    assert local.archive_leftovers() == 0
+    assert left.exists()
 
 
 async def test_engine_logs_never_push_out_proxy_logs(tmp_path: Path) -> None:

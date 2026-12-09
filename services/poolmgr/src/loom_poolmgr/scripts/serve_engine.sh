@@ -478,8 +478,16 @@ stage engine_started
 # when the engine does. Its directory is the engine uid's; its stderr goes to
 # sampler.log, root's. Nothing here may fail or hold the start: every step is allowed to
 # fail, and the start goes on (the line `loom-sys sampler` says what happened).
+sampler_pid=""
 start_sampler() {
   local dir="$LOG_DIR/podstats" prio=(nice -n 19) src
+  # The engine uid passes through LOG_DIR to its own directory, whatever made LOG_DIR
+  # first and with what umask (`install -d` re-modes one that exists; its files keep
+  # their own modes).
+  install -d -m 0755 -o root -g root "$LOG_DIR" 2>/dev/null || {
+    sysinfo sampler "none: cannot open $LOG_DIR to the engine uid"
+    return 0
+  }
   install -d -m 0755 -o "$ENGINE_UID" -g "$ENGINE_UID" "$dir" 2>/dev/null || {
     sysinfo sampler "none: cannot make $dir"
     return 0
@@ -493,7 +501,8 @@ start_sampler() {
     --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$src" \
     --engine-pid "$engine_pid" --port "$PORT" --out "$dir" --watch "$ENGINE_HOME,/tmp" \
     >>"$LOG_DIR/sampler.log" 2>&1 </dev/null &
-  sysinfo sampler "started $!"
+  sampler_pid=$!
+  sysinfo sampler "started $sampler_pid"
 }
 start_sampler || true
 
@@ -580,3 +589,12 @@ if [ "${#scan[@]}" -gt 0 ] && [ "${#rp_value}" -ge 8 ]; then
 fi
 rp_value=""
 sysinfo engine_isolation ok
+# Information only (never fails the start): whether the sampler still runs now that the
+# engine has served its first token (a sampler that died at once printed `started` too).
+if [ -n "$sampler_pid" ]; then
+  if kill -0 "$sampler_pid" 2>/dev/null; then
+    sysinfo sampler_alive yes
+  else
+    sysinfo sampler_alive "no: exited (see $LOG_DIR/sampler.log)"
+  fi
+fi

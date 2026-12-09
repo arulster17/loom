@@ -32,7 +32,10 @@ The kinds (`POD_FILES`), each with its suffix, its files on the pod and what is 
 Retention is per kind, as for the proxy logs: the newest `ARCHIVE_KEEP_FILES` files within
 `ARCHIVE_KEEP_BYTES`, the newest file always kept. On the wire each file is gzip'd and
 base64'd on one line; the engine uid's files (the sampler's) are read as that uid, so a
-link it planted never makes root copy a file it could not read itself.
+link it planted never makes root copy a file it could not read itself; only regular files
+are read (a link, FIFO or device is `refused`, a problem in the mark), and every read is
+bounded by `head -c` at its cap, so the fetch's output stays under the caps' sum (about
+130 MiB before gzip) whatever the files turn into.
 """
 
 from __future__ import annotations
@@ -92,29 +95,41 @@ POD_FILES: tuple[PodFile, ...] = (
 ENGINE_UID = 10003  # bootstrap.ENGINE_UID (imported there from here would be circular)
 
 # Runs on the pod as root (`bash -s`). Per file: `loom-log <kind> <path> <size>` and the
-# next line the kept bytes, gzip'd and base64'd, or `loom-log-missing <kind> <path>`. A
-# file over its cap keeps its head and its tail around a `[loom: <n> bytes cut here]` line.
+# next line the kept bytes, gzip'd and base64'd, or `loom-log-missing <kind> <path>`, or
+# `loom-log-refused <kind> <path>` for anything but a regular file (a link, a FIFO, a
+# device: the engine uid owns the podstats directory and could put one there). A file
+# over its cap keeps its head and its tail around a `[loom: <n> bytes cut here]` line.
+# Every read goes through `head -c`, so what is sent per file is bounded by its cap
+# whatever the file turns into after `stat` (the output's bound never depends on the
+# file's owner).
 _FETCH_HEAD = r"""set -u
 as_root() { "$@"; }
 as_engine() {
   setpriv --reuid=@ENGINE_UID@ --regid=@ENGINE_UID@ --clear-groups --no-new-privs "$@"
 }
 one() {
-  local kind=$1 cap=$2 head=$3 run=$4 f=$5 size
-  if ! size=$("$run" stat -c %s -- "$f" 2>/dev/null); then
+  local kind=$1 cap=$2 head=$3 run=$4 f=$5 st size
+  if ! st=$("$run" stat -c '%F:%s' -- "$f" 2>/dev/null); then
     echo "loom-log-missing $kind $f"
     return 0
   fi
+  case "$st" in
+    "regular file:"* | "regular empty file:"*) size=${st##*:} ;;
+    *)
+      echo "loom-log-refused $kind $f"
+      return 0
+      ;;
+  esac
   echo "loom-log $kind $f $size"
   {
     if [ "$size" -le "$cap" ]; then
-      "$run" cat -- "$f"
+      "$run" head -c "$cap" -- "$f"
     else
       [ "$head" -le 0 ] || "$run" head -c "$head" -- "$f"
       printf '\n[loom: %s bytes cut here]\n' "$((size - cap))"
-      "$run" tail -c "$((cap - head))" -- "$f"
+      "$run" tail -c "$((cap - head))" -- "$f" | head -c "$((cap - head))"
     fi
-  } 2>/dev/null | gzip -1 -c | base64 -w 0
+  } 2>/dev/null | head -c "$((cap + 64))" | gzip -1 -c | base64 -w 0
   echo
 }
 kernel() {
@@ -177,6 +192,10 @@ def parse_fetch(stdout: str) -> tuple[dict[str, KindLog], bool]:
         parts = line.split(" ", 3)
         if parts[0] == "loom-log-missing" and len(parts) >= 3:
             out.setdefault(parts[1], KindLog()).files.append((parts[2], None))
+        elif parts[0] == "loom-log-refused" and len(parts) >= 3:
+            entry = out.setdefault(parts[1], KindLog())
+            entry.files.append((parts[2], None))
+            entry.problems.append(f"{parts[2]}: not a regular file, not read")
         elif parts[0] == "loom-log" and len(parts) == 4:
             kind, path = parts[1], parts[2]
             entry = out.setdefault(kind, KindLog())

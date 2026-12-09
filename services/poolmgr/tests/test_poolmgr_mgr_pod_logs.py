@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,15 @@ from poolmgr_fakes import (
     step,
     tick,
     unique_model_id,
+    wait_until,
 )
 
 from loom_platform.pool import wake_key
 from loom_platform.testing import pg_url, redis_client  # noqa: F401
 from loom_poolmgr import podlogs
 from loom_poolmgr.manager import PoolManager
+
+WAIT_S = 30.0  # a bound for a broken fetch; each wait ends on what it waits for
 
 
 async def row_of(env: FakeServing, pod: FakePod) -> dict[str, Any]:
@@ -57,10 +61,29 @@ async def ready(
     return manager, pod
 
 
+def logs_task(manager: PoolManager, pod: FakePod) -> asyncio.Task[None] | None:
+    """The manager's fetch of `pod`'s logs, once started (None: not started, or the row
+    is gone)."""
+    for p in manager._pods.values():
+        if p.pod_id == pod.pod_id:
+            return p.logs_task
+    return None
+
+
+async def fetch_ended(manager: PoolManager, pod: FakePod) -> None:
+    """Wait for the fetch task itself (no real time is assumed): its SSH answer, the
+    archive written in a thread."""
+    task = logs_task(manager, pod)
+    if task is not None and not task.done():
+        await asyncio.wait({task}, timeout=WAIT_S)
+        assert task.done(), f"the log fetch of {pod.pod_id} did not end in {WAIT_S} s"
+
+
 async def drain_until_gone(env: FakeServing, manager: PoolManager, pod: FakePod) -> None:
     await env.admin({"op": "drain", "pod_id": pod.pod_id})
     for _ in range(30):
         await step(manager, env.clock, advance=1)
+        await fetch_ended(manager, pod)  # started by this tick: the next one terminates
         if not env.runpod.has(pod.pod_id):
             return
     raise AssertionError(f"pod {pod.pod_id} was never terminated")
@@ -95,15 +118,20 @@ async def test_a_held_fetch_never_holds_the_tick_and_delays_only_that_terminatio
     await env.admin({"op": "drain", "pod_id": pod.pod_id})
     for _ in range(10):
         await step(manager, env.clock, advance=1)  # each tick returns: nothing waits
-        if fetches(env, pod):
+        if logs_task(manager, pod) is not None:
             break
-    assert fetches(env, pod) == 1
+    task = logs_task(manager, pod)
+    assert task is not None
+    # The fetch reaches the pod and is held there (the fake waits for `release_logs`).
+    await wait_until(lambda: fetches(env, pod) == 1, timeout_s=WAIT_S)
     for _ in range(3):
         await step(manager, env.clock, advance=1)
+    assert not task.done()
     assert env.runpod.has(pod.pod_id) and env.runpod.terminate_requests(pod.pod_id) == 0
     assert not any(r.id == pod.pod_id for r in (await env.pool(pod.model)).replicas)
     assert (await row_of(env, pod))["state"] == "draining"
     env.pods.release_logs(pod.pod_id)
+    await fetch_ended(manager, pod)
     for _ in range(10):
         await step(manager, env.clock, advance=1)
         if not env.runpod.has(pod.pod_id):

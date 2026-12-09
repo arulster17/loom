@@ -42,7 +42,8 @@ The kinds of call (a fake must answer each; the order is at the end):
    secrets. Success: rc 0; stdout carries `loom-stage <name> <epoch>` lines
    (`weights_ready`, `engine_started`, `engine_healthy`, `first_token`, plus
    serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`
-   (and `loom-sys sampler started <pid>` or `loom-sys sampler none: <why>`: information).
+   (and `loom-sys sampler started <pid>` or `loom-sys sampler none: <why>`, then
+   `loom-sys sampler_alive yes` or `no: <why>`: information).
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.

@@ -37,7 +37,9 @@ from loom_devstack.m4_session import (
     Lead,
     PodRow,
     SessionCtx,
+    SessionStop,
     billed_micros,
+    companion_join_s,
     usd,
     usd_micros,
 )
@@ -72,8 +74,15 @@ PLAN_COLD_START_S: dict[str, dict[str, tuple[float, float]]] = {
 
 # C9 (§4, §5): nvidia-smi every 5 s, RunPod's runtime every 15 s.
 SMI_EVERY_S = 5.0
-# The pod-log copy (`snapshot_pod_logs`): its SSH call at most this long.
+# The pod-log copy (`snapshot_pod_logs`): its SSH call at most this long; the container
+# call around it at most `POD_LOGS_EXEC_EXTRA_S` longer. C9's copy runs after C10 has
+# ended, inside the driver's wait for C9 (`companion_join_s`): it is cut to what is left
+# of that wait less `POD_LOGS_MARGIN_S`, and not made when under `POD_LOGS_MIN_S` of SSH
+# time would be left, so a slow copy can never make C9 "did not return".
 POD_LOGS_TIMEOUT_S = 180.0
+POD_LOGS_EXEC_EXTRA_S = 60.0
+POD_LOGS_MARGIN_S = 30.0
+POD_LOGS_MIN_S = 20.0
 API_EVERY_S = 15.0
 API_FAILURES_TO_GIVE_UP = 3
 # C14: the renewal half polls the lease file this often.
@@ -195,18 +204,45 @@ def secs(a: dt.datetime | None, b: dt.datetime | None) -> float | None:
     return None if a is None or b is None else round((b - a).total_seconds(), 1)
 
 
-def snapshot_pod_logs(ctx: SessionCtx, row: PodRow, label: str) -> dict[str, Any]:
+def pod_logs_timeout(budget_s: float | None) -> float | None:
+    """The copy's SSH timeout within `budget_s` (the time it may take in all; None: no
+    limit but its own), so the copy's container call (`POD_LOGS_EXEC_EXTRA_S` over the
+    SSH call) ends `POD_LOGS_MARGIN_S` before the budget does. None when less than
+    `POD_LOGS_MIN_S` would be left: the copy is then not made."""
+    if budget_s is None:
+        return POD_LOGS_TIMEOUT_S
+    left = budget_s - POD_LOGS_MARGIN_S - POD_LOGS_EXEC_EXTRA_S
+    if left < POD_LOGS_MIN_S:
+        return None
+    return min(POD_LOGS_TIMEOUT_S, left)
+
+
+def snapshot_pod_logs(
+    ctx: SessionCtx, row: PodRow, label: str, *, budget_s: float | None = None
+) -> dict[str, Any]:
     """The pod's engine log, proxy log and sampler files copied into the box's pod-log
-    archive (module docstring; `m4_pod_checks pod-logs`) as `<UTC>Z-<pod id>-m4-<label>-*`.
-    Never raises: what to record (`fetched`, the files, the problems)."""
+    archive (module docstring; `m4_pod_checks pod-logs`) as `<UTC>Z-<pod id>-m4-<label>-*`,
+    all within `budget_s` when given (`pod_logs_timeout`). Never raises but for a stop
+    (`SessionStop`): what to record (`fetched`, the files, the problems)."""
     at = ctx.clock.now()
+    timeout_s = pod_logs_timeout(budget_s)
+    if timeout_s is None:
+        return {
+            "at": at.isoformat(),
+            "fetched": False,
+            "error": f"not made: {budget_s:.0f} s left, under the copy's least "
+            f"{POD_LOGS_MIN_S + POD_LOGS_EXEC_EXTRA_S + POD_LOGS_MARGIN_S:.0f} s",
+        }
     try:
-        data = {**target(row), "label": label, "timeout_s": POD_LOGS_TIMEOUT_S}
-        r = probe(ctx, "pod-logs", data, timeout=POD_LOGS_TIMEOUT_S + 60)
+        data = {**target(row), "label": label, "timeout_s": timeout_s}
+        r = probe(ctx, "pod-logs", data, timeout=timeout_s + POD_LOGS_EXEC_EXTRA_S)
+    except SessionStop:
+        raise
     except Exception as e:
         return {"at": at.isoformat(), "fetched": False, "error": f"{type(e).__name__}: {e}"[:300]}
     out: dict[str, Any] = {
         "at": at.isoformat(),
+        "timeout_s": timeout_s,
         "took_s": round((ctx.clock.now() - at).total_seconds(), 1),
         "fetched": r.get("rc") == 0 and bool(r.get("files")),
         "files": list(r.get("files") or []),
@@ -338,13 +374,15 @@ def c7(ctx: SessionCtx, res: ItemResult) -> None:
 def smi_script() -> str:
     """C9's pod script: the bench's nvidia-smi query between two stamps of the pod's own
     clock (M4 D2), `loom-t0 <epoch>` and `loom-t1 <epoch>`, which `split_stamps` takes off
-    before the query's lines are parsed."""
+    before the query's lines are parsed. The script exits with nvidia-smi's own status,
+    so a failed nvidia-smi is a failed call (`pod_sh` raises: an error, no sample), as it
+    was before the stamps."""
     from loom_bench.metrics.gpu import NVIDIA_SMI_ARGS
 
     return (
         'echo "loom-t0 $(date +%s.%N)"\n'
         + shlex.join(NVIDIA_SMI_ARGS)
-        + '\necho "loom-t1 $(date +%s.%N)"\n'
+        + '\nrc=$?\necho "loom-t1 $(date +%s.%N)"\nexit "$rc"\n'
     )
 
 
@@ -415,6 +453,7 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         except Exception as e:
             res.notes.append(f"nvidia-smi topo -m: {type(e).__name__}: {e}"[:300])
     next_smi = next_api = t0
+    not_done_at = t0
     while True:
         now = ctx.clock.monotonic()
         if now >= next_smi:
@@ -449,8 +488,10 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
                 if api_state["failures"] >= API_FAILURES_TO_GIVE_UP and not api:
                     api_state["available"] = False
             next_api = max(next_api + API_EVERY_S, ctx.clock.monotonic())
+        checked = ctx.clock.monotonic()
         if lead.done.is_set() or (lead.standalone and len({a for a, _, _ in smi}) >= 3):
             break
+        not_done_at = checked  # C10 had not ended by then
         wake_at = next_smi if api_state["available"] is False else min(next_smi, next_api)
         ctx.sleep(max(0.0, min(wake_at - ctx.clock.monotonic(), SMI_EVERY_S)))
     windows = list(ctx.shared.get("c10_windows") or [])
@@ -545,8 +586,15 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
             "RunPod's runtime.gpus is not available (recorded, not gated): "
             f"{api_state['error'] or 'no answer'}"
         )
-    # C10's windows are over: the pod's logs while they ran (information only).
-    note_pod_logs(res, snapshot_pod_logs(ctx, row, "c9"))
+    # C10's windows are over: the pod's logs while they ran (information only). C10 ended
+    # after `not_done_at`, so the driver waits for C9 at least until then plus
+    # `companion_join_s`: the copy fits in what is left of that (`pod_logs_timeout`).
+    budget = None
+    if not lead.standalone:
+        budget = not_done_at + companion_join_s(ctx.manual_timeout_s) - ctx.clock.monotonic()
+    snap = snapshot_pod_logs(ctx, row, "c9", budget_s=budget)
+    snap["budget_s"] = None if budget is None else round(budget, 1)
+    note_pod_logs(res, snap)
     check(smi, "no nvidia-smi sample parsed")
     if row.gpu_count:
         check(

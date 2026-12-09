@@ -694,6 +694,8 @@ def test_the_checks_as_each_uid_fail_the_start_and_name_the_path(pod: Pod) -> No
 
 def test_the_sampler_runs_as_loomengine_niced_and_writes_a_line_a_second(pod: Pod) -> None:
     assert re.search(r"^loom-sys sampler started \d+$", pod.engine.out, re.M), pod.engine.out
+    # Still running once the engine served its first token (checked by serve_engine).
+    assert "loom-sys sampler_alive yes" in pod.engine.out.splitlines(), pod.engine.out
     assert pod.sampler.get("sampler_uid") == [str(bootstrap.ENGINE_UID)], pod.sampler
     assert pod.sampler.get("sampler_nice") == ["19"], pod.sampler
     assert pod.modes(pod.sampler) == {
@@ -710,6 +712,8 @@ def test_the_sampler_runs_as_loomengine_niced_and_writes_a_line_a_second(pod: Po
     assert row["vllm"] == {"num_requests_running": 0.0, "kv_cache_usage_perc": 0.0}
     assert row["cg_cpu"] is not None and "nr_throttled" in row["cg_cpu"], row
     assert [p[1] for p in row["procs"]] == ["engine-standin"], row["procs"]
+    # The sampler's own cost, apart from the engine's (its session is not the engine's).
+    assert row["self"]["cpu_s"] >= 0 and "smi_ticks" in row["self"], row["self"]
     # The engine's threads, with their run-queue counters (schedstat), listed when new.
     threads = [t for x in lines if x["kind"] == "s" for t in x["threads"]]
     assert any(t[2] == "engine-standin" and t[5] >= 0 for t in threads), threads[:5]

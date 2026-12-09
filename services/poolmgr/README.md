@@ -96,12 +96,16 @@ how many bytes were kept (`loom_poolmgr.podlogs`: the engine log keeps its first
 and last 30 MiB, the proxy log 1 and 15 MiB). The fetch is a task the tick never waits
 for; it takes at most 60 s (`POD_LOGS_TIMEOUT_S`), and until it ends the pod's
 termination waits. The M4 driver makes the same copies at the end of C9 and C12, named
-`<UTC time>Z-<pod id>-m4-c9-...` and `-m4-c12-...`.
+`<UTC time>Z-<pod id>-m4-c9-...` and `-m4-c12-...`. Only regular files are read: a link,
+FIFO or device where a log should be is refused (`loom-log-refused`, a problem in the
+mark), and every read is bounded by `head -c` at its cap, so the output never depends on
+what the engine uid put in its own directory.
 
 **The pod sampler** (`scripts/pod_sampler.py`, M4 D2). serve_engine starts it next to
 the engine, as `loomengine`, `nice -n 19` (and `ionice -c 3`), in its own session; it
 exits when the engine does and never fails the start (`loom-sys sampler started <pid>` or
-`loom-sys sampler none: <why>`). Once a second it writes one JSON line to
+`loom-sys sampler none: <why>`; after the first token, `loom-sys sampler_alive yes` or
+`no: ...`). Once a second it writes one JSON line to
 `/var/log/loom/podstats/podstats.jsonl`: every line one long-running
 `nvidia-smi --query-gpu=... -lms 1000` printed since the last (per GPU utilisation,
 memory, temperature, power, SM and memory clocks, pstate, the clock event reasons
@@ -114,9 +118,12 @@ and load, each engine process's CPU ticks, state, threads, memory and major faul
 threads that ran, waited or changed (`schedstat`: time on CPU and waiting to run), and
 every 5 s the files written under the engine's home and /tmp (compile caches). Its first
 lines also give the CPU quota and set, the GPUs' persistence mode and every `vllm:` metric
-name. Past 32 MiB the file becomes `podstats.jsonl.1` (the older one dropped). Nothing is
-fsynced. It reads `/metrics` once a second over loopback, which vLLM answers on its API
-server's event loop; that cost is not measured.
+name. Each line also gives the sampler's own cost (`self`: its CPU so far, its ended
+children's, its `nvidia-smi` loop's ticks; `slot`, `late_ms`, `took_ms`: its schedule, how
+late it woke and how long the line took). Past 32 MiB the file becomes
+`podstats.jsonl.1` (the older one dropped). Nothing is fsynced. It reads `/metrics` once
+a second over loopback, which vLLM answers on its API server's event loop; what that
+costs the engine is not measured.
 
 ## CLI
 

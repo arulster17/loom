@@ -291,7 +291,8 @@ class LocalServing:
         return proxy and engine
 
     def archive_leftovers(self) -> int:
-        """Archive the `proxy.log` of every pod directory this instance does not know:
+        """Archive the `proxy.log` and `engine.log` of every pod directory this instance
+        does not know (a directory holding either):
         pods of a manager killed before its shutdown archived them (compose's SIGKILL
         after `stop_grace_period`). Their proxies died with that manager's container,
         never stopped by it, so the file ends with `LEFTOVER_MARK`, never
@@ -304,7 +305,11 @@ class LocalServing:
             return 0  # no pods directory yet
         done = 0
         for d in dirs:
-            if d.name in self.pods or not (d / "proxy.log").exists():
+            if d.name in self.pods:
+                continue
+            # Either log: a directory an earlier pass half archived (its proxy.log moved,
+            # its engine.log not) is finished here, never left behind.
+            if not ((d / "proxy.log").exists() or (d / "engine.log").exists()):
                 continue
             proxy = self._archive(d, d.name, f"pod {d.name}: {LEFTOVER_MARK}")
             engine = self._archive(

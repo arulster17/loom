@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
+import shutil
+import subprocess
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -114,7 +117,10 @@ class FakeBox:
         self.ssh_data.append(d)
         for marker, fn in self.ssh:
             if marker in d["script"]:
-                return {"rc": 0, "stdout": fn(d["script"]), "stderr_tail": ""}
+                out: Any = fn(d["script"])
+                if isinstance(out, dict):  # the whole answer (a non-zero rc)
+                    return out
+                return {"rc": 0, "stdout": out, "stderr_tail": ""}
         return {"rc": 255, "stdout": "", "stderr_tail": "Connection refused"}
 
     def _pod_logs(self, d: dict[str, Any]) -> dict[str, Any]:
@@ -309,7 +315,7 @@ def test_c9_records_the_pods_clock_around_nvidia_smi(tmp_path: Path) -> None:
 
     def smi(script: str) -> str:
         assert script.startswith('echo "loom-t0 $(date +%s.%N)"\n')
-        assert script.rstrip().endswith('echo "loom-t1 $(date +%s.%N)"')
+        assert 'rc=$?\necho "loom-t1 $(date +%s.%N)"\nexit "$rc"' in script
         n_calls[0] += 1
         took = 0.5 if n_calls[0] == 2 else 1.0
         start = k.clock.now().timestamp() + 2.25
@@ -332,6 +338,59 @@ def test_c9_records_the_pods_clock_around_nvidia_smi(tmp_path: Path) -> None:
     assert res.status == "PASS"
 
 
+def test_c9_a_failed_nvidia_smi_is_an_error_even_with_rows_on_stdout(tmp_path: Path) -> None:
+    """The stamps never hide nvidia-smi's exit status: a call whose script exits non-zero
+    is an error with no sample, even when nvidia-smi printed well-formed rows first."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    ctx.shared["c10_windows"] = [(at(0), at(60))]
+    n_calls = [0]
+
+    def smi(script: str) -> Any:
+        n_calls[0] += 1
+        if n_calls[0] == 2:
+            out = "loom-t0 1.0\n" + smi_line(0, 90.0) + "loom-t1 2.0\n"
+            return {"rc": 1, "stdout": out, "stderr_tail": "NVML: Unknown Error"}
+        return smi_line(0, 90.0)
+
+    box.ssh.append(("--query-gpu=timestamp", smi))
+    lead = Lead("c10")
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 12 else None)
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    n = res.numbers
+    assert n["errors"] == 1
+    second = n["smi_calls"][1]
+    assert second[2] is None and second[3] is None  # failed: no samples, no stamps kept
+    assert len(n["samples"]) == len(n["smi_calls"]) - 1
+    assert any("1 nvidia-smi samples failed" in x for x in res.notes)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="needs POSIX bash")
+@pytest.mark.parametrize("smi_rc", [0, 1, 127])
+def test_c9_s_pod_script_exits_with_nvidia_smi_s_status(tmp_path: Path, smi_rc: int) -> None:
+    """`smi_script` run by bash as the pod runs it (`bash -s`, no `set -e`), against a
+    stand-in nvidia-smi that prints a row and exits `smi_rc`: the script's status is
+    nvidia-smi's, and both stamps are printed either way."""
+    fake = tmp_path / "nvidia-smi"
+    fake.write_text(f"#!/bin/sh\necho '0, 90, 1000, 46068, 300'\nexit {smi_rc}\n")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"}
+    r = subprocess.run(
+        ["bash", "-s"],
+        input=pod.smi_script(),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert r.returncode == smi_rc, r.stderr
+    rest, t0, t1 = pod.split_stamps(r.stdout)
+    assert t0 is not None and t1 is not None and t1 >= t0
+    assert rest.strip() == "0, 90, 1000, 46068, 300"
+
+
 def test_c9_copies_the_pods_logs_once_c10_is_over(tmp_path: Path) -> None:
     ctx, k, box = setup(tmp_path)
     ready_pod(k)
@@ -346,6 +405,75 @@ def test_c9_copies_the_pods_logs_once_c10_is_over(tmp_path: Path) -> None:
     snap = res.numbers["pod_logs"]
     assert snap["fetched"] is True and snap["files"][0]["name"].endswith("-m4-c9-engine.log")
     assert res.status == "PASS"
+
+
+def test_c9_s_log_copy_fits_in_the_drivers_wait_for_c9(tmp_path: Path) -> None:
+    """C9 is a companion: the driver waits for it `companion_join_s` after C10 ends, then
+    records it FAIL "did not return". Its log copy is cut to what is left of that wait
+    (less a margin), and not made when too little is left: a slow copy never fails C9."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    assert ctx.manual_timeout_s == 300.0  # the wait: 300 + 120 = 420 s after C10 ends
+    lead = Lead("c10")
+    slow = {"s": 0.0}
+
+    def smi(script: str) -> str:
+        if lead.done.is_set():
+            k.clock.t += slow["s"]  # the call in flight when C10 ended hangs this long
+        return smi_line(0, 90.0)
+
+    box.ssh.append(("--query-gpu=timestamp", smi))
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 10 else None)
+
+    # A hung call of 200 s: C10 ended after the check at t=5, so 5 + 420 - 210 = 215 s are
+    # left; the copy's SSH time is 215 - 30 - 60 = 125 s, its container call 185 s.
+    slow["s"] = 200.0
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    [call] = box.log_calls
+    assert call["timeout_s"] == pytest.approx(125.0)
+    assert res.numbers["pod_logs"]["budget_s"] == pytest.approx(215.0)
+    assert res.status == "PASS"
+
+    # A hung call of 350 s: 5 + 420 - 360 = 65 s left, under the copy's least (20 + 60 +
+    # 30 s): no copy.
+    (tmp_path / "b").mkdir()
+    ctx, k, box = setup(tmp_path / "b")
+    ready_pod(k)
+    lead = Lead("c10")
+    box.ssh.append(("--query-gpu=timestamp", smi))
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 10 else None)
+    slow["s"] = 350.0
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    assert box.log_calls == []
+    snap = res.numbers["pod_logs"]
+    assert snap["fetched"] is False and snap["error"].startswith("not made: 65 s left")
+    assert any("not copied (information only)" in x for x in res.notes)
+    assert res.status == "PASS"
+
+
+def test_the_log_copy_s_timeouts() -> None:
+    assert pod.pod_logs_timeout(None) == pod.POD_LOGS_TIMEOUT_S
+    assert pod.pod_logs_timeout(1000.0) == pod.POD_LOGS_TIMEOUT_S
+    assert pod.pod_logs_timeout(200.0) == pytest.approx(110.0)
+    assert pod.pod_logs_timeout(110.0) == pytest.approx(20.0)
+    assert pod.pod_logs_timeout(109.0) is None
+    assert pod.pod_logs_timeout(-5.0) is None
+
+
+def test_a_stop_during_the_log_copy_is_never_swallowed(tmp_path: Path) -> None:
+    from loom_devstack.m4_session import StopRequested
+
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+
+    def stop(d: dict[str, Any]) -> dict[str, Any]:
+        raise StopRequested("SIGHUP")
+
+    box.logs = stop
+    with pytest.raises(StopRequested):
+        pod.snapshot_pod_logs(ctx, ctx.ready_pod(), "c12")
 
 
 def test_a_failed_log_copy_is_a_note_never_a_failure(tmp_path: Path) -> None:

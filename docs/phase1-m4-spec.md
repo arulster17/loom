@@ -451,8 +451,14 @@ kept). None of this is read by a pass rule, and none of it changes C9's, C10's o
   load, each engine process's CPU ticks, state, threads, memory and major faults, each of
   their threads that ran, waited or changed (CPU ticks, ns on CPU and ns waiting to run, from
   `schedstat`), and every 5 s the files written under the engine's home and /tmp (compile
-  caches). At most about 2 x 32 MiB on the pod. What it records follows the read-only
-  research on vLLM 0.30.0 pauses of 2026-12-09 (operator notes, not in the repository);
+  caches). Each line also carries the sampler's own cost: its CPU so far, its ended
+  children's and its `nvidia-smi` loop's ticks (`self`), the line's scheduled time
+  (`slot`), how late it woke for it (`late_ms`) and how long the line took (`took_ms`), so
+  its share of the pod's CPU and of the cgroup's quota can be told apart from the
+  engine's. serve_engine says once the first token is served whether it still runs
+  (`loom-sys sampler_alive`). At most about 2 x 32 MiB on the pod. What it records
+  follows the read-only research on vLLM 0.30.0 pauses of 2026-12-09 (operator notes,
+  not in the repository);
   its per-thread `py-spy` dump and `VLLM_GC_DEBUG` are not done (the second changes the
   pinned engine environment: the user's call).
 - **The pod's logs on the box**, in `/var/lib/loom/poolmgr/pod-logs` beside the proxy
@@ -462,7 +468,11 @@ kept). None of this is read by a pass rule, and none of it changes C9's, C10's o
   pod before C6 terminates it from outside the manager, which then cannot reach it), and
   by the manager before it terminates a pod it can still reach. A copy is never known to
   be complete (the pod ran on); C9 and C12 record each copy's files, sizes and sha256, and
-  a failed copy is a note, never a failure. Pods RunPod loses (C6's kill, C15's lease
+  a failed copy is a note, never a failure. C9's copy runs after C10 has ended, inside the
+  driver's wait for C9 (`manual_timeout_s` + 120 s): it is cut to what is left of that
+  wait less 30 s, and not made when too little is left, so it can never make C9 "did not
+  return". Only regular files are read (a link, FIFO or device in their place is refused
+  and named), each read bounded by its cap. Pods RunPod loses (C6's kill, C15's lease
   end) are not copied by the manager; C15's pod's logs are not copied at all.
 - **The gateway's event-loop lag** (`loom_gateway.loop_lag`): one `event loop lag` log
   line every 10 s with the p50, p95 and max of how late a 100 ms sleep woke, when the
@@ -470,7 +480,8 @@ kept). None of this is read by a pass rule, and none of it changes C9's, C10's o
 
 What these read is the 8B's evidence for a cause; C10's verdict stays its pass rules'
 (§4). The sampler's 1 s `/metrics` scrape and its `nvidia-smi` loop run on the pod during
-C10 too; their cost to the engine is not measured.
+C10 too. Its own CPU is recorded in each line; what its scrape costs vLLM's API server
+loop (which serves both of C10's paths) is not measured.
 
 **Load test (C10).** Open loop, Poisson arrivals, the Lab's workload, seed, windows and 3
 repetitions, so the 95% intervals are computed the Lab's way (bench's stats: geometric

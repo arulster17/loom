@@ -167,6 +167,62 @@ def test_the_script_keeps_head_and_tail_of_a_file_over_its_cap(tmp_path: Path) -
     assert kinds["sampler"].files == [(str(tmp_path / "absent.log"), None)]
 
 
+def test_a_refused_file_is_a_problem_said_in_the_mark(tmp_path: Path) -> None:
+    out = (
+        "loom-log-refused podstats /var/log/loom/podstats/podstats.jsonl.1\n"
+        + block("podstats", "/var/log/loom/podstats/podstats.jsonl", b'{"t":2}\n')
+        + "loom-log-end\n"
+    )
+    kinds, ended = parse_fetch(out)
+    assert ended and kinds["podstats"].data == b'{"t":2}\n'
+    assert kinds["podstats"].problems == [
+        "/var/log/loom/podstats/podstats.jsonl.1: not a regular file, not read"
+    ]
+    [p], problems = archive_fetched(tmp_path, "pod1", out, why="test", now=NOW)
+    assert problems == [
+        "podstats: /var/log/loom/podstats/podstats.jsonl.1: not a regular file, not read"
+    ]
+    assert "not a regular file" in p.read_text().splitlines()[-1]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="bash, gzip, base64, mkfifo")
+def test_the_script_reads_only_regular_files_and_never_past_a_cap(tmp_path: Path) -> None:
+    """A link (to a file far over the cap, or to /dev/zero) or a FIFO where a log should
+    be is refused, never read: the output's size never depends on the file's owner."""
+    big = tmp_path / "weights.safetensors"
+    big.write_bytes(b"W" * 100_000)
+    link = tmp_path / "podstats.jsonl"
+    link.symlink_to(big)
+    zero = tmp_path / "podstats.jsonl.1"
+    zero.symlink_to("/dev/zero")
+    fifo = tmp_path / "sampler.log"
+    os.mkfifo(fifo)
+    empty = tmp_path / "engine.log"
+    empty.write_bytes(b"")
+    files = (
+        PodFile("podstats", str(zero), 1000, 0),
+        PodFile("podstats", str(link), 1000, 0),
+        PodFile("sampler", str(fifo), 1000, 0),
+        PodFile("engine", str(empty), 1000, 100),
+    )
+    assert BASH is not None
+    proc = subprocess.run(
+        [BASH, "-s"],
+        input=fetch_script(files, kernel=False),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(proc.stdout) < 2000, len(proc.stdout)
+    kinds, ended = parse_fetch(proc.stdout)
+    assert ended
+    assert kinds["podstats"].data == b"" and kinds["sampler"].data == b""
+    assert kinds["podstats"].files == [(str(zero), None), (str(link), None)]
+    assert len(kinds["podstats"].problems) == 2 and len(kinds["sampler"].problems) == 1
+    assert kinds["engine"].files == [(str(empty), 0)] and kinds["engine"].data == b""
+
+
 @pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="bash, gzip, base64")
 @pytest.mark.parametrize("readable", [True, False])
 def test_the_kernel_part_keeps_only_gpu_driver_lines_or_says_it_cannot_read(

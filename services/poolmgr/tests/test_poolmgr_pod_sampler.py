@@ -342,10 +342,34 @@ def test_the_sampler_writes_a_line_a_second_and_stops_with_the_engine(
         x["vllm_names"] for x in samples if "vllm_names" in x
     )
     assert isinstance(first["host_cpu"], list) and isinstance(first["load"], list)
-    # One line a second: consecutive lines about a second apart (never a burst).
-    ts = [float(x["t"]) for x in samples]
-    gaps = [b - a for a, b in itertools.pairwise(ts)]
-    assert gaps and min(gaps) > 0.5, gaps
+    # Its own cost: its CPU so far, its ended children's (the field-set probes), and the
+    # running nvidia-smi loop's ticks once it runs.
+    last = samples[-1]["self"]
+    assert last["cpu_s"] >= 0 and last["children_cpu_s"] >= 0
+    assert isinstance(last["smi_ticks"], int)
+    # (A timed wait may end a hair before its deadline: late_ms is then -0.0 or so.)
+    assert all(x["late_ms"] > -1.0 and x["took_ms"] >= 0 for x in samples)
+    # One line per scheduled slot, the slots at least a second apart (never a burst),
+    # whatever the load on the machine: the schedule, not the wall clock's gaps.
+    slots = [float(x["slot"]) for x in samples]
+    gaps = [b - a for a, b in itertools.pairwise(slots)]
+    assert gaps and min(gaps) >= ps.EVERY_S - 0.002, gaps
+
+
+def test_the_schedule_never_bursts_after_a_late_line() -> None:
+    """`next_slot`: on time, a second on; late by under a second, still the old schedule
+    (the next slot is a second after the last one, not after the wake); late by a second
+    or more, a second from now. Every two slots are at least a second apart."""
+    assert ps.next_slot(10.0, 10.2) == 11.0
+    assert ps.next_slot(10.0, 10.9) == 11.0
+    assert ps.next_slot(10.0, 11.0) == 12.0
+    assert ps.next_slot(10.0, 13.5) == 14.5
+    slot, now = 0.0, 0.0
+    for late in (0.0, 0.6, 0.0, 2.5, 0.99, 0.0, 1.0):
+        now = max(now, slot) + late
+        nxt = ps.next_slot(slot, now)
+        assert nxt - slot >= ps.EVERY_S and nxt > now
+        slot = nxt
 
 
 @pytest.mark.skipif(not LINUX or BASH is None, reason="Linux: /proc, cgroups, process groups")
