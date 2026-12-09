@@ -1028,16 +1028,45 @@ item was NOT RUN (a MANUAL step's 300 s timeout, C19 left mid-rollover, C3 witho
 other-IP host's report) or is missing (an `--only` run). Exit 4 never passes: run the
 session again. C3 needs the other-IP host's JSON report (the operator EC2 instance
 `loom-m4-operator`, or a laptop) written to `/var/lib/loom/acceptance/manual/<phase>-c3.json`
-while the box run waits. C18 asks for the RunPod balance now, not the drop; line items are
-typed (`earlier_session_lag`) and only in a session. The next paid C0 after M4 started
-with no balance baseline recorded (the 8B of 2026-12-04) takes the balance at M4's start
-from the report of the session that set it, moved-aside ones included; when none holds it,
-its MANUAL answer also needs `m4_start_balance_usd` (the serving balance at
-`m4-start.json`'s `started_at`, from RunPod's billing history). `teardown` in an m4 mode
-exits 1 by design (it checks the mode m3): switch, then run it again. Run the last
-`teardown` after the 70B: `verdict` takes only a teardown whose C18 came after both
-sessions' and whose window starts at M4's baseline. M4 passes only when `loom_deploy
-acceptance --driver m4 -- verdict` exits 0 (any mode; report `m4-verdict.json`).
+while the box run waits. The next paid C0 after M4 started with no balance baseline
+recorded (the 8B of 2026-12-04) takes the balance at M4's start from the report of the
+session that set it, moved-aside ones included; when none holds it, its MANUAL answer also
+needs `m4_start_balance_usd` (the serving balance at `m4-start.json`'s `started_at`, from
+RunPod's billing history). `teardown` in an m4 mode exits 1 by design (it checks the mode
+m3): switch, then run it again. Run the last `teardown` after the 70B: `verdict` takes
+only a teardown whose C18 came after both sessions' and whose window starts at M4's
+baseline. M4 passes only when `loom_deploy acceptance --driver m4 -- verdict` exits 0 (any
+mode; report `m4-verdict.json`).
+
+**C18's money and the console look** (spec §4 C18, §9 Q14: the user's D4-D7 of
+2026-12-09). The operator gives no balance: the driver reads it, with RunPod's per-pod bill,
+from the poolmgr container (`m4_billing_ops`), at C0 and at C18. C0 takes the balance only
+settled against M4's baseline, else it refuses ($0 spent). At C18, after the MANUAL half
+(`{"volumes": 0, "reaper_error": false, "reaper_targets": 0, "p1a_ok": true, "p1b_ok":
+true}`, 300 s, at the stop), the driver reads every minute until the balance's drop since
+C0 equals RunPod's per-pod bill within $0.0001, for at most 2 h after the last pod was
+gone: the session's end can take up to 2 h more, at no cost (no pod runs). Unsettled then:
+C18 FAIL. On the settled drop the driver's accrual may be at most max($0.05, 2%) above it
+and at most max($0.005, 0.5%) below it. There are no line items any more. When all of
+that passed, the session ends with C18 `PENDING` and exits 4: the session has not passed,
+and the 70B's C0 refuses it, until the look is made. The look: once the serving account's
+billing page shows the UTC hours C18's `look_needed` names (the Billing Explorer's days are
+UTC days; on 2026-12-09 the page did not offer the session's UTC day while the browser's
+local date was the day before), look for a data-transfer line, then run
+
+```sh
+loom_deploy acceptance --driver m4 -- c18-look --phase 8b   # or 70b, teardown
+```
+
+and answer its MANUAL step `manual/<phase>-c18-look.json` within 300 s:
+`{"looked_by": "<who>", "looked_at": "<UTC>", "shown_from": "<UTC start of the first hour
+or day shown>", "shown_to": "<UTC end of the last one>", "data_transfer_line": false|true,
+"note": "<what the page showed>"}`. It rewrites `m4-<phase>.json`: C18 PASS with no
+data-transfer line, FAIL with one, or still `PENDING` when the page did not show all of
+those hours (look again later and run it again). Each look is kept in C18's `looks` and in
+`m4-c18-look-<phase>.json`. The teardown runs in mode m3, where the poolmgr container has
+no RunPod key: its C18 cannot read the balance and is NOT RUN until the user decides how
+the teardown reads it (spec §9 Q14).
 
 **After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
 --serving m3`. `loom_deploy acceptance` (loom-m3-acceptance, which calls both models) is

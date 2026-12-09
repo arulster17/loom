@@ -1,5 +1,6 @@
 """`loom-m4-acceptance`'s pod items (docs/phase1-m4-spec.md §4: C7, C9, C12, C13, C14
-and its renewal half, C16, C18) on the driver kit's fakes. The poolmgr container's
+and its renewal half, C16; C18 is test_devstack_m4_c18.py's) on the driver kit's fakes.
+The poolmgr container's
 `m4_pod_checks` and `m4_pod_ops` are answered by `FakeBox`, which reads each call's
 `M4_DATA` from the program on stdin, as the container would; the pod's answers are the
 pod scripts' output format (C13's is a real run's, against a fake pod layout in a
@@ -12,17 +13,16 @@ import datetime as dt
 import json
 import re
 from collections.abc import Callable
-from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from devstack_m4_driver_kit import PRICE_8B, PRICE_70B, T0, Kit, answer_manual, make_ctx
+from devstack_m4_driver_kit import PRICE_8B, PRICE_70B, T0, Kit, make_ctx
 
 from loom_devstack import m4_items_pod as pod
 from loom_devstack.acceptance import AcceptanceError, ItemResult
-from loom_devstack.m4_session import MODEL_OF, Lead, M4Start, NotRun, SessionCtx, Tenant
+from loom_devstack.m4_session import MODEL_OF, Lead, M4Start, SessionCtx, Tenant
 
 M8, M70 = MODEL_OF["8b"], MODEL_OF["70b"]
 EIP = "44.212.10.20"  # box_args' elastic_ip
@@ -685,263 +685,6 @@ def test_c16_fails_on_a_missing_metric_and_a_gpu_mismatch(tmp_path: Path) -> Non
     assert "CUDA version did not parse" in msg
 
 
-# ---------------------------------------------------------------------------- C18
-
-GOOD_MANUAL = {
-    "volumes": 0,
-    "reaper_error": False,
-    "reaper_targets": 0,
-    "p1a_ok": True,
-    "p1b_ok": True,
-    "balance_usd": "18.83",  # $20.00 at C0: a $1.17 drop
-    "data_transfer_line": False,
-}
-BALANCE_AT_C0 = "20.00"
-
-
-def stopped(ctx: SessionCtx, k: Kit, *, run_s: float = 3600) -> None:
-    """A session that ran `run_s` from its C0 at T0 (which recorded the balance), then
-    the driver's stop."""
-    ctx.windows["c0"] = (T0, T0)
-    ctx.results["c0"] = ItemResult("c0", "c0", numbers={"balance_usd": BALANCE_AT_C0})
-    k.clock.sleep(run_s)
-    ctx.report.stopping = ctx.stop_and_wait("end")
-
-
-def test_c18_after_a_session_waits_for_runpod_and_asks_the_manual_half(tmp_path: Path) -> None:
-    ctx, k, box = setup(tmp_path)
-    ready_pod(k, created_at=at(-10))
-    stopped(ctx, k)
-    lists = iter([[{"id": "pod1", "name": "loom-serve-pod1", "desiredStatus": "EXITED"}], []])
-    box.pods = lambda: next(lists)
-    answer_manual(ctx, k.clock, "c18", GOOD_MANUAL, at=k.clock.t + 15)
-    res = ItemResult("c18", "t")
-    pod.c18(ctx, res)
-    assert res.status == "PASS"
-    n = res.numbers
-    assert n["session_spend_usd"] == "1.1600"  # 1 h at $1.16/h since C0
-    assert n["runpod_pods"] == [] and n["runpod_settled_after_s"] == 10.0
-    assert n["lease_keys"] == []
-    assert n["live_rows"] == [] and n["rows_without_termination"] == []
-    assert n["balance_minus_spend_usd"] == "0.0100"
-    assert n["balance_drop_usd"] == "1.1700" and n["balance_at_c0_usd"] == "20.0000"
-    assert n["gap_usd"] == "0.0100" and n["shortfall_usd"] == "0.0000"
-    assert n["serving_mode"] == "m4"
-    assert ctx.report.manual[-1]["answered"] is True
-    assert "$1.1600" in ctx.report.manual[-1]["prompt"]
-
-
-def test_c18_fails_on_left_pods_records_and_a_balance_gap(tmp_path: Path) -> None:
-    ctx, k, box = setup(tmp_path)
-    ready_pod(k, created_at=at(-10))
-    stopped(ctx, k)
-    box.prefix = lambda: {"available": True, "keys": ["serving/leases/pod1"]}
-    with pytest.raises(AcceptanceError, match="lease records left"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-    assert ctx.report.manual == []  # no MANUAL wait while something is left
-
-    ctx2, k2, _ = setup(tmp_path / "gap")
-    ready_pod(k2, created_at=at(-10))
-    stopped(ctx2, k2)
-    answer_manual(ctx2, k2.clock, "c18", {**GOOD_MANUAL, "balance_usd": "18.00"}, at=k2.clock.t)
-    with pytest.raises(AcceptanceError, match="the accrual does not match"):
-        pod.c18(ctx2, ItemResult("c18", "t"))
-
-
-def earlier_session(ctx: SessionCtx, name: str, shortfall: str, *, status: str = "PASS") -> None:
-    doc = {
-        "items": [
-            {
-                "item": "c18",
-                "status": status,
-                "numbers": {"shortfall_usd": shortfall, "manual": {"line_items": []}},
-            }
-        ]
-    }
-    ctx.acceptance_dir.mkdir(parents=True, exist_ok=True)
-    (ctx.acceptance_dir / name).write_text(json.dumps(doc))
-
-
-def lag(report: str, usd: str) -> dict[str, str]:
-    return {"kind": pod.LINE_ITEM_KIND, "report": report, "usd": usd}
-
-
-@pytest.mark.parametrize(
-    ("items", "why"),
-    [
-        # The audit's example: an $8 drop against $3 of spend passed with any free-text item.
-        (["an earlier pod 5.00"], "unknown kind"),
-        ([lag("m4-70b.json", "5.00")], "not an earlier session's report"),  # this session
-        ([lag("m4-8b.json", "5.00")], "more than its recorded shortfall"),
-        ([lag("m4-8b.json", "-1")], "not positive"),
-        ([lag("m4-8b.json", "lots")], "not a number"),
-    ],
-)
-def test_c18_line_items_must_be_typed_priced_and_bounded(
-    tmp_path: Path, items: list[Any], why: str
-) -> None:
-    ctx, k, _ = setup(tmp_path, phase="70b")
-    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
-    stopped(ctx, k, run_s=1282)  # about $3.00 at $8.42/h
-    earlier_session(ctx, "m4-8b.json", "0.04")
-    ctx.results["c0"].numbers["balance_usd"] = "40.00"
-    answer = {**GOOD_MANUAL, "balance_usd": "32.00", "line_items": items}  # an $8 drop
-    answer_manual(ctx, k.clock, "c18", answer, at=k.clock.t)
-    with pytest.raises(AcceptanceError, match=why):
-        pod.c18(ctx, ItemResult("c18", "t"))
-
-
-def test_c18_a_typed_line_item_within_the_earlier_shortfall_closes_the_gap(
-    tmp_path: Path,
-) -> None:
-    """The 8B's C18 passed with its balance $0.04 short of its spend (RunPod posted late);
-    those charges land in the 70B's window, which may claim them, and only them."""
-    ctx, k, _ = setup(tmp_path, phase="70b")
-    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
-    stopped(ctx, k, run_s=1282)
-    earlier_session(ctx, "m4-8b.json", "0.0400")
-    res0 = ItemResult("c18", "t")
-    spend = Decimal(pod.usd(pod.spend_micros(ctx.rows(), T0, k.clock.now())))
-    ctx.results["c0"].numbers["balance_usd"] = "40.00"
-    balance = (
-        Decimal("40.00") - spend - Decimal("0.04") - Decimal("0.03")
-    )  # $0.03 left: within tolerance
-    answer = {**GOOD_MANUAL, "balance_usd": str(balance), "line_items": [lag("m4-8b.json", "0.04")]}
-    answer_manual(ctx, k.clock, "c18", answer, at=k.clock.t)
-    pod.c18(ctx, res0)
-    assert res0.status == "PASS"
-    assert res0.numbers["line_items_usd"] == "0.0400" and res0.numbers["gap_usd"] == "0.0300"
-    # The same claim against an 8B whose C18 did not pass: no recorded shortfall, refused.
-    ctx2, k2, _ = setup(tmp_path / "twice", phase="70b")
-    ready_pod(k2, model=M70, price=PRICE_70B, created_at=at(-10))
-    stopped(ctx2, k2, run_s=1282)
-    earlier_session(ctx2, "m4-8b.json", "0.0400", status="FAIL")
-    ctx2.results["c0"].numbers["balance_usd"] = "40.00"
-    answer_manual(ctx2, k2.clock, "c18", answer, at=k2.clock.t)
-    with pytest.raises(AcceptanceError, match="no passed C18 with a recorded shortfall"):
-        pod.c18(ctx2, ItemResult("c18", "t"))
-
-
-def test_c18_without_the_c0_balance_fails(tmp_path: Path) -> None:
-    ctx, k, _ = setup(tmp_path)
-    ready_pod(k, created_at=at(-10))
-    stopped(ctx, k)
-    ctx.results["c0"].numbers.pop("balance_usd")
-    answer_manual(ctx, k.clock, "c18", GOOD_MANUAL, at=k.clock.t)
-    with pytest.raises(AcceptanceError, match="no balance recorded at this session's C0"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-
-
-def test_c18_manual_timeout_is_not_run_with_the_automated_numbers(tmp_path: Path) -> None:
-    ctx, k, _ = setup(tmp_path)
-    ready_pod(k, created_at=at(-10))
-    stopped(ctx, k)
-    res = ItemResult("c18", "t")
-    with pytest.raises(NotRun, match="MANUAL c18"):
-        pod.c18(ctx, res)
-    assert res.numbers["runpod_pods"] == [] and res.numbers["lease_keys"] == []
-
-
-def test_c18_in_the_rehearsal_skips_runpod_and_the_manual_half(tmp_path: Path) -> None:
-    ctx, k, box = setup(tmp_path, phase="rehearse")
-    ready_pod(k, price=0)
-    box.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
-    stopped(ctx, k)
-    res = ItemResult("c18", "t")
-    pod.c18(ctx, res)
-    assert res.status == "PASS"
-    assert box.calls("list-pods") == 0 and box.calls("lease-prefix") == 0
-    assert ctx.report.manual == []
-
-
-def test_teardown_in_an_m4_mode_asks_for_the_switch(tmp_path: Path) -> None:
-    ctx, k, box = setup(tmp_path, phase="teardown", start=M4Start(started_at=at(-7200)))
-    ready_pod(k, created_at=at(-10))
-    stopped(ctx, k)
-    with pytest.raises(AcceptanceError, match="not in mode m3 yet"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-    assert box.calls("list-pods") == 1
-
-
-def write_c18_report(ctx: SessionCtx, name: str, checked: dt.datetime) -> None:
-    doc = {
-        "items": [
-            {
-                "item": "c18",
-                "numbers": {"checked_at": checked.isoformat(), "runpod_pods": [], "lease_keys": []},
-            }
-        ]
-    }
-    ctx.acceptance_dir.mkdir(parents=True, exist_ok=True)
-    (ctx.acceptance_dir / name).write_text(json.dumps(doc))
-
-
-def test_teardown_in_mode_m3_uses_the_last_c18_that_listed_runpod(tmp_path: Path) -> None:
-    base = M4Start(
-        started_at=at(-7200), balance_baseline_usd=Decimal("20"), balance_baseline_at=at(-7200)
-    )
-    ctx, k, box = setup(tmp_path, phase="teardown", start=base)
-    ready_pod(k, created_at=at(-10))
-    box.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
-    stopped(ctx, k)
-    with pytest.raises(AcceptanceError, match="no earlier C18"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-    write_c18_report(ctx, "m4-70b.json", at(100))  # before the pod ended (t = 3600)
-    with pytest.raises(AcceptanceError, match="no earlier C18"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-    write_c18_report(ctx, "m4-teardown.json", at(3700))
-    answer_manual(ctx, k.clock, "c18", GOOD_MANUAL, at=k.clock.t)
-    res = ItemResult("c18", "t")
-    pod.c18(ctx, res)
-    assert res.status == "PASS"
-    assert res.numbers["earlier_c18"] == {
-        "file": "m4-teardown.json",
-        "checked_at": at(3700).isoformat(),
-    }
-    # M4's spend since the balance recorded at its first paid C0: the row's 3610 s.
-    assert res.numbers["session_spend_usd"] == "1.1632"
-    assert res.numbers["balance_baseline_usd"] == "20"
-    assert box.calls("list-pods") == 0
-    assert "since M4's first paid C0" in ctx.report.manual[-1]["prompt"]
-
-
-def test_teardown_takes_no_line_items_and_needs_the_baseline(tmp_path: Path) -> None:
-    """The teardown's window holds M4's whole spend since the first paid C0's balance:
-    nothing can be explained away by a line item; without that balance it fails (never
-    an assumed $50)."""
-    base = M4Start(
-        started_at=at(-7200), balance_baseline_usd=Decimal("20"), balance_baseline_at=at(-7200)
-    )
-    ctx, k, box = setup(tmp_path, phase="teardown", start=base)
-    ready_pod(k, created_at=at(-10))
-    box.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
-    stopped(ctx, k)
-    write_c18_report(ctx, "m4-teardown.json", at(3700))
-    items = {**GOOD_MANUAL, "line_items": [lag("m4-8b.json", "0.01")]}
-    answer_manual(ctx, k.clock, "c18", items, at=k.clock.t)
-    with pytest.raises(AcceptanceError, match="line items in the teardown"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-    ctx2, k2, box2 = setup(
-        tmp_path / "nobase", phase="teardown", start=M4Start(started_at=at(-7200))
-    )
-    ready_pod(k2, created_at=at(-10))
-    box2.flags.update(p6_runpod_key=False, p10_lease_bucket=False, mock_backend=True)
-    stopped(ctx2, k2)
-    write_c18_report(ctx2, "m4-teardown.json", at(3700))
-    answer_manual(ctx2, k2.clock, "c18", GOOD_MANUAL, at=k2.clock.t)
-    with pytest.raises(AcceptanceError, match="no balance recorded at M4's first paid C0"):
-        pod.c18(ctx2, ItemResult("c18", "t"))
-
-
-def test_c18_in_a_paid_session_needs_the_runpod_key(tmp_path: Path) -> None:
-    ctx, k, box = setup(tmp_path, phase="70b")
-    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
-    box.flags.update(p6_runpod_key=False)
-    stopped(ctx, k, run_s=60)
-    with pytest.raises(AcceptanceError, match="no RunPod key"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-
-
 def test_items_never_put_a_secret_in_argv(tmp_path: Path) -> None:
     ctx, k, box = c12_ctx(tmp_path)
     box.ssh.append(("grep -r -a -c -H -F -f -", grep_answer({}, SIZES)))
@@ -958,7 +701,8 @@ def test_items_never_put_a_secret_in_argv(tmp_path: Path) -> None:
 
 def test_the_pod_items_run_in_the_drivers_session(tmp_path: Path) -> None:
     """`run_session` with the default table: C7 after the driver's wait, C13, C14, C16,
-    C14's renewal half standalone in C10's place, then C18 after the stop."""
+    C14's renewal half standalone in C10's place, then C18 after the stop (a stand-in
+    here: C18 itself is test_devstack_m4_c18.py's)."""
     from loom_devstack import m4_acceptance as m4
 
     ctx, k, box = setup(tmp_path, start=M4Start(started_at=T0))
@@ -972,17 +716,9 @@ def test_the_pod_items_run_in_the_drivers_session(tmp_path: Path) -> None:
     )
     box.proxy = {"ok": True, "status": 200, "names": VLLM_NAMES}
     renewal_box(k, box, renew_at=120)
-    answer = ctx.manual_path("c18")
-
-    def operator(t: float) -> None:  # answers once C18 asks (an earlier file is stale)
-        if any(m["name"] == "c18" for m in ctx.report.manual):
-            answer.parent.mkdir(parents=True, exist_ok=True)
-            answer.write_text(json.dumps({**GOOD_MANUAL, "balance_usd": "19.96"}))
-            k.clock.on_sleep.remove(operator)
-
-    k.clock.on_sleep.append(operator)
     table = m4.default_table()
-    table.items["c0"] = lambda ctx, res: res.numbers.update(balance_usd=BALANCE_AT_C0)
+    table.items["c0"] = lambda ctx, res: None
+    table.items["c18"] = lambda ctx, res: res.numbers.update(live=len(ctx.live_rows()))
     m4.run_session(ctx, m4.select_items("8b", "c13,c14,c16"), table)
     got = {i.item: i for i in ctx.report.items}
     assert list(got) == ["c0", "c7", "c13", "c14", "c16", m4.RENEWAL, "c18"]
@@ -990,7 +726,7 @@ def test_the_pod_items_run_in_the_drivers_session(tmp_path: Path) -> None:
     assert not bad, bad
     # Every item it ran passed; an `--only` run is incomplete as a session (exit 4).
     assert ctx.report.stop is None and not ctx.report.failed and ctx.report.exit_code == 4
-    assert got["c18"].numbers["session_spend_usd"] != "0.0000"
+    assert got["c18"].numbers["live"] == 0  # after the stop
 
 
 def test_c14_renewal_fails_on_a_refused_lease_read(tmp_path: Path) -> None:
@@ -1002,45 +738,3 @@ def test_c14_renewal_fails_on_a_refused_lease_read(tmp_path: Path) -> None:
     box.record = lambda pod_id: {"available": True, "error": "AccessDenied"}
     with pytest.raises(AcceptanceError, match="reading serving/leases/pod1 failed: AccessDenied"):
         pod.c14_renewal(ctx, ItemResult("c14-renewal", "t"), Lead("c10"))
-
-
-def test_c18_fails_when_the_lease_prefix_cannot_be_listed(tmp_path: Path) -> None:
-    """A refused list is a failure, not an empty prefix."""
-    ctx, k, box = setup(tmp_path)
-    ready_pod(k, created_at=at(-10))
-    stopped(ctx, k)
-    box.prefix = lambda: {"available": True, "error": "AccessDenied"}
-    res = ItemResult("c18", "t")
-    with pytest.raises(AcceptanceError, match="listing the lease prefix failed: AccessDenied"):
-        pod.c18(ctx, res)
-    assert res.numbers["lease_keys"] is None
-
-
-@pytest.mark.parametrize("claimed_by", ["m4-70b.2026-12-08T10-00-00Z.json", "m4-70b-only-c18.json"])
-def test_c18_a_shortfall_claimed_by_an_earlier_70b_run_is_not_claimed_again(
-    tmp_path: Path, claimed_by: str
-) -> None:
-    """A re-run 70B: the first 70B's report (moved aside) already claimed the 8B's $0.04
-    of late charges; they posted once, so the re-run may not claim them again."""
-    ctx, k, _ = setup(tmp_path, phase="70b")
-    ready_pod(k, model=M70, price=PRICE_70B, created_at=at(-10))
-    stopped(ctx, k, run_s=1282)
-    earlier_session(ctx, "m4-8b.json", "0.0400")
-    earlier = {
-        "items": [
-            {
-                "item": "c18",
-                "status": "FAIL",  # a claim counts whatever its report's verdict
-                "numbers": {"manual": {"line_items": [lag("m4-8b.json", "0.03")]}},
-            }
-        ]
-    }
-    (ctx.acceptance_dir / claimed_by).write_text(json.dumps(earlier))
-    ctx.results["c0"].numbers["balance_usd"] = "40.00"
-    spend = Decimal(pod.usd(pod.spend_micros(ctx.rows(), T0, k.clock.now())))
-    balance = Decimal("40.00") - spend - Decimal("0.04")
-    answer = {**GOOD_MANUAL, "balance_usd": str(balance), "line_items": [lag("m4-8b.json", "0.04")]}
-    answer_manual(ctx, k.clock, "c18", answer, at=k.clock.t)
-    with pytest.raises(AcceptanceError, match=r"recorded shortfall left \(\$0\.0100\)"):
-        pod.c18(ctx, ItemResult("c18", "t"))
-    assert pod.claiming_reports(ctx, "m4-8b.json", "m4-70b.json") == [claimed_by]

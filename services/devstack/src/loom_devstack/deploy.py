@@ -157,8 +157,11 @@ S3_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
 # M4's driver (docs/phase1-m4-spec.md §7): its subcommands and phases, as `--driver m4` reads
 # the words after `--`.
-M4_COMMANDS = ("plan", "rehearse", "run", "teardown", "verdict")
+M4_COMMANDS = ("plan", "rehearse", "run", "teardown", "verdict", "c18-look")
 M4_PHASES = ("8b", "70b")
+# `c18-look --phase P` (C18's later console look, spec §4 C18, §9 Q14): the report it
+# completes, the teardown's too.
+M4_LOOK_PHASES = ("8b", "70b", "teardown")
 # A prepared request set's file name (P13): `manifest.json`, `chat-sharegpt-8b.jsonl`, ...
 REQUEST_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -2715,11 +2718,15 @@ class M4Args:
         """The report's file name (docs/phase1-m4-spec.md §7): `run --phase P` writes
         `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse`, `teardown` and
         `verdict` `m4-<command>.json`; an `--only` run adds `-only-<items>`, so a partial
-        rerun never lands on the full session's report."""
+        rerun never lands on the full session's report. `c18-look --phase P` writes the
+        record of one look, `m4-c18-look-P.json` (it rewrites `m4-P.json` itself, which is
+        therefore never moved aside)."""
         if self.command == "run":
             stem = f"m4-{self.phase}"
         elif self.command == "plan":
             stem = f"m4-plan-{self.phase}"
+        elif self.command == "c18-look":
+            stem = f"m4-c18-look-{self.phase}"
         else:
             stem = f"m4-{self.command}"
         if self.only:
@@ -2787,6 +2794,10 @@ def m4_args(extra: Sequence[str]) -> M4Args:
         if phase not in M4_PHASES:
             raise Refused(f"{command} needs --phase {'|'.join(M4_PHASES)} after --")
         return M4Args(command, phase, items)
+    if command == "c18-look":
+        if phase not in M4_LOOK_PHASES or items:
+            raise Refused(f"c18-look needs --phase {'|'.join(M4_LOOK_PHASES)} after --, no --only")
+        return M4Args(command, phase, None)
     return M4Args(command, None, items)
 
 
