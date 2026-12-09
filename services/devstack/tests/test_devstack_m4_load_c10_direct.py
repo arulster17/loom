@@ -28,6 +28,7 @@ import pytest
 from loom_devstack import m4_c10_direct as direct
 
 TOKEN = "podtoken-direct-secret"
+KEY = "loom_sk_gatewaypathsecret"
 SECRET_PROMPT = "the quick secret prompt text"
 
 
@@ -80,8 +81,9 @@ class Server:
     died of an unexpected exception fails the test in `__exit__`, unless the block already
     raised (that exception is the test's failure and goes on unchanged)."""
 
-    def __init__(self, *, refuse_salt: bool = False) -> None:
+    def __init__(self, *, refuse_salt: bool = False, request_ids: bool = False) -> None:
         self.refuse_salt = refuse_salt
+        self.request_ids = request_ids  # answer `X-Loom-Request-Id: gw-<n>`, as the gateway
         self.accepted = 0
         self.bodies: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
@@ -195,9 +197,11 @@ class Server:
                     )
                     await writer.drain()
                     continue
+                rid = f"x-loom-request-id: gw-{len(self.bodies)}\r\n" if self.request_ids else ""
                 writer.write(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
-                    b"transfer-encoding: chunked\r\n\r\n"
+                    + rid.encode()
+                    + b"transfer-encoding: chunked\r\n\r\n"
                 )
                 await asyncio.sleep(0.01)
                 for i, text in enumerate(("a", "b", "c")):
@@ -260,6 +264,7 @@ RUN_ID = "c10-0123456789abcdef"
 # keeps this list equal to the module's.
 CLIENT_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("httpx", ()),  # _transport_classes, build_transport
+    ("loom_bench.client.openai_stream", ("CURRENT_RECORD",)),  # _transport_classes
     ("ssl", ()),  # tls_context
     ("loom_bench.client.openai_stream", ("PreparedRequest",)),  # prepared
     ("loom_bench.metrics.summary", ("summarize_run",)),  # outcome, _preflight
@@ -483,6 +488,75 @@ def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Pa
         assert len(out["rtt_per_request_ms"]) == len(out["headers_ms"])
         assert all(v > 0 for v in out["rtt_per_request_ms"])
         assert 1 <= len(out["rtt_per_connection_ms"]) <= conns["new_total"]
+    # A row per request, its transport times next to its record's (C10's rule c2): the
+    # request id the client sent, each time in order from the send to the end.
+    rows = _rows(out)
+    assert out["path"] == "direct" and out["requests"]["joined"] == 12 == len(rows)
+    assert [r["request_id"] for r in rows] == [f"r{i}" for i in range(12)]
+    sent_ids = [h["x-loom-request-id"] for h in srv.headers]
+    assert sorted(r["x_request_id"] for r in rows) == sorted(sent_ids)
+    _check_rows(rows)
+
+
+def _rows(out: dict[str, Any]) -> list[dict[str, Any]]:
+    table = out["requests"]
+    assert table["fields"] == list(direct.REQUEST_FIELDS)
+    return [dict(zip(table["fields"], row, strict=True)) for row in table["rows"]]
+
+
+def _check_rows(rows: list[dict[str, Any]]) -> None:
+    for r in rows:
+        assert r["status"] == "ok" and r["http_status"] == 200, r
+        order = [r[k] for k in ("sent_ms", "wire_ms", "headers_ms", "first_byte_ms")]
+        assert all(v is not None for v in order), r
+        assert order == sorted(order), r
+        assert r["first_byte_ms"] <= r["first_token_ms"] <= r["last_token_ms"] <= r["done_ms"]
+        assert r["completion_tokens"] == 3 and r["prompt_tokens"] == 5
+        assert r["warmup"] == (r["scheduled_ms"] < 300.0)
+        # The client's TTFT holds the pod round trip from the wire: what c2 subtracts.
+        ttft = r["first_token_ms"] - r["sent_ms"]
+        assert ttft >= r["first_byte_ms"] - r["wire_ms"] >= 0
+
+
+def test_a_gateway_repetition_is_the_same_client_through_the_gateway(tmp_path: Path) -> None:
+    """c3 (the user's decision D3, 2026-12-09): the gateway path runs the same program,
+    the same open loop and transport, with the key in its `Authorization`, the set's own
+    bodies (the gateway prepares them: no salt, no usage options of ours), no pod token
+    and no request id of its own; each row carries the id the gateway answered with."""
+    _load_the_client()
+    with Server(request_ids=True) as srv:
+        data = rep_data(srv.url, start_at_unix=time.time() + START_LEAD_S)
+        for k in ("url", "server_name", "token", "cache_salt"):
+            data.pop(k)
+        data.update(base_url=srv.url + "/v1", api_key=KEY)
+        out = direct.run_rep(RUN_ID, data, pid_dir=str(tmp_path))
+    assert "stopped" not in out, out
+    assert out["path"] == "gateway"
+    assert out["summary"]["counts"]["ok"] == 9 and out["requests_in_window"] == 9
+    assert 1 <= out["connections"]["new_total"] <= 3 and out["loop_lag_ms"]["n"] > 0
+    assert isinstance(out["send_lag_p99_ms"], float) and len(out["cpu_t"]) == len(out["cpu_pct"])
+    assert all(h["authorization"] == f"Bearer {KEY}" for h in srv.headers)
+    assert all("x-loom-pod-token" not in h and "x-loom-request-id" not in h for h in srv.headers)
+    assert all("cache_salt" not in b and "continuous_usage_stats" not in str(b) for b in srv.bodies)
+    assert [b["messages"] for b in srv.bodies] == [
+        request(i)["payload"]["messages"] for i in range(12)
+    ]
+    rows = _rows(out)
+    assert out["requests"]["joined"] == 12 == len(rows)
+    assert sorted(r["x_request_id"] for r in rows) == sorted(f"gw-{i}" for i in range(1, 13))
+    _check_rows(rows)
+    text = json.dumps(out)
+    assert KEY not in text and SECRET_PROMPT not in text
+
+
+def test_a_mode_refuses_the_other_paths_data(capsys: pytest.CaptureFixture[str]) -> None:
+    """A direct mode with the gateway's data (or the other way round) is refused before
+    any request: the driver can never swap the two paths."""
+    gw = {"base_url": "http://gateway:8080/v1", "api_key": KEY, "requests": []}
+    assert direct.main(["c10-direct", RUN_ID], gw) == 1
+    assert direct.main(["c10-gateway-preflight", RUN_ID], {"url": "https://x"}) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and err.count("failed: ValueError") == 2 and KEY not in err
 
 
 def test_a_stop_marker_before_the_start_means_no_run(tmp_path: Path) -> None:
@@ -568,8 +642,23 @@ def test_the_preflight_sees_one_connection_and_the_salt_accepted() -> None:
     assert out["cache_salt"] == "accepted" and out["first_byte_read"] == 3
     assert out["cached_read"] == 3  # usage carries prompt_tokens_details.cached_tokens
     assert out["bench_drains"] is True and out["bench_keepalive"] is True
+    assert out["bench_records"] is True and out["records_joined"] == 3
+    assert out["request_id_read"] == 3 and out["path"] == "direct"
     if sys.platform == "linux":
         assert out["min_rtt_read"] == 3
+
+
+def test_the_gateway_preflight_reads_the_gateways_request_ids() -> None:
+    with Server(request_ids=True) as srv:
+        data = {"base_url": srv.url + "/v1", "api_key": KEY, "model": "qwen3-8b",
+                "requests": [request(i) for i in range(3)], "request_timeout_s": 10.0}  # fmt: skip
+        out = direct.preflight(RUN_ID, data)
+    assert out["ok"] == 3 and out["new_connections"] == 1 and out["path"] == "gateway"
+    assert out["records_joined"] == 3 and out["request_id_read"] == 3
+    assert all(h["authorization"] == f"Bearer {KEY}" for h in srv.headers)
+    with Server() as srv:  # a gateway that does not answer with its request id
+        out = direct.preflight(RUN_ID, dict(data, base_url=srv.url + "/v1"))
+    assert out["ok"] == 3 and out["request_id_read"] == 0
 
 
 def test_the_preflight_tells_a_refused_salt() -> None:

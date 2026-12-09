@@ -602,6 +602,21 @@ for a release without; `loom-m4-requests verify` checks them against their own m
 The Lab figures C10 is compared with are in the devstack image at their repository paths
 under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default).
 
+C10 since the user's decision D3 (2026-12-09; docs/phase1-m4-spec.md §5, §9 Q13): the
+gateway path's load client is a child process of the driver inside
+`loom-m4-acceptance` (`python - c10-gateway <run id>`, the same program the direct path
+pipes into the poolmgr container), so `ps` in that container shows it during a gateway
+repetition; stopping the driver stops it too (the driver writes its stop marker and
+SIGTERMs it, as it does the direct one). Rule c2 joins each gateway request to the
+gateway's `request` log line by its request id, so it needs the gateway container's log
+through `docker logs` for each window plus its drain: a session whose log cannot be read
+ends with C10 NOT RUN, never a pass. Next to the report, the driver writes
+`/var/lib/loom/acceptance/c10/c10-<phase>-<UTC>.json.gz` (0600, gzipped JSON: every
+request's client times on both paths and a time-stamped `docker stats` timeline of every
+container over the whole of C10); the report's C10 numbers name it with its sha256 and
+size. Copy it off the box with the report; it holds request ids and times, no prompt,
+key or token.
+
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS

@@ -1,25 +1,42 @@
-"""C10's direct path (docs/phase1-m4-spec.md §5 "Load test", §9 Q10), piped into the poolmgr
-container by `loom-m4-acceptance` (`PoolmgrExec.module`), never run on the driver's side:
+"""C10's load client, both paths (docs/phase1-m4-spec.md §5 "Load test", §9 Q10 and Q13): one
+program, run as its own process for every repetition of either path, so both paths are
+measured by the same client with the same pacing, timing points and lag accounting (the
+user's decision D3, c3, 2026-12-09). `loom-m4-acceptance` pipes it on stdin:
 
-    python - c10-direct <run id>            # one repetition (M4_DATA below); prints JSON
-    python - c10-direct-preflight <run id>  # 3 sequential streams: reuse, TCP_INFO, salt
-    python - c10-direct-stop <run id>       # stop a repetition of that run id
+    python - c10-direct <run id>              # a direct repetition (M4_DATA below); JSON
+    python - c10-gateway <run id>             # a gateway repetition
+    python - c10-direct-preflight <run id>    # 3 sequential streams: reuse, TCP_INFO, salt
+    python - c10-gateway-preflight <run id>   # 3 sequential streams through the gateway
+    python - c10-direct-stop <run id>         # stop a repetition of that run id (either path)
 
-The Lab's requests at the Lab's times, sent straight to the pod's proxy with the manager's
-client certificate (mTLS, TLS 1.3, SNI = the pod id, the pod token in
-`X-Loom-Pod-Token`): the gateway's own upstream request, without the gateway. The body is
-the one the gateway would send for the same request (`upstream_payload`: usage on every
-chunk, an explicit `max_tokens`), plus a `cache_salt` per repetition so the engine's prefix
-cache never serves one path's prompts to the other. The generator is the bench's open
-loop (`run_open_loop`, which keeps its connections alive), so the client is the same as
-the gateway path's; this module adds the transport (`DirectTransport`) that sets the
-server name and token and times each request: TCP_INFO min_rtt of the connection that
-carried it, the response headers and the first body byte.
+- The direct path runs in the poolmgr container (`PoolmgrExec.module`): the Lab's requests
+  at the Lab's times, sent straight to the pod's proxy with the manager's client
+  certificate (mTLS, TLS 1.3, SNI = the pod id, the pod token in `X-Loom-Pod-Token`): the
+  gateway's own upstream request, without the gateway. The body is the one the gateway
+  would send for the same request (`upstream_payload`: usage on every chunk, an explicit
+  `max_tokens`), plus a `cache_salt` per repetition so the engine's prefix cache never
+  serves one path's prompts to the other.
+- The gateway path runs in the driver's own container (`acceptance`), as a child process
+  of the driver (`m4_items_load.Deps.local_module`): the same requests at the same times,
+  their bodies as the Lab's, through `http://gateway:8080/v1` with the tenant's key.
+  Before 2026-12-09 this generator ran inside the driver's process, next to its observer
+  threads.
+
+The generator is the bench's open loop (`run_open_loop`, which keeps its connections
+alive) on both paths; this module adds the transport (`TimingTransport`) that times each
+request: TCP_INFO min_rtt of the connection that carried it, when it went on the wire,
+the response headers and the first body byte, and the request id (the gateway's, from its
+`X-Loom-Request-Id` answer header; on the direct path the one this client sets). Each
+request's times sit next to its bench record (bench `CURRENT_RECORD`), and the output
+holds a row per request (`requests`: send, wire, headers, first byte, first token, last
+token, tokens, status, request id): the driver joins the gateway path's rows to the
+gateway's request log by that id (C10's rule c2) and stores them all.
 
 `M4_DATA` (stdin, never argv) for `c10-direct`: url, server_name, token, model, requests
 (`PreparedRequest` fields), arrivals, duration_s, warmup_s, drain_timeout_s,
-request_timeout_s, max_inflight, rate_req_s, gpus, cache_salt, start_at_unix. For the
-preflight: url, server_name, token, model, requests (3), cache_salt.
+request_timeout_s, max_inflight, rate_req_s, gpus, cache_salt, start_at_unix. For
+`c10-gateway`: base_url, api_key and the same others, without url, server_name, token and
+cache_salt. For the preflights: those of their path with requests (3).
 
 Stop and bounds: the process writes `/tmp/loom-m4-c10-<run id>.pid` (0600) before its
 heavy imports, then checks for `/tmp/loom-m4-c10-<run id>.stop`, at the start and every
@@ -29,9 +46,9 @@ names some other process, without the run id). SIGTERM cancels the run; a hard d
 (start + duration + drain + 60 s) ends it if the driver is lost.
 
 Standard library, httpx and loom_bench only: the poolmgr image has no loom_devstack. It
-prints counts, times and summaries; never the token, a prompt or the pool hash. A failure
-prints only its exception type (a validation error's repr could hold prompt text, and the
-driver records the stderr tail).
+prints counts, times, request ids and summaries; never the token, the key, a prompt or the
+pool hash. A failure prints only its exception type (a validation error's repr could hold
+prompt text, and the driver records the stderr tail).
 """
 
 from __future__ import annotations
@@ -59,6 +76,15 @@ STOP_POLL_S = 1.0
 STOP_WAIT_S = 10.0
 MAX_ERRORS = 5
 RUN_ID = re.compile(r"^[a-z0-9-]{8,64}$")
+PATHS = ("direct", "gateway")
+REQUEST_ID_HEADER = "X-Loom-Request-Id"
+# A row per request in the output's `requests` (times in ms from the run's t0, rounded to
+# the µs; None when not reached).
+REQUEST_FIELDS = (
+    "request_id", "x_request_id", "status", "http_status", "warmup", "scheduled_ms",
+    "sent_ms", "wire_ms", "headers_ms", "first_byte_ms", "first_token_ms", "last_token_ms",
+    "done_ms", "prompt_tokens", "completion_tokens", "cached_tokens", "new_conn", "conn",
+)  # fmt: skip
 # httpcore trace events (httpcore/_async/connection.py, http11.py).
 TCP_CONNECTED = "connection.connect_tcp.complete"
 WIRE = frozenset({"http11.send_request_headers.started", "http2.send_request_headers.started"})
@@ -190,7 +216,7 @@ def min_rtt_s(network_stream: Any) -> float | None:
 
 @dataclass
 class Sample:
-    """One request's times (`time.perf_counter()` seconds) on the direct path."""
+    """One request's times (`time.perf_counter()` seconds), on either path."""
 
     sent: float
     wire: float | None = None  # httpcore began writing it on a connection
@@ -199,11 +225,15 @@ class Sample:
     new_conn: bool = False
     min_rtt_s: float | None = None
     conn: int | None = None  # which connection (an index in the transport's list)
+    record: Any = None  # the bench record being sent (bench `CURRENT_RECORD`)
+    x_request_id: str | None = None  # the gateway's answer header; direct: the one sent
 
 
 def _transport_classes() -> tuple[type, type]:
     """Built on first use, so the pid file is written before httpx is imported."""
     import httpx
+
+    from loom_bench.client.openai_stream import CURRENT_RECORD
 
     class FirstByteStream(httpx.AsyncByteStream):
         def __init__(self, inner: Any, sample: Sample) -> None:
@@ -219,12 +249,15 @@ def _transport_classes() -> tuple[type, type]:
         async def aclose(self) -> None:  # the pool gets its connection back through this
             await self._inner.aclose()
 
-    class DirectTransport(httpx.AsyncBaseTransport):
-        """The pod's server name and token on every request, and its times (`Sample`).
-        Pool settings are the inner transport's: httpx ignores a client's `limits` when
-        it is given a transport."""
+    class TimingTransport(httpx.AsyncBaseTransport):
+        """Each request's times (`Sample`), next to the bench record being sent. On the
+        direct path (a `server_name` and a `token`) also the pod's server name, its token
+        and a request id of its own on every request; on the gateway path nothing is
+        added (the key is the bench's `Authorization`), and the request id is the one the
+        gateway answers with. Pool settings are the inner transport's: httpx ignores a
+        client's `limits` when it is given a transport."""
 
-        def __init__(self, inner: Any, server_name: str, token: str) -> None:
+        def __init__(self, inner: Any, server_name: str | None, token: str | None) -> None:
             self.inner = inner
             self.server_name = server_name
             self.token = token
@@ -233,10 +266,13 @@ def _transport_classes() -> tuple[type, type]:
             self.conn_rtt: dict[int, tuple[float, float | None]] = {}  # index -> last use
 
         async def handle_async_request(self, request: Any) -> Any:
-            request.headers["X-Loom-Pod-Token"] = self.token
-            request.headers["X-Loom-Request-Id"] = str(uuid.uuid4())
-            request.extensions["sni_hostname"] = self.server_name
-            sample = Sample(sent=time.perf_counter())
+            sample = Sample(sent=time.perf_counter(), record=CURRENT_RECORD.get())
+            if self.token is not None:
+                request.headers["X-Loom-Pod-Token"] = self.token
+                sample.x_request_id = str(uuid.uuid4())
+                request.headers[REQUEST_ID_HEADER] = sample.x_request_id
+            if self.server_name is not None:
+                request.extensions["sni_hostname"] = self.server_name
             outer = request.extensions.get("trace")
 
             async def trace(event: str, info: dict[str, Any]) -> None:
@@ -250,6 +286,8 @@ def _transport_classes() -> tuple[type, type]:
             request.extensions["trace"] = trace
             response = await self.inner.handle_async_request(request)
             sample.headers = time.perf_counter()
+            if self.token is None:
+                sample.x_request_id = response.headers.get(REQUEST_ID_HEADER)
             stream = response.extensions.get("network_stream")
             sample.min_rtt_s = min_rtt_s(stream)
             if stream is not None:
@@ -268,7 +306,7 @@ def _transport_classes() -> tuple[type, type]:
         async def aclose(self) -> None:
             await self.inner.aclose()
 
-    return FirstByteStream, DirectTransport
+    return FirstByteStream, TimingTransport
 
 
 def tls_context() -> Any:
@@ -286,11 +324,27 @@ def tls_context() -> Any:
     return ctx
 
 
+def path_of(d: dict[str, Any]) -> str:
+    """ "gateway" when the data names the gateway's base URL, else "direct"."""
+    return "gateway" if d.get("base_url") else "direct"
+
+
+def base_url(d: dict[str, Any]) -> str:
+    if path_of(d) == "gateway":
+        return str(d["base_url"]).rstrip("/")
+    return str(d["url"]).rstrip("/") + "/v1"
+
+
 def build_transport(d: dict[str, Any], max_conns: int, ssl_context: Any = None) -> Any:
+    """The timing transport of either path: on the direct path mTLS to the pod with its
+    server name and token; on the gateway path plain HTTP in the compose network. The
+    same pool settings on both (`KEEPALIVE_S`, `max_conns`)."""
     import httpx
 
-    _, direct_cls = _transport_classes()
-    if ssl_context is None and str(d["url"]).startswith("https:"):
+    _, timing_cls = _transport_classes()
+    gateway = path_of(d) == "gateway"
+    url = base_url(d)
+    if ssl_context is None and url.startswith("https:") and not gateway:
         ssl_context = tls_context()
     inner = httpx.AsyncHTTPTransport(
         verify=ssl_context if ssl_context is not None else True,
@@ -301,21 +355,27 @@ def build_transport(d: dict[str, Any], max_conns: int, ssl_context: Any = None) 
         ),
         trust_env=False,
     )
-    return direct_cls(inner, str(d["server_name"]), str(d["token"]))
+    if gateway:
+        return timing_cls(inner, None, None)
+    return timing_cls(inner, str(d["server_name"]), str(d["token"]))
 
 
 def prepared(d: dict[str, Any]) -> list[Any]:
+    """The requests: on the direct path the gateway's upstream body with the salt; on the
+    gateway path the client's body as the set holds it (the gateway prepares it)."""
     from loom_bench.client.openai_stream import PreparedRequest
 
     salt = d.get("cache_salt") or None
+    gateway = path_of(d) == "gateway"
     out = []
     for r in d["requests"]:
         endpoint = r["endpoint"]
+        body = dict(r["payload"])
         out.append(
             PreparedRequest(
                 request_id=str(r["request_id"]),
                 endpoint=endpoint,
-                payload=upstream_payload(dict(r["payload"]), endpoint, salt),
+                payload=body if gateway else upstream_payload(body, endpoint, salt),
                 expected_prompt_tokens=r.get("expected_prompt_tokens"),
                 max_tokens=r.get("max_tokens"),
                 meta=dict(r.get("meta") or {}),
@@ -359,6 +419,63 @@ def sample_lists(
             ]
         ),
         "new_connection_requests": [1 for s in inside if s.new_conn],
+    }
+
+
+def _ms_at(v: float | None) -> float | None:
+    return None if v is None else round(v * 1000, 3)
+
+
+def request_rows(records: list[Any], transport: Any) -> dict[str, Any]:
+    """A row per request (`REQUEST_FIELDS`), times in ms from the open loop's t0. The
+    transport's times are `perf_counter` instants; the loop's t0 is not handed out, so it
+    is bounded from above by the smallest (transport start - record's send offset): the
+    send is stamped just before the transport starts, so that bound is within the gap
+    between the two (µs), and the transport's times are converted with it. `joined`: rows
+    whose record the transport saw (each record goes through the transport once, unless
+    it never reached it: a cancelled send, a refused connection pool)."""
+    by_rec = {id(s.record): s for s in transport.samples if s.record is not None}
+    offsets = [s.sent - s.record.sent_at_s for s in transport.samples if s.record is not None]
+    t0 = min(offsets) if offsets else None
+
+    def at(v: float | None) -> float | None:
+        return None if v is None or t0 is None else round((v - t0) * 1000, 3)
+
+    rows = []
+    for r in records:
+        s = by_rec.get(id(r))
+        last = None
+        if r.first_token_at_s is not None:
+            last = r.first_token_at_s + sum(r.itl_s)
+        rows.append(
+            [
+                r.request_id,
+                None if s is None else s.x_request_id,
+                r.status.value,
+                r.http_status,
+                bool(r.warmup),
+                _ms_at(r.scheduled_at_s),
+                _ms_at(r.sent_at_s),
+                None if s is None else at(s.wire),
+                None if s is None else at(s.headers),
+                None if s is None else at(s.first_byte),
+                _ms_at(r.first_token_at_s),
+                _ms_at(last),
+                _ms_at(r.finished_at_s),
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.cached_prompt_tokens,
+                None if s is None else s.new_conn,
+                None if s is None else s.conn,
+            ]
+        )
+    return {
+        "fields": list(REQUEST_FIELDS),
+        "rows": rows,
+        "joined": len(by_rec),
+        "send_to_transport_spread_ms": (
+            None if t0 is None else round((max(offsets) - t0) * 1000, 3)
+        ),
     }
 
 
@@ -411,6 +528,8 @@ def outcome(
         "cpu_t": [round(t, 3) for t, p in cpu if warmup <= t < duration],
         "cached_prompt_fraction": summary.cached_prompt_fraction,
         "errors": _errors(measured),
+        "path": path_of(d),
+        "requests": request_rows(result.records, transport),
         **lists,
     }
 
@@ -465,7 +584,7 @@ async def _rep(run_id: str, d: dict[str, Any], pid_dir: str, ssl_context: Any) -
     try:
         async with asyncio.timeout(duration + drain + DEADLINE_SLACK_S):
             result = await run_open_loop(
-                str(d["url"]).rstrip("/") + "/v1",
+                base_url(d),
                 requests,
                 [float(a) for a in d["arrivals"]],
                 duration_s=duration,
@@ -476,6 +595,7 @@ async def _rep(run_id: str, d: dict[str, Any], pid_dir: str, ssl_context: Any) -
                 model=str(d["model"]),
                 load_value=float(d["rate_req_s"]),
                 transport=transport,
+                api_key=d.get("api_key") or None,
                 loop_lag=True,
             )
     finally:
@@ -491,8 +611,8 @@ async def _rep(run_id: str, d: dict[str, Any], pid_dir: str, ssl_context: Any) -
 def run_rep(
     run_id: str, d: dict[str, Any], *, pid_dir: str = PID_DIR, ssl_context: Any = None
 ) -> dict[str, Any]:
-    """One repetition (`c10-direct`): `{"stopped": true}` when stopped before or during
-    it, else the outcome."""
+    """One repetition (`c10-direct` or `c10-gateway`, by its data): `{"stopped": true}`
+    when stopped before or during it, else the outcome."""
     pid = pid_path(run_id, pid_dir)
     _write_private(pid, f"{os.getpid()}\n")
     try:
@@ -516,13 +636,14 @@ async def _preflight(d: dict[str, Any], salt: str | None, ssl_context: Any) -> d
     transport = build_transport(data, 4, ssl_context)
     try:
         result = await run_closed_loop(
-            str(d["url"]).rstrip("/") + "/v1",
+            base_url(d),
             prepared(data),
             concurrency=1,
             num_requests=len(d["requests"]),
             request_timeout_s=float(d.get("request_timeout_s") or 60.0),
             model=str(d["model"]),
             transport=transport,
+            api_key=d.get("api_key") or None,
         )
     finally:
         await transport.aclose()
@@ -535,14 +656,19 @@ async def _preflight(d: dict[str, Any], salt: str | None, ssl_context: Any) -> d
         "first_byte_read": sum(1 for s in transport.samples if s.first_byte is not None),
         # Usage with prompt_tokens_details.cached_tokens: the prefix-cache rule needs it.
         "cached_read": sum(1 for r in result.records if r.cached_prompt_tokens is not None),
+        # C10's rule c2 joins each request's client times to its pod round trip: the
+        # transport must see the bench record and, through the gateway, its request id.
+        "records_joined": request_rows(result.records, transport)["joined"],
+        "request_id_read": sum(1 for s in transport.samples if s.x_request_id),
         "requests": len(result.records),
     }
 
 
 def preflight(run_id: str, d: dict[str, Any], *, ssl_context: Any = None) -> dict[str, Any]:
-    """`c10-direct-preflight`: the requests one after the other with the repetition's
-    salt, through the same code as a repetition. When the salted requests are refused with
-    a 400, one more without the salt tells whether the salt was the reason."""
+    """`c10-direct-preflight` or `c10-gateway-preflight` (by its data): the requests one
+    after the other (on the direct path with the repetition's salt), through the same code
+    as a repetition. When the salted requests are refused with a 400, one more without the
+    salt tells whether the salt was the reason."""
     from loom_bench.client import openai_stream
     from loom_bench.loadgen import native
 
@@ -556,32 +682,48 @@ def preflight(run_id: str, d: dict[str, Any], *, ssl_context: Any = None) -> dic
     # keep-alive setting (an older one pays a handshake per request).
     out["bench_drains"] = hasattr(openai_stream, "DRAIN_AFTER_DONE_S")
     out["bench_keepalive"] = hasattr(native, "DEFAULT_KEEPALIVE_EXPIRY_S")
+    # ... and the record the transport reads (C10's per-request rows, rule c2).
+    out["bench_records"] = hasattr(openai_stream, "CURRENT_RECORD")
+    out["path"] = path_of(d)
     return out
 
 
-def _data_of(data: Any) -> dict[str, Any]:
+def _data_of(data: Any, path: str) -> dict[str, Any]:
+    """The mode's data; a direct mode with the gateway's data, or the other way round, is
+    refused (the two paths must never be swapped by a mistake in the driver)."""
     if not isinstance(data, dict):
         raise TypeError("M4_DATA is not an object")
+    if path_of(data) != path:
+        raise ValueError("M4_DATA is not this path's")
     return dict(data)
+
+
+MODES = {
+    "c10-direct": ("rep", "direct"),
+    "c10-gateway": ("rep", "gateway"),
+    "c10-direct-preflight": ("preflight", "direct"),
+    "c10-gateway-preflight": ("preflight", "gateway"),
+}
 
 
 def main(argv: list[str], data: Any) -> int:
     if len(argv) != 2 or not RUN_ID.match(argv[1]):
         sys.stderr.write(
-            "usage: python - c10-direct|c10-direct-preflight|c10-direct-stop <run id>\n"
+            "usage: python - c10-direct|c10-gateway|c10-direct-preflight"
+            "|c10-gateway-preflight|c10-direct-stop <run id>\n"
         )
         return 2
     mode, run_id = argv
+    if mode != "c10-direct-stop" and mode not in MODES:
+        sys.stderr.write(f"m4_c10_direct: unknown mode {mode!r}\n")
+        return 2
     try:
         if mode == "c10-direct-stop":
             out = stop(run_id)
-        elif mode == "c10-direct":
-            out = run_rep(run_id, _data_of(data))
-        elif mode == "c10-direct-preflight":
-            out = preflight(run_id, _data_of(data))
+        elif MODES[mode][0] == "rep":
+            out = run_rep(run_id, _data_of(data, MODES[mode][1]))
         else:
-            sys.stderr.write(f"m4_c10_direct: unknown mode {mode!r}\n")
-            return 2
+            out = preflight(run_id, _data_of(data, MODES[mode][1]))
     except Exception as e:  # never the message: it could quote a request
         sys.stderr.write(f"m4_c10_direct {mode}: failed: {type(e).__name__}\n")
         return 1

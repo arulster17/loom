@@ -10,7 +10,6 @@ and substrings handed to C8, C9 and C12, and the secrets rule. The gates' own lo
 
 from __future__ import annotations
 
-import asyncio
 import itertools
 import json
 from pathlib import Path
@@ -31,8 +30,8 @@ from devstack_m4_c10_kit import (
 )
 
 from loom_bench.client.openai_stream import PreparedRequest
-from loom_bench.loadgen.base import RunResult
 from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_c10_direct as direct
 from loom_devstack import m4_c10_judge as judge
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_requests
@@ -139,7 +138,7 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert n["verdict"] == "pass" and len(n["attempts"]) == 1
     assert n["rate_req_s"] == pytest.approx(RATE_8B) and n["gpus"] == 1
     assert n["lab"]["ttft_p95_ms"]["hi"] == pytest.approx(360.854)
-    assert set(n["rules"]) == {"a", "b", "c", "r", "order"}
+    assert set(n["rules"]) == {"a", "b", "c", "c2", "r", "order"}
     attempt = n["attempts"][0]
     # G D | D G | D G: each plan on both paths, each path at the same mean position (the
     # engine's drift shared), and never two gateway repetitions in a row.
@@ -159,7 +158,7 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert attempt["rtt"]["c_term_source"] == "histogram bucket lower edge"
     assert attempt["bounds"]["ttft_p95_ms_max"] == pytest.approx(360.854 + 10.0 + 10)
     assert attempt["product"] == [] and attempt["rules"] == dict.fromkeys(
-        ["c", "r", "a", "b"], "pass"
+        ["c", "r", "a", "b", "c2"], "pass"
     )
     est = attempt["estimates"]
     assert est["gateway"]["ttft_p95_ms"]["mean"] == pytest.approx(300.0)
@@ -187,15 +186,25 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     assert dr[0]["cpu"]["loom-poolmgr-1"]["max_pct"] == 99.0 and dr[0]["invalid_new"] == []
     assert dr[0]["salted"] and dr[0]["rtt_raw"]["per_request"]["n"] == 4
     assert "rtt" not in dr[0]  # the gateway's histogram is not the direct path's
-    # Each gateway repetition: the Lab's window, through the gateway in the compose
-    # network, key in the header, the session's model, keep-alive, loop lag on.
+    # Each gateway repetition: the client program as the driver's own process (c3, the
+    # user's decision D3, 2026-12-09), the Lab's window, through the gateway in the
+    # compose network, the key on its stdin, the session's model; the program keeps its
+    # connections 60 s and measures its loop's lag on both paths.
     assert len(fake.calls) == 3
     for call in fake.calls:
+        assert call["args"][0] == "c10-gateway" and call["args"][1].startswith("c10-")
         assert call["base_url"] == "http://gateway:8080/v1"
         assert (call["duration_s"], call["warmup_s"], call["drain_timeout_s"]) == (10, 2, 2)
         assert call["api_key"] == KEY and call["model"] == MODEL_OF["8b"]
         assert call["load_value"] == pytest.approx(RATE_8B)
-        assert call["keepalive_expiry_s"] == 60.0 and call["loop_lag"] is True
+        assert "token" not in call and "cache_salt" not in call
+    assert direct.KEEPALIVE_S == load.CLIENT_KEEPALIVE_S == 60.0
+    # Both paths get the same plan fields, the same lead mechanism (start_at_unix).
+    plan_keys = set(load.plan_data(ctx, load.plan_reps(
+        m4_requests.load_set(Path(ctx.args.requests_dir), "8b"), rehearsal=False)[0], 1,
+        load.dt.datetime.now(load.dt.UTC)))  # fmt: skip
+    assert plan_keys - {"requests"} <= set(fake.calls[0])  # the kit keeps request_ids
+    assert plan_keys <= set(box.direct_calls[0]["data"])
     # Each direct repetition: the same requests at the same times, its own salt, the pod.
     assert len(box.direct_calls) == 3
     salts = {c["data"]["cache_salt"] for c in box.direct_calls}
@@ -215,10 +224,13 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     # The preflights ran first, on both paths.
     assert n["preflight"]["gateway"] == {
         "statuses": [200, 200, 200], "client_new_connections": 1, "upstream_new_connections": 1,
+        "records_joined": 3, "request_id_read": 3,
     }  # fmt: skip
     assert len(box.preflight_calls) == 1 and len(box.closed.calls) == 1
     pre_req = box.closed.calls[0]["requests"]
-    assert all("m4canary" in r.payload["messages"][0]["content"] for r in pre_req)
+    assert all("m4canary" in r["payload"]["messages"][0]["content"] for r in pre_req)
+    assert box.closed.calls[0]["data"]["api_key"] == KEY
+    assert n["preflight"]["direct"]["records_joined"] == 3
     # C8, C9, C12 read these: both paths' windows for C9; the gateway's RTT and the
     # direct path's raw samples for C8.
     windows = ctx.shared["c10_windows"]
@@ -478,23 +490,22 @@ def test_c10_rerun_refused_by_the_budget_stops_the_session(
 def test_c10_stops_on_a_signal_mid_gateway_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ctx, _, _, box = setup(tmp_path, monkeypatch)
-    cancelled: list[bool] = []
+    """A signal during a gateway repetition: the driver stops its client process (the
+    stop marker and SIGTERM, `m4_c10_direct.stop`), waits for it, and the stop goes on."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
 
-    async def hang(*args: Any, **kw: Any) -> RunResult:
+    def hang(data: dict[str, Any]) -> None:
         ctx.stop_signal = "SIGTERM"
         ctx.stop_event.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.append(True)
-            raise
-        raise AssertionError("unreachable")
+        assert box.released.wait(10), "the gateway client was never stopped"
 
-    monkeypatch.setattr(load.DEPS, "run_open_loop", hang)
+    fake.hook = hang
     with pytest.raises(SessionStop, match="SIGTERM"):
         load.c10(ctx, ItemResult("c10", ""))
-    assert cancelled == [True] and box.direct_calls == []  # the first repetition: gateway
+    run_id = fake.calls[0]["args"][1] if fake.calls else None
+    gateway_run = [c for c in box.local_calls if c[0] == "c10-gateway"]
+    assert box.stops == [gateway_run[0][1]] and run_id in (None, gateway_run[0][1])
+    assert box.direct_calls == []  # the first repetition: gateway
 
 
 def test_c10_stops_the_direct_generator_in_the_container_on_a_signal(
@@ -761,6 +772,7 @@ def test_c10_rehearsal_runs_both_paths_at_a_low_rate_without_the_lab(
         "r": "pass",
         "a": judge.LAB_NOT_COMPARED,
         "b": judge.NOT_GATED,
+        "c2": judge.NOT_GATED,
     }
     call = fake.calls[0]
     assert (call["duration_s"], call["warmup_s"]) == (90.0, 15.0)
@@ -782,7 +794,10 @@ def test_c10_records_the_gateways_log_split_when_its_release_has_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx, _, _, box = setup(tmp_path, monkeypatch)
-    base = load.dt.datetime(2026, 12, 7, 12, 0, 5, tzinfo=load.dt.UTC)
+    # The window opens at the client's t0 (its start lead after the kit's clock) + warm-up.
+    base = load.dt.datetime(2026, 12, 7, 12, 0, 5, tzinfo=load.dt.UTC) + load.dt.timedelta(
+        seconds=load.GATEWAY_START_LEAD_S
+    )
     lines = []
     for i in range(20):
         doc = {
@@ -794,6 +809,7 @@ def test_c10_records_the_gateways_log_split_when_its_release_has_it(
         }  # fmt: skip
         lines.append(json.dumps(doc))
     box.log_lines = lines
+    box.auto_log = False  # only these lines (rule c2 then has none to join: not run)
     res = run_c10(ctx)
     gw = next(r for r in res.numbers["attempts"][0]["reps"] if r["path"] == "gateway")
     log = gw["upstream_timing"]["log"]
@@ -802,12 +818,18 @@ def test_c10_records_the_gateways_log_split_when_its_release_has_it(
     assert log["pre_dispatch_ms"] == "not available"
     text = json.dumps(res.numbers, default=str)
     assert "org-secret-1" not in text and "req-secret-1" not in text
-    # Without `docker logs` (or before the release that logs the split): not available.
+    # Without `docker logs` (or before the release that logs the split): not available,
+    # and rule c2 cannot join a request to its pod round trip: C10 is not run (never a
+    # pass; before rule c2 this passed).
     ctx, _, _, box = setup(tmp_path / "b", monkeypatch)
     box.log_lines = None
     res = run_c10(ctx)
     gw = next(r for r in res.numbers["attempts"][0]["reps"] if r["path"] == "gateway")
-    assert gw["upstream_timing"]["log"] == "not available" and res.status == "PASS"
+    assert gw["upstream_timing"]["log"] == "not available"
+    assert res.status == "NOT RUN" and res.numbers["verdict"] == judge.NOT_RUN
+    oop = gw["out_of_pod"]
+    assert oop["missing_by_reason"] == {"not in the gateway's log": oop["population"]}
+    assert oop["population"] > 0 and oop["joined"] == 0
 
 
 def test_c0_refuses_a_set_without_max_tokens(tmp_path: Path) -> None:
