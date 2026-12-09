@@ -160,8 +160,9 @@ shows no live pod.
 
 1. **Rehearsal, free.** The M4 release in mode `m3` (mock backend): `loom-m4-acceptance
    rehearse` runs every step that needs no RunPod (tenant, SDK calls, counters, C5a and
-   C5b, C11's probe with its rotations, C10's preflights and both of its paths at a low
-   rate, report, stop and teardown logic) and records the
+   C5b, C11's probe with its rotations, C10's preflights and one pair of its paths at the
+   8B's rate and window on a mock engine set to the 8B's C10 shape (§5, "The rehearsal's
+   C10"), report, stop and teardown logic) and records the
    `acceptance` container's peak RSS and the box's free memory. It covers the driver and
    the control-plane paths on the same commit. C5a and C5b run as in §4: through the public
    URL (Docker's NAT, Caddy and both TCP legs, the path the paid runs use), the same request
@@ -709,6 +710,69 @@ holds the file's name, sha256, size and counts; a failed write is noted and leav
 verdict as it is. Its size is estimated at about 1 MB uncompressed for the 8B's six
 repetitions (not measured yet).
 
+**The rehearsal's C10 (§3 step 1).** Free: mock pods on the box, mode `m3`. It exists so
+the gateway path can be measured against the direct path at C10's load on the box's own
+CPU before a paid session. Since 2026-12-09:
+
+- **Load.** One pair (gateway, then direct) of the 8B set's rep 2, the 8B session's
+  pause-free repetition: its own requests at its own arrival times, at the set's rate and
+  window (2.213 req/s, 255 s with 45 s of warm-up, 60 s of drain). Before 2026-12-09 the
+  rehearsal sent rep 0's first requests at 0.5 req/s for 90 s.
+- **Same code as the paid C10.** The same client program on both paths, the same
+  preflights, records file, per-request rows, (b) and c2 computation (`m4_c10_judge`).
+  Nothing in the paid sessions' C10 changes: no limit, no rule, no invalid trigger.
+- **The mock engine at the 8B's C10 shape**, for C10 only. Before C10's preflights the
+  driver sets the ready pod's mock engine (`loom_bench.mock`, inside the poolmgr
+  container) through `m4_mock_engine` and the mock's `/mock/timing`; after C10, whatever
+  the outcome, it reads the step clock's statistics and puts the old timing back. The
+  shape comes from the 8B session on 24324b4 (C10 gateway rep 2, the gateway's request
+  log, 611 requests): one decode step of 37.75 ms for every running stream (the median
+  TPOT), never lengthened by a prefill; each request's first token on the first step
+  after a delay of 59.85 ms + 0.076 ms per uncached prompt token (the session's pod
+  first-token time fits 116.47 ms + 0.0760 ms per prompt token; the mock adds 1.5 steps
+  on average); token counts and arrivals from the requests themselves (rep 2, each
+  `max_tokens` with `ignore_eos`). An engine not found, or one that did not take the
+  shape, fails C10 before any load (not measured, never a pass).
+- **`cache_salt`.** The mock now honours it as vLLM does (the salt goes into the first
+  prompt block's hash). Before, it ignored it: the direct repetition, run after the
+  gateway one with the same prompts, found them all in the prefix cache and skipped their
+  prefill. That is why the rehearsal of 2026-12-08 recorded (b) at 232.7 ms on the
+  gateway path against 41.9 ms on the direct path.
+- **What it records.** `rehearsal.c10_forms`: the (b) form (each path's TTFT p95 per
+  repetition and combined, and the difference) and the c2 form (each path's p95 outside
+  the pod round trip per repetition, with its population and joined count, combined, and
+  the difference), the pooled c2 form, and the labels. Both forms are "recorded, not
+  gated": a rehearsal label never says pass for a check it did not make (PR #92). Whether
+  the rehearsal should gate them at the paid limits is the user's decision, not made
+  here. (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
+  from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag
+  p99, prefix-cache share and mock step clock; and `like_for_like`: what the paid C10's
+  like-for-like guards on (b) and c2 (the loop-lag asymmetry, the prefix-cache shares)
+  would have said of each pair. The rehearsal does not apply them (they guard (b), which
+  it does not gate); a non-empty list means that pair's forms were not like-for-like by
+  the paid rule. `mock_engine`: the shape, the timing it replaced, whether it was put
+  back, and the step clock's statistics since the last repetition's start (steps, slips,
+  the latest and mean lateness of a step's start). Each repetition's own are in its
+  `mock_clock`: the driver sets the shape again at each repetition's start (which starts
+  the statistics again) and reads them at its end, so a mock that could not hold its
+  37.75 ms step on the box shows, per path.
+- **Gated as before:** errors, (r), the preflights, the invalid rules and the product
+  events (a gateway at its CPU limit is a miss here too). New, rehearsal only: a
+  repetition over which the mock engine did not keep the 8B's C10 shape (not reset at its
+  start, or not at the shape when read at its end) makes the attempt invalid (re-run
+  once; never a pass).
+- **Length.** C10's step is planned at 740 s (2 × (255 + 60 + 30) + 20 + 30 s of
+  preflights), up from 600 s. The rehearsal's steps total 1760 s; its 3600 s box holds
+  them and two C10 re-runs (3240 s).
+- **What it cannot show.** The mock is not vLLM: no queueing tail (the fit's residual p95
+  is +115 ms), no prefill that lengthens a step, no engine pause, and its tokenizer is
+  not Qwen3's. The pod runs on the box, inside the poolmgr container: there is no
+  internet round trip (the 8B's was 33-53 ms), and the mock engine, its proxy and the
+  direct client share the box's 2 vCPUs with the gateway, which a real pod does not. The
+  rehearsal's numbers are a check on the gateway's cost at C10's load, not a forecast of
+  the paid C10. A rehearsal never turns a paid FAIL into a pass; the FAIL of C10 and C18
+  on 24324b4 stands.
+
 ## 6. Cost and cap
 
 **The user's $48 (2026-12-05, §9 Q11).** "i approve up to 48 dollar budget for this entire
@@ -1100,7 +1164,8 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   not copies.
 - **Local rehearsal** (`loom-m4-acceptance rehearse --local`, `loom_devstack/m4_local.py`):
   the rehearsal's items (C0, C7, C1, C4, C5a, C5b, C11 with its rotations, C10's
-  preflights and both of its paths at its low rate, C18's mock half)
+  preflights and its one pair at the 8B's rate and window on the mock's C10 shape (§5),
+  C18's mock half)
   through the same runner on the dev compose stack, run from a checkout like
   `loom-m1-acceptance`: its URLs and database from the `LOOM_*_PORT` variables and
   `COMPOSE_PROJECT_NAME`, the published gateway port for C5 and C10 (Docker's NAT, no

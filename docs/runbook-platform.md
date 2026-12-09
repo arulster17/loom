@@ -625,6 +625,36 @@ name it with its sha256 and
 size. Copy it off the box with the report; it holds request ids and times, no prompt,
 key or token.
 
+The rehearsal's C10 (`rehearse`, mode m3; docs/phase1-m4-spec.md §5, "The rehearsal's
+C10") runs one pair, gateway then direct, of the 8B set's rep 2 at the 8B's rate and
+window (2.213 req/s, 255 s with 45 s of warm-up, 60 s of drain): about 12 minutes of C10,
+planned at 740 s; the whole rehearsal is planned at 1760 s inside its 3600 s box. Before
+C10's preflights the driver sets the rehearsal pod's mock engine (inside the poolmgr
+container) to the 8B's C10 shape: one 37.75 ms step for all streams, each first token
+after 59.85 ms + 0.076 ms per uncached prompt token. After C10 it reads the step clock's
+statistics and puts the old timing back, whatever C10's outcome. At each repetition's
+start it sets the shape again (which starts the step clock's statistics again) and reads
+them at the repetition's end. In `m4-rehearse.json`:
+- C10's `mock_engine`: `shape`, `previous` (the timing it replaced), `restored`, and
+  `clock` (`steps`, `slips`, `late_max_ms`, `late_mean_ms`, since the last repetition's
+  start). Each repetition's own are in `rehearsal.c10_forms.reps.<path>.<rep>.mock_clock`.
+  Slips, or a `late_mean_ms` of several ms, mean the mock could not hold its step on the
+  box during that repetition: read the forms below with that in mind. A repetition whose
+  `mock_clock.shape_held` is false made the attempt invalid.
+- C10's `rehearsal.c10_forms`: the (b) form and the c2 form with their inputs, per
+  repetition and combined, "recorded, not gated"; the attempt they come from
+  (`attempt`, `verdict`, `invalid_reasons`: read them before the numbers); each
+  repetition's loop-lag p99 and prefix-cache share; and `like_for_like.pairs`, what the
+  paid C10's like-for-like guards on (b) and c2 would have said (not applied in the
+  rehearsal; a non-empty `b_easier` or `b_invalid` means the pair was not like-for-like
+  by the paid rule).
+- A C10 that fails with "the 8B's C10 shape was not set" found no mock engine (or two)
+  for the pod in the poolmgr container, or one without `/mock/timing` (an older image).
+  Nothing was sent: rehearse again on a release whose poolmgr image has this mock.
+- If `restored` is false, the pod's mock engine keeps the 8B's shape until the pod stops.
+  It is free and harmless (the mock is slower). `loom-poolmgr stop qwen3-8b`, in the
+  poolmgr container, ends it early.
+
 **The pod's own records** (spec §5 "Pod-side records", decision D2 of 2026-12-09; no gate
 reads them). On a release with them, a paid session leaves in
 `/var/lib/loom/poolmgr/pod-logs` (root, 0700; read it with a Run Command) the first pod's
