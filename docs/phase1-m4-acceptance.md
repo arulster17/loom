@@ -71,7 +71,8 @@ measured** (they checked only their error rates, 0 on both paths), and **(b) is 
 not gated**: gateway TTFT p95 232.709 ms against a bound of 41.855 ms (direct 31.855 ms +
 10), `pass` false, `gated` false (the mock ignores `cache_salt`). None of the three is a
 pass. The label fix (PR #92, merged into `main` as 5a7a80f on 2026-12-08) changes labels
-only and is in no built release.
+only and is in no built release (whether the next release may carry it: the user's answer
+of 2026-12-09, about 19:10Z, in "What the next 8B session needs").
 
 ## The 8B session on 24324b4 (2026-12-09, paid)
 
@@ -179,7 +180,10 @@ limit (max($0.05, 2% of spend)). FAIL, recorded at 01:23:42Z. Later reads: $47.5
 at 01:26:36Z (drop $1.2357); RunPod's per-pod bill (`/v2/billing/pods`) for the session's
 two pods $1.2356692, so on settled data the driver counted $0.0077 (0.63%) more than RunPod
 charged. The later reads change no verdict: the FAIL stands for 24324b4. The diagnosis's
-reading: the balance was read before RunPod had posted the session's last charges.
+reading: the balance was read before RunPod had posted the session's last charges. C18's
+rule was changed after this run (PR #109, merged 2026-12-09 as 0c11be8; spec §9 Q16 and
+Q17): the spec works the stored data through on the new rule ("The stored data on the
+corrected rule"), and the recorded FAIL of C18 on 24324b4 stands whatever that gives.
 
 The data-transfer check was not made on the session's lines inside the session. The user
 chose on 2026-12-08 (about 08:18:07Z) that the operator's read of the billing page replaces
@@ -365,24 +369,57 @@ money has settled; M4's final teardown adds one re-read a day later for items th
 late, such as Global Volumes); and (D9) the teardown's money check, "Check money before the
 switch (Recommended)" (option text: the driver makes the settled money check while the box
 is still in M4 mode, then the box goes to mock mode and the teardown checks nothing is live;
-a driver change only). D9 bears on this teardown's "partly" above. The engine-pause
-decision (D2) is spec §9 Q13. The C10 and C18 test texts belong to the fix PRs, not to this
-record. On GitHub when read (2026-12-09 about 11:25Z): #111 (`m4-pod-measurements`, D2's
-pod and gateway records) merged into `main` at 11:16:19Z as 06e766f, in no built release;
-#108 (draft, `gw-profile-c10`), #109 (`m4-c18-settled-balance`) and #110
-(`m4-c10-client-and-out-of-pod-rule`) open, not merged.
+a driver change only). At the same time (about 11:16Z) the user chose "Merge all three, in
+order (Recommended)" for #111, #110 and #109, each brought up to date with green CI before
+its merge (nothing built or deployed by it). At about 19:10Z, three more answers in the
+question form: (1) this record, PR #112: "Yes, when green (Recommended)" (it may be merged
+once up to date with `main` and CI green; it builds and deploys nothing); (2) PR #92 in
+the next release: "Yes, carry #92 (Recommended)" (a new release from `main` may carry #92,
+the C10 rehearsal label fix; this settles, for #92, the user's words of 2026-12-08, about
+03:35Z: "Go with option 1. Also open a PR now that fixes the label. I'll merge it, but
+don't deploy it until M4 is done."; the `images` build of that release still needs the
+user's own yes); (3) PR #113 (the free rehearsal runs C10 at the 8B's rate, window and
+shape on the mock): "Record, and stop to ask (Recommended)" (as the session's notes record
+it: it may be merged as built when green; if the rehearsal's (b) or c2 number is over its
+paid 10 ms limit, the paid 8B does not start, and the operator stops and shows the user
+the numbers first). The operator EC2 as a test bed for the gateway was asked the same
+time; the user answered "why do this", and it is not approved: no change to that instance.
 
-Open for the user: any new release built from `main` also carries PR #92 (the C10 label
-fix, 5a7a80f), of which the user said on 2026-12-08 (about 03:35Z): "Go with option 1.
-Also open a PR now that fixes the label. I'll merge it, but don't deploy it until M4 is
-done." "Allow a new release (Recommended)" of 2026-12-09 names the fix PRs, not #92, so
-whether a new release may carry #92 before M4 is done is not answered in the record.
+Spec §9 holds these decisions: Q13 (D2) merged with PR #111 (06e766f, 2026-12-09
+11:16:19Z); Q14 (D3, C10's c3 and c2) with PR #110 (d8297be, 12:26:29Z); Q15 (D1), Q16
+(D4 to D7) and Q17 (who looks, D8, D9) with PR #109 (0c11be8, 19:41:25Z). None of the
+three is in a built release: the last `images` run is 47749585308 (24324b4), and nothing
+was deployed after 24324b4. What the merged C18 code does (spec §4 C18, §9 Q16 and Q17):
+the driver reads the serving balance and RunPod's per-pod bill itself and judges only a
+settled balance (the drop equal to the per-pod bill within $0.0001), reading every minute
+for at most 2 h after the window's last billable pod is gone, else FAIL; over-count at most
+max($0.05, 2%), under-count at most max($0.005, 0.5%); C18 then ends `PENDING`, never a
+pass, until `loom-m4-acceptance c18-look` records a look that lists every hour RunPod
+billed for the window, each Total within $0.001 of the bill, and no data-transfer line;
+the teardown is `teardown-money` in an M4 mode right after the last session, then
+`teardown` in mode m3, and its C18 also needs M4's late re-read, made at least 25 h after
+the last pod of the last session was gone. These rules came after this run: the FAIL of
+C10 and C18 on 24324b4 stands, and under them this teardown's C18 is NOT RUN, not a pass,
+since no money step was made in an M4 mode (spec §9 Q17, "The stored data on the corrected
+rule").
+
+Open on GitHub when read (2026-12-09 about 19:45Z): PR #113 (`m4-rehearsal-c10-shape`),
+draft PR #108 (`gw-profile-c10`, the gateway profile harness; measurement only) and issue
+#114 (a flaky test seen on CI run 48277403697,
+`test_poolmgr_mgr_health.py::test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s`;
+no fix yet). The gateway fix for the measured cause of C10's rule (b) miss is being worked
+on: no product pull request exists, and nothing is measured as a result of it.
 
 Under "Re-runs after a FAIL" (CLAUDE.md) the next 8B session needs: a new release that
 changes the product for the measured cause, named before the run (each merge and the
 `images` build need the user's own yes), with the pod-side logging the user chose; its own
-rehearsal; a new pod CA made no earlier than 2026-12-10 UTC (the CA in use is `Loom pod CA
-2026-12-09`, and C19 fails when the issuer names before and after the switch are equal);
+rehearsal (if #113 is merged, the user's stop above applies to that rehearsal's (b) and
+c2 numbers); new operator files for that
+release (the run sheet and helpers are pinned to 24324b4); a new pod CA made no earlier
+than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-09`, and C19 fails when the
+issuer names before and after the switch are equal); the user's go for the paid session;
 M4 still within $48 and the driver's $35. No FP8 smoke and no 70B until an 8B session
 passes every item, and M4 passes only with one full passing session per model on the
-release that ships, then a final teardown after both sessions' C18.
+release that ships, then a final teardown after both sessions' C18. Also owed, not made:
+the Global Volumes re-read on the RunPod billing page (fact 3 above). None of these has
+happened.

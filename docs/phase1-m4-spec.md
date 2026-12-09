@@ -13,7 +13,10 @@ run. M4 to date $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the dr
 $35). The FAIL stands for 24324b4; the next 8B session needs a new release that changes the
 product for the measured cause, named before the run (the user's decisions of 2026-12-09:
 [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)"), and a new
-pod CA no earlier than 2026-12-10 UTC. The status paragraph below is as of 2026-12-08.
+pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that change this
+spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (in no built release;
+the C18 rule of answers 16 and 17 came after the 24324b4 run, whose FAIL stands). The
+status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
 and §1-§8 follow them (cap $35, raised from $25 the same day; C19 on both models, C3 with
