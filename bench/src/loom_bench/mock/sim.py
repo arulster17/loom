@@ -41,16 +41,26 @@ class VirtualClock:
         self.now += seconds
 
 
-def prompt_block_hashes(pieces: Sequence[str], block_size: int) -> tuple[bytes, ...]:
+def prompt_block_hashes(
+    pieces: Sequence[str], block_size: int, cache_salt: str | None = None
+) -> tuple[bytes, ...]:
     """Chained hashes of the full blocks of a tokenized prompt (vLLM-style).
 
     Block i's hash covers all tokens up to the end of block i, so equal hashes
-    mean equal prefixes.
+    mean equal prefixes. A `cache_salt` goes into the first block's hash, as vLLM puts the
+    request's `cache_salt` into its first block's extra keys: through the chain every
+    block differs, so requests with different salts (or one salted, one not) never share
+    a cached block, and requests with the same salt share them as unsalted ones do.
     """
     hashes: list[bytes] = []
     prev = b""
     for start in range(0, len(pieces) - block_size + 1, block_size):
         h = hashlib.blake2b(prev, digest_size=16)
+        if start == 0 and cache_salt:
+            salt = cache_salt.encode()
+            h.update(b"cache_salt")
+            h.update(len(salt).to_bytes(4, "big"))
+            h.update(salt)
         for piece in pieces[start : start + block_size]:
             data = piece.encode()
             h.update(len(data).to_bytes(4, "big"))
@@ -386,20 +396,53 @@ class Simulator:
             stats.spec_accepted_per_pos[pos] += 1
         return accepted
 
-    def _admit(self, budget: int, scheduled: list[tuple[SimSequence, int]]) -> int:
+    def _hits(self, seq: SimSequence) -> tuple[tuple[bytes, ...], int]:
+        """`seq`'s block hashes and how many of its leading blocks the cache holds now."""
         bs = self.config.block_size
-        while self._waiting and budget > 0 and len(self._running) < self.config.max_num_seqs:
-            seq = self._waiting[0]
-            hashes = seq.request.block_hashes if self.config.prefix_caching else ()
-            hit_blocks = self.kv.num_hits(hashes)
-            # At least one token must be computed to produce logits.
-            hit_blocks = min(hit_blocks, (seq.num_tokens - 1) // bs)
+        hashes = seq.request.block_hashes if self.config.prefix_caching else ()
+        # At least one token must be computed to produce logits.
+        return hashes, min(self.kv.num_hits(hashes), (seq.num_tokens - 1) // bs)
+
+    def ready_s(self, seq: SimSequence, hit_tokens: int) -> float:
+        """When `seq` may be admitted: its arrival plus its first-token delay
+        (`MockConfig.first_token_delay_ms` and `_per_token` over its uncached prompt
+        tokens). A sequence already scheduled once (preempted, now recomputed) waits none."""
+        cfg = self.config
+        if seq.first_scheduled_s is not None:
+            return seq.arrival_s
+        uncached = max(0, seq.request.prompt_tokens - hit_tokens)
+        ms = cfg.first_token_delay_ms + cfg.first_token_delay_ms_per_token * uncached
+        return seq.arrival_s + ms / 1000 * cfg.time_scale
+
+    def next_ready_s(self) -> float | None:
+        """The earliest time a waiting sequence may be admitted (by the cache as it is
+        now); None when none waits."""
+        bs = self.config.block_size
+        out: float | None = None
+        for seq in self._waiting:
+            _, hit_blocks = self._hits(seq)
+            t = self.ready_s(seq, hit_blocks * bs)
+            out = t if out is None else min(out, t)
+        return out
+
+    def _admit(self, budget: int, scheduled: list[tuple[SimSequence, int]]) -> int:
+        """Admit waiting sequences in order, skipping those still in their first-token
+        delay (`ready_s`), until the token budget, `max_num_seqs` or the KV cache stops
+        it. Without a delay every waiting sequence is ready: the queue's head first."""
+        bs = self.config.block_size
+        now = self.clock()
+        for seq in list(self._waiting):
+            if budget <= 0 or len(self._running) >= self.config.max_num_seqs:
+                break
+            hashes, hit_blocks = self._hits(seq)
             hit_tokens = hit_blocks * bs
+            if now < self.ready_s(seq, hit_tokens):
+                continue
             n = min(seq.num_tokens - hit_tokens, budget)
             need = -(-(hit_tokens + n) // bs) - hit_blocks
             if not self.kv.can_allocate(need, hashes[:hit_blocks]):
                 break
-            self._waiting.popleft()
+            self._waiting.remove(seq)
             self.kv.allocate(seq, need, hashes[:hit_blocks])
             seq.num_computed = hit_tokens
             seq.status = SeqStatus.RUNNING
