@@ -23,9 +23,11 @@ uv run mypy services/platform_common/src services/podproxy/src services/devstack
 uv run mypy services/platform_common/src services/poolmgr/src
 uv run pytest -q -n auto   # includes the pool manager's tests (services/poolmgr/tests)
 ```
-Job `podproxy-bundle` (needs the network) rebuilds the pinned pod proxy bundle and checks it against `config/serving-artifacts.lock`:
+Job `podproxy-bundle` (needs the network) rebuilds the pinned pod proxy bundle and checks it against `config/serving-artifacts.lock`. After `uv sync --frozen`, `scripts/prefetch_podproxy_wheels.py` (the runner's python3, standard library only) downloads every locked wheel into the builder's cache, up to 4 tries each, and stores a wheel only if its sha256 is uv.lock's. Then `--check` runs with the step's `env:` setting `https_proxy` to a dead port, `UV_NO_SYNC` and `UV_OFFLINE`, so `uv run` neither syncs nor goes online (the environment must already be synced) and the builder must take every wheel from that cache. The network tests run last, with the network, and read the same cache:
 ```
-uv run loom-podproxy-bundle --check --out "$RUNNER_TEMP/podproxy-bundle"
+uv sync --frozen
+PYTHONPATH=services/podproxy/src python3 scripts/prefetch_podproxy_wheels.py
+https_proxy=http://127.0.0.1:9 UV_NO_SYNC=1 UV_OFFLINE=1 uv run loom-podproxy-bundle --check --out "$RUNNER_TEMP/podproxy-bundle"
 uv run pytest -q -m network services/podproxy/tests/test_podproxy_bundle.py services/podproxy/tests/test_podproxy_bundle_dirty.py
 ```
 Job `acceptance` runs `docker compose up -d --build --wait`, then `uv run loom-m1-acceptance` and `uv run loom-m2-acceptance` (M2's takes ~13 min, mostly the idle-stop wait). The job sets `LOOM_POOLMGR_IDLE_STOP_S=300`; compose's default stays 600.
