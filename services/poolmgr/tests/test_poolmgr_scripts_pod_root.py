@@ -25,7 +25,13 @@ with a stand-in pod-scoped key in its environment, then, as a pod sees them:
 5. the modes, owners and listeners, and what each uid can and cannot reach;
 6. a pod an earlier bootstrap left with 0700 parents, re-keyed: the bootstrap repairs them;
 7. the checks as each uid before a start: a venv the proxy uid cannot run fails the
-   bootstrap, weights the engine uid cannot reach fail serve_engine, each naming the path.
+   bootstrap, weights the engine uid cannot reach fail serve_engine, each naming the path;
+8. the pod's 1 s sampler (M4 decision D2, 2026-12-09), started by serve_engine next to the
+   engine: it runs as loomengine at nice 19, writes one JSON line a second with the GPU
+   rows of a long-running nvidia-smi loop (a stand-in), the engine's /metrics and its
+   cgroup's cpu.stat into a loomengine directory; the pod-log fetch the manager and the
+   driver run (`loom_poolmgr.podlogs.FETCH_SCRIPT`, as root) brings back the engine log,
+   the proxy log and those lines; the sampler exits when the engine dies.
 
 Marker `podroot` (deselected by default; CI job `pod-scripts`, and the PR flake check
 when this file changes): needs Docker and, the first time, the image pull. About a
@@ -38,6 +44,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -52,7 +59,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from loom_bench.providers import runpod_layout
-from loom_poolmgr import bootstrap, scripts
+from loom_poolmgr import bootstrap, podlogs, scripts
 
 IMAGE = (
     "python:3.12-slim-bookworm"
@@ -131,6 +138,8 @@ def main():
 # It records its cwd and PYTHONSAFEPATH: root's Python never runs with its cwd (first on
 # sys.path) in a directory the engine uid can write.
 PYTHON3_STUB = """#!/bin/bash
+# The pod's sampler (`python3 -I -c <source> ...`, M4 D2) runs on the image's real Python.
+if [ "${1:-}" = "-I" ]; then exec /usr/local/bin/python3 "$@"; fi
 umask 077
 echo "python3-stub cwd=$(pwd) safepath=${PYTHONSAFEPATH:-unset}"
 shift 2
@@ -146,6 +155,30 @@ case "$*" in
   *--query-gpu=name*) echo "Stand-in GPU" ;;
   *--query-gpu=driver_version*) echo "580.0" ;;
   "") echo "| NVIDIA-SMI 580.0  Driver Version: 580.0  CUDA Version: 13.0" ;;
+  *--query-gpu=timestamp*)
+    # The sampler's query (once, then a loop with -lms): one value per field asked.
+    q=""; loop=0
+    for a in "$@"; do
+      case "$a" in --query-gpu=*) q="${a#--query-gpu=}" ;; -lms) loop=1 ;; esac
+    done
+    row() {
+      local f x out=()
+      IFS=, read -ra f <<<"$q"
+      for x in "${f[@]}"; do
+        case "$x" in
+          timestamp) out+=("2026/12/09 00:21:50.123") ;;
+          index) out+=("0") ;;
+          pstate) out+=("P0") ;;
+          clocks_event_reasons.active) out+=("0x0000000000000001") ;;
+          *) out+=("42") ;;
+        esac
+      done
+      local IFS=,
+      echo "${out[*]}"
+    }
+    row
+    if [ "$loop" = 1 ]; then while sleep 0.5; do row; done; fi
+    ;;
 esac
 """
 
@@ -205,6 +238,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/metrics":
+            self._ok(b'vllm:num_requests_running{model_name="qwen3-8b"} 0.0\\n'
+                     b'vllm:kv_cache_usage_perc{model_name="qwen3-8b"} 0.0\\n')
+            return
         self._ok(b"{}")
 
     def do_POST(self):
@@ -341,7 +378,26 @@ def engine_script() -> bytes:
         SCAN_DIRS=list(runpod_layout.SECRET_SCAN_DIRS),
         ENGINE_UID=bootstrap.ENGINE_UID,
         PROXY_DIR=bootstrap.PROXY_DIR,
+        SAMPLER_B64=scripts.sampler_b64(),
     ).encode()
+
+
+# The sampler on the running pod (M4 D2): its process (uid, nice), its directory and file,
+# and its lines once three of them carry the GPU rows and the engine's metrics.
+SAMPLER_SCRIPT = r"""set -u
+f=/var/log/loom/podstats/podstats.jsonl
+for i in $(seq 1 240); do
+  n=$(grep '"gpu":\[{' "$f" 2>/dev/null | grep -c '"vllm":{' || true)
+  [ "${n:-0}" -ge 3 ] && break
+  sleep 0.25
+done
+pid=@PID@
+echo "sampler_uid $(awk '/^Uid:/ {print $2}' /proc/$pid/status)"
+echo "sampler_nice $(cut -d' ' -f19 /proc/$pid/stat)"
+stat -c 'mode %n %a %U' /var/log/loom/podstats "$f"
+sed 's/^/line /' "$f"
+sed 's/^/samplerlog /' /var/log/loom/sampler.log
+"""
 
 
 # ---------------------------------------------------------------------------- the pod
@@ -366,6 +422,9 @@ class Pod:
     after_repair: dict[str, list[str]]
     boot_denied: Run
     engine_denied: Run
+    sampler: dict[str, list[str]] = field(default_factory=dict)
+    fetched: Run | None = None
+    stopped: Run | None = None
     outputs: list[str] = field(default_factory=list)
 
     def one(self, tag: str) -> str:
@@ -472,6 +531,8 @@ def pod() -> Iterator[Pod]:
                 "stubs/python3": (PYTHON3_STUB.encode(), 0o755),
                 "stubs/nvidia-smi": (NVIDIA_SMI_STUB.encode(), 0o755),
                 "stubs/curl": (CURL_STUB.encode(), 0o755),
+                # The sampler runs with PATH=/usr/bin:/bin, where a pod has nvidia-smi.
+                "usr/bin/nvidia-smi": (NVIDIA_SMI_STUB.encode(), 0o755),
                 "stubs/engine-standin": (ENGINE_STANDIN.encode(), 0o755),
             }
         )
@@ -489,6 +550,18 @@ def pod() -> Iterator[Pod]:
         c.sh(b"chmod 700 /opt/loom\n")
         engine = c.sh(engine_script(), path=POD_PATH)
         check = c.sh(CHECK_SCRIPT.encode(), cwd="/")
+        # The sampler (M4 D2): its pid from serve_engine's own line.
+        started = re.search(r"^loom-sys sampler started (\d+)$", engine.out, re.M)
+        pid = started.group(1) if started else "0"
+        sampler = c.sh(SAMPLER_SCRIPT.replace("@PID@", pid).encode(), cwd="/")
+        fetched = c.sh(podlogs.FETCH_SCRIPT.encode(), cwd="/")
+        c.sh(b"kill -KILL -- -$(cat /var/lib/loom/engine.pid)\n", cwd="/")
+        stopped = c.sh(
+            b"f=/var/log/loom/podstats/podstats.jsonl\n"
+            b'for i in $(seq 1 120); do grep -q \'"kind":"stop"\' $f && break; sleep 0.25; done\n'
+            b"tail -n 1 $f\n",
+            cwd="/",
+        )
         # A pod an earlier (unfixed) bootstrap left with 0700 parents, re-keyed.
         c.sh(b"chmod 700 /opt/loom /etc/loom\n")
         boot3 = c.sh(stdin)
@@ -506,6 +579,7 @@ def pod() -> Iterator[Pod]:
         c.sh(b"chmod 700 /opt/loom/hf\n")
         engine_denied = c.sh(engine_script(), path=POD_PATH)
         runs = [boot1, boot2, engine, check, boot3, repaired, boot_denied, engine_denied]
+        runs += [sampler, fetched, stopped]
         yield Pod(
             boot1=boot1,
             boot2=boot2,
@@ -515,6 +589,9 @@ def pod() -> Iterator[Pod]:
             after_repair=_tagged(repaired.out),
             boot_denied=boot_denied,
             engine_denied=engine_denied,
+            sampler=_tagged(sampler.out),
+            fetched=fetched,
+            stopped=stopped,
             outputs=[r.out + r.err for r in runs],
         )
     finally:
@@ -613,3 +690,44 @@ def test_the_checks_as_each_uid_fail_the_start_and_name_the_path(pod: Pod) -> No
     assert expected in pod.engine_denied.err.splitlines()
     # Before the download: no weights step ran.
     assert "loom-stage weights_ready" not in pod.engine_denied.out
+
+
+def test_the_sampler_runs_as_loomengine_niced_and_writes_a_line_a_second(pod: Pod) -> None:
+    assert re.search(r"^loom-sys sampler started \d+$", pod.engine.out, re.M), pod.engine.out
+    assert pod.sampler.get("sampler_uid") == [str(bootstrap.ENGINE_UID)], pod.sampler
+    assert pod.sampler.get("sampler_nice") == ["19"], pod.sampler
+    assert pod.modes(pod.sampler) == {
+        "/var/log/loom/podstats": "755 loomengine",
+        "/var/log/loom/podstats/podstats.jsonl": "644 loomengine",
+    }
+    lines = [json.loads(x) for x in pod.sampler.get("line", [])]
+    assert lines and lines[0]["kind"] == "start" and lines[0]["uid"] == bootstrap.ENGINE_UID
+    assert lines[0]["nice"] == 19
+    full = [x for x in lines if x["kind"] == "s" and x.get("gpu") and x.get("vllm")]
+    assert len(full) >= 3, (lines, pod.sampler.get("samplerlog"))
+    row = full[-1]
+    assert row["gpu"][0]["i"] == 0 and row["gpu"][0]["reasons"] == "0x0000000000000001"
+    assert row["vllm"] == {"num_requests_running": 0.0, "kv_cache_usage_perc": 0.0}
+    assert row["cg_cpu"] is not None and "nr_throttled" in row["cg_cpu"], row
+    assert [p[1] for p in row["procs"]] == ["engine-standin"], row["procs"]
+    # The engine's threads, with their run-queue counters (schedstat), listed when new.
+    threads = [t for x in lines if x["kind"] == "s" for t in x["threads"]]
+    assert any(t[2] == "engine-standin" and t[5] >= 0 for t in threads), threads[:5]
+
+
+def test_the_log_fetch_brings_back_the_engine_proxy_and_sampler_files(pod: Pod) -> None:
+    assert pod.fetched is not None and pod.fetched.rc == 0, pod.fetched
+    kinds, ended = podlogs.parse_fetch(pod.fetched.out)
+    assert ended
+    assert b"engine-standin ok uid=10003" in kinds["engine"].data
+    assert b"standin listening on 0.0.0.0:8443 uid=10002" in kinds["proxy"].data
+    stats = kinds["podstats"].data.decode().splitlines()
+    assert stats and json.loads(stats[0])["kind"] == "start"
+    assert kinds["podstats"].files[0][1] is None  # no rotated .1 file yet
+    assert not any(k.problems for k in kinds.values())
+
+
+def test_the_sampler_stops_when_the_engine_dies(pod: Pod) -> None:
+    assert pod.stopped is not None
+    last = json.loads(pod.stopped.out.strip().splitlines()[-1])
+    assert last["kind"] == "stop" and last["why"] == "the engine is gone", last

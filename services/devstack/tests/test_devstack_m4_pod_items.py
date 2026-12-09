@@ -75,6 +75,19 @@ class FakeBox:
             "serving_yaml": "/etc/loom/serving/serving.yaml",
         }
         self.pods: Callable[[], list[dict[str, Any]]] = list
+        # `pod-logs` (M4 D2): the data of each call, and its answer.
+        self.log_calls: list[dict[str, Any]] = []
+        self.logs: Callable[[dict[str, Any]], dict[str, Any]] = lambda d: {
+            "rc": 0,
+            "files": [
+                {
+                    "name": f"20261209T002500Z-{d['pod_id']}-m4-{d['label']}-engine.log",
+                    "bytes": 1234,
+                    "sha256": "ab" * 32,
+                }
+            ],
+            "problems": [],
+        }
         handlers: dict[str, Callable[[Any], Any]] = {
             "pod-ssh": self._pod_ssh,
             "pod-sshd": lambda d: self.sshd,
@@ -85,6 +98,7 @@ class FakeBox:
             "gpu-runtime": lambda d: self.runtime(),
             "preflight": lambda d: self.flags,
             "list-pods": lambda d: self.pods(),
+            "pod-logs": self._pod_logs,
         }
         for name, fn in handlers.items():
             k.runner.scripts[name] = self._wrap(fn)
@@ -102,6 +116,10 @@ class FakeBox:
             if marker in d["script"]:
                 return {"rc": 0, "stdout": fn(d["script"]), "stderr_tail": ""}
         return {"rc": 255, "stdout": "", "stderr_tail": "Connection refused"}
+
+    def _pod_logs(self, d: dict[str, Any]) -> dict[str, Any]:
+        self.log_calls.append(d)
+        return self.logs(d)
 
     def calls(self, name: str) -> int:
         return sum(1 for c in self.k.runner.script_calls if c and c[0] == name)
@@ -243,6 +261,113 @@ def test_c9_fails_on_an_idle_gpu_and_records_a_missing_api(tmp_path: Path) -> No
     assert res.numbers["topology"] == ["\tGPU0\tGPU1", "GPU0\t X \tNV18"]
     assert any("not available" in x for x in res.notes)
     assert any("no measured windows" in x for x in res.notes)
+
+
+def test_c9_stamps_each_sample_after_its_ssh_call_too(tmp_path: Path) -> None:
+    """M4 D2: a slow SSH call shows. The fake pod answers the third call 3.5 s late; its
+    samples keep the call's start as `t_s` and get the return as `t_end_s`, and a failed
+    call is listed with no samples."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    ctx.shared["c10_windows"] = [(at(0), at(60))]
+    n_calls = [0]
+
+    def smi(script: str) -> str:
+        n_calls[0] += 1
+        if n_calls[0] == 3:
+            k.clock.t += 3.5  # the call itself takes 3.5 s
+        if n_calls[0] == 5:
+            raise AcceptanceError("ssh to pod pod1: exit 255: timed out")
+        return smi_line(0, 90.0)
+
+    box.ssh.append(("--query-gpu=timestamp", smi))
+    lead = Lead("c10")
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 30 else None)
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    n = res.numbers
+    assert n["sample_fields"][-1] == "t_end_s"
+    first, _, third = n["samples"][:3]
+    assert first[0] == first[-1] == 0.0  # no time passes in the fake's other calls
+    assert third[0] == 10.0 and third[-1] == 13.5
+    assert [10.0, 13.5, 1, None, None] in n["smi_calls"]  # no pod stamps in this fake
+    failed = [c for c in n["smi_calls"] if c[2] is None]
+    assert len(failed) == 1 and failed[0][0] == failed[0][1]
+    assert n["smi_call_max_s"] == 3.5
+    assert n["errors"] == 1
+    assert n["pod_clock_offset"] is None
+    assert res.status == "PASS"
+
+
+def test_c9_records_the_pods_clock_around_nvidia_smi(tmp_path: Path) -> None:
+    """M4 D2: the pod prints its clock before and after nvidia-smi; the stamps are kept
+    per call (the pod sampler's clock) and bound the pod's offset from the driver's. Here
+    the pod runs 2.25 s ahead and the second call takes 0.5 s."""
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    n_calls = [0]
+
+    def smi(script: str) -> str:
+        assert script.startswith('echo "loom-t0 $(date +%s.%N)"\n')
+        assert script.rstrip().endswith('echo "loom-t1 $(date +%s.%N)"')
+        n_calls[0] += 1
+        took = 0.5 if n_calls[0] == 2 else 1.0
+        start = k.clock.now().timestamp() + 2.25
+        k.clock.t += took
+        return f"loom-t0 {start:.6f}\n" + smi_line(0, 90.0) + f"loom-t1 {start + took:.6f}\n"
+
+    box.ssh.append(("--query-gpu=timestamp", smi))
+    lead = Lead("c10")
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 12 else None)
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    n = res.numbers
+    assert n["smi_call_fields"] == ["t_s", "t_end_s", "samples", "pod_t0", "pod_t1"]
+    second = n["smi_calls"][1]
+    assert second[2] == 1 and second[4] - second[3] == pytest.approx(0.5)
+    assert second[3] == pytest.approx(at(second[0]).timestamp() + 2.25)
+    # The narrowest call (0.5 s) bounds the offset: [2.25 - 0.5, 2.25].
+    assert n["pod_clock_offset"] == {"lo_s": 1.75, "hi_s": 2.25}
+    assert len(n["samples"]) == len(n["smi_calls"])  # the stamps are not GPU lines
+    assert res.status == "PASS"
+
+
+def test_c9_copies_the_pods_logs_once_c10_is_over(tmp_path: Path) -> None:
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    box.ssh.append(("--query-gpu=timestamp", lambda s: smi_line(0, 90.0)))
+    lead = Lead("c10")
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 10 else None)
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    [call] = box.log_calls
+    assert call["label"] == "c9" and call["pod_id"] == "pod1"
+    assert (call["host"], call["port"]) == ("198.51.100.7", 40022)
+    snap = res.numbers["pod_logs"]
+    assert snap["fetched"] is True and snap["files"][0]["name"].endswith("-m4-c9-engine.log")
+    assert res.status == "PASS"
+
+
+def test_a_failed_log_copy_is_a_note_never_a_failure(tmp_path: Path) -> None:
+    ctx, k, box = setup(tmp_path)
+    ready_pod(k)
+    box.ssh.append(("--query-gpu=timestamp", lambda s: smi_line(0, 90.0)))
+    box.logs = lambda d: {"rc": 255, "files": [], "problems": [], "stderr_tail": "refused"}
+    lead = Lead("c10")
+    k.clock.on_sleep.append(lambda t: lead.done.set() if t >= 10 else None)
+    res = ItemResult("c9", "t")
+    pod.c9(ctx, res, lead)
+    assert res.status == "PASS"
+    assert res.numbers["pod_logs"]["fetched"] is False
+    assert "ssh exit 255" in res.numbers["pod_logs"]["error"]
+    assert any("not copied (information only)" in x for x in res.notes)
+
+    def broken(d: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("the container's script failed")
+
+    box.logs = broken  # the module call itself fails: the same, a note
+    snap = pod.snapshot_pod_logs(ctx, ctx.ready_pod(), "c12")
+    assert snap["fetched"] is False and "error" in snap
 
 
 # ---------------------------------------------------------------------------- C12

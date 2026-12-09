@@ -1,4 +1,4 @@
-# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON SCAN_DIRS ENGINE_UID PROXY_DIR
+# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON SCAN_DIRS ENGINE_UID PROXY_DIR SAMPLER_B64
 # The bench's start_engine for a serving pod: download the weights at their pinned
 # revisions, start the engine bound to loopback as the unprivileged ENGINE_UID (made by
 # serve_bootstrap), wait until it serves one token, and prove that uid can read neither
@@ -6,6 +6,8 @@
 # detached (`run_detached`); it carries no secrets. The served checkpoints are ungated,
 # so the download uses no Hugging Face token, and the engine runs offline against it.
 # FETCH_WEIGHTS / CACHED_WEIGHTS: flat repo revision pairs, as in the bench.
+# SAMPLER_B64: pod_sampler.py's source in base64, the pod's 1 s sampler (GPU, the engine's
+# metrics, its cgroup), started next to the engine (start_sampler); it never fails the start.
 # Nothing before the first token may wait forever (bench smoke bb8c6d53; PR #62 gives the
 # bench's start_engine the same guards): a weights step that stays stalled (under
 # WEIGHTS_MIN_PROGRESS_BYTES in WEIGHTS_STALL_S) through WEIGHTS_RESTARTS restarts, an
@@ -466,6 +468,34 @@ setsid setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups --no-n
 engine_pid=$!
 echo "$engine_pid" >"$ENGINE_PIDFILE"
 stage engine_started
+
+# The pod's 1 s sampler (pod_sampler.py; measurement only, M4 decision D2 of 2026-12-09):
+# GPU clocks, temperature and throttle reasons from one long-running nvidia-smi loop, the
+# engine's /metrics, its cgroup's cpu.stat and pressure, the engine's threads, and files
+# written under the engine's home and /tmp (compile caches), one JSON line a second in
+# $LOG_DIR/podstats/podstats.jsonl (bounded: about 2 x 32 MiB). It runs as the engine uid
+# (it needs no secret, and that uid can read none), niced, in its own session, and exits
+# when the engine does. Its directory is the engine uid's; its stderr goes to
+# sampler.log, root's. Nothing here may fail or hold the start: every step is allowed to
+# fail, and the start goes on (the line `loom-sys sampler` says what happened).
+start_sampler() {
+  local dir="$LOG_DIR/podstats" prio=(nice -n 19) src
+  install -d -m 0755 -o "$ENGINE_UID" -g "$ENGINE_UID" "$dir" 2>/dev/null || {
+    sysinfo sampler "none: cannot make $dir"
+    return 0
+  }
+  if ! src="$(printf '%s' "$SAMPLER_B64" | base64 -d 2>/dev/null)" || [ -z "$src" ]; then
+    sysinfo sampler "none: SAMPLER_B64 does not decode"
+    return 0
+  fi
+  if command -v ionice >/dev/null 2>&1; then prio+=(ionice -c 3 -t); fi
+  setsid "${prio[@]}" setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups \
+    --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$src" \
+    --engine-pid "$engine_pid" --port "$PORT" --out "$dir" --watch "$ENGINE_HOME,/tmp" \
+    >>"$LOG_DIR/sampler.log" 2>&1 </dev/null &
+  sysinfo sampler "started $!"
+}
+start_sampler || true
 
 engine_fail() {
   tail -n 100 "$LOG_DIR/engine.log" >&2 || true

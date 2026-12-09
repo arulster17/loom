@@ -109,6 +109,16 @@ connection it keeps for its lifetime and raises `ManagerLocked` if another manag
 it. Adoption considers every `serving_pods` row not terminated, so tests sharing a
 database clear the table first.
 
+**Pod logs** (M4 decision D2, 2026-12-09). With `pod_log_archive` (the `runpod` provider;
+the local backend archives its pods' logs itself), a pod the manager terminates while it
+can still reach it (a drain, a failure, an admin stop; never a pod RunPod lost) first has
+its engine log, proxy log and sampler files fetched over SSH into the archive
+(`loom_poolmgr.podlogs`). The fetch runs as a task the tick does not wait for, at most
+`POD_LOGS_TIMEOUT_S`; until it ends the pod's termination is "not yet" (the row stays
+`draining` or `failed`, the next tick tries again), so a pod that does not answer costs
+that much pod time at most, once. A fetch that fails is logged and the pod is terminated
+anyway.
+
 **Secrets.** Pod tokens live only in memory and in the pool hash; certificates and keys
 only on SSH stdin. Nothing here logs a `Replica` or a token.
 """
@@ -154,7 +164,7 @@ from loom_platform.pool import (
     wake_key,
 )
 from loom_platform.serving import ServingConfig
-from loom_poolmgr import bootstrap, health, spend, store
+from loom_poolmgr import bootstrap, health, podlogs, spend, store
 from loom_poolmgr.bootstrap import LOOPBACK_ALLOW, PodSecrets, ProxyBundle
 from loom_poolmgr.leases import LeaseRecord, LeaseRecords, renew_on_pod
 from loom_poolmgr.local import LocalServing
@@ -212,6 +222,9 @@ ADOPTING_RETRY_AFTER_S = 15
 # C19 allows a Retry-After. A pod not adopted by then is failed like any failed adoption
 # (then replaced: a real cold start, and the pool says `cold` with the estimate).
 ADOPTION_DEADLINE_S = 120.0
+# The pod-log fetch before a termination (real seconds; the module docstring, "Pod logs"):
+# a few MB gzip'd over SSH takes seconds; a pod that does not answer costs this at most.
+POD_LOGS_TIMEOUT_S = 60.0
 # One pool-hash write (real seconds): a hung Redis must not hold the model's publish lock,
 # which every create and bootstrap task of the model waits on.
 PUBLISH_TIMEOUT_S = 10.0
@@ -409,6 +422,8 @@ class _Pod:
     # A `ready` row a restarted manager is adopting (from before the pool hashes drop the
     # old replicas until its re-key, lease, health check and probe end either way).
     adopting: bool = False
+    # The fetch of its logs before its termination (`pod_log_archive`), once started.
+    logs_task: asyncio.Task[None] | None = None
 
     def __post_init__(self) -> None:
         if math.isnan(self.created):
@@ -489,6 +504,7 @@ class PoolManager:
         metrics: PoolmgrMetrics | None = None,
         extra_allow: tuple[str, ...] = (),
         gateway_cert_dir: Path | None = None,
+        pod_log_archive: Path | None = None,
     ) -> None:
         """
         - `config`: the validated serving.yaml (`loom_platform.serving.load_serving`).
@@ -514,6 +530,8 @@ class PoolManager:
           backend's `LOOM_POOLMGR_ALLOW_CIDRS`).
         - `gateway_cert_dir`: where the gateway's client certificate is written
           (`LOOM_POOLMGR_GATEWAY_CERT_DIR`; None: not issued).
+        - `pod_log_archive`: where a reachable pod's logs go before its termination
+          (`$LOOM_POOLMGR_STATE_DIR/pod-logs` for `runpod`; None: not fetched).
         """
         self.config = config
         self.deployments = dict(deployments)
@@ -533,6 +551,7 @@ class PoolManager:
         self.metrics = metrics or PoolmgrMetrics()
         self.extra_allow = tuple(extra_allow)
         self.gateway_cert_dir = gateway_cert_dir
+        self.pod_log_archive = pod_log_archive
         self._gateway_cert_next = math.inf
         self._own_http = http is None
         self._pods: dict[uuid.UUID, _Pod] = {}
@@ -1754,6 +1773,11 @@ class PoolManager:
             if pod.state != "failed":
                 await self._update(pod, state="failed", **fields)
             return False
+        if pod_id is not None and not self._logs_kept(pod, by):
+            # Its logs are being fetched (a task): terminated on a later tick.
+            if not keep_state and pod.state != "failed":
+                await self._update(pod, state="failed", **fields)
+            return False
         if pod_id is not None:
             try:
                 await self.provider.terminate(pod_id)
@@ -1764,6 +1788,56 @@ class PoolManager:
                 return False
         await self._terminated(pod, by=by, failure=failure)
         return True
+
+    def _logs_kept(self, pod: _Pod, by: TerminatedBy) -> bool:
+        """Whether the pod may be terminated now as far as its logs go (the module
+        docstring, "Pod logs"): no archive, a pod RunPod lost (`by="runpod"`) or one never
+        reached (no endpoints), or its fetch has ended. Otherwise its fetch is started
+        (once) and False returned."""
+        if self.pod_log_archive is None or by == "runpod" or pod.lost:
+            return True
+        if pod.endpoints is None or pod.pod_id is None:
+            return True
+        if pod.logs_task is None:
+            pod.logs_task = self._spawn(self._fetch_logs(pod, by), f"log fetch of {pod.pod_id}")
+            return False
+        return pod.logs_task.done()
+
+    async def _fetch_logs(self, pod: _Pod, by: TerminatedBy) -> None:
+        """The pod's logs into `pod_log_archive` (`loom_poolmgr.podlogs`), at most
+        `POD_LOGS_TIMEOUT_S`; a failure is logged, never raised."""
+        assert self.pod_log_archive is not None and pod.pod_id is not None
+        archive, pod_id = self.pod_log_archive, pod.pod_id
+        why = f"before its termination by {by}, row state {pod.state}"
+        try:
+            res = await asyncio.wait_for(
+                self.pod_exec.run(
+                    self._target(pod), podlogs.FETCH_SCRIPT, timeout_s=POD_LOGS_TIMEOUT_S
+                ),
+                POD_LOGS_TIMEOUT_S + 5,
+            )
+        except Exception as e:
+            log.warning("pod %s: logs not fetched: %s", pod_id, _describe(e))
+            return
+        if res.returncode != 0:
+            log.warning(
+                "pod %s: logs not fetched (ssh exit %s): %s",
+                pod_id,
+                res.returncode,
+                res.stderr.strip()[-200:],
+            )
+            return
+        written, problems = await asyncio.to_thread(
+            podlogs.archive_fetched, archive, pod_id, res.stdout, why=why
+        )
+        for problem in problems:
+            log.warning("pod %s: log fetch: %s", pod_id, problem)
+        log.info(
+            "pod %s: %d log files archived before its termination: %s",
+            pod_id,
+            len(written),
+            ", ".join(p.name for p in written) or "none",
+        )
 
     async def _terminated(self, pod: _Pod, *, by: TerminatedBy, failure: str | None = None) -> None:
         fields: dict[str, Any] = {

@@ -80,6 +80,44 @@ holds its lock, archives the logs left behind with a different last line (`found
 manager's start; the manager did not stop this proxy`): kept, not known to be complete.
 Acceptance B20 reads these files (`docs/runbook-pod-ca.md`).
 
+The engine's log goes the same way (M4 decision D2, 2026-12-09): `engine.log` moves to
+`pod-logs/<UTC time>Z-<pod id>-engine.log` at the same moment, ended by `engine stopped;
+log archived by the manager` (or `... did not stop this engine` for a leftover).
+Retention is per kind: engine logs never push out proxy logs.
+
+With `provider: runpod` the manager fetches a pod's files over SSH before it terminates a
+pod it can still reach (a drain, a failure, an admin stop; never a pod RunPod already
+lost): `/var/log/loom/engine.log`, the proxy's `/opt/loom/proxy-venv.log` and the pod
+sampler's `podstats.jsonl` (below) and `sampler.log`, and, when `dmesg` can be read there,
+its `NVRM` / `Xid` lines, into the same archive as
+`<UTC time>Z-<pod id>-{engine,proxy,sampler,kernel}.log` and `-podstats.jsonl`, each ended by a
+line saying the file was fetched while the pod ran on (so never known to be complete) and
+how many bytes were kept (`loom_poolmgr.podlogs`: the engine log keeps its first 2 MiB
+and last 30 MiB, the proxy log 1 and 15 MiB). The fetch is a task the tick never waits
+for; it takes at most 60 s (`POD_LOGS_TIMEOUT_S`), and until it ends the pod's
+termination waits. The M4 driver makes the same copies at the end of C9 and C12, named
+`<UTC time>Z-<pod id>-m4-c9-...` and `-m4-c12-...`.
+
+**The pod sampler** (`scripts/pod_sampler.py`, M4 D2). serve_engine starts it next to
+the engine, as `loomengine`, `nice -n 19` (and `ionice -c 3`), in its own session; it
+exits when the engine does and never fails the start (`loom-sys sampler started <pid>` or
+`loom-sys sampler none: <why>`). Once a second it writes one JSON line to
+`/var/log/loom/podstats/podstats.jsonl`: every line one long-running
+`nvidia-smi --query-gpu=... -lms 1000` printed since the last (per GPU utilisation,
+memory, temperature, power, SM and memory clocks, pstate, the clock event reasons
+bitmask), the engine's `/metrics` (running and waiting requests, preemptions, KV cache
+use, token counters, the latency and per-step histograms' sums and counts; with the
+scrape's start and duration, from a thread of its own so a stalled HTTP side shows as a
+long scrape, not a missing line), the engine cgroup's `cpu.stat` (`nr_throttled`,
+`throttled_usec`), memory and pressure files, the host's pressure, `/proc/stat` CPU line
+and load, each engine process's CPU ticks, state, threads, memory and major faults, the
+threads that ran, waited or changed (`schedstat`: time on CPU and waiting to run), and
+every 5 s the files written under the engine's home and /tmp (compile caches). Its first
+lines also give the CPU quota and set, the GPUs' persistence mode and every `vllm:` metric
+name. Past 32 MiB the file becomes `podstats.jsonl.1` (the older one dropped). Nothing is
+fsynced. It reads `/metrics` once a second over loopback, which vLLM answers on its API
+server's event loop; that cost is not measured.
+
 ## CLI
 
 Admin commands act on the running manager's Postgres and Redis; `drain`, `stop`, `reset`,
