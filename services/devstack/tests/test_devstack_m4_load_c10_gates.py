@@ -507,6 +507,36 @@ def test_the_rehearsal_gates_errors_and_reuse_and_records_b() -> None:
     assert only_gateway["verdict"] == "invalid"
 
 
+def test_the_rehearsal_records_what_the_paid_b_guards_would_say_and_never_applies_them() -> None:
+    """(b)'s like-for-like guards (loop-lag asymmetry, prefix-cache shares): in the
+    rehearsal they are evaluated for the record only (the pair's `b_guards`), with the
+    same reasons the paid C10 would give, and never enter the verdict; the paid C10's
+    lists and pair records are as before (no `b_guards`)."""
+    g = rep("gateway", 0, lag=1.0, cached=0.5)
+    d = rep("direct", 0, lag=30.0, cached=None)
+    paid = judge.pair_checks(g, d, rehearsal=False)
+    reh = judge.pair_checks(g, d, rehearsal=True)
+    assert "b_guards" not in paid["record"]
+    guards = reh["record"]["b_guards"]
+    assert guards == {
+        "applied": False,
+        "b_easier": paid["b_easier"],
+        "b_invalid": paid["b_invalid"],
+    }
+    assert any("loop lag p99 30.0 ms" in x for x in guards["b_easier"])
+    assert any("gateway prefix-cache hits 0.5000" in x for x in guards["b_easier"])
+    assert any("no cached prompt share on the direct path" in x for x in guards["b_invalid"])
+    assert reh["b_easier"] == reh["b_invalid"] == []
+    # The same inputs: the paid attempt is invalid on them, the rehearsal's passes.
+    reps = [g, d]
+    assert attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid"
+    a = attempt(300.0, 100.0, reps=reps, rehearsal=True, lab=None)
+    assert a["verdict"] == "pass" and a["pairs"][0]["b_guards"]["b_easier"]
+    # Clean inputs: empty lists in the rehearsal's record.
+    clean = judge.pair_checks(rep("gateway", 0), rep("direct", 0), rehearsal=True)
+    assert clean["record"]["b_guards"] == {"applied": False, "b_easier": [], "b_invalid": []}
+
+
 def test_rehearsal_labels_never_say_pass_for_a_check_not_made() -> None:
     """The rehearsal has no Lab: (a) and (c) check only their error rates, and (b) is
     recorded, not gated. Their labels never say "pass"; (r), which the rehearsal gates,

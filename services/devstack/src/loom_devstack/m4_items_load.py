@@ -2241,6 +2241,8 @@ def run_attempt(
     raw_conn: list[float] = []
     gw_raw: list[list[float] | None] = []
     pods: list[str | None] = []
+    # The rehearsal: the mock engine's step clock per repetition (`mock_rep_start`).
+    mock_pod = ctx.shared.get("c10_mock_pod") if ctx.rehearsal else None
     for i, rp in enumerate(plans):
         for path in C10_ORDER[i % len(C10_ORDER)]:
             ctx.checkpoint()
@@ -2251,6 +2253,7 @@ def run_attempt(
                 " req/s"
             )
             attempt["order"].append(f"{path} {rp.rep}")
+            mock_start = None if mock_pod is None else mock_rep_start(ctx, str(mock_pod))
             if path == "gateway":
                 summary, doc, rtt = gateway_rep(ctx, rp, key, rep, gpus)
                 g_sum.append(summary)
@@ -2262,6 +2265,13 @@ def run_attempt(
                     d_sum.append(dsum)
                 raw_req += raw["per_request"]
                 raw_conn += raw["per_connection"]
+            if mock_pod is not None:
+                doc["mock_clock"] = mock_rep_end(ctx, str(mock_pod), mock_start)
+                if not doc["mock_clock"]["shape_held"]:
+                    attempt.setdefault("invalid_attempt", []).append(
+                        f"rep {rp.rep} {path}: the mock engine's 8B C10 shape was not"
+                        " confirmed over the repetition"
+                    )
             attempt["reps"].append(doc)
     if None in pods or len(set(pods)) > 1:
         attempt["product_events"] = [
@@ -2285,7 +2295,7 @@ def run_attempt(
         rehearsal=ctx.rehearsal,
     )
     if ctx.rehearsal:
-        attempt["forms"] = rehearsal_forms(attempt)
+        attempt["forms"] = rehearsal_forms(attempt, int(ctx.shared["c10_attempt_no"]))
     return attempt
 
 
@@ -2307,11 +2317,14 @@ def _rep_figures(reps: Sequence[dict[str, Any]], path: str) -> dict[str, Any]:
                 "p95_ms": (oop.get("ms") or {}).get("p95"),
                 "not_measured": oop.get("not_measured"),
             },
+            "loop_lag_p99_ms": (r.get("loop_lag_ms") or {}).get("p99"),
+            "cached_prompt_fraction": r.get("cached_prompt_fraction"),
+            "mock_clock": r.get("mock_clock"),
         }
     return out
 
 
-def rehearsal_forms(attempt: dict[str, Any]) -> dict[str, Any]:
+def rehearsal_forms(attempt: dict[str, Any], index: int) -> dict[str, Any]:
     """§3 step 1, §5 "The rehearsal's C10": the rehearsal's (b) form and c2 form with
     their inputs, as the paid C10's code computed them (`m4_c10_judge.judge_attempt`),
     recorded, not gated (PR #92: a rehearsal label never says pass for a check not made;
@@ -2320,7 +2333,11 @@ def rehearsal_forms(attempt: dict[str, Any]) -> dict[str, Any]:
     minus the direct path's. c2: each path's p95 outside the pod round trip, per repetition
     (with its population and joined count) and combined, and the difference. The pooled
     form (every request in one p95 per path) is information only, as in the paid C10. (a)
-    and (c) need the Lab: their labels say not measured."""
+    and (c) need the Lab: their labels say not measured. With them: which attempt they
+    come from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop
+    lag p99, prefix-cache share and mock step clock (`mock_clock`); and `like_for_like`,
+    what the paid C10's like-for-like guards on (b) (loop-lag asymmetry, prefix-cache
+    shares, `m4_c10_judge.b_guards`) would have said of each pair, never applied here."""
     gates = attempt.get("gates") or {}
     est = attempt.get("estimates") or {}
     reps = attempt.get("reps") or []
@@ -2337,9 +2354,36 @@ def rehearsal_forms(attempt: dict[str, Any]) -> dict[str, Any]:
     c2 = gates.get("c2") or {}
     g2 = float(c2["value"]) if isinstance(c2.get("value"), int | float) else None
     d2 = float(c2["direct"]) if isinstance(c2.get("direct"), int | float) else None
+    lfl_pairs = []
+    for p in attempt.get("pairs") or []:
+        guards = p.get("b_guards") or {}
+        lfl_pairs.append(
+            {
+                "rep": p.get("rep"),
+                "loop_lag_p99_ms": p.get("loop_lag_p99_ms"),
+                "cached_prompt_fraction": p.get("cached_prompt_fraction"),
+                "b_easier": list(guards.get("b_easier") or []),
+                "b_invalid": list(guards.get("b_invalid") or []),
+            }
+        )
     return {
         "gated": False,
         "label": judge.NOT_GATED,
+        "attempt": index,
+        "verdict": attempt.get("verdict"),
+        "invalid_reasons": list(attempt.get("invalid_reasons") or []),
+        "like_for_like": {
+            "applied": False,
+            "note": (
+                "the paid C10's like-for-like guards on (b) and c2 (the loop-lag asymmetry,"
+                f" {judge.LOOP_LAG_ASYM_MS:g} ms; prefix-cache share above"
+                f" {judge.CACHE_FRACTION_MAX:g} or a gateway-minus-direct gap above"
+                f" {judge.CACHE_FRACTION_GAP:g}), as they would have read each pair; not"
+                " applied in the rehearsal: a non-empty list means the pair's (b) and c2"
+                " were not like-for-like by the paid rule"
+            ),
+            "pairs": lfl_pairs,
+        },
         "budget_ms": judge.GATEWAY_BUDGET_MS,
         "reps": {"gateway": _rep_figures(reps, "gateway"), "direct": _rep_figures(reps, "direct")},
         "b": {
@@ -2506,6 +2550,7 @@ def _c10(ctx: SessionCtx, res: ItemResult) -> None:
     )
     # The rehearsal: its mock engine at the 8B's C10 shape for C10 only, back as it was
     # after C10 whatever the outcome (§5 "The rehearsal's C10").
+    ctx.shared["c10_mock_pod"] = None
     try:
         if ctx.rehearsal:
             set_mock_shape(ctx, res)
@@ -2631,12 +2676,54 @@ def set_mock_shape(ctx: SessionCtx, res: ItemResult) -> None:
         out.get("timing") == C10_MOCK_SHAPE,
         "the rehearsal's mock engine did not take the 8B's C10 shape; C10 not measured",
     )
+    ctx.shared["c10_mock_pod"] = str(pod.pod_id)
+
+
+def mock_rep_start(ctx: SessionCtx, pod_id: str) -> dict[str, Any]:
+    """Before a rehearsal repetition: the 8B's C10 shape set again on the pod's mock
+    engine, which starts its step clock's statistics again (`AsyncEngine.set_config`), so
+    `mock_rep_end` reads the repetition's own. Returns {"ok": the engine answered with one
+    engine at the shape, "error": why not}."""
+    try:
+        out = _mock_timing(ctx, pod_id, dict(C10_MOCK_SHAPE))
+    except SessionStop:
+        raise
+    except Exception as e:
+        return {"ok": False, "error": f"not reset: {type(e).__name__}"}
+    if out.get("engines") != 1 or out.get("timing") != C10_MOCK_SHAPE:
+        return {"ok": False, "error": f"not reset: {out.get('engines')} engines or not the shape"}
+    return {"ok": True}
+
+
+def mock_rep_end(ctx: SessionCtx, pod_id: str, start: dict[str, Any] | None) -> dict[str, Any]:
+    """After a rehearsal repetition: the mock engine's step clock over it (from
+    `mock_rep_start` to now: warm-up, window and drain), and whether the engine kept the
+    8B's C10 shape throughout (`shape_held`: reset at the start and still at the shape
+    now). Never raises but `SessionStop`."""
+    out: dict[str, Any] = {"shape_held": False, "clock": None}
+    if not start or not start.get("ok"):
+        out["error"] = (start or {}).get("error") or "not reset"
+        return out
+    try:
+        read = _mock_timing(ctx, pod_id, None)
+    except SessionStop:
+        raise
+    except Exception as e:
+        out["error"] = f"not read: {type(e).__name__}"
+        return out
+    out["clock"] = read.get("clock")
+    out["shape_held"] = read.get("engines") == 1 and read.get("timing") == C10_MOCK_SHAPE
+    if not out["shape_held"]:
+        out["error"] = f"read: {read.get('engines')} engines or not the shape"
+    return out
 
 
 def restore_mock_shape(ctx: SessionCtx, res: ItemResult, record: dict[str, Any]) -> None:
-    """After the rehearsal's C10: the step clock's statistics over C10 (steps, slips, how
-    late steps began: whether the mock held the shape's 37.75 ms step on the box), then the
-    engine's timing as it was. A failure is noted; the verdict stands."""
+    """After the rehearsal's C10: the step clock's statistics since their last start (the
+    last repetition's start, `mock_rep_start`, or the shape's setting when no repetition
+    ran; each repetition's own are in its `mock_clock`: whether the mock held the shape's
+    37.75 ms step on the box), then the engine's timing as it was. A failure is noted; the
+    verdict stands."""
     previous = record.get("previous")
     try:
         out = _mock_timing(ctx, str(record["pod_id"]), previous if previous else None)

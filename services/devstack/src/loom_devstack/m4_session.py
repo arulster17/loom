@@ -72,11 +72,11 @@ PAID_ITEMS = {
     "8b": frozenset(ITEMS),
     "70b": frozenset(ITEMS) - {"c15"},  # §4 C15: 8B only
 }
-# §3 step 1: tenant, SDK calls, counters, C5a and C5b, C11's rotating probe, the
-# open-loop generator on both of C10's paths at a low rate, the report, stop and teardown
-# logic. No RunPod, so no pod-side item. C11 and C10's direct path run here first so their
-# connection handling (TCP_INFO, the rotation, the reuse checks) is not first run on a
-# paid pod (§9 Q10).
+# §3 step 1: tenant, SDK calls, counters, C5a and C5b, C11's rotating probe, one pair of
+# C10's paths at the 8B's rate and window on the mock engine at the 8B's C10 shape (§5,
+# "The rehearsal's C10"), the report, stop and teardown logic. No RunPod, so no pod-side
+# item. C11 and C10's direct path run here first so their connection handling (TCP_INFO,
+# the rotation, the reuse checks) is not first run on a paid pod (§9 Q10).
 REHEARSE_ITEMS = frozenset({"c0", "c1", "c4", "c5a", "c5b", "c7", "c10", "c11", "c18"})
 # The only items a full session skips by plan (§4), recorded with status "N/A" and this
 # reason. Nothing else may be N/A: any other skipped item is NOT RUN, and the session does

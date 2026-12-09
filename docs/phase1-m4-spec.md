@@ -717,12 +717,23 @@ CPU before a paid session. Since 2026-12-09:
   the difference), the pooled c2 form, and the labels. Both forms are "recorded, not
   gated": a rehearsal label never says pass for a check it did not make (PR #92). Whether
   the rehearsal should gate them at the paid limits is the user's decision, not made
-  here. (a) and (c) need the Lab: "not measured". `mock_engine`: the shape, the timing it
-  replaced, whether it was put back, and the step clock's statistics over C10 (steps,
-  slips, the latest and mean lateness of a step's start), so a mock that could not hold
-  its 37.75 ms step on the box shows.
+  here. (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
+  from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag
+  p99, prefix-cache share and mock step clock; and `like_for_like`: what the paid C10's
+  like-for-like guards on (b) and c2 (the loop-lag asymmetry, the prefix-cache shares)
+  would have said of each pair. The rehearsal does not apply them (they guard (b), which
+  it does not gate); a non-empty list means that pair's forms were not like-for-like by
+  the paid rule. `mock_engine`: the shape, the timing it replaced, whether it was put
+  back, and the step clock's statistics since the last repetition's start (steps, slips,
+  the latest and mean lateness of a step's start). Each repetition's own are in its
+  `mock_clock`: the driver sets the shape again at each repetition's start (which starts
+  the statistics again) and reads them at its end, so a mock that could not hold its
+  37.75 ms step on the box shows, per path.
 - **Gated as before:** errors, (r), the preflights, the invalid rules and the product
-  events (a gateway at its CPU limit is a miss here too).
+  events (a gateway at its CPU limit is a miss here too). New, rehearsal only: a
+  repetition over which the mock engine did not keep the 8B's C10 shape (not reset at its
+  start, or not at the shape when read at its end) makes the attempt invalid (re-run
+  once; never a pass).
 - **Length.** C10's step is planned at 740 s (2 × (255 + 60 + 30) + 20 + 30 s of
   preflights), up from 600 s. The rehearsal's steps total 1760 s; its 3600 s box holds
   them and two C10 re-runs (3240 s).

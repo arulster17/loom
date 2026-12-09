@@ -813,13 +813,69 @@ def test_c10_rehearsal_runs_one_pair_at_the_8bs_rate_and_window_on_the_mock_shap
     assert d_rep["out_of_pod"]["missing"] == 0 and d_rep["out_of_pod"]["p95_ms"] == 3.5
     assert forms["c2_pooled"]["gated"] is False
     assert forms["a"] == forms["c"] == judge.LAB_NOT_COMPARED
-    # The mock engine: the 8B's C10 shape before the preflights, back as it was after.
-    assert box.mock.calls == [("pod1", load.C10_MOCK_SHAPE), ("pod1", MOCK_DEFAULT_TIMING)]
+    # Which attempt the forms come from, and its verdict, next to them.
+    assert forms["attempt"] == 0 and forms["verdict"] == attempt["verdict"] == "pass"
+    assert forms["invalid_reasons"] == attempt["invalid_reasons"] == []
+    # Each repetition's like-for-like inputs, and what the paid guards would have said.
+    assert g_rep["loop_lag_p99_ms"] is not None and "cached_prompt_fraction" in g_rep
+    lfl = forms["like_for_like"]
+    assert lfl["applied"] is False and [p["rep"] for p in lfl["pairs"]] == [load.REHEARSAL_REP]
+    assert lfl["pairs"][0]["b_easier"] == lfl["pairs"][0]["b_invalid"] == []
+    # The mock engine: the 8B's C10 shape before the preflights, again at each
+    # repetition's start (its step clock per repetition), read at each one's end, back as
+    # it was after.
+    shape, read = ("pod1", load.C10_MOCK_SHAPE), ("pod1", None)
+    assert box.mock.calls == [shape, shape, read, shape, read, ("pod1", MOCK_DEFAULT_TIMING)]
     assert box.mock.timing == MOCK_DEFAULT_TIMING
+    assert g_rep["mock_clock"] == d_rep["mock_clock"] == {"shape_held": True, "clock": MOCK_CLOCK}
     me = res.numbers["mock_engine"]
     assert me["shape"] == me["timing"] == load.C10_MOCK_SHAPE and me["engines"] == 1
     assert me["previous"] == MOCK_DEFAULT_TIMING and me["restored"] is True
     assert me["clock"] == MOCK_CLOCK
+
+
+def test_c10_rehearsal_repetition_without_the_mock_shape_makes_the_attempt_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repetition over which the mock engine did not keep the 8B's C10 shape (here: the
+    engine is back at its default timing when read at the gateway repetition's end) did
+    not measure the rehearsal's load: the attempt is invalid (re-run once), never a pass,
+    and the forms say which attempt they come from."""
+    ctx, _, fake, box = setup(
+        tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no")
+    )
+    box.mock.lose_on_reads = {1}
+    res = run_c10(ctx)
+    attempts = res.numbers["attempts"]
+    assert [a["verdict"] for a in attempts] == ["invalid", "pass"], attempts[0]["invalid_reasons"]
+    reasons = attempts[0]["invalid_reasons"]
+    assert any("mock engine's 8B C10 shape was not confirmed" in r for r in reasons), reasons
+    first = {r["path"]: r["mock_clock"] for r in attempts[0]["reps"]}
+    assert first["gateway"]["shape_held"] is False and first["direct"]["shape_held"] is True
+    assert attempts[0]["forms"]["attempt"] == 0 and attempts[0]["forms"]["verdict"] == "invalid"
+    forms = res.numbers["rehearsal"]["c10_forms"]
+    assert forms["attempt"] == 1 and forms["verdict"] == "pass"
+    assert res.status == "PASS" and len(fake.calls) == 2
+
+
+def test_c10_rehearsal_mock_engine_unreachable_mid_c10_is_never_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mock engine found at C10's start and gone at every repetition: every attempt is
+    invalid and C10 is not measured, never a pass."""
+    ctx, k, _, box = setup(tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no"))
+    inner = box.mock
+
+    def gone_after_first(args: list[str], stdin: str) -> str:
+        out = inner(args, stdin)
+        return out if len(inner.calls) == 1 else json.dumps({"engines": 0}) + "\n"
+
+    k.runner.scripts["mock-timing"] = gone_after_first
+    res = run_c10(ctx)
+    attempts = res.numbers["attempts"]
+    assert [a["verdict"] for a in attempts] == ["invalid", "invalid"]
+    assert res.status == "FAIL" and res.numbers["verdict"] == "not measured"
+    assert all(not r["mock_clock"]["shape_held"] for a in attempts for r in a["reps"])
 
 
 def test_c10_rehearsal_mock_shape_set_before_the_preflights_and_restored_on_a_failure(

@@ -398,18 +398,26 @@ MOCK_CLOCK = {"steps": 7000, "empty_steps": 3, "slips": 0, "late_max_ms": 4.2,
 class FakeMockEngine:
     """`m4_mock_engine mock-timing <pod id>` in the poolmgr container: the rehearsal's
     mock engine, one per pod (`engines`), its timing as set (`timing`), every call's pod
-    id and change (`calls`). `take` False: a change is not taken (the timing stays)."""
+    id and change (`calls`). `take` False: a change is not taken (the timing stays).
+    `lose_on_reads`: the reads (calls without a change, counted from 1) before which the
+    engine is back at its default timing (a restarted engine)."""
 
     def __init__(self) -> None:
         self.engines = 1
         self.take = True
         self.timing: dict[str, Any] = dict(MOCK_DEFAULT_TIMING)
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
+        self.lose_on_reads: set[int] = set()
+        self.reads = 0
 
     def __call__(self, args: list[str], stdin: str) -> str:
         assert args[0] == "mock-timing" and len(args) == 2, args
         change = _data(stdin)["set"]
         self.calls.append((args[1], change))
+        if change is None:
+            self.reads += 1
+            if self.reads in self.lose_on_reads:
+                self.timing = dict(MOCK_DEFAULT_TIMING)
         if self.engines != 1:
             return json.dumps({"engines": self.engines}) + "\n"
         before = dict(self.timing)
