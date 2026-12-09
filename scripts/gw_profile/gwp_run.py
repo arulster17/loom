@@ -233,8 +233,20 @@ def _ticks(path: str) -> list[int] | None:
     return [int(fields[11]), int(fields[12])]  # utime, stime (fields 14 and 15)
 
 
+def _family(pid: int) -> list[int]:
+    """The gateway's process and its children (more than one process only when the
+    gateway forks workers: the measurement of candidate (ii) on PR "candidate
+    (measurement): loop"); one process otherwise, as before."""
+    try:
+        kids = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    except OSError:
+        kids = []
+    return [pid, *(int(k) for k in kids)]
+
+
 class ProcSampler(threading.Thread):
-    """Every second: /proc/stat per CPU, the gateway's utime/stime and its threads'."""
+    """Every second: /proc/stat per CPU, the gateway's utime/stime and its threads' (the
+    sum over the gateway's process and its children, when it has any)."""
 
     def __init__(self, path: Path, pid: int) -> None:
         super().__init__(daemon=True)
@@ -251,20 +263,29 @@ class ProcSampler(threading.Thread):
                         name, *vals = line.split()
                         cpus[name] = [int(v) for v in vals[:8]]
                 threads = {}
-                task_dir = Path(f"/proc/{self.pid}/task")
-                if task_dir.is_dir():
-                    for t in task_dir.iterdir():
-                        try:
-                            comm = (t / "comm").read_text().strip()
-                        except OSError:
-                            continue
-                        threads[t.name] = [comm, _ticks(str(t / "stat"))]
+                family = _family(self.pid)
+                gw: list[int] | None = [0, 0]
+                for pid in family:
+                    ticks = _ticks(f"/proc/{pid}/stat")
+                    if ticks is None or gw is None:
+                        gw = None
+                    else:
+                        gw = [gw[0] + ticks[0], gw[1] + ticks[1]]
+                    task_dir = Path(f"/proc/{pid}/task")
+                    if task_dir.is_dir():
+                        for t in task_dir.iterdir():
+                            try:
+                                comm = (t / "comm").read_text().strip()
+                            except OSError:
+                                continue
+                            threads[t.name] = [comm, _ticks(str(t / "stat"))]
                 f.write(
                     json.dumps(
                         {
                             "t": round(time.time(), 3),
                             "cpus": cpus,
-                            "gw": _ticks(f"/proc/{self.pid}/stat"),
+                            "gw": gw,
+                            "gw_pids": family,
                             "threads": threads,
                         }
                     )
@@ -405,6 +426,9 @@ def run(args: argparse.Namespace) -> None:
             "LOOM_SETTLE_SPOOL_PATH": str(d / f"spool-{args.setting}-{out.name}.jsonl"),
             "LOOM_LOG_LEVEL": "INFO",
             "GWP_LAG_LOG": str(out / "gateway-lag.txt"),
+            # Candidate (ii) of PR "candidate (measurement): loop": two gateway processes
+            # on one port. A gateway without that measurement code ignores it.
+            "GWP_GATEWAY_WORKERS": "2",
         }
         gateway = procs.start("gateway", [gw_py, str(HERE / "gwp_gateway.py")], box, env)
         wait_until(lambda: http_ok(f"http://127.0.0.1:{gw_port}/ready"), "gateway")
@@ -471,6 +495,7 @@ def run_path(
             spy = procs.start(
                 "py-spy",
                 ["sudo", "-n", args.spy, "record", "--pid", str(c["gateway_pid"]),
+                 "--subprocesses",
                  "--rate", str(SPY_RATE_HZ), "--nonblocking", "--threads", "--format", "raw",
                  "--duration", str(int(window_s)), "-o", str(out / "gateway-spy.raw.txt")],
                 podc,
