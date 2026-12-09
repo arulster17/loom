@@ -538,9 +538,11 @@ def test_a_gateway_repetition_is_the_same_client_through_the_gateway(tmp_path: P
     assert all(h["authorization"] == f"Bearer {KEY}" for h in srv.headers)
     assert all("x-loom-pod-token" not in h and "x-loom-request-id" not in h for h in srv.headers)
     assert all("cache_salt" not in b and "continuous_usage_stats" not in str(b) for b in srv.bodies)
-    assert [b["messages"] for b in srv.bodies] == [
-        request(i)["payload"]["messages"] for i in range(12)
-    ]
+    # As a multiset: a loop stall can overlap two requests on two connections, and the
+    # server may then read them in either order.
+    assert sorted(json.dumps(b["messages"]) for b in srv.bodies) == sorted(
+        json.dumps(request(i)["payload"]["messages"]) for i in range(12)
+    )
     rows = _rows(out)
     assert out["requests"]["joined"] == 12 == len(rows)
     assert sorted(r["x_request_id"] for r in rows) == sorted(f"gw-{i}" for i in range(1, 13))
@@ -655,6 +657,7 @@ def test_the_gateway_preflight_reads_the_gateways_request_ids() -> None:
         out = direct.preflight(RUN_ID, data)
     assert out["ok"] == 3 and out["new_connections"] == 1 and out["path"] == "gateway"
     assert out["records_joined"] == 3 and out["request_id_read"] == 3
+    assert sorted(out["request_ids"]) == ["gw-1", "gw-2", "gw-3"]  # the driver looks them up
     assert all(h["authorization"] == f"Bearer {KEY}" for h in srv.headers)
     with Server() as srv:  # a gateway that does not answer with its request id
         out = direct.preflight(RUN_ID, dict(data, base_url=srv.url + "/v1"))

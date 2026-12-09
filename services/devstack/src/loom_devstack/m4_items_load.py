@@ -169,6 +169,12 @@ DIRECT_START_LEAD_S = 20.0
 # `C10_REP_OVERHEAD_S` (the in-process generator before 2026-12-09 had none), so C10's
 # planned length is unchanged (§6).
 GATEWAY_START_LEAD_S = 10.0
+# The gateway client's t0 may be this much after its planned start at most. The window's
+# observer (its docker stats, the gateway's metrics snapshots behind (r), (c)'s RTT term,
+# the CPU and restart checks) is anchored to the planned start; the in-process generator
+# before 2026-12-09 shared its t0, so they could not drift apart. A later start leaves
+# the end of the load unobserved: C10 fails (a client failure, never an invalid attempt).
+GATEWAY_START_LATE_MAX_S = 0.5
 DIRECT_EXEC_SLACK_S = 90.0  # the exec's timeout past start lead + duration + drain
 STOP_JOIN_S = 15.0  # after stopping a repetition's generator, wait this long for its exec
 C10_REP_OVERHEAD_S = 30.0  # per repetition, snapshots and setup (§6)
@@ -182,6 +188,9 @@ PREFLIGHT_TIMEOUT_S = 60.0
 # most one (none if an idle one is pooled); one per stream opens at least 2.
 GATEWAY_PREFLIGHT_MAX_NEW = 1
 LOG_SLACK_S = 30.0  # `docker logs --until`: a request line is written at its settle
+# Rule c2's join: a request id not in the gateway log's first read is looked for once more,
+# in the same range, this long after (the log copier's delay; the same evidence).
+LOG_REREAD_WAIT_S = 5.0
 # Neither the gateway nor `acceptance` has a CPU limit (`deploy/compose.prod.yml`); each is
 # one Python process, so one core (100% in `docker stats`) is where it stalls. A window is
 # invalid when either sits at >= 95% of that for 3 samples in a row (15 s at 5 s apart).
@@ -957,16 +966,23 @@ def docker_stats(ctx: SessionCtx) -> dict[str, dict[str, Any]]:
 class StatsTimeline:
     """Time-stamped `docker stats` samples of every container over the whole of C10 (the
     task of 2026-12-09: before, only each window's per-container means were kept). The
-    window observers' samples (`window`), and between them (preflights, warm-ups,
-    drains, log reads) a sampler thread's every `Deps.timeline_period_s` (`gap`), which
-    is idle while an observer samples (one `docker stats` at a time on the box). Record
-    only: no rule reads it."""
+    window observers' samples (`window`), and between repetitions (preflights, log
+    reads) a sampler thread's every `Deps.timeline_period_s` (`gap`). A repetition holds
+    the sampler (`busy`) from before its client starts until it exits: no gap sample
+    runs in a repetition's start lead, warm-up, window or drain, so C10 adds no
+    `docker stats` to the box under test beyond the window observer's one every 5 s
+    (as before 2026-12-09). Those spans are listed in `held` (not sampled, by design).
+    Record only: no rule reads it."""
 
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
         self.errors: list[str] = []
+        self.held: list[list[str]] = []
         self.observing = 0
         self.lock = threading.Lock()
+        # Held by a gap sample for the whole of its `docker stats` call: `busy(+1)` waits
+        # for one in flight, so a gap sample never overlaps a repetition.
+        self.call_lock = threading.Lock()
 
     def add(self, at: dt.datetime, sample: dict[str, dict[str, Any]], source: str) -> None:
         row = {
@@ -984,20 +1000,34 @@ class StatsTimeline:
             self.errors.append(text[:200])
 
     def busy(self, delta: int) -> None:
+        """+1: a repetition starts; returns only once no gap sample is in flight (the
+        call that started before it has ended), and none starts until -1."""
         with self.lock:
             self.observing += delta
+        if delta > 0:
+            with self.call_lock:
+                pass
+
+    def hold_span(self, start: dt.datetime, end: dt.datetime) -> None:
+        with self.lock:
+            self.held.append(
+                [start.isoformat(timespec="milliseconds"), end.isoformat(timespec="milliseconds")]
+            )
 
     def tick(self, ctx: SessionCtx) -> None:
-        """One gap sample, unless an observer is sampling."""
-        with self.lock:
-            if self.observing > 0:
+        """One gap sample, unless a repetition holds the sampler. The check and the
+        `docker stats` call are under `call_lock`, so `busy(+1)` never returns while one
+        runs."""
+        with self.call_lock:
+            with self.lock:
+                if self.observing > 0:
+                    return
+            try:
+                sample = docker_stats_all(ctx)
+            except Exception as e:
+                self.error(f"docker stats: {type(e).__name__}")
                 return
-        try:
-            sample = docker_stats_all(ctx)
-        except Exception as e:
-            self.error(f"docker stats: {type(e).__name__}")
-            return
-        self.add(ctx.clock.now(), sample, "gap")
+            self.add(ctx.clock.now(), sample, "gap")
 
     def run(self, ctx: SessionCtx, stop: threading.Event, period: float) -> None:
         while not stop.wait(period):
@@ -1009,12 +1039,14 @@ class StatsTimeline:
                 "fields": ["cpu_pct", "mem_bytes"],
                 "rows": list(self.rows),
                 "errors": list(self.errors),
+                "held": [list(s) for s in self.held],
             }
 
     def summary(self) -> dict[str, Any]:
         with self.lock:
             rows = list(self.rows)
             errors = len(self.errors)
+            held = len(self.held)
         return {
             "samples": len(rows),
             "window_samples": sum(1 for r in rows if r["source"] == "window"),
@@ -1022,6 +1054,7 @@ class StatsTimeline:
             "first": rows[0]["t"] if rows else None,
             "last": rows[-1]["t"] if rows else None,
             "errors": errors,
+            "held_spans": held,
         }
 
 
@@ -1161,17 +1194,12 @@ async def _observe(
     await until(rp.warmup_s)
     obs.start = await asyncio.to_thread(_snapshot, ctx, rep, obs)
     offset = rp.warmup_s
-    tl = timeline_of(ctx)
-    if tl is not None:  # the window's samples are the timeline's (no second docker stats)
-        tl.busy(1)
-    try:
-        while offset < rp.duration_s:
-            await asyncio.to_thread(_sample, ctx, obs)
-            offset = min(offset + STATS_EVERY_S, rp.duration_s)
-            await until(offset)
-    finally:
-        if tl is not None:
-            tl.busy(-1)
+    # The window's samples are the timeline's; `run_generator` holds the gap sampler for
+    # the whole repetition (no second docker stats).
+    while offset < rp.duration_s:
+        await asyncio.to_thread(_sample, ctx, obs)
+        offset = min(offset + STATS_EVERY_S, rp.duration_s)
+        await until(offset)
     obs.end = await asyncio.to_thread(_snapshot, ctx, rep, obs)
 
 
@@ -1419,6 +1447,32 @@ def upstream_timing(
     return out
 
 
+def first_bytes_of(
+    ctx: SessionCtx, since: dt.datetime, until: dt.datetime
+) -> dict[str, float] | None:
+    """The gateway log's `upstream_first_byte_ms` by request id, for this model's streamed
+    requests logged between two times (rule c2's join); None when the log cannot be read."""
+    lines = DEPS.gateway_logs(ctx, since, until)
+    if lines is None:
+        return None
+    sink: dict[str, float] = {}
+    judge.gateway_log_split(
+        lines, model=ctx.model, stream=True, window=(since, until), first_byte_sink=sink
+    )
+    return sink
+
+
+def reread_first_bytes(
+    ctx: SessionCtx, have: dict[str, float], since: dt.datetime, until: dt.datetime
+) -> None:
+    """Rule c2's join when a request id is not in the log's first read: the same log range
+    is read once more after `LOG_REREAD_WAIT_S` (Docker's log copier may not have written
+    the last lines yet), into `have`. The same evidence read again, never a new
+    measurement and never a new verdict state: an id in neither read stays missing."""
+    ctx.sleep(LOG_REREAD_WAIT_S)
+    have.update(first_bytes_of(ctx, since, until) or {})
+
+
 # -- both paths' generator: one program (`m4_c10_direct`), a process per repetition
 
 
@@ -1482,7 +1536,12 @@ def run_generator(
                 loop.call_soon_threadsafe(settle, value)
 
         threading.Thread(target=work, name=f"c10-{path}", daemon=True).start()
-        watch = asyncio.create_task(_observe(ctx, rp, rep, obs, loop.time() + lead))
+        # The observer's t0 is the client's planned start (`start_at_unix`, the same
+        # clock), not the moment this task starts.
+        left = (
+            dt.datetime.fromtimestamp(float(data["start_at_unix"]), dt.UTC) - ctx.clock.now()
+        ).total_seconds()
+        watch = asyncio.create_task(_observe(ctx, rp, rep, obs, loop.time() + max(0.0, left)))
         try:
             while not done.done():
                 await asyncio.wait({done}, timeout=1.0)
@@ -1507,7 +1566,19 @@ def run_generator(
                 watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
 
-    status, payload = asyncio.run(main())
+    # The whole repetition (start lead, warm-up, window, drain) holds the timeline's gap
+    # sampler: the only docker stats in it are the window observer's (a gap sample in
+    # flight ends first, here, before the client starts).
+    tl = timeline_of(ctx)
+    held_from = ctx.clock.now()
+    if tl is not None:
+        tl.busy(1)
+    try:
+        status, payload = asyncio.run(main())
+    finally:
+        if tl is not None:
+            tl.busy(-1)
+            tl.hold_span(held_from, ctx.clock.now())
     return status, payload, obs
 
 
@@ -1556,6 +1627,7 @@ DIRECT_REQUIRED: dict[str, Any] = {
 GATEWAY_REQUIRED: dict[str, Any] = {
     "client_saturated_count": int,
     "t0_unix": int | float,
+    "start_late_s": int | float,  # its start against the observer's (GATEWAY_START_LATE_MAX_S)
     "requests_in_window": int,
     "connections": dict,
     "requests": dict,
@@ -1674,6 +1746,13 @@ def gateway_rep(
     missing = [k for k in GATEWAY_REQUIRED if not isinstance(parsed.get(k), GATEWAY_REQUIRED[k])]
     if missing:
         raise AcceptanceError(f"C10's gateway-path client printed no {', '.join(missing)}")
+    late = float(parsed["start_late_s"])
+    if not 0.0 <= late <= GATEWAY_START_LATE_MAX_S:
+        raise AcceptanceError(
+            f"C10's gateway-path client started {late:.3f} s after its planned start (at most"
+            f" {GATEWAY_START_LATE_MAX_S:g} s): the window's observer, anchored to the planned"
+            " start, did not cover the end of its load"
+        )
     summary = RunSummary.model_validate(parsed["summary"])
     cpu = [float(v) for v in parsed.get("cpu_pct") or []]
     cpu_t = [float(v) for v in parsed.get("cpu_t") or []]
@@ -1713,6 +1792,11 @@ def gateway_rep(
         drain_s=rp.drain_timeout_s,
     )
     oop_values, oop = judge.out_of_pod(parsed["requests"], first_bytes, path="gateway")
+    if (oop.get("missing_by_reason") or {}).get("not in the gateway's log"):
+        until = end + dt.timedelta(seconds=LOG_SLACK_S + rp.drain_timeout_s)
+        reread_first_bytes(ctx, first_bytes, start, until)
+        oop_values, oop = judge.out_of_pod(parsed["requests"], first_bytes, path="gateway")
+        oop["log_read_again"] = True
     doc.update(
         path="gateway",
         window=[start.isoformat(), end.isoformat()],
@@ -1987,7 +2071,9 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
             " rule (like-for-like, §5) cannot be applied",
         )
 
+    since = ctx.clock.now()
     gw, before, after = _gateway_preflight(ctx, endpoint, key)
+    until = ctx.clock.now() + dt.timedelta(seconds=LOG_SLACK_S)
     statuses = list(gw.get("statuses") or [])
     client_new = gw.get("new_connections")
     upstream_new = int(after - before)
@@ -2023,6 +2109,27 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         gw.get("records_joined") == n and gw.get("request_id_read") == n,
         f"the gateway path's client read {gw.get('request_id_read')} request ids for {n}"
         " streams: rule c2 cannot join a request to the gateway's log",
+    )
+    # ... and the other half of the join, before any load: each of those ids in the
+    # gateway's log with its `upstream_first_byte_ms` (an unreadable log, or a gateway
+    # that does not log the field, is found here, not after a paid session's load).
+    ids = gw.get("request_ids")
+    check(
+        isinstance(ids, list) and len(ids) == n and all(isinstance(i, str) and i for i in ids),
+        "the gateway path's client printed no request ids: rule c2's join to the gateway's"
+        " log cannot be checked",
+    )
+    assert isinstance(ids, list)
+    found = first_bytes_of(ctx, since, until)
+    if found is None or not all(i in found for i in ids):
+        found = found or {}
+        reread_first_bytes(ctx, found, since, until)
+    joined = sum(1 for i in ids if i in found)
+    out["gateway"]["log_joined"] = joined
+    check(
+        joined == n,
+        f"the gateway's log holds upstream_first_byte_ms for {joined} of the {n} preflight"
+        " streams' request ids: rule c2 cannot join a request to its pod round trip",
     )
     return out
 

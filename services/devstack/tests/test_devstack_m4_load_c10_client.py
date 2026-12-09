@@ -90,7 +90,7 @@ def test_a_failed_gateway_client_fails_c10_and_is_stopped(
     assert res.numbers["attempts"] == []
 
 
-@pytest.mark.parametrize("field", ["client_saturated_count", "t0_unix", "requests"])
+@pytest.mark.parametrize("field", ["client_saturated_count", "t0_unix", "start_late_s", "requests"])
 def test_a_gateway_client_without_a_figure_fails_c10(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
 ) -> None:
@@ -109,6 +109,32 @@ def test_a_gateway_client_without_a_figure_fails_c10(
     )
     res = run_c10(ctx)
     assert res.status == "FAIL" and f"printed no {field}" in res.notes[-1]
+
+
+@pytest.mark.parametrize(("late", "status"), [(0.5, "PASS"), (0.501, "FAIL"), (-0.1, "FAIL")])
+def test_a_gateway_client_that_starts_late_fails_c10(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: float, status: str
+) -> None:
+    """The window's observer (docker stats, the metrics snapshots behind (r) and (c)'s RTT
+    term, the CPU and restart checks) is anchored to the planned start: a client that
+    started more than `GATEWAY_START_LATE_MAX_S` later left the end of its load
+    unobserved. C10 fails (a client failure, never an invalid attempt, never a pass)."""
+    ctx, _, fake, _ = setup(tmp_path, monkeypatch)
+    real = fake.__call__
+
+    def started(args: list[str], data: dict[str, Any]) -> str:
+        doc = json.loads(real(args, data))
+        doc["start_late_s"] = late
+        return json.dumps(doc) + "\n"
+
+    monkeypatch.setattr(
+        load.DEPS, "local_module", _wrap(load.DEPS.local_module, "c10-gateway", started)
+    )
+    res = run_c10(ctx)
+    assert res.status == status, res.notes
+    if status == "FAIL":
+        assert "after its planned start" in res.notes[-1]
+        assert res.numbers["attempts"] == [] and len(fake.calls) == 1
 
 
 def _wrap(inner: Any, mode: str, fn: Any) -> Any:
@@ -146,6 +172,63 @@ def test_the_gateway_preflight_needs_the_request_ids_c2_joins_on(
     res = run_c10(ctx)
     assert res.status == "FAIL" and any(message in n for n in res.notes), res.notes
     assert fake.calls == [] and box.direct_calls == []
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("two logged", "holds upstream_first_byte_ms for 2 of the 3"),
+        ("no log", "holds upstream_first_byte_ms for 0 of the 3"),
+        ("no ids printed", "printed no request ids"),
+    ],
+)
+def test_the_gateway_preflight_finds_its_request_ids_in_the_gateways_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
+) -> None:
+    """The other half of c2's join, before any load: each preflight stream's request id in
+    the gateway's log with its `upstream_first_byte_ms`. An unreadable log, or a gateway
+    that does not log the field, fails C10 at once (not after a paid session's load as
+    C10 NOT RUN). A missing id is looked for once more (the same log, read again)."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
+    if case == "two logged":
+        box.closed.logged = 2
+    elif case == "no log":
+        box.log_lines = None
+    else:
+        real = box.closed.__call__
+
+        def answer(args: list[str], data: dict[str, Any]) -> str:
+            doc = json.loads(real(args, data))
+            doc.pop("request_ids")
+            return json.dumps(doc) + "\n"
+
+        monkeypatch.setattr(
+            load.DEPS,
+            "local_module",
+            _wrap(load.DEPS.local_module, "c10-gateway-preflight", answer),
+        )
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and any(message in n for n in res.notes), res.notes
+    assert fake.calls == [] and box.direct_calls == []
+    assert box.log_reads == (0 if case == "no ids printed" else 2)
+
+
+def test_c2_reads_the_gateways_log_again_when_a_request_is_not_in_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first read of the gateway's log after a repetition lacks its request lines
+    (Docker's log copier behind): the same range is read once more before c2 decides;
+    with the lines there, nothing is missing."""
+    ctx, _, fake, box = setup(tmp_path, monkeypatch)
+    fake.hook = lambda data: setattr(box, "hide_reads", 1) if not fake.calls else None
+    res = run_c10(ctx)
+    assert res.status == "PASS", res.notes
+    reps = res.numbers["attempts"][0]["reps"]
+    gw = [r for r in reps if r["path"] == "gateway"]
+    assert gw[0]["out_of_pod"]["log_read_again"] is True
+    assert gw[0]["out_of_pod"]["missing"] == 0
+    assert all("log_read_again" not in r["out_of_pod"] for r in gw[1:])
+    assert box.log_reads == 1 + 3 + 1  # the preflight's, one per repetition, one again
 
 
 def test_the_direct_preflight_needs_its_records_joined(
@@ -216,6 +299,8 @@ def test_c10_writes_its_records_file_beside_the_report(
     assert len(tl["rows"]) == len(box.docker_calls) == 12
     assert all(r["source"] == "window" and r["t"] for r in tl["rows"])
     assert "other-web-1" in tl["rows"][0]["containers"]
+    # Each repetition held the gap sampler from before its client started to its end.
+    assert len(tl["held"]) == 6 and all(a <= b for a, b in tl["held"])
     text = gzip.decompress(data).decode()
     assert KEY not in text and TOKEN not in text and prompt(0, 0) not in text
     assert not list(ctx.acceptance_dir.glob("m4-*.json"))
@@ -268,6 +353,51 @@ def test_the_timeline_samples_between_windows_and_never_during_one(
     tl.tick(ctx)
     assert len(tl.rows) == before and tl.errors == ["docker stats: OSError"]
     assert tl.summary()["errors"] == 1
+
+
+def test_a_repetition_never_starts_while_a_gap_sample_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gap sample's `docker stats` is in flight when a repetition holds the sampler:
+    `busy(+1)` returns only after that call ended, and no gap sample starts until the
+    repetition releases it (never two docker stats at once, none in a repetition)."""
+    ctx, _, _, _ = setup(tmp_path, monkeypatch)
+    tl = load.StatsTimeline()
+    entered, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def stats(c: Any) -> dict[str, dict[str, Any]]:
+        calls.append("start")
+        entered.set()
+        assert release.wait(10)
+        calls.append("end")
+        return {}
+
+    monkeypatch.setattr(load, "docker_stats_all", stats)
+    ticking = threading.Thread(target=tl.tick, args=(ctx,), daemon=True)
+    ticking.start()
+    assert entered.wait(10)
+
+    def hold() -> None:
+        tl.busy(1)
+        calls.append("held")
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    # `busy` raised the count at once, but cannot return before the call in flight ends.
+    while tl.observing == 0:
+        threading.Event().wait(0.001)
+    assert "held" not in calls
+    release.set()
+    holder.join(10)
+    ticking.join(10)
+    assert not holder.is_alive() and not ticking.is_alive()
+    assert calls == ["start", "end", "held"]
+    tl.tick(ctx)  # held: no sample
+    assert calls == ["start", "end", "held"] and len(tl.rows) == 1
+    tl.busy(-1)
+    tl.tick(ctx)
+    assert calls[-2:] == ["start", "end"] and len(tl.rows) == 2
 
 
 def test_the_local_rehearsal_counts_the_generator_in_the_drivers_cpu() -> None:

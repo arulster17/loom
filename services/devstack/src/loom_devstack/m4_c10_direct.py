@@ -660,6 +660,9 @@ async def _preflight(d: dict[str, Any], salt: str | None, ssl_context: Any) -> d
         # transport must see the bench record and, through the gateway, its request id.
         "records_joined": request_rows(result.records, transport)["joined"],
         "request_id_read": sum(1 for s in transport.samples if s.x_request_id),
+        # The ids themselves (not secrets): the driver looks each up in the gateway's log
+        # before any load (the other half of c2's join).
+        "request_ids": [s.x_request_id for s in transport.samples if s.x_request_id],
         "requests": len(result.records),
     }
 

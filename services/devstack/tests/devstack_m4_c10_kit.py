@@ -200,14 +200,17 @@ def gateway_log_lines(data: dict[str, Any], table: dict[str, Any], oop_ms: float
 class FakeGatewayPreflight:
     """The gateway path's preflight (`c10-gateway-preflight`): `n` streams, all at
     `status` (or, per call, the next of `statuses`, the last repeating), `client_new`
-    connections, the gateway's request ids read (`ids`)."""
+    connections, the gateway's request ids read (`ids`). `log_lines` gets the gateway's
+    request line for each id it printed (all of them unless `logged` says how many)."""
 
     def __init__(self, client_new: int = 1, status: int = 200) -> None:
         self.client_new = client_new
         self.status = status
         self.ids: int | None = None  # None: one per stream
+        self.logged: int | None = None  # None: every printed id is in the gateway's log
         self.statuses: list[list[int]] = []
         self.calls: list[dict[str, Any]] = []
+        self.log_lines: list[str] = []
 
     def __call__(self, args: list[str], data: dict[str, Any]) -> str:
         self.calls.append({"args": args, "requests": list(data["requests"]), "data": data})
@@ -217,11 +220,21 @@ class FakeGatewayPreflight:
             if self.statuses
             else [self.status] * n
         )
+        read = n if self.ids is None else self.ids
+        ids = [f"gwp-{len(self.calls)}-{i}" for i in range(read)]
+        for rid in ids[: len(ids) if self.logged is None else self.logged]:
+            doc = {
+                # Before every repetition's window (the split and (c)'s RTT never see it).
+                "ts": "2026-12-07T11:00:00.000+00:00", "msg": "request",
+                "model": data["model"], "stream": True, "status": "ok", "request_id": rid,
+                "latency_ms": 100.0, "ttft_ms": 50.0, "upstream_first_byte_ms": 40.0,
+            }  # fmt: skip
+            self.log_lines.append(json.dumps(doc))
         return json.dumps({
             "statuses": codes, "ok": sum(1 for c in codes if c == 200),
             "new_connections": self.client_new, "requests": n, "first_byte_read": n,
             "min_rtt_read": 0, "cached_read": n, "records_joined": n,
-            "request_id_read": n if self.ids is None else self.ids, "path": "gateway",
+            "request_id_read": read, "request_ids": ids, "path": "gateway",
             "bench_drains": True, "bench_keepalive": True, "bench_records": True,
         }) + "\n"  # fmt: skip
 
@@ -376,9 +389,10 @@ class Box:
     """The fakes C10 talks to besides `ctx`: the gateway's metrics page and log, docker
     stats, the engine's metrics and the direct path's script through the poolmgr
     container, the box's memory, the gateway path's client program as the driver's local
-    process (`fake`, its preflight `closed`, its stop). `log_lines` are added to the
-    gateway's log after the gateway client's own request lines (`auto_log`); None: no
-    log at all."""
+    process (`fake`, its preflight `closed`, its stop). The gateway's log holds the
+    preflight's request lines, then the gateway client's own (`auto_log`), then
+    `log_lines`; `log_lines` None: no log at all. `hide_reads` > 0: that many next log
+    reads lack the gateway client's lines (Docker's log copier behind)."""
 
     def __init__(
         self, ctx: SessionCtx, k: Kit, monkeypatch: pytest.MonkeyPatch, fake: FakeLoad
@@ -402,6 +416,8 @@ class Box:
         self.released = threading.Event()
         self.log_lines: list[str] | None = []
         self.auto_log = True
+        self.hide_reads = 0
+        self.log_reads = 0
         self.closed = FakeGatewayPreflight()
         self.local_calls: list[list[str]] = []
         inner = k.runner
@@ -430,9 +446,12 @@ class Box:
                     return 0, stats_lines(), ""
                 return 0, self.stats[min(len(self.docker_calls), len(self.stats)) - 1], ""
             if argv[:2] == ["docker", "logs"]:
+                self.log_reads += 1
                 if self.log_lines is None:
                     return 1, "", "no logs"
-                lines = (fake.log_lines if self.auto_log else []) + self.log_lines
+                shown = self.auto_log and self.hide_reads <= 0
+                self.hide_reads -= 1
+                lines = self.closed.log_lines + (fake.log_lines if shown else []) + self.log_lines
                 return 0, "\n".join(lines) + "\n", ""
             return inner(argv, stdin, timeout)
 

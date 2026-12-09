@@ -224,7 +224,7 @@ def test_c10_passes_on_both_paths_and_hands_over_windows_and_substrings(
     # The preflights ran first, on both paths.
     assert n["preflight"]["gateway"] == {
         "statuses": [200, 200, 200], "client_new_connections": 1, "upstream_new_connections": 1,
-        "records_joined": 3, "request_id_read": 3,
+        "records_joined": 3, "request_id_read": 3, "log_joined": 3,
     }  # fmt: skip
     assert len(box.preflight_calls) == 1 and len(box.closed.calls) == 1
     pre_req = box.closed.calls[0]["requests"]
@@ -818,11 +818,12 @@ def test_c10_records_the_gateways_log_split_when_its_release_has_it(
     assert log["pre_dispatch_ms"] == "not available"
     text = json.dumps(res.numbers, default=str)
     assert "org-secret-1" not in text and "req-secret-1" not in text
-    # Without `docker logs` (or before the release that logs the split): not available,
-    # and rule c2 cannot join a request to its pod round trip: C10 is not run (never a
-    # pass; before rule c2 this passed).
-    ctx, _, _, box = setup(tmp_path / "b", monkeypatch)
-    box.log_lines = None
+    # Without `docker logs` from the first repetition on (or before the release that logs
+    # the split): not available, and rule c2 cannot join a request to its pod round trip:
+    # C10 is not run (never a pass; before rule c2 this passed). Without it already at
+    # the preflight, C10 fails before any load (test_devstack_m4_load_c10_client.py).
+    ctx, _, fake, box = setup(tmp_path / "b", monkeypatch)
+    fake.hook = lambda data: setattr(box, "log_lines", None)
     res = run_c10(ctx)
     gw = next(r for r in res.numbers["attempts"][0]["reps"] if r["path"] == "gateway")
     assert gw["upstream_timing"]["log"] == "not available"
