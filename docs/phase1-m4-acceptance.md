@@ -43,7 +43,7 @@ and PR #84 (a restarted manager answers `warming` / `adopting` with `Retry-After
 | 8B session, attempt 1 (mode m4-8b) | 2026-12-09 00:13:37Z to 01:23:42Z | FAIL: C10 and C18 (driver exit 1) | $1.2434 by the driver; $1.2357 settled by RunPod |
 | FP8 smoke (bench account) | none | not run: spec §3 allows it only after every 8B gate passed | $0 |
 | 70B session | none | not run: spec §3 needs every 8B gate and the FP8 smoke passed | $0 |
-| Teardown (mode m3) | 2026-12-09 09:35:08Z to 09:36:51Z | pass (its own C18, driver exit 0); not M4's final teardown (below) | $0 |
+| Teardown (mode m3) | 2026-12-09 09:35:08Z to 09:36:51Z | partly: its C18 PASS by the driver (exit 0), but the lease prefix was not read at the teardown and the network volumes came from the API, not the console; not M4's final teardown (below) | $0 |
 | Verdict (`loom-m4-acceptance verdict`) | 2026-12-09 09:38:01Z | FAIL: "M4 FAILED (exit 1)" | $0 |
 
 ## The rehearsal (2026-12-08, free)
@@ -78,17 +78,20 @@ only and is in no built release.
 The user's go: "Go: start now", chosen in the question form at about 00:12:34Z (the
 question named the run, about 2.5-3 h, worst case $3.50). The box was switched to mode
 m4-8b at 00:12:42Z (apply exit 0) and the driver started at 00:13:37Z (report
-`started_at` 00:13:44Z). For P1 as the user amended it on 2026-12-07, B20's row on
-`origin/main` read pass before the start (`b20-row-1.txt`). Spec §9 Q10 (1), the bench
-client keeping its connection to the gateway, has the user's "Yes, approve (1)" (2026-12-08
-at 00:01:12Z, quoted from `origin/main` 73fd601 read at 03:46:53Z; [PLAN.md](PLAN.md), Decisions, "B20 delivery control and C10's
-client connection (2026-12-07)"). Two pods: `1do565kq537qd6` (US-TX-3, 1x L40S, $1.1010/h,
-created 00:14:19Z, terminated by C6) and its replacement `kplte6jirp1m85` (US-MO-1, gone
+`started_at` 00:13:44Z). P1 as the user amended it on 2026-12-07, in their words: "why
+though. can we continue dev assumign b7 behaves? i dont want to wait weeks for this" (M4 may
+run before B7 passes; B7 stays partly; B20 still had to pass). B20's row on `origin/main`
+read pass before the start (`b20-row-1.txt`). Spec §9 Q10 (1), the bench client keeping its
+connection to the gateway, has the user's "Yes, approve (1)" (2026-12-08 at 00:01:12Z,
+quoted from `origin/main` 73fd601 read at 2026-12-08T03:46:53Z; [PLAN.md](PLAN.md),
+Decisions, "B20 delivery control and C10's client connection (2026-12-07)"). Two pods:
+`1do565kq537qd6` (US-TX-3, 1x L40S, $1.1010/h, created 00:14:19Z, terminated by C6) and its replacement `kplte6jirp1m85` (US-MO-1, gone
 at its lease at 01:21:59.68Z in C15). No failed bootstrap. The report: `passed` false,
 `complete` true, `not_run` [], `missing` []. Two independent readers (`8b-1/stage-8b-result.json`)
-each gave FAIL, kind `gate_failed`.
+each gave FAIL; their combined stage verdict is INCOMPLETE, `failure_kind` `gate_failed`.
 
-The driver's verdict and the record's verdict per item. They differ only for C19.
+The driver's verdict and the record's verdict per item. They differ for C19 (partly) and C8
+(the driver writes PASS; C8 has no pass rule, so the record writes "recorded, not gated").
 
 | Item | What (spec §4) | Driver | Result | Numbers (`m4-8b.json`) | Seconds |
 |---|---|---|---|---|---|
@@ -103,11 +106,11 @@ The driver's verdict and the record's verdict per item. They differ only for C19
 | C5b | Usage on a slow-reader cut | PASS | pass | `client_too_slow` fired; cut at 634,814 bytes (gateway log), under 6 MB; billed completion 326 against engine 327 (residual 1, bound 30); billed prompt 36 = 36 | 14.7 |
 | C16 | Metric names and GPU fields (README 5) | PASS | pass | `/metrics` 200; the 6 required vLLM metrics present (118 vLLM metric names); L40S, driver 595.112.07, CUDA 13.2, matching `gpu_type_id` | 1.8 |
 | C17 | SIGHUP during a stream (README 6) | PASS | pass | 2,000 of 2,000 tokens across the re-key; proxy pid 4532 before and after; serial changed; 1 reload; the request after got 200 | 46.6 |
-| C11 | Gateway p50 added overhead < 10 ms | PASS | pass | 400 pairs in 20 epochs: direct p50 70.398 ms, gateway p50 76.875 ms, overhead p50 **6.477 ms**; p99 overhead 4.172 ms; 20 of 20 gateway rotations verified; 20 direct new connections | 86.2 |
+| C11 | Gateway p50 added overhead < 10 ms | PASS | pass | 400 pairs in 20 epochs: direct p50 70.398 ms, gateway p50 76.875 ms, overhead p50 **6.477 ms**; gateway p99 92.201 minus direct p99 88.029 = 4.172 ms (the paired differences' p99 is 20.596 ms); 20 of 20 gateway rotations verified; 20 direct new connections | 86.2 |
 | C10 | Load test against the Lab | FAIL | FAIL | one valid attempt: gateway TTFT p95 **430.418 > 423.218 ms** and TPOT p95 **45.828 > 42.681 ms** (rule c); gateway TTFT p95 **430.418 > direct 392.989 + 10 = 402.989 ms** (rule b); rule (a), the direct path, and rule (r) held. "C10 in detail" below | 1,702.1 |
 | C3 | Refused from another IP with a valid client certificate | PASS | pass | from the operator EC2 at 54.205.174.42 (equal to `--other-ip`); probe 00:21:04.66Z inside the certificate's validity (00:19:46Z to 00:35:46Z); TCP connected, 0 bytes back, no ServerHello; the pod's log: 1 `refused` line at 00:21:04.715Z, 0 handshake lines; key and certificate deleted on the host | 26.4 |
-| C8 | Gateway-to-pod RTT (recorded, not gated) | PASS | pass (recorded, not gated) | before C10: p95 39.988 ms (n 491); during C10: gateway histogram p95 53.059 ms (n 1,417), the gateway log's raw p95 52.364 ms, direct raw per-connection min_rtt p95 47.837 ms; TCP connect p50 36.98 ms | 1,702.7 |
-| C9 | GPU metrics (recorded, not gated) | PASS | pass (recorded, not gated) | 342 nvidia-smi samples, 0 errors; under load GPU util mean 99.21%, memory peak 41,511 of 46,068 MiB, power mean 312.4 W; the RunPod API's util mean 100% | 1,706.2 |
+| C8 | Gateway-to-pod RTT (recorded, not gated) | PASS | recorded, not gated (no pass rule) | before C10: p95 39.988 ms (n 491); during C10: gateway histogram p95 53.059 ms (n 1,417), the gateway log's raw p95 52.364 ms, direct raw per-connection min_rtt p95 47.837 ms; TCP connect p50 36.98 ms | 1,702.7 |
+| C9 | GPU metrics | PASS | pass (rule: `nvidia-smi` parses and shows utilisation > 0 on every GPU under load) | 342 nvidia-smi samples, 0 errors, 252 under load; under load GPU util mean 99.21%, memory peak 41,511 of 46,068 MiB, power mean 312.4 W; the API half, recorded: the RunPod API's util mean 100% | 1,706.2 |
 | C14 (renewal) | Lease renewal across C10 | PASS | pass | the lease epoch moved by 300 s after 250.9 s; 3 renewals ok, 0 errors; record = epoch 1796777089 | 254.8 |
 | C19 | One pod CA rollover (runbook steps 1-3) | PASS | partly: the proxy half of the runbook's trust scan was not read over the whole window, and no longer can be | every check the driver names held: 4 failed requests of 187, each a 503 `model_unavailable` with `Retry-After` 15 inside its step's manager-restart window; adoption 2.5, 2.4, 2.5 s. "C19 in detail" below | 403.9 |
 | C12 | No prompt text in any log | PASS | pass | the refused request got 400; 258 patterns: 0 matches in the pod's files (`engine.log` 533,152 bytes, from 23,445 at C13) and 0 in 28,765 lines of 9 containers | 1.9 |
@@ -117,13 +120,13 @@ The driver's verdict and the record's verdict per item. They differ only for C19
 
 ### C10 in detail
 
-Workload `chat-sharegpt` at the Lab's rate 2.2134 req/s, three repetitions per path (255 s
-windows, 45 s warm-up), run in the order G0, D0, D1, G1, D2, G2 (G through the gateway, D
+Workload `chat-sharegpt` at the Lab's rate 2.2134 req/s, three repetitions per path (each a 255 s
+run: a 45 s warm-up, then a 210 s measured window), run in the order G0, D0, D1, G1, D2, G2 (G through the gateway, D
 straight to the pod from the poolmgr container). The Lab bounds (`reports/8b-config-sweep-v1/leaderboard.csv`,
 bf16): TTFT p95 high 360.854 ms, TPOT p95 high 42.6806 ms, tokens/s low 627.5736. One
 attempt (`reason` first), valid: `invalid_reasons` [], `product` [] (no gateway restart,
-no CPU limit, 0 unsent, error rate 0 on both paths). A miss is a fail (the user,
-2026-12-05): no re-run was made or allowed.
+no CPU limit, 0 unsent, error rate 0 on both paths). The user's words of 2026-12-05: "A
+miss is a fail": no re-run was made or allowed.
 
 | Rule | Value | Bound | Verdict |
 |---|---|---|---|
@@ -147,14 +150,23 @@ verdict changes): the engine paused twice, both times inside gateway windows (G0
 each pause, and the GPU read 0% inside the first. These pauses account for the TPOT miss
 and most of the TTFT gap in repetitions 0 and 1. Separately, the gateway path spends 11.1
 to 12.2 ms more than the direct path outside the pod round trip, at the mean, in every
-pair. Not measured: why the engine paused (no engine log was kept and the pods are gone),
+pair: that alone is over rule (b)'s 10 ms budget even without a pause, so the pauses
+explain no part of the (b) miss away, and the FAIL stands. Not measured: why the engine paused (no engine log was kept and the pods are gone),
 and whether the gateway's extra time is its own code or CPU contention on the 2-vCPU box.
 No product change can be named for the pauses from this data.
 
-A reader's doubt about the test, recorded as found: in each repetition the gateway and
-direct tokens/s are equal (707.619, 686.3, 762.648), and their geometric mean and interval
-equal the Lab's (718.146, 627.574 to 821.789), so the tokens/s check may be fixed by the
-request set and unable to fail. It does not cause this FAIL.
+A reader's doubt about the test, and what the later diagnosis found: in each repetition
+the gateway and direct tokens/s are equal (707.619, 686.3, 762.648), and their geometric
+mean and interval equal the Lab's (718.146, 627.574 to 821.789). The diagnosis
+(`DIAGNOSIS-SUMMARY.md` §3; `diagnosis-parts.json`) found the check coarse, not a
+throughput measurement, but able to fail without an error, through missing usage or
+shorter generation. It does not cause this FAIL.
+
+Spec §6 has the operator record the box's `CPUCreditBalance` and `NetworkOut` at C0 and
+after C10: neither was read during the session. A later read-only read (about 09:31Z,
+`analysis-8b-1/box-cpu/results.md`) shows the credit balance at 568.7 to 576 of 576 through
+the session, `unlimited` mode, and a highest 1-minute CPU of 38.66% of the instance from
+00:20Z to 00:50Z; `NetworkOut` was not read.
 
 ### C18 in detail
 
@@ -183,10 +195,19 @@ reads, each by the operator (Claude, the main session) in the user's Chrome, rea
 
 ### C19 in detail
 
-The first live measurement of PR #84. Before: the pod's certificate from `Loom pod CA
+The first live measurement of PR #84. The rule is option A, the user's choice of
+2026-12-06: "A but add this to a later phase/milestone so it happens (B)". Under A a client
+failure passes only as a 503 `model_unavailable` inside a measured manager-restart window
+(manager start to adoption done), and each such 503 must carry `Retry-After` with an
+integer of seconds from 1 to 240 (the user's yes, 2026-12-06; spec §4 C19, §9 Q12); any
+other failure fails C19. B (zero-downtime rollover, no failed request allowed) is planned
+for M5 ([issue #80](https://github.com/arulster17/loom/issues/80)). Before: the pod's certificate from `Loom pod CA
 2026-12-08` (3bfca413), the only CA. New CA `Loom pod CA 2026-12-09` (ad759c78), made on a
-later UTC day than the CA in use. Steps (prompt to answer): 1 add 00:49:55Z, answered
-after 63 s; 2 switch 00:51:19Z, after 95 s; 3 drop 00:53:19Z, after 115 s. Each apply
+later UTC day than the CA in use. Steps, from the report's manual list (prompt
+`started_at` to `answered_at`): 1 add 00:49:43.08Z to 00:51:09.30Z (86.2 s); 2 switch
+00:51:10.55Z to 00:53:06.83Z (116.3 s); 3 drop 00:53:08.08Z to 00:55:21.77Z (133.7 s).
+The operator saw the prompts at 00:49:55Z, 00:51:19Z and 00:53:19Z (`times.txt`), and the
+helper ran 63, 95 and 115 s (`c19-step1.txt` to `c19-step3.txt`). Each apply
 exited 0 with its gate true (the operator's helper, fixed on 2026-12-08, reads every check
 of the runbook's Gate sentences but P3's, which is read later); step 2's apply was first
 refused twice and step 3's three times by `loom-deploy`'s designed 120 s waits (exit 2),
@@ -215,7 +236,9 @@ proxy half is not measured for that span, and C19 is partly in the record.
 
 ## Teardown (2026-12-09, free)
 
-The box was switched to mode m3 at 02:40:58Z to 02:41:44Z (apply exit 0; signer ad759c78).
+The box was switched to mode m3 from 02:40:58Z (`switch-m3.txt`: apply exit 0, poolmgr
+`StartedAt` 02:41:30Z; the end time 02:41:44Z is from the operator's `times.txt` only;
+signer ad759c78).
 The teardown was held until the user chose, at about 09:25Z, "Now, if the page shows the
 hours (Recommended)" (the operator first reads the billing page; it runs only if the
 session's hours show). The operator's read at about 09:30Z to 09:32Z showed them, and the
@@ -223,10 +246,11 @@ teardown driver ran 09:35:08Z to 09:36:51Z, exit 0.
 
 | Item | Driver | Result | Numbers (`m4-teardown.json`) |
 |---|---|---|---|
-| C18 (teardown) | PASS | pass (by its own rule; not M4's final teardown) | 33 rows, 0 live; volumes 0; reaper dry run 09:36:06Z, 0 targets; P1a and P1b OK 09:36:17Z; balance $47.5586753462 (09:36:41Z); drop since the baseline ($50 at 2026-12-05T07:50:53Z) $2.4413 against the serving spend since then $2.4661: gap -0.0248 (the driver counted more), within $0.05; line items 0; console look 09:36:06Z to 09:36:40Z inside the wait: the hours of both M4 sessions, each with GPU cloud and Storage amounts and no data-transfer line |
+| C18 (teardown) | PASS | partly: PASS by the driver, but the `serving/leases/` prefix was not read at the teardown (the driver took `m4-8b.json`'s 01:22:11Z read; facts 5 and 8 below), and the network volumes came from the API, not from the console the spec's C18 names; not M4's final teardown | 33 rows, 0 live; volumes 0 (the API's `/v2/network-volumes` [] at 09:36:41Z); reaper dry run 09:36:06Z, 0 targets; P1a and P1b OK 09:36:17Z; balance $47.5586753462 (09:36:41Z); drop since the baseline ($50 at 2026-12-05T07:50:53Z) $2.4413 against the serving spend since then $2.4661: gap -0.0248 (the driver counted more), within $0.05; line items 0; console look 09:36:06Z to 09:36:40Z inside the wait: the hours of both M4 sessions, each with GPU cloud and Storage amounts and no data-transfer line |
 
-Facts the two readers of the teardown (run `wf_dc08b6e1-88d`, about 11:00Z) found; none
-changes a verdict, and none is explained away:
+Facts the two readers of the teardown (run `wf_dc08b6e1-88d`, about 11:00Z) found (1 to
+7), and one the record's own fact-check found (8); none changes the driver's verdict, and
+none is explained away:
 
 1. This cannot be M4's final teardown: the pass rule wants it after both sessions' C18,
    and no 70B ran. A later teardown is needed after any future sessions.
@@ -246,7 +270,8 @@ changes a verdict, and none is explained away:
 5. In mode m3 the teardown did not list RunPod's pods or the lease prefix itself
    (`runpod_pods` null, `lease_keys` null): it took them from `m4-8b.json`'s C18 at
    01:22:11Z, an item that is FAIL on money though its pod and lease lists were empty.
-   Independent read: serving `/v2/pods` [] at 09:36:41Z.
+   Independent read: serving `/v2/pods` [] at 09:36:41Z. The `serving/leases/` prefix was
+   not read again at the teardown, by the driver or anyone else.
 6. A later read at 10:55:07Z to before 10:56:39Z (79-81 min after the look) showed the
    page unchanged: no new row, no data-transfer line. Its two billing screenshots are
    byte-identical to the first look's; they are separate captures of an unchanged page
@@ -254,6 +279,11 @@ changes a verdict, and none is explained away:
    `console-c18-late-screenshots.txt`), and the late read's rows rest on its page text.
 7. `m4-teardown.json`'s own `release` field is null and its `model` field reads
    `llama-3.3-70b-instruct-fp8`; the verdict reads neither.
+8. The teardown's "volumes 0" rests on the API (`/v2/network-volumes` [] at 09:36:41Z,
+   `balance-c18.txt`) and the billing page's Storage and Global Volumes tabs. The spec's
+   C18 has the operator check network volumes in the RunPod console; the teardown's look
+   (`look-c18-td.json`) read the billing page only and did not open the console's volume
+   page (the 8B session's look did: its Create volume start page, no list of volumes).
 
 Money identity on settled data: the drop $2.4413246538 equals RunPod's `/v2/billing/pods`
 total $2.441324644 within $0.00000001. Operator EC2 at 09:37:42Z: no `op` processes,
@@ -277,7 +307,9 @@ operator EC2 `i-0afd71bb126207128` is still running (to delete after M4, which i
 
 Against the driver's built-in cap of $35 (`m4_session.M4_CAP_USD`; open cap after this
 session by spec §2 P5's formula: $35 - $2.4662 - 2 x $1.25 = $30.0338) and the user's $48
-for all of M4 (2026-12-05). The manager's spend this month at the end: $2.47
+for all of M4, in their words of 2026-12-05: "i approve up to 48 dollar budget for this
+entire section so if somethings need reruns you can go ahead and do them, as long as the
+budget stays under that". The manager's spend this month at the end: $2.47
 (`loom-poolmgr status`, 09:38:49Z). The serving balance is $47.5586753462; the bench balance
 $139.1086478533 (no smoke ran).
 
@@ -288,7 +320,9 @@ No FP8 smoke ran, so none of the v2 checks of
 create answer's `status` and `mounts`, no `DELETE` status, no billing comparison of a
 smoke. The v2 vLLM path stays open (the US-pinned `runpod-smoke-fp8` on an M4 release can
 close it only by passing every v2 check of §9 step 7), and the SGLang path stays open in
-any case (a full `runpod-smoke` on the final code). No end-to-end smoke pass yet.
+any case (a full `runpod-smoke` on the final code). A closing run first needs a bench
+change, on the release that run uses: the bench records neither the create answer's
+`status` and `mounts` nor the `DELETE`'s status (§9 step 7). No end-to-end smoke pass yet.
 
 ## Earlier attempts, kept
 
@@ -322,10 +356,27 @@ release (Recommended)"; "Next full 8B session (Recommended)" for the engine-paus
 (Recommended)" on the over-count side, "max($0.005, 0.5%) (Recommended)" on the
 under-count side, "FAIL after 2 hours (Recommended)" when not settled, and "Later look +
 money identity (Recommended)" for the data-transfer half; and "Now, if the page shows the
-hours (Recommended)" for the held teardown. The C10 and C18 test texts belong to the fix
-PRs, not to this record. Open on GitHub when read (2026-12-09 about 11:03Z), none merged:
-#108 (draft, `gw-profile-c10`), #109 (`m4-c18-settled-balance`), #110
-(`m4-c10-client-and-out-of-pod-rule`), #111 (`m4-pod-measurements`).
+hours (Recommended)" for the held teardown. At about 11:00:52Z, on who makes the C18
+look: "Yes, for all M4 checks (Recommended)" (fact 2 of the teardown above). At about
+11:16Z, two more: (D8) the later look's timing, "When the page shows the hours
+(Recommended)" (option text: the look counts once the page lists every hour RunPod billed
+for the session, each hour's total matching RunPod's own bill within $0.001, after the
+money has settled; M4's final teardown adds one re-read a day later for items that post
+late, such as Global Volumes); and (D9) the teardown's money check, "Check money before the
+switch (Recommended)" (option text: the driver makes the settled money check while the box
+is still in M4 mode, then the box goes to mock mode and the teardown checks nothing is live;
+a driver change only). D9 bears on this teardown's "partly" above. The engine-pause
+decision (D2) is spec §9 Q13. The C10 and C18 test texts belong to the fix PRs, not to this
+record. On GitHub when read (2026-12-09 about 11:25Z): #111 (`m4-pod-measurements`, D2's
+pod and gateway records) merged into `main` at 11:16:19Z as 06e766f, in no built release;
+#108 (draft, `gw-profile-c10`), #109 (`m4-c18-settled-balance`) and #110
+(`m4-c10-client-and-out-of-pod-rule`) open, not merged.
+
+Open for the user: any new release built from `main` also carries PR #92 (the C10 label
+fix, 5a7a80f), of which the user said on 2026-12-08 (about 03:35Z): "Go with option 1.
+Also open a PR now that fixes the label. I'll merge it, but don't deploy it until M4 is
+done." "Allow a new release (Recommended)" of 2026-12-09 names the fix PRs, not #92, so
+whether a new release may carry #92 before M4 is done is not answered in the record.
 
 Under "Re-runs after a FAIL" (CLAUDE.md) the next 8B session needs: a new release that
 changes the product for the measured cause, named before the run (each merge and the
