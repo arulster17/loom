@@ -5,6 +5,7 @@
 - `serve_bootstrap`: over SSH (`bash -s`) with the secrets after it on stdin: the two
   uids, the proxy's files, the proxy;
 - `serve_engine`: over SSH, detached (`run_detached`), no secrets: weights, engine,
+  the pod's 1 s sampler (`pod_sampler.py`, its source in `SAMPLER_B64`: `sampler_b64()`),
   isolation checks;
 - `serve_lease`: over SSH (`bash -s`): an atomic write of the lease file.
 
@@ -18,6 +19,7 @@ carries a secret: secrets reach a pod only on SSH stdin (`loom_poolmgr.bootstrap
 
 from __future__ import annotations
 
+import base64
 import re
 import shlex
 from collections.abc import Sequence
@@ -36,6 +38,18 @@ def _template(name: str) -> str:
         raise ValueError(f"unknown serve script {name!r} (one of {', '.join(SCRIPTS)})")
     # A Windows checkout may hold CRLF; bash would read every \r as part of a word.
     return (files("loom_poolmgr.scripts") / f"{name}.sh").read_text().replace("\r\n", "\n")
+
+
+def sampler_source() -> str:
+    """`pod_sampler.py`'s source (serve_engine runs it with `python3 -I -c`)."""
+    text = (files("loom_poolmgr.scripts") / "pod_sampler.py").read_text()
+    return text.replace("\r\n", "\n")
+
+
+def sampler_b64() -> str:
+    """serve_engine's `SAMPLER_B64`: `sampler_source()` as one line of base64, so the
+    rendered script keeps one line per variable (`script_var` reads them that way)."""
+    return base64.b64encode(sampler_source().encode()).decode()
 
 
 def required_vars(name: str) -> frozenset[str]:

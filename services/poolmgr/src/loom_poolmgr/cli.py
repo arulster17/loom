@@ -235,6 +235,9 @@ async def _run(settings: PoolmgrSettings) -> int:
         metrics=metrics,
         extra_allow=settings.allow_cidrs,
         gateway_cert_dir=settings.poolmgr_gateway_cert_dir,
+        # A reachable RunPod pod's logs before its termination (the local backend
+        # archives its own pods' logs): M4 decision D2.
+        pod_log_archive=state / "pod-logs" if local is None else None,
     )
     try:
         # Postgres unreachable at start (outside dev): nothing touches it until the

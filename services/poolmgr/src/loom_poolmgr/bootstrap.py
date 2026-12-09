@@ -41,7 +41,9 @@ The kinds of call (a fake must answer each; the order is at the end):
    rendered script is the body of the launch call's `<<'LOOM_RUN_EOF'` heredoc). No
    secrets. Success: rc 0; stdout carries `loom-stage <name> <epoch>` lines
    (`weights_ready`, `engine_started`, `engine_healthy`, `first_token`, plus
-   serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`.
+   serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`
+   (and `loom-sys sampler started <pid>` or `loom-sys sampler none: <why>`, then
+   `loom-sys sampler_alive yes` or `no: <why>`: information).
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.
@@ -49,6 +51,10 @@ The kinds of call (a fake must answer each; the order is at the end):
    only (no payload); `script_var(script, "LEASE_EPOCH")` is the new epoch. Success: rc 0
    and `loom-lease <epoch>` on stdout. Also run every `lease_renew_every_s` after
    bootstrap.
+5. **Pod logs**, only from a manager with `pod_log_archive` (the `runpod` provider), once
+   before it terminates a pod it can reach: a direct `run`, `script ==
+   loom_poolmgr.podlogs.FETCH_SCRIPT`, `timeout_s=POD_LOGS_TIMEOUT_S`. stdout as
+   `podlogs.parse_fetch` reads it; any answer (a failure too) lets the termination go on.
 
 **Re-key** runs serve_bootstrap again with a new payload (same bundle). Adoption after a
 restart sends a new token and server certificate, then runs serve_lease; certificate
@@ -363,8 +369,9 @@ def engine_script(
     model: Deployment, *, stall_s: int, ready_timeout_s: int, start_timeout_s: int
 ) -> str:
     """The rendered serve_engine for `model` (no secrets): the bench's launch, bound to
-    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9). The script ends by
-    `start_timeout_s` (the manager sets it before its own bootstrap deadline)."""
+    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), and the pod's 1 s
+    sampler (`scripts/pod_sampler.py`). The script ends by `start_timeout_s` (the manager
+    sets it before its own bootstrap deadline)."""
     launch = engine_launch(model)
     argv = engine_process_argv(launch, host="127.0.0.1")
     if launch.engine == "vllm" and PROMPT_TOKENS_DETAILS not in argv:
@@ -399,6 +406,7 @@ def engine_script(
         SCAN_DIRS=list(runpod_layout.SECRET_SCAN_DIRS),
         ENGINE_UID=ENGINE_UID,
         PROXY_DIR=PROXY_DIR,
+        SAMPLER_B64=scripts.sampler_b64(),
     )
 
 

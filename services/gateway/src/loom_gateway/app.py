@@ -40,6 +40,7 @@ from starlette.responses import JSONResponse, Response
 
 from loom_bench.registry import ModelSpec, Registry, load_registry
 from loom_gateway.authn import Authenticator
+from loom_gateway.loop_lag import LoopLag
 from loom_gateway.metrics import GatewayMetrics
 from loom_gateway.proxy import (
     SHUTDOWN_SETTLE_S,
@@ -132,9 +133,12 @@ class Gateway:
         self._calls = 0  # generate() calls in progress (a stream's ends at its first byte)
         self._releases: set[asyncio.Task[None]] = set()  # releases of lost reserves
         self.trust_probe: TrustProbe | None = None
+        # The event loop's own lag, logged every 10 s (loom_gateway.loop_lag; M4 D2).
+        self.loop_lag = LoopLag()
 
     async def start(self) -> None:
         s = self.settings
+        self.loop_lag.start()
         # `_unsent` needs 0 retries: pass `retry` explicitly (not a URL option, so the URL
         # cannot override it; a `retry_on_timeout` URL option only adds error types to a
         # copy of it, and the retry count stays 0).
@@ -224,6 +228,7 @@ class Gateway:
         await self.proxy.close_drains()
         if self.trust_probe is not None:
             await self.trust_probe.stop()
+        await self.loop_lag.stop()
         await self.client.aclose()
         await self.pg.close()
         await self.redis.aclose()

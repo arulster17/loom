@@ -358,3 +358,65 @@ def test_pod_clock_is_unmeasured_when_the_session_ends(
 ) -> None:
     got = _clock_on_a_local_shell(monkeypatch, tmp_path, ["true"])
     assert got["measured"] is False and got["error"] in ("EOFError", "BrokenPipeError"), got
+
+
+# ---------------------------------------------------------------------------- pod-logs
+
+
+def fetch_output(engine: bytes, big: int = 0) -> str:
+    """`loom_poolmgr.podlogs.FETCH_SCRIPT`'s stdout for an engine log (and `big` bytes of
+    sampler lines, to show the whole output is read here, past `STDOUT_MAX`)."""
+    import base64
+    import gzip
+
+    def block(kind: str, path: str, data: bytes) -> str:
+        payload = base64.b64encode(gzip.compress(data, compresslevel=0)).decode()
+        return f"loom-log {kind} {path} {len(data)}\n{payload}\n"
+
+    out = block("engine", "/var/log/loom/engine.log", engine)
+    if big:
+        line = b'{"kind":"s","t":1}\n'
+        stats = line * (big // len(line) + 1)
+        out += block("podstats", "/var/log/loom/podstats/podstats.jsonl", stats)
+    return out + "loom-log-end\n"
+
+
+def test_pod_logs_archives_the_pods_files_and_prints_only_names_and_hashes(
+    box: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M4 D2: the fetch's whole output (here over `STDOUT_MAX`) is read in the container
+    and archived with the manager's own writer; only names, sizes and sha256 leave."""
+    import hashlib
+
+    from loom_poolmgr import podlogs
+
+    run = FakeRun(stdout=fetch_output(b"INFO engine up\n", big=pc.STDOUT_MAX + 1000))
+    monkeypatch.setattr(pc.subprocess, "run", run)
+    out = pc.pod_logs({**TARGET, "label": "c9", "timeout_s": 30})
+    argv, stdin = run.calls[0]
+    assert stdin == podlogs.FETCH_SCRIPT
+    assert option(argv, "StrictHostKeyChecking") == "yes"
+    assert out["rc"] == 0 and out["problems"] == []
+    names = sorted(f["name"] for f in out["files"])
+    assert [n.split("Z-", 1)[1] for n in names] == [
+        "pod1-m4-c9-engine.log",
+        "pod1-m4-c9-podstats.jsonl",
+    ]
+    archive = box / "state" / "pod-logs"
+    for f in out["files"]:
+        body = (archive / f["name"]).read_bytes()
+        assert f["bytes"] == len(body) and f["sha256"] == hashlib.sha256(body).hexdigest()
+    engine = (archive / names[0]).read_text().splitlines()
+    assert engine[0] == "INFO engine up" and "the M4 driver's copy at c9" in engine[-1]
+    assert "INFO engine up" not in json.dumps(out)  # no log text leaves the container
+
+
+def test_pod_logs_reports_a_failed_ssh_and_refuses_a_bad_label(
+    box: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pc.subprocess, "run", FakeRun(ssh_rc=255))
+    out = pc.pod_logs({**TARGET, "label": "c12"})
+    assert out == {"rc": 255, "files": [], "problems": [], "stderr_tail": "Permission denied"}
+    assert not (box / "state" / "pod-logs").exists()
+    with pytest.raises(SystemExit, match="bad label"):
+        pc.pod_logs({**TARGET, "label": "../c12"})

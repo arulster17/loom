@@ -50,11 +50,21 @@ pytestmark = [
 
 POD_KEY = "rpa_PODSCOPEDFAKEKEYFAKEKEY"
 REPO, REV = "Qwen/Qwen3-8B", "b" * 40
+# The image's python3 stubs answer the sampler's start (`python3 -I -c <source> ...`, M4
+# D2) apart from the weights step: they record its arguments after the source, its nice
+# value and uid in logs/sampler, and exit (test_poolmgr_pod_sampler.py runs the real one).
+SAMPLER_STUB = (
+    'if [ "${{1:-}}" = "-I" ]; then shift 3; '
+    'echo "args $* nice $(nice) uid $(id -u)" >>{logs}/sampler; exit 0; fi\n'
+)
+
+
+def scripts_module() -> Any:
+    return importlib.import_module("loom_poolmgr.scripts")
 
 
 def render(**values: Any) -> str:
-    scripts = importlib.import_module("loom_poolmgr.scripts")
-    out = scripts.render("serve_engine", **values)
+    out = scripts_module().render("serve_engine", **values)
     assert isinstance(out, str)
     return out
 
@@ -135,6 +145,7 @@ class World:
             "SCAN_DIRS": [str(scan), str(tmp / "does-not-exist")],
             "ENGINE_UID": os.getuid(),
             "PROXY_DIR": str(self.proxy_dir),
+            "SAMPLER_B64": scripts_module().sampler_b64(),
         }
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(tmp)}
 
@@ -174,7 +185,12 @@ class World:
         """The image's python3 as the weights step (`python3 -c DOWNLOAD_PY repo rev`):
         logs a line to weights.log (its stdout), then runs `body` with $HF_HOME set."""
         log = shlex.quote(str(self.logs / "weights_args"))
-        stub(self.bin, "python3", f'echo "$*" >>{log}\necho "Fetching 5 files for $3"\n' + body)
+        guard = SAMPLER_STUB.format(logs=shlex.quote(str(self.logs)))
+        stub(
+            self.bin,
+            "python3",
+            guard + f'echo "$*" >>{log}\necho "Fetching 5 files for $3"\n' + body,
+        )
 
     def engine(self, body: str) -> None:
         stub(self.bin, "fake-engine", body)
@@ -221,6 +237,52 @@ def test_serve_engine_starts_the_engine_and_proves_its_isolation(w: World) -> No
         assert stage(proc, name), name
     assert f"{REPO} {REV}" in (w.logs / "weights_args").read_text()
     assert POD_KEY not in proc.stdout + proc.stderr
+
+
+# ---------------------------------------------------------------------------- the sampler
+
+
+def test_serve_engine_starts_the_sampler_next_to_the_engine_niced(w: World) -> None:
+    """M4 D2: the pod's 1 s sampler starts once the engine has, as the engine uid (the
+    setpriv stub runs it as this user), niced, with the engine's pid, port and its own
+    directory; the start says so."""
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    m = re.search(r"^loom-sys sampler started (\d+)$", proc.stdout, re.MULTILINE)
+    assert m, proc.stdout
+    engine_pid = w.pidfile.read_text().strip()
+    out = w.log_dir / "podstats"
+    deadline = time.monotonic() + 30
+    while not (w.logs / "sampler").exists():  # it runs in the background
+        assert time.monotonic() < deadline, "the sampler never ran"
+        time.sleep(0.05)
+    [line] = (w.logs / "sampler").read_text().splitlines()
+    home = w.pidfile.parent / "engine-home"  # serve_engine's ENGINE_HOME
+    assert line == (
+        f"args --engine-pid {engine_pid} --port 8000 --out {out} --watch {home},/tmp "
+        f"nice 19 uid {os.getuid()}"
+    )
+    assert out.is_dir() and out.stat().st_mode & 0o777 == 0o755
+    assert (w.log_dir / "sampler.log").exists()  # its stderr, root's file
+    # Started after the engine: the stage order is unchanged.
+    assert proc.stdout.index("loom-stage engine_started") < m.start()
+
+
+def test_a_sampler_without_its_directory_never_fails_the_start(w: World) -> None:
+    w.log_dir.mkdir(parents=True)
+    (w.log_dir / "podstats").write_text("a file where the sampler's directory goes")
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    assert f"loom-sys sampler none: cannot make {w.log_dir}/podstats" in proc.stdout.splitlines()
+    assert stage(proc, "first_token")
+    assert not (w.logs / "sampler").exists()
+
+
+def test_a_sampler_source_that_does_not_decode_never_fails_the_start(w: World) -> None:
+    proc = w.run(SAMPLER_B64="not*base64")
+    assert proc.returncode == 0, proc.stderr
+    assert "loom-sys sampler none: SAMPLER_B64 does not decode" in proc.stdout.splitlines()
+    assert stage(proc, "first_token")
 
 
 # ---------------------------------------------------------------------------- weights
@@ -270,7 +332,8 @@ def attempts_python(w: World, bodies: dict[int, str], default: str) -> None:
     stub(
         w.bin,
         "python3",
-        f'n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo "$n" >{count}\n'
+        SAMPLER_STUB.format(logs=logs)
+        + f'n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo "$n" >{count}\n'
         f'echo "attempt $n HF_HUB_DISABLE_XET=${{HF_HUB_DISABLE_XET:-unset}}" >>{logs}/attempts\n'
         f'env >{logs}/env."$n"\n'
         'echo "Fetching 5 files for $3"\n'

@@ -602,6 +602,19 @@ for a release without; `loom-m4-requests verify` checks them against their own m
 The Lab figures C10 is compared with are in the devstack image at their repository paths
 under `/app` (`LOOM_M4_LAB_DIR`, the driver's `--lab-root` default).
 
+**The pod's own records** (spec §5 "Pod-side records", decision D2 of 2026-12-09; no gate
+reads them). On a release with them, a paid session leaves in
+`/var/lib/loom/poolmgr/pod-logs` (root, 0700; read it with a Run Command) the first pod's
+engine log, proxy log and sampler files as `<UTC time>Z-<pod id>-m4-c9-*` (copied when
+C10's windows end) and `-m4-c12-*` (just before C6 terminates that pod), and the files of
+any pod the manager itself terminated while it could reach it, as `<UTC time>Z-<pod
+id>-{engine,proxy,sampler,kernel}.log` and `-podstats.jsonl`. C9's and C12's report entries
+(`pod_logs`) list each copy's names, sizes and sha256: copy the files off the box the
+same day (the archive keeps per kind the newest 200 files within 256 MiB) and check them
+against those hashes. The gateway logs one `event loop lag` line every 10 s (`docker logs`
+of the gateway, with the request lines). A copy that failed is a note in the item, never
+its failure; it means that pod's evidence was not kept.
+
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS

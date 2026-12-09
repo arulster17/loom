@@ -10,6 +10,14 @@ what the report records: counts, sizes, versions, modes, epochs, metric names. N
 text, an environment value other than `PATH`, a key or a token. C12's patterns reach the
 pod in a heredoc inside the script on ssh's stdin (grep reads them from its stdin), never
 in an argv, and never include a value the driver holds as secret (`poolmgr.forbidden`).
+
+The pod's logs (M4 decision D2, 2026-12-09: the next 8B session records on the pod why the
+engine paused): at the end of C9 (C10's windows are over) and of C12 (the last item on the
+8B's first pod before C6 terminates it from outside the manager, which then cannot fetch
+them), `snapshot_pod_logs` copies the pod's engine log, proxy log and 1 s sampler files
+into the box's pod-log archive (`m4_pod_checks pod-logs`). Information only: a failed
+copy is a note, never an item's failure; the item records the files' names, sizes and
+sha256.
 """
 
 from __future__ import annotations
@@ -29,6 +37,8 @@ from loom_devstack.m4_session import (
     Lead,
     PodRow,
     SessionCtx,
+    SessionStop,
+    companion_join_s,
     usd,
 )
 
@@ -62,6 +72,15 @@ PLAN_COLD_START_S: dict[str, dict[str, tuple[float, float]]] = {
 
 # C9 (§4, §5): nvidia-smi every 5 s, RunPod's runtime every 15 s.
 SMI_EVERY_S = 5.0
+# The pod-log copy (`snapshot_pod_logs`): its SSH call at most this long; the container
+# call around it at most `POD_LOGS_EXEC_EXTRA_S` longer. C9's copy runs after C10 has
+# ended, inside the driver's wait for C9 (`companion_join_s`): it is cut to what is left
+# of that wait less `POD_LOGS_MARGIN_S`, and not made when under `POD_LOGS_MIN_S` of SSH
+# time would be left, so a slow copy can never make C9 "did not return".
+POD_LOGS_TIMEOUT_S = 180.0
+POD_LOGS_EXEC_EXTRA_S = 60.0
+POD_LOGS_MARGIN_S = 30.0
+POD_LOGS_MIN_S = 20.0
 API_EVERY_S = 15.0
 API_FAILURES_TO_GIVE_UP = 3
 # C14: the renewal half polls the lease file this often.
@@ -160,6 +179,65 @@ def row_of(ctx: SessionCtx, pod_id: str) -> PodRow:
 
 def secs(a: dt.datetime | None, b: dt.datetime | None) -> float | None:
     return None if a is None or b is None else round((b - a).total_seconds(), 1)
+
+
+def pod_logs_timeout(budget_s: float | None) -> float | None:
+    """The copy's SSH timeout within `budget_s` (the time it may take in all; None: no
+    limit but its own), so the copy's container call (`POD_LOGS_EXEC_EXTRA_S` over the
+    SSH call) ends `POD_LOGS_MARGIN_S` before the budget does. None when less than
+    `POD_LOGS_MIN_S` would be left: the copy is then not made."""
+    if budget_s is None:
+        return POD_LOGS_TIMEOUT_S
+    left = budget_s - POD_LOGS_MARGIN_S - POD_LOGS_EXEC_EXTRA_S
+    if left < POD_LOGS_MIN_S:
+        return None
+    return min(POD_LOGS_TIMEOUT_S, left)
+
+
+def snapshot_pod_logs(
+    ctx: SessionCtx, row: PodRow, label: str, *, budget_s: float | None = None
+) -> dict[str, Any]:
+    """The pod's engine log, proxy log and sampler files copied into the box's pod-log
+    archive (module docstring; `m4_pod_checks pod-logs`) as `<UTC>Z-<pod id>-m4-<label>-*`,
+    all within `budget_s` when given (`pod_logs_timeout`). Never raises but for a stop
+    (`SessionStop`): what to record (`fetched`, the files, the problems)."""
+    at = ctx.clock.now()
+    timeout_s = pod_logs_timeout(budget_s)
+    if timeout_s is None:
+        return {
+            "at": at.isoformat(),
+            "fetched": False,
+            "error": f"not made: {budget_s:.0f} s left, under the copy's least "
+            f"{POD_LOGS_MIN_S + POD_LOGS_EXEC_EXTRA_S + POD_LOGS_MARGIN_S:.0f} s",
+        }
+    try:
+        data = {**target(row), "label": label, "timeout_s": timeout_s}
+        r = probe(ctx, "pod-logs", data, timeout=timeout_s + POD_LOGS_EXEC_EXTRA_S)
+    except SessionStop:
+        raise
+    except Exception as e:
+        return {"at": at.isoformat(), "fetched": False, "error": f"{type(e).__name__}: {e}"[:300]}
+    out: dict[str, Any] = {
+        "at": at.isoformat(),
+        "timeout_s": timeout_s,
+        "took_s": round((ctx.clock.now() - at).total_seconds(), 1),
+        "fetched": r.get("rc") == 0 and bool(r.get("files")),
+        "files": list(r.get("files") or []),
+        "problems": list(r.get("problems") or []),
+    }
+    if r.get("rc") != 0:
+        out["error"] = f"ssh exit {r.get('rc')}: {str(r.get('stderr_tail'))[-200:]}"
+    return out
+
+
+def note_pod_logs(res: ItemResult, snap: dict[str, Any]) -> None:
+    """`snapshot_pod_logs`'s result in `res` (numbers `pod_logs`, a note when it failed)."""
+    res.numbers["pod_logs"] = snap
+    if not snap.get("fetched"):
+        why = snap.get("error") or "no file came back"
+        res.notes.append(f"the pod's logs were not copied (information only): {why}"[:300])
+    elif snap.get("problems"):
+        res.notes.append(f"the pod's log copy had problems: {snap['problems']}"[:300])
 
 
 # ---------------------------------------------------------------------------- C7
@@ -271,9 +349,51 @@ def c7(ctx: SessionCtx, res: ItemResult) -> None:
 
 
 def smi_script() -> str:
+    """C9's pod script: the bench's nvidia-smi query between two stamps of the pod's own
+    clock (M4 D2), `loom-t0 <epoch>` and `loom-t1 <epoch>`, which `split_stamps` takes off
+    before the query's lines are parsed. The script exits with nvidia-smi's own status,
+    so a failed nvidia-smi is a failed call (`pod_sh` raises: an error, no sample), as it
+    was before the stamps."""
     from loom_bench.metrics.gpu import NVIDIA_SMI_ARGS
 
-    return shlex.join(NVIDIA_SMI_ARGS) + "\n"
+    return (
+        'echo "loom-t0 $(date +%s.%N)"\n'
+        + shlex.join(NVIDIA_SMI_ARGS)
+        + '\nrc=$?\necho "loom-t1 $(date +%s.%N)"\nexit "$rc"\n'
+    )
+
+
+def split_stamps(stdout: str) -> tuple[str, float | None, float | None]:
+    """`smi_script`'s output without its stamp lines, and the pod's two stamps (None when
+    one is missing or not a time)."""
+    stamps: dict[str, float | None] = {"loom-t0": None, "loom-t1": None}
+    rest = []
+    for line in stdout.splitlines():
+        head, _, value = line.strip().partition(" ")
+        if head in stamps:
+            with contextlib.suppress(ValueError):
+                stamps[head] = round(float(value), 6)
+            continue
+        rest.append(line)
+    return "\n".join(rest) + "\n", stamps["loom-t0"], stamps["loom-t1"]
+
+
+def pod_clock_offset(
+    calls: Sequence[tuple[dt.datetime, dt.datetime, int | None, float | None, float | None]],
+) -> dict[str, Any] | None:
+    """The pod's clock against the driver's from C9's calls: the pod printed `loom-t0`
+    while the call ran, so pod minus driver lies in [t0 - returned, t0 - started]; the
+    call with the narrowest window bounds it best. None without a stamped call."""
+    best: tuple[float, float] | None = None
+    for a, b, _, t0, _ in calls:
+        if t0 is None:
+            continue
+        lo, hi = t0 - b.timestamp(), t0 - a.timestamp()
+        if best is None or hi - lo < best[1] - best[0]:
+            best = (lo, hi)
+    if best is None:
+        return None
+    return {"lo_s": round(best[0], 3), "hi_s": round(best[1], 3)}
 
 
 TOPO_SCRIPT = "nvidia-smi topo -m 2>&1 | head -n 40 | tr -cd '\\11\\12\\40-\\176'\n"
@@ -297,7 +417,10 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
     script = smi_script()
     start = ctx.clock.now()
     t0 = ctx.clock.monotonic()
-    smi: list[tuple[dt.datetime, GpuSample]] = []
+    smi: list[tuple[dt.datetime, GpuSample, dt.datetime]] = []
+    # Every nvidia-smi SSH call: started, returned, samples parsed (None: it failed), and
+    # the pod's clock just before and after nvidia-smi ran (None: not printed).
+    calls: list[tuple[dt.datetime, dt.datetime, int | None, float | None, float | None]] = []
     api: list[tuple[dt.datetime, list[dict[str, Any]]]] = []
     errors: list[str] = []
     api_state: dict[str, Any] = {"available": None, "error": None, "failures": 0}
@@ -307,15 +430,25 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         except Exception as e:
             res.notes.append(f"nvidia-smi topo -m: {type(e).__name__}: {e}"[:300])
     next_smi = next_api = t0
+    not_done_at = t0
     while True:
         now = ctx.clock.monotonic()
         if now >= next_smi:
             at = ctx.clock.now()
+            got: list[GpuSample] = []
+            failed = False
+            pod_t0 = pod_t1 = None
             try:
-                for s in parse_nvidia_smi(pod_sh(ctx, row, script)):
-                    smi.append((at, s))
+                text, pod_t0, pod_t1 = split_stamps(pod_sh(ctx, row, script))
+                got = parse_nvidia_smi(text)
             except Exception as e:  # counted; C9 fails only with no sample at all
                 errors.append(f"{type(e).__name__}: {e}"[:200])
+                failed = True
+            # Stamped before and after the SSH call (M4 D2): a slow call shows as a gap.
+            done = ctx.clock.now()
+            calls.append((at, done, None if failed else len(got), pod_t0, pod_t1))
+            for s in got:
+                smi.append((at, s, done))
             next_smi = max(next_smi + SMI_EVERY_S, ctx.clock.monotonic())
         if api_state["available"] is not False and now >= next_api:
             at = ctx.clock.now()
@@ -332,12 +465,15 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
                 if api_state["failures"] >= API_FAILURES_TO_GIVE_UP and not api:
                     api_state["available"] = False
             next_api = max(next_api + API_EVERY_S, ctx.clock.monotonic())
-        if lead.done.is_set() or (lead.standalone and len({a for a, _ in smi}) >= 3):
+        checked = ctx.clock.monotonic()
+        if lead.done.is_set() or (lead.standalone and len({a for a, _, _ in smi}) >= 3):
             break
+        not_done_at = checked  # C10 had not ended by then
         wake_at = next_smi if api_state["available"] is False else min(next_smi, next_api)
         ctx.sleep(max(0.0, min(wake_at - ctx.clock.monotonic(), SMI_EVERY_S)))
     windows = list(ctx.shared.get("c10_windows") or [])
-    loaded = [(a, s) for a, s in smi if in_windows(a, windows)] if windows else list(smi)
+    stamped = [(a, s) for a, s, _ in smi]
+    loaded = [(a, s) for a, s in stamped if in_windows(a, windows)] if windows else stamped
     if not windows:
         res.notes.append("C10 recorded no measured windows: every sample counts as under load")
     api_loaded = [(a, g) for a, g in api if in_windows(a, windows)] if windows else list(api)
@@ -346,8 +482,16 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         return round((at - start).total_seconds(), 1)
 
     res.numbers["samples"] = [
-        [offset(a), s.index, s.utilization_pct, s.memory_used_mib, s.memory_total_mib, s.power_w]
-        for a, s in smi
+        [
+            offset(a),
+            s.index,
+            s.utilization_pct,
+            s.memory_used_mib,
+            s.memory_total_mib,
+            s.power_w,
+            offset(done),
+        ]
+        for a, s, done in smi
     ]
     res.numbers["sample_fields"] = [
         "t_s",
@@ -356,11 +500,20 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
         "mem_used_mib",
         "mem_total_mib",
         "power_w",
+        "t_end_s",  # when the sample's SSH call returned (t_s: when it started)
     ]
+    # Every SSH call, failed ones too: started and returned (from C9's start), samples (None:
+    # failed), and the pod's clock around nvidia-smi (its own epoch seconds: the clock of the
+    # pod sampler's lines). `pod_clock_offset` lines that clock up with the driver's.
+    res.numbers["smi_calls"] = [[offset(a), offset(b), n, p0, p1] for a, b, n, p0, p1 in calls]
+    res.numbers["smi_call_fields"] = ["t_s", "t_end_s", "samples", "pod_t0", "pod_t1"]
+    res.numbers["pod_clock_offset"] = pod_clock_offset(calls)
+    took = [(b - a).total_seconds() for a, b, *_ in calls]
+    res.numbers["smi_call_max_s"] = round(max(took), 3) if took else None
     res.numbers["errors"] = len(errors)
     if errors:
         res.notes.append(f"{len(errors)} nvidia-smi samples failed; the first: {errors[0]}")
-    indices = sorted({s.index for _, s in smi})
+    indices = sorted({s.index for _, s, _ in smi})
     expected = list(range(row.gpu_count)) if row.gpu_count else indices
     per_gpu: dict[str, Any] = {}
     for i in sorted(set(indices) | set(expected)):
@@ -410,6 +563,15 @@ def c9(ctx: SessionCtx, res: ItemResult, lead: Lead) -> None:
             "RunPod's runtime.gpus is not available (recorded, not gated): "
             f"{api_state['error'] or 'no answer'}"
         )
+    # C10's windows are over: the pod's logs while they ran (information only). C10 ended
+    # after `not_done_at`, so the driver waits for C9 at least until then plus
+    # `companion_join_s`: the copy fits in what is left of that (`pod_logs_timeout`).
+    budget = None
+    if not lead.standalone:
+        budget = not_done_at + companion_join_s(ctx.manual_timeout_s) - ctx.clock.monotonic()
+    snap = snapshot_pod_logs(ctx, row, "c9", budget_s=budget)
+    snap["budget_s"] = None if budget is None else round(budget, 1)
+    note_pod_logs(res, snap)
     check(smi, "no nvidia-smi sample parsed")
     if row.gpu_count:
         check(
@@ -570,6 +732,9 @@ def c12(ctx: SessionCtx, res: ItemResult) -> None:
     res.numbers["engine_log_bytes_at_c13"] = before
     box = container_scan(ctx, snapshot(ctx.report.canaries) + substrings)
     res.numbers["containers"] = box
+    # The last item on the 8B's first pod before C6 terminates it from outside the
+    # manager: its logs now (information only).
+    note_pod_logs(res, snapshot_pod_logs(ctx, row, "c12"))
     hit_files = {p: f["matches"] for p, f in pod["files"].items() if f["matches"]}
     check(pod["grep_rc"] in ("0", "1"), f"grep on the pod: rc {pod['grep_rc']}")
     check(not hit_files, f"prompt text in pod logs (matching lines per file): {hit_files}")
