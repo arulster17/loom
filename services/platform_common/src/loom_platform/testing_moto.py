@@ -69,43 +69,6 @@ file). If the environment already sets `MOTO_AMIS_PATH` or
 inherits the controller's setting, which `LOOM_TEST_MOTO_AMIS_PATH` marks as this
 plugin's, and writes its own file.
 
-botocore's parsed models, shared: moto's `mock_aws()` sets `boto3.DEFAULT_SESSION` to
-None, so each mock's first `boto3.client()` builds a new boto3 session, a new botocore
-session and a new botocore `Loader`, and that loader parses the service's
-`service-2.json` and the other model and endpoint files again (measured with botocore
-1.43.108: an ec2 client's loader holds 45.5k dicts, lists and tuples; ec2, ssm, s3 and
-iam clients together 64.5k). When the mock ends they are reference cycles that only a
-full collection frees.
-Each new `Loader` made by a botocore session (`botocore.session.create_loader`, which
-the session's `data_loader` component calls) keeps its own search paths, extras types
-and file loader, as before; only its parse cache (the dict `_cache` that botocore's
-`instance_cache` reads and fills) is shared: every loader of botocore's default shape
-reads and fills one dict per search-path list. The default shape is the exact `Loader`
-class with its `JSONFileLoader`, the `sdk` extras, and the search paths
-`~/.aws/models` and botocore's `data`, optionally followed by the one `data` directory
-that a boto3 session appends. A loader of any other shape (`AWS_DATA_PATH` or a
-session's `data_path` set, a search path or extras type added, a file loader replaced)
-uses its own dict, at every access, so it reads no data cached from another shape
-and gives none to it. What is shared is only data parsed from the installed botocore and
-boto3 files: nothing that a session or a client configures (credentials, region,
-config, event handlers, endpoint URL) lives in a `Loader`. Data that botocore itself
-changes in place after loading it is not shared either: `endpoints.json`, and s3's and
-s3control's service models (`KEPT_DATA`, `KEPT_SERVICE_MODELS`; each loader keeps its
-own, as before), since a later session would read what an earlier one did there. The
-rest is never changed after loading, and that is checked: at the end of the session,
-each process parses every shared entry again the same way and compares; an entry that
-differs (a botocore upgrade that changes data in place, or a test that changes a model)
-is named in the terminal summary and fails the run, like the moto problems above. So
-this holds for every boto3 or botocore user in the test process, the provider code
-under test included, with or without moto (outside moto, every `boto3.client()` of a
-process already shares one loader: boto3's default session's). The sharing starts in
-`pytest_configure` if `botocore.session` is imported, else before the first test's
-setup that finds it imported (this plugin never imports botocore itself: 0.21-0.23 s on
-the PC), and ends at unconfigure: botocore's own `create_loader` is put back and the
-shared dicts are emptied (a loader made before then uses its own dict again). If
-botocore's internals are not as this expects (the session's loader factory,
-`instance_cache` and its `_cache`), it raises a RuntimeError naming the change.
-
 Loaded for the whole suite by `-p loom_platform.testing_moto` in pytest.ini.
 """
 
@@ -113,14 +76,11 @@ from __future__ import annotations
 
 import gzip
 import importlib.util
-import inspect
 import json
 import os
 import sys
 import tempfile
-import types
-import weakref
-from collections.abc import Generator, Iterator, MutableMapping
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -145,11 +105,6 @@ class State:
     kept: list[tuple[str, list[str]]] = field(default_factory=list)
     # What this process found, and in an xdist controller what every worker found.
     problems: list[str] = field(default_factory=list)
-    # Whether botocore's loaders were looked at (shared by this run, or by an outer
-    # in-process run that shares them already).
-    loaders_done: bool = False
-    # The parsed data this run shares (None until botocore is imported).
-    loader_data: SharedLoaderData | None = None
 
 
 STATE = pytest.StashKey[State]()
@@ -183,13 +138,6 @@ def base_amis_json() -> bytes | None:
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[STATE] = State()
     _use_base_amis(config)
-    _share_loader_data(config)
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_setup(item: pytest.Item) -> None:
-    # Before the test's fixtures: a session or module fixture's clients share too.
-    _share_loader_data(item.config)
 
 
 def _use_base_amis(config: pytest.Config) -> None:
@@ -219,241 +167,6 @@ def _use_base_amis(config: pytest.Config) -> None:
         Path(path).unlink(missing_ok=True)
 
     config.add_cleanup(restore)
-
-
-# botocore.loaders.Loader's methods that botocore caches with `instance_cache` (in
-# `self._cache`); the sharing relies on them being cached that way.
-LOADER_CACHED = (
-    "list_available_services",
-    "determine_latest_version",
-    "list_api_versions",
-    "load_service_model",
-    "load_data_with_path",
-)
-SHARED_MARK = "_loom_testing_moto_shared"
-
-# Parsed data that botocore itself changes in place after loading it, so that a later
-# session would read what an earlier one did; each loader keeps its own copy (botocore
-# 1.43.108; found by reading botocore and by comparing every shared entry with a fresh
-# parse after bench/tests/aws ran):
-# - `endpoints` (endpoints.json): `botocore.regions.EndpointResolver._resolve` merges the
-#   defaults into, and expands the hostname of, each region entry it resolves without
-#   fips or dualstack, and a later fips or dualstack resolution of that entry reads the
-#   merged `variants`.
-# - the service-2 models (and their extras) of these services: botocore's handlers
-#   `remove_bucket_from_url_paths_from_model` (s3) and
-#   `remove_accid_host_prefix_from_model` (s3control) rewrite operations' `http` and
-#   `endpoint` at a client's first call, unless a session unregisters them.
-KEPT_DATA = ("endpoints",)
-KEPT_SERVICE_MODELS = ("s3", "s3control")
-
-
-def kept_per_loader(key: Any) -> bool:
-    """Whether an `instance_cache` key names data that botocore changes in place."""
-    if not isinstance(key, tuple) or len(key) < 2:
-        return True  # not botocore's key format: never shared
-    method, first = key[0], str(key[1])
-    if method == "load_data_with_path":
-        parts = first.replace("\\", "/").split("/")
-        if parts[0] in KEPT_DATA:
-            return True
-        return parts[0] in KEPT_SERVICE_MODELS and parts[-1].startswith("service-2")
-    if method == "load_service_model":
-        return first in KEPT_SERVICE_MODELS and "service-2" in key[2:]
-    return False
-
-
-def _botocore_changed(what: str) -> RuntimeError:
-    return RuntimeError(
-        f"botocore changed: {what}; update loom_platform.testing_moto's shared loader "
-        "data (issues #74, #86)"
-    )
-
-
-def _names(code: types.CodeType) -> set[str]:
-    """The global and attribute names a function's code uses, nested functions included."""
-    names = set(code.co_names)
-    for const in code.co_consts:
-        if isinstance(const, types.CodeType):
-            names |= _names(const)
-    return names
-
-
-@dataclass
-class SharedLoaderData:
-    """The parse caches shared by botocore loaders of the default shape, one dict per
-    search-path list (two at most: without and with boto3's data directory)."""
-
-    loader_type: Any
-    file_loader_type: Any
-    extras: tuple[str, ...]
-    default_paths: tuple[str, ...]
-    # The parameter names of each cached Loader method (to replay an instance_cache key).
-    params: dict[str, tuple[str, ...]]
-    active: bool = True
-    by_paths: dict[tuple[str, ...], dict[Any, Any]] = field(default_factory=dict)
-
-    def _replay(self, loader: Any, key: tuple[Any, ...]) -> None:
-        """Call the Loader method an instance_cache key names, with its arguments (the key
-        is the name, the positional arguments, then sorted keyword (name, value) pairs)."""
-        method, rest = key[0], list(key[1:])
-        names = self.params[method]
-        kwargs: dict[str, Any] = {}
-        while len(rest) >= 2 and rest[-2] in names and rest[-2] not in kwargs:
-            value, name = rest.pop(), rest.pop()
-            kwargs[name] = value
-        getattr(loader, method)(*rest, **kwargs)
-
-    def changed(self) -> list[str]:
-        """The shared entries that differ from a fresh parse made the same way: data that
-        something changed in place after botocore loaded it."""
-        changed = []
-        for paths, store in self.by_paths.items():
-            fresh = self.loader_type(
-                extra_search_paths=list(paths), include_default_search_paths=False
-            )
-            for key in list(store):  # in the order botocore first computed them
-                try:
-                    self._replay(fresh, key)
-                except Exception as e:  # reported, never raised at the session's end
-                    changed.append(f"{key!r} (could not parse it again: {e!r})")
-            changed += [repr(k) for k, v in store.items() if fresh._cache.get(k, fresh) != v]
-        return changed
-
-    def store_for(self, loader: Any) -> dict[Any, Any] | None:
-        """The shared dict for this loader as it is now, or None if it is not of the
-        default shape (or the sharing has ended)."""
-        if not self.active or type(loader) is not self.loader_type:
-            return None
-        if type(loader.file_loader) is not self.file_loader_type:
-            return None
-        if tuple(loader.extras_types) != self.extras:
-            return None
-        paths = tuple(loader.search_paths)
-        if paths != self.default_paths:
-            boto3 = sys.modules.get("boto3")
-            boto3_data = (
-                os.path.join(os.path.dirname(boto3.__file__), "data")
-                if boto3 is not None and boto3.__file__
-                else None
-            )
-            if paths != (*self.default_paths, boto3_data):
-                return None
-        return self.by_paths.setdefault(paths, {})
-
-
-class LoaderCache(MutableMapping[Any, Any]):
-    """Stands in for one botocore `Loader`'s `_cache`: at each access, the shared dict
-    for the loader's shape as it is then, or the loader's own dict."""
-
-    def __init__(self, loader: Any, shared: SharedLoaderData) -> None:
-        self._loader = weakref.ref(loader)  # not a cycle: the loader holds this object
-        self._shared = shared
-        self._own: dict[Any, Any] = {}
-
-    def _shared_store(self) -> dict[Any, Any] | None:
-        loader = self._loader()
-        return self._shared.store_for(loader) if loader is not None else None
-
-    def _store(self, key: Any) -> dict[Any, Any]:
-        shared = None if kept_per_loader(key) else self._shared_store()
-        return self._own if shared is None else shared
-
-    def __contains__(self, key: object) -> bool:
-        return key in self._store(key)
-
-    def __getitem__(self, key: Any) -> Any:
-        return self._store(key)[key]
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        self._store(key)[key] = value
-
-    def __delitem__(self, key: Any) -> None:
-        del self._store(key)[key]
-
-    def _keys(self) -> list[Any]:
-        """The keys a lookup now finds (botocore itself never iterates the cache)."""
-        shared = self._shared_store()
-        if shared is None:
-            return list(self._own)
-        return [k for k in shared if not kept_per_loader(k)] + [
-            k for k in self._own if kept_per_loader(k)
-        ]
-
-    def __iter__(self) -> Iterator[Any]:
-        return iter(self._keys())
-
-    def __len__(self) -> int:
-        return len(self._keys())
-
-
-def _share_loader_data(config: pytest.Config) -> None:
-    """Share botocore's parsed model data between this process's botocore sessions, once
-    `botocore.session` is imported (see the module docstring)."""
-    state = config.stash.get(STATE, None)
-    if state is None or state.loaders_done:
-        return
-    session: Any = sys.modules.get("botocore.session")
-    if session is None:
-        return
-    original: Any = getattr(session, "create_loader", None)
-    if getattr(original, SHARED_MARK, False):
-        state.loaders_done = True
-        return  # an outer in-process pytest run shares them already
-    loaders: Any = sys.modules["botocore.loaders"]  # botocore.session imports it
-    if original is None or original is not getattr(loaders, "create_loader", None):
-        raise _botocore_changed(
-            "botocore.session.create_loader is not botocore.loaders.create_loader"
-        )
-    register = getattr(getattr(session, "Session", None), "_register_data_loader", None)
-    if register is None or "create_loader" not in _names(register.__code__):
-        raise _botocore_changed(
-            "botocore.session.Session._register_data_loader no longer calls create_loader"
-        )
-    loader_type: Any = getattr(loaders, "Loader", None)
-    instance_cache = getattr(loaders, "instance_cache", None)
-    if instance_cache is None or "_cache" not in _names(instance_cache.__code__):
-        raise _botocore_changed("botocore.loaders.instance_cache no longer uses self._cache")
-    params: dict[str, tuple[str, ...]] = {}
-    for method in LOADER_CACHED:
-        fn = getattr(loader_type, method, None)
-        if not isinstance(fn, types.FunctionType) or (
-            fn.__qualname__ != "instance_cache.<locals>._wrapper"
-        ):
-            raise _botocore_changed(
-                f"botocore.loaders.Loader.{method} is no longer cached by instance_cache"
-            )
-        func = inspect.getclosurevars(fn).nonlocals.get("func")
-        if not callable(func):
-            raise _botocore_changed("instance_cache's wrapper no longer holds its func")
-        params[method] = tuple(inspect.signature(func).parameters)[1:]  # without self
-    botocore_create_loader = loaders.create_loader  # is original (checked above)
-    shared = SharedLoaderData(
-        loader_type=loader_type,
-        file_loader_type=loader_type.FILE_LOADER_CLASS,
-        extras=tuple(loader_type.BUILTIN_EXTRAS_TYPES),
-        default_paths=(loader_type.CUSTOMER_DATA_PATH, loader_type.BUILTIN_DATA_PATH),
-        params=params,
-    )
-
-    def create_loader(search_path_string: str | None = None) -> Any:
-        loader = botocore_create_loader(search_path_string)
-        if type(getattr(loader, "_cache", None)) is not dict or loader._cache:
-            raise _botocore_changed("a new Loader's _cache is not an empty dict")
-        loader._cache = LoaderCache(loader, shared)
-        return loader
-
-    setattr(create_loader, SHARED_MARK, True)
-    session.create_loader = create_loader
-
-    def restore() -> None:
-        session.create_loader = botocore_create_loader
-        shared.active = False
-        shared.by_paths.clear()
-
-    config.add_cleanup(restore)
-    state.loader_data = shared
-    state.loaders_done = True
 
 
 def _cache(module: Any, cls_name: str, method: str) -> Any:
@@ -551,14 +264,6 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
             f"{', '.join(services)} backends (a mock stopped with remove_data=False, or a "
             "backend used outside a mock): moto's caches were not cleared then"
         )
-    changed = state.loader_data.changed() if state.loader_data is not None else []
-    if changed:
-        state.problems.append(
-            "botocore's parsed data that this plugin shares between sessions was changed in "
-            f"place after it was loaded ({', '.join(changed)}): a later session saw what an "
-            "earlier one did; keep it per loader (KEPT_DATA, KEPT_SERVICE_MODELS) or stop "
-            "the change"
-        )
     workeroutput = getattr(config, "workeroutput", None)
     if workeroutput is not None:  # an xdist worker: the controller reports it
         worker = config.workerinput.get("workerid", "?")  # type: ignore[attr-defined]
@@ -581,10 +286,7 @@ def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> Non
     if hasattr(config, "workerinput") or state is None or not state.problems:
         return
     terminalreporter.write_sep(
-        "=",
-        "loom_platform.testing_moto: moto's caches not cleared, or shared botocore data "
-        "changed (issues #74, #86)",
-        red=True,
+        "=", "loom_platform.testing_moto: moto's caches not cleared (issues #74, #86)", red=True
     )
     for problem in state.problems:
         terminalreporter.write_line(f"ERROR {problem}", red=True)
