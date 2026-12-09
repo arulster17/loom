@@ -25,6 +25,12 @@ spend_cap          a synthetic terminated `serving_pods` row puts month-to-date 
 idle_stop          a ready model with no demand for its idle_stop_s (compose's dev
                    override, `LOOM_POOLMGR_IDLE_STOP_S`, 600 s) is drained to `cold`
 
+The run stands alone, on a fresh stack or a used one: every queued admin command
+(`stop`, `reset`, `local-capacity`) is waited on until the manager has applied it
+(`acceptance.poolmgr_applied`), and a request that checks the gateway's answer to a pool
+state just seen in Redis waits out the gateway's pool cache first
+(`acceptance.wait_gateway_pool_cache`).
+
 The tenant (an approved org with a key and raised limits) is written straight into
 Postgres: this run checks the manager, M1's acceptance checks the sign-up path. Ports
 and the compose project come from the same variables as `loom-m1-acceptance`.
@@ -60,11 +66,12 @@ from loom_devstack.acceptance import (
     live_pods,
     pod_tool,
     pool_of,
-    poolmgr,
+    poolmgr_applied,
     ready_replica,
     say,
     sse_events,
     stop_model,
+    wait_gateway_pool_cache,
     wait_replaced,
 )
 from loom_platform.apikeys import generate_api_key
@@ -162,6 +169,9 @@ class M2:
             60,
             f"pool not unavailable / {reason}",
         )
+        # Asked before the gateway's cached pool (the first 503's) has expired, the
+        # gateway would answer with the state it read then.
+        wait_gateway_pool_cache(time.monotonic())
         r = self.post()
         check(r.status_code == 503, f"{reason}: {r.status_code} {r.text[:200]}")
         err = r.json()["error"]
@@ -293,7 +303,7 @@ class M2:
         r2 = self.post()
         check(r2.status_code == 200, f"replacement: {r2.status_code} {r2.text[:200]}")
         # The kill is deliberate: keep it out of the crash-loop count for later runs.
-        poolmgr(self.stack, "reset", self.model)
+        poolmgr_applied(self.stack, self.redis, "reset", self.model)
         res.numbers.update(
             killed_pod=pod,
             client_saw_error=errs[-1]["error"]["code"],
@@ -307,12 +317,12 @@ class M2:
 
     def no_capacity(self, res: ItemResult) -> None:
         stop_model(self.stack, self.redis, self.db, self.model)
-        poolmgr(self.stack, "local-capacity", "off")
+        poolmgr_applied(self.stack, self.redis, "local-capacity", "off")
         try:
             self.unavailable_503(res, "no_capacity")
             check(live_pods(self.db, self.model) == 0, "a pod is live without capacity")
         finally:
-            poolmgr(self.stack, "local-capacity", "on")
+            poolmgr_applied(self.stack, self.redis, "local-capacity", "on")
         # Capacity back: the manager retries on its backoff while the wake lives.
         t0 = time.monotonic()
         self.wait_pool(
@@ -359,7 +369,7 @@ class M2:
             check(live_pods(self.db, self.model) == 0, "a pod is live past the cap")
         finally:
             self.db.conn.execute("DELETE FROM serving_pods WHERE id = %s", (row_id,))
-            poolmgr(self.stack, "reset", self.model)
+            poolmgr_applied(self.stack, self.redis, "reset", self.model)
         try:
             res.numbers["served_again_after_reset_s"] = round(
                 ensure_ready(self.stack, self.redis, self.model), 1
@@ -454,7 +464,7 @@ def run(stack: Stack, model: str, report: Report, only: tuple[str, ...] = CHECKS
                 res.status = "FAIL"
                 res.notes.append(f"{type(e).__name__}: {e}")
                 with contextlib.suppress(Exception):
-                    poolmgr(stack, "local-capacity", "on")
+                    poolmgr_applied(stack, acc.redis, "local-capacity", "on")
             res.seconds = round(time.monotonic() - t0, 1)
             report.items.append(res)
             say(f"   {res.status} ({res.seconds} s) {json.dumps(res.numbers, default=str)}")

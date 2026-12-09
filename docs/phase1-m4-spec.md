@@ -29,7 +29,8 @@ switch; PR #34) and the deploy side of P6-P10 with the serving modes and P8's bu
 `monthly_cap_usd` 32.5 (PR #37); P12's `loom-deploy acceptance --driver m4` and the Lab
 CSVs in the image, and P13's `loom-m4-requests` (PR #38). With PR #39 (branch
 `m4-driver`): P12's driver, `loom-m4-acceptance` (§7), and its local rehearsal on the dev
-stack (`rehearse --local`, passed 2026-12-01; CI's `acceptance` job runs it after M2's).
+stack (`rehearse --local`, passed 2026-12-01; CI runs it on its own stack, as leg
+`m4-rehearsal` of job `acceptance-suite`, whose verdict is job `acceptance`).
 P1 as written (M3 Stage B) is not met: recorded done on 2026-12-03, it was reopened by the
 corrections of 2026-12-05 (B7, B20 and m3-a partly) and 2026-12-06 (B4 FAIL: the RDS
 master user secret was readable by `loom-admin`;
@@ -1178,7 +1179,9 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
   gates C5b. First run 2026-12-01 (WSL, a second dev stack next to the user's): passed in
   232 s, the slow reader cut at 3.15-3.32 MB received (gateway log; billed × mean chunk
   bytes within 2%), so under the 6 MB gate; the driver's peak RSS 246 MB. `run` has no
-  `--local`. CI's `acceptance` job runs it after `loom-m2-acceptance`.
+  `--local`. CI runs it on its own freshly built stack, as leg `m4-rehearsal` of job
+  `acceptance-suite` (in parallel with M1's and M2's legs); job `acceptance` fails unless
+  every leg passed.
 
 ## 8. What stays manual
 
