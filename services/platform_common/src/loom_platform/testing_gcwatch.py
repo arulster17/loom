@@ -30,19 +30,28 @@ Always on (see "Cost"):
   unchanged.
 
 With `LOOM_TEST_GC_REPORT=1` (the heavy part, off by default):
-- checkpoints: after collection; at the next test boundary after a generation-2
-  collection (always after one of 0.1 s or longer, up to 60 per process; after a shorter
-  one only while all checkpoints so far have cost under 2% of the run), so each
+- checkpoints: after collection; after the freeze, if `loom_platform.testing_gcfreeze`
+  froze the heap at the end of collection (this plugin's `pytest_collection_finish` is a
+  wrapper: "after collection" is taken before the freeze, "after freeze" after it); at
+  the next test boundary after a generation-2 collection (always after one of 0.1 s or
+  longer, up to 60 per process; after a shorter one only while all checkpoints so far
+  have cost under 2% of the run), so each
   generation-2 collection gets the tracked-object count at the boundary after it
   (`tracked_next_boundary`; the session-end checkpoint fills in any left); periodically
   after a test when at least 50 tests and 100 times the previous checkpoint's own cost
   have passed; and at session end. Each records `gc.get_count()`, the tracked objects
-  per generation (`len(gc.get_objects(generation=g))`), the allocated blocks, and RSS
-  (Linux only: `/proc/self/statm` now, `getrusage` peak).
-- a census of the 100 most numerous tracked types, taken after collection, at every
-  checkpoint whose tracked total is at least 1.5 times the last census's, and at session
-  end; all are kept, and the report shows the largest and what grew from the first to
-  it. Each census also counts a fixed list of types that hold loops, tasks, sockets,
+  per generation (`len(gc.get_objects(generation=g))`), the frozen objects
+  (`gc.get_freeze_count()`: `gc.get_objects()` does not return them, so after a freeze
+  the tracked counts are the unfrozen heap and tracked plus frozen is the whole tracked
+  heap), the allocated blocks, and RSS (Linux only: `/proc/self/statm` now, `getrusage`
+  peak).
+- a census of the 100 most numerous tracked types, taken after collection, after the
+  freeze, at every checkpoint whose tracked plus frozen total is at least 1.5 times the
+  last census's, and at session end; all are kept, and the report shows the largest and
+  what grew from the first census of the same scope to it. A census sees the objects
+  `gc.get_objects()` returns: after the freeze, the unfrozen ones only (it records the
+  frozen count), so growth after a freeze is measured from the "after freeze" census.
+  Each census also counts a fixed list of types that hold loops, tasks, sockets,
   servers and clients (`WATCH_TYPES`, by class name), the objects whose type has a
   `__del__` (finalizers run inside a collection), and, for the 4 most numerous container
   types, what a sample of up to 200 of them holds (dict keys, item types, function
@@ -64,8 +73,10 @@ the timed span (the block count is a walk over pymalloc's pools: about 0.1 ms on
 of 9M blocks, measured on the PC with Python 3.12); each test reads the allocated-block
 count twice. With the report: on a heap of 3M tracked objects a checkpoint's three
 `get_objects` took about 50 ms and a census about 0.5 s (same PC); every checkpoint's
-cost is recorded (`cost_s`). It never calls `gc.collect()`, `gc.freeze()`,
-`gc.disable()` or changes thresholds. Checkpoints run between tests, in the "gcwatch"
+cost is recorded (`cost_s`). This plugin never calls `gc.collect()`, `gc.freeze()`,
+`gc.disable()` or changes thresholds (the freeze, and its one `gc.collect()`, are
+`loom_platform.testing_gcfreeze`'s; each process's record carries what that plugin did,
+under "freeze"). Checkpoints run between tests, in the "gcwatch"
 phase, so a collection one of them triggers is labelled as the plugin's. An error in the
 plugin is counted and recorded, never raised into pytest.
 
@@ -85,6 +96,7 @@ import threading
 import time
 import types
 from collections import Counter
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +125,7 @@ PRINT_TOP = 20
 ALL_GEN2_PRINT = 60
 WORKEROUTPUT_KEY = "loom_gcwatch"
 PLUGIN_NAME = "loom_gcwatch_state"
+FREEZE_PLUGIN = "loom_platform.testing_gcfreeze"
 PROBE_FIELDS = (
     "user_s",
     "sys_s",
@@ -175,6 +188,16 @@ if sys.platform == "linux":
     import resource
 
     _CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
+
+
+def _freeze_state(config: pytest.Config | None) -> dict[str, Any]:
+    """What `loom_platform.testing_gcfreeze` did in this process ({} if not loaded). Read
+    through the plugin manager, not imported: importing it here, before `-p` loads it,
+    would keep pytest from rewriting its asserts (a PytestAssertRewriteWarning)."""
+    plugin = config.pluginmanager.get_plugin(FREEZE_PLUGIN) if config is not None else None
+    get = getattr(plugin, "state", None)
+    found = get(config) if callable(get) else None
+    return dict(found) if isinstance(found, dict) else {}
 
 
 def _r(x: float, nd: int = 4) -> float:
@@ -448,10 +471,18 @@ class Watch:
             self.proc = "controller"
             self.runs_tests = False
 
-    @pytest.hookimpl(trylast=True)
-    def pytest_collection_finish(self, session: pytest.Session) -> None:
-        if self.heavy and self.runs_tests:
+    @pytest.hookimpl(wrapper=True)
+    def pytest_collection_finish(self, session: pytest.Session) -> Generator[None, None, None]:
+        # A wrapper: the first checkpoint comes before every plugin's hook here (the
+        # freeze's included), the second after them, only if the heap was frozen then.
+        heavy = self.heavy and self.runs_tests
+        frozen = gc.get_freeze_count()
+        if heavy:
             self.checkpoint("after collection")
+        result = yield
+        if heavy and gc.get_freeze_count() > frozen:
+            self.checkpoint("after freeze")
+        return result
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
@@ -565,21 +596,25 @@ class Watch:
         n_full = len(self.full)  # a collection during this one is linked at the next
         try:
             sizes = [len(gc.get_objects(generation=g)) for g in range(3)]
+            frozen = gc.get_freeze_count()
             total = sum(sizes)
             for rec in self.full[self._cp_full : n_full]:
                 rec["tracked_next_boundary"] = total
+                rec["frozen_next_boundary"] = frozen
                 rec["boundary_tests_later"] = self.tests_done - rec["tests_done"]
             self._cp_full = n_full
             took_census = False
-            if why == "session end" or total >= self._census_total * CENSUS_GROWTH:
+            if why in ("session end", "after freeze") or (
+                total + frozen >= self._census_total * CENSUS_GROWTH
+            ):
                 objs = gc.get_objects()
                 try:
                     c = census(objs)
                 finally:
                     del objs
-                c.update(why=why, t_s=_r(t - self.t0, 1), tests_done=self.tests_done)
+                c.update(why=why, t_s=_r(t - self.t0, 1), tests_done=self.tests_done, frozen=frozen)
                 self.censuses.append(c)
-                self._census_total = max(self._census_total, total)
+                self._census_total = max(self._census_total, total + frozen)
                 took_census = True
             cost = time.perf_counter() - t
             self.checkpoints.append(
@@ -589,6 +624,7 @@ class Watch:
                     "tests_done": self.tests_done,
                     "gc_count": list(gc.get_count()),
                     "tracked": sizes,
+                    "frozen": frozen,
                     "blocks": sys.getallocatedblocks(),
                     **_rss(),
                     "census": took_census,
@@ -627,6 +663,8 @@ class Watch:
             "elapsed_s": _r(time.perf_counter() - self.t0, 1),
             "gc_threshold": list(gc.get_threshold()),
             "gc_stats": gc.get_stats(),
+            "freeze": _freeze_state(self.config),
+            "frozen_now": gc.get_freeze_count(),
             "by_generation": [{"count": c, "wall_s": _r(w)} for c, w in self.by_gen],
             "full_collections": self.full,
             "slow_young_collections": self.slow_young,
@@ -698,38 +736,61 @@ def _chunks(items: list[str], per_line: int, indent: str) -> list[str]:
 def _spread(points: list[dict[str, Any]], keep: int) -> list[dict[str, Any]]:
     if len(points) <= keep:
         return points
-    biggest = max(range(len(points)), key=lambda i: sum(points[i]["tracked"]))
+    biggest = max(range(len(points)), key=lambda i: heap_total(points[i]))
     idx = {round(i * (len(points) - 1) / (keep - 2)) for i in range(keep - 1)} | {biggest}
     return [points[i] for i in sorted(idx)]
 
 
+def heap_total(c: dict[str, Any]) -> int:
+    """Tracked plus frozen objects of a checkpoint (records from before the freeze
+    existed have no "frozen": nothing was frozen then)."""
+    return int(sum(c["tracked"])) + int(c.get("frozen", 0))
+
+
+def _grew(censuses: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """The largest census, the first census of the same scope (the first census, or the
+    "after freeze" census if the largest came after it: a census sees only the unfrozen
+    heap), and the types that grew from one to the other, largest growth first."""
+    big = max(censuses, key=lambda c: c["total"] + c.get("frozen", 0))
+    first = censuses[0]
+    for c in censuses:
+        if c is big:
+            break
+        if c["why"] == "after freeze":
+            first = c
+    if first is big:
+        return big, first, []
+    before = {t["type"]: t["count"] for t in first["types"]}
+    floor = first["types"][-1]["count"] if first["types"] else 0
+    grew = sorted(
+        ((t["count"] - before.get(t["type"], 0), t) for t in big["types"]),
+        key=lambda x: x[0],
+        reverse=True,
+    )[:8]
+    items = [
+        f"{t['type']} +{_num(d)}"
+        + ("" if t["type"] in before or not first["types"] else f" (was < {_num(floor)})")
+        for d, t in grew
+        if d > 0
+    ]
+    return big, first, items
+
+
 def _census_lines(censuses: list[dict[str, Any]]) -> list[str]:
-    big = max(censuses, key=lambda c: c["total"])
+    big, first, grew = _grew(censuses)
+    frozen = f" (+{_num(big['frozen'])} frozen, not in the census)" if big.get("frozen") else ""
     out = [
         f"    census at +{big['t_s']:.0f}s ({big['tests_done']} tests, {big['why']}, the"
-        f" largest of {len(censuses)}), {_num(big['total'])} tracked; top types:"
+        f" largest of {len(censuses)}), {_num(big['total'])} tracked{frozen}; top types:"
     ]
     top = big["types"][:CENSUS_PRINT]
     out += _chunks([f"{t['type']} {_num(t['count'])}" for t in top], 4, "      ")
-    first = censuses[0]
     if first is not big:
-        before = {t["type"]: t["count"] for t in first["types"]}
-        floor = first["types"][-1]["count"] if first["types"] else 0
-        grew = sorted(
-            ((t["count"] - before.get(t["type"], 0), t) for t in big["types"]),
-            key=lambda x: x[0],
-            reverse=True,
-        )[:8]
-        items = [
-            f"{t['type']} +{_num(d)}" + ("" if t["type"] in before else f" (was < {_num(floor)})")
-            for d, t in grew
-            if d > 0
-        ]
         out.append(
-            f"    grew from +{first['t_s']:.0f}s ({_num(first['total'])} tracked) to"
-            f" +{big['t_s']:.0f}s:"
+            f"    grew from +{first['t_s']:.0f}s ({first['why']}, {_num(first['total'])}"
+            f" tracked) to +{big['t_s']:.0f}s:"
         )
-        out += _chunks(items, 4, "      ")
+        out += _chunks(grew, 4, "      ")
     for h in big["contents"]:
         tops = ", ".join(f"{x['holds']} {x['count']}" for x in h["top"][:3])
         out.append(f"      {h['type']}, {h['sampled']} sampled: {tops}")
@@ -761,6 +822,17 @@ def _proc_block(proc: str, d: dict[str, Any]) -> list[str]:
     if d.get("errors"):
         head += f"; plugin errors {len(d['errors'])}: {d['errors'][0]}"
     out = [head]
+    fz = d.get("freeze") or {}
+    if fz.get("froze"):
+        out.append(
+            f"    freeze after collection: {_num(fz.get('frozen', 0))} objects frozen (its"
+            f" gc.collect() freed {fz.get('collected', '?')}, {fz.get('seconds', 0):.3f} s);"
+            f" {_num(d.get('frozen_now', 0))} still frozen at the end"
+        )
+    elif fz.get("skipped"):
+        out.append(f"    freeze after collection: not done, {fz['skipped']}")
+    elif fz.get("enabled") is False:
+        out.append("    freeze after collection: off (LOOM_TEST_GC_FREEZE=0)")
     longest = sorted(d["full_collections"], key=lambda r: r["wall_s"], reverse=True)[:10]
     out += [_gc_line("    ", r) for r in longest]
     young = sorted(d["slow_young_collections"], key=lambda r: r["wall_s"], reverse=True)
@@ -782,13 +854,13 @@ def _proc_block(proc: str, d: dict[str, Any]) -> list[str]:
     if cps:
         pts = [
             f"+{c['t_s']:.0f}s {c['tests_done']}t {'/'.join(_num(x) for x in c['tracked'])}"
-            f" blk {_num(c['blocks'])}"
+            f" fz {_num(c.get('frozen', 0))} blk {_num(c['blocks'])}"
             + (f" rss {c['rss_bytes'] / 2**20:.0f}MB" if "rss_bytes" in c else "")
             for c in _spread(cps, 12)
         ]
         cost = sum(c["cost_s"] for c in cps)
         out.append(
-            f"    heap (time, tests, tracked gen0/gen1/gen2, blocks, RSS), {len(cps)}"
+            f"    heap (time, tests, tracked gen0/gen1/gen2, frozen, blocks, RSS), {len(cps)}"
             f" checkpoints costing {cost:.2f} s:"
         )
         out += _chunks(pts, 4, "      ")
