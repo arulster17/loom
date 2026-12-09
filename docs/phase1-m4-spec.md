@@ -1108,9 +1108,12 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 ## 9. Open questions for the user
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
-2026-12-04 and decisions (10, 11) of 2026-12-05 added, and applied to §1-§8 above. The
-answers are the record; the questions as first asked follow them (8, 10 and 11 were the
-user's own decisions, not questions). Answer 3 was changed by decision 11.
+2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06 and
+decisions (13, 14) of 2026-12-09 added, and applied to §1-§8 above. The answers are the
+record; the questions as first asked follow them (8, 10 and 11 were the user's own
+decisions, not questions; 12 was asked in
+[m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 and 14 in the question form,
+so they are not in that list). Answer 3 was changed by decision 11.
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
    alarms stay live after M4.
