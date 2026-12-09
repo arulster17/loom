@@ -15,6 +15,13 @@ Always on (see "Cost"):
   CPU close to wall: the collector itself (or finalizers and weakref callbacks it ran)
   took the time; CPU far below wall: the thread was not running (CPU starvation, or a
   finalizer that released the GIL).
+- on Linux, for every generation-2 collection, what the kernel counted for the
+  collecting thread over it (`getrusage(RUSAGE_THREAD)`: user and system CPU, minor and
+  major page faults, voluntary and involuntary context switches; its run-queue wait from
+  `/proc/thread-self/schedstat`) and the machine's steal time (`/proc/stat`, all CPUs).
+  These tell a slow collector (user CPU) from page faults and memory work (system CPU,
+  faults), from waiting for a CPU (run-queue wait) and from the VM losing its CPUs (steal).
+  They are read outside the timed span.
 - per test, the growth of `sys.getallocatedblocks()` from its logstart to its logfinish
   (a cheap proxy for what the test left in the heap; the first test of a module also
   carries its module fixtures); the 30 largest per process.
@@ -23,36 +30,47 @@ Always on (see "Cost"):
   unchanged.
 
 With `LOOM_TEST_GC_REPORT=1` (the heavy part, off by default):
-- checkpoints (after collection, then after a test when at least 50 tests and 100 times
-  the previous checkpoint's own cost have passed, and at session end): `gc.get_count()`,
-  the tracked objects per generation (`len(gc.get_objects(generation=g))`), the
-  allocated blocks, and RSS (Linux only: `/proc/self/statm` now, `getrusage` peak).
-- a census of the 40 most numerous tracked types, taken at a checkpoint whose tracked
-  total is at least 1.5 times the last census's (so the kept one is from the largest
-  heap seen, within that factor), with, for the 4 most numerous container types, what a
-  sample of up to 200 of them holds (dict keys, item types, function names). Who holds
-  them is not measured: `gc.get_referrers` over millions of objects costs seconds.
-- the full report at the end of the terminal summary (under about 150 lines).
+- checkpoints: after collection; at the next test boundary after a generation-2
+  collection (always after one of 0.1 s or longer, up to 60 per process; after a shorter
+  one only while all checkpoints so far have cost under 2% of the run), so each
+  generation-2 collection gets the tracked-object count at the boundary after it
+  (`tracked_next_boundary`; the session-end checkpoint fills in any left); periodically
+  after a test when at least 50 tests and 100 times the previous checkpoint's own cost
+  have passed; and at session end. Each records `gc.get_count()`, the tracked objects
+  per generation (`len(gc.get_objects(generation=g))`), the allocated blocks, and RSS
+  (Linux only: `/proc/self/statm` now, `getrusage` peak).
+- a census of the 100 most numerous tracked types, taken after collection, at every
+  checkpoint whose tracked total is at least 1.5 times the last census's, and at session
+  end; all are kept, and the report shows the largest and what grew from the first to
+  it. Each census also counts a fixed list of types that hold loops, tasks, sockets,
+  servers and clients (`WATCH_TYPES`, by class name), the objects whose type has a
+  `__del__` (finalizers run inside a collection), and, for the 4 most numerous container
+  types, what a sample of up to 200 of them holds (dict keys, item types, function
+  names). Who holds them is not measured: `gc.get_referrers` over millions of objects
+  costs seconds.
+- the full report at the end of the terminal summary (about 60 lines per worker).
 
 `LOOM_TEST_GC_JSON=<path>`: the controller (or the one process) writes everything
-recorded, per process, as JSON there (with or without the report).
+recorded, per process, as JSON there (with or without the report). A relative path is
+taken from the directory pytest started in.
 
-Why the tracked-object count is not taken at each collection: `gc.get_objects()` is a
-full pass over the tracked objects plus a list of them, so inside the gc callback it would
-lengthen the very pause being measured (and every gen-2 collection); it is taken only at
-checkpoints, whose cost is itself recorded and kept near 1% of the run.
+Why the tracked-object count is not taken inside the gc callback: `gc.get_objects()` is
+a full pass over the tracked objects plus a list of them, so there it would lengthen the
+very pause being measured; it is taken at the next test boundary instead.
 
 Cost: the gc callback reads two clocks at start and stop of each collection, and for
-gen 2 the allocated-block count outside the timed span (a walk over pymalloc's pools:
-about 0.1 ms on a heap of 9M blocks, measured on the PC with Python 3.12); each test
-reads the allocated-block count twice. With the report: on a heap of 3M tracked objects
-a checkpoint's three `get_objects` took about 50 ms and a census about 0.5 s (same PC),
-so checkpoints wait at least 100 times the last one's cost. It never calls
-`gc.collect()`, `gc.freeze()`, `gc.disable()` or changes thresholds. Checkpoints run
-between tests, in the "gcwatch" phase, so a collection one of them triggers is labelled
-as the plugin's.
+gen 2 the allocated-block count, one `getrusage` and two small /proc reads, all outside
+the timed span (the block count is a walk over pymalloc's pools: about 0.1 ms on a heap
+of 9M blocks, measured on the PC with Python 3.12); each test reads the allocated-block
+count twice. With the report: on a heap of 3M tracked objects a checkpoint's three
+`get_objects` took about 50 ms and a census about 0.5 s (same PC); every checkpoint's
+cost is recorded (`cost_s`). It never calls `gc.collect()`, `gc.freeze()`,
+`gc.disable()` or changes thresholds. Checkpoints run between tests, in the "gcwatch"
+phase, so a collection one of them triggers is labelled as the plugin's. An error in the
+plugin is counted and recorded, never raised into pytest.
 
-Workers send their records to the controller through xdist's `workeroutput`.
+Workers send their records to the controller through xdist's `workeroutput`; a worker
+that dies loses its records (the controller lists it as lost).
 """
 
 from __future__ import annotations
@@ -77,18 +95,70 @@ JSON_ENV = "LOOM_TEST_GC_JSON"
 PRINT_ENV = "LOOM_TEST_GC_PRINT_S"
 PRINT_S = 0.2  # collections this long are printed even without the report
 SLOW_YOUNG_S = 0.05  # gen-0/1 collections this long are recorded too
-CHECKPOINT_EVERY = 50  # tests at least between checkpoints
+CHECKPOINT_EVERY = 50  # tests at least between periodic checkpoints
 CHECKPOINT_SHARE = 0.01  # and at least cost / this many seconds since the last one
-CENSUS_TOP = 40
+GEN2_CP_ALWAYS_S = 0.1  # a gen-2 collection this long always gets a checkpoint after it
+GEN2_CP_MAX = 60  # at most this many of those per process
+CHECKPOINT_BUDGET = 0.02  # after a shorter one, only while checkpoints cost under this
+CENSUS_TOP = 100
+CENSUS_PRINT = 16
 CENSUS_GROWTH = 1.5
 HINT_TYPES = 4
 HINT_SAMPLE = 200
 HINT_TOP = 5
 GROWTH_TOP = 30
-REPORT_LINES = 150
+REPORT_LINES = 320
+PROC_LINES_MIN = 12
 PRINT_TOP = 20
+ALL_GEN2_PRINT = 60
 WORKEROUTPUT_KEY = "loom_gcwatch"
 PLUGIN_NAME = "loom_gcwatch_state"
+PROBE_FIELDS = (
+    "user_s",
+    "sys_s",
+    "minflt",
+    "majflt",
+    "vol_cs",
+    "invol_cs",
+    "runq_wait_s",
+    "steal_s",
+)
+
+# Types counted in every census whatever their rank, by class name (`__qualname__`):
+# what a leaked test stack (loop, tasks, servers, clients, sockets) would leave alive.
+WATCH_TYPES = frozenset(
+    {
+        "Task",
+        "Future",
+        "coroutine",
+        "async_generator",
+        "frame",
+        "traceback",
+        "TimerHandle",
+        "Handle",
+        "_UnixSelectorEventLoop",
+        "SelectorEventLoop",
+        "ProactorEventLoop",
+        "socket",
+        "SSLContext",
+        "SSLObject",
+        "SSLSocket",
+        "_SSLProtocolTransport",
+        "Thread",
+        "FastAPI",
+        "Starlette",
+        "Server",
+        "Config",
+        "AsyncClient",
+        "Client",
+        "Redis",
+        "ConnectionPool",
+        "Connection",
+        "Engine",
+        "LogRecord",
+        "BenchRun",
+    }
+)
 
 _CONTAINERS: tuple[type, ...] = (
     dict,
@@ -100,6 +170,11 @@ _CONTAINERS: tuple[type, ...] = (
     types.CellType,
     types.MethodType,
 )
+
+if sys.platform == "linux":
+    import resource
+
+    _CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
 
 
 def _r(x: float, nd: int = 4) -> float:
@@ -117,17 +192,59 @@ def _num(n: float) -> str:
 def _rss() -> dict[str, int]:
     """Linux: the peak (`getrusage`, kB) and the current RSS (`/proc/self/statm`)."""
     out: dict[str, int] = {}
-    if sys.platform != "linux":
-        return out
-    import resource
-
-    out["maxrss_kb"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    try:
-        pages = int(Path("/proc/self/statm").read_text().split()[1])
-        out["rss_bytes"] = pages * os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError, IndexError):
-        pass
+    if sys.platform == "linux":  # a branch, not an early return: mypy checks it on Linux only
+        out["maxrss_kb"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        try:
+            pages = int(Path("/proc/self/statm").read_text().split()[1])
+            out["rss_bytes"] = pages * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, IndexError):
+            pass
     return out
+
+
+def _head(path: str) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.read(fd, 512)
+    finally:
+        os.close(fd)
+
+
+def _probe() -> tuple[float | None, ...] | None:
+    """Linux: the calling thread's kernel counters and the machine's steal time, in the
+    order of `PROBE_FIELDS` (None for a counter that could not be read)."""
+    if sys.platform != "linux":
+        return None
+    else:  # a branch, not an early return: mypy checks it on Linux only
+        ru = resource.getrusage(resource.RUSAGE_THREAD)
+        out: list[float | None] = [
+            ru.ru_utime,
+            ru.ru_stime,
+            ru.ru_minflt,
+            ru.ru_majflt,
+            ru.ru_nvcsw,
+            ru.ru_nivcsw,
+        ]
+        try:  # "time on CPU (ns), time waiting on a run queue (ns), timeslices"
+            out.append(int(_head("/proc/thread-self/schedstat").split()[1]) / 1e9)
+        except (OSError, ValueError, IndexError):
+            out.append(None)
+        try:  # "cpu  user nice system idle iowait irq softirq steal ...", in clock ticks
+            out.append(int(_head("/proc/stat").split(b"\n", 1)[0].split()[8]) / _CLK_TCK)
+        except (OSError, ValueError, IndexError):
+            out.append(None)
+        return tuple(out)
+
+
+def _probe_delta(
+    before: tuple[float | None, ...], after: tuple[float | None, ...] | None
+) -> dict[str, float | None]:
+    if after is None:
+        return {}
+    return {
+        k: None if a is None or b is None else _r(b - a)
+        for k, a, b in zip(PROBE_FIELDS, before, after, strict=True)
+    }
 
 
 def _thread_name(ident: int) -> str:
@@ -173,13 +290,37 @@ def _signature(o: Any) -> str:
     return tp.__name__
 
 
+def _qualname(tp: type) -> str:
+    # type's own descriptor: a metaclass cannot make this run other code
+    return str(type.__dict__["__qualname__"].__get__(tp))
+
+
 def _type_name(tp: type) -> str:
-    return f"{getattr(tp, '__module__', '?')}.{getattr(tp, '__qualname__', tp.__name__)}"
+    try:
+        return f"{type.__dict__['__module__'].__get__(tp)}.{_qualname(tp)}"
+    except Exception:
+        return f"?.{type.__dict__['__name__'].__get__(tp)}"
+
+
+def _has_del(tp: type) -> bool:
+    """Whether instances have a finalizer gc runs (`__del__`, also generators and
+    coroutines), from the class dicts only (no attribute lookup that could run code)."""
+    try:
+        return any("__del__" in vars(k) for k in type.__dict__["__mro__"].__get__(tp))
+    except Exception:
+        return False
 
 
 def census(objs: list[Any]) -> dict[str, Any]:
-    counts: Counter[type] = Counter(type(o) for o in objs)
+    counts: Counter[type] = Counter(map(type, objs))
     top = counts.most_common(CENSUS_TOP)
+    watch: Counter[str] = Counter()
+    finalizable: Counter[str] = Counter()
+    for tp, n in counts.items():
+        if _qualname(tp) in WATCH_TYPES:
+            watch[_type_name(tp)] += n
+        if _has_del(tp):
+            finalizable[_type_name(tp)] += n
     chosen = [tp for tp, _ in counts.most_common() if tp in _CONTAINERS][:HINT_TYPES]
     stride = {tp: max(1, counts[tp] // HINT_SAMPLE) for tp in chosen}
     seen: Counter[type] = Counter()
@@ -193,7 +334,13 @@ def census(objs: list[Any]) -> dict[str, Any]:
                 sigs[tp][_signature(o)] += 1
     return {
         "total": len(objs),
+        "distinct_types": len(counts),
         "types": [{"type": _type_name(tp), "count": n} for tp, n in top],
+        "watch": [{"type": t, "count": n} for t, n in watch.most_common()],
+        "finalizable": {
+            "objects": sum(finalizable.values()),
+            "types": [{"type": t, "count": n} for t, n in finalizable.most_common(10)],
+        },
         "contents": [
             {
                 "type": _type_name(tp),
@@ -208,10 +355,13 @@ def census(objs: list[Any]) -> dict[str, Any]:
 class Watch:
     """One pytest process's records; registered as a plugin for the per-test hooks."""
 
-    def __init__(self, config: pytest.Config, proc: str, heavy: bool) -> None:
+    def __init__(
+        self, config: pytest.Config, proc: str, heavy: bool, json_path: str | None = None
+    ) -> None:
         self.config = config
         self.proc = proc
         self.heavy = heavy
+        self.json_path = json_path
         self.runs_tests = True
         self.t0 = time.perf_counter()
         self.main_ident = threading.main_thread().ident
@@ -222,25 +372,36 @@ class Watch:
         self.full: list[dict[str, Any]] = []
         self.slow_young: list[dict[str, Any]] = []
         self.callback_errors = 0
+        self.errors: list[str] = []  # the plugin's own errors outside the gc callback
         self._named = (0, 0)  # records of full / slow_young whose thread is named
-        self._start: tuple[float, float, int] | None = None
+        self._start: tuple[float, float, int, tuple[float | None, ...] | None] | None = None
         self._growth: list[tuple[int, str]] = []  # min-heap of the largest
         self._blocks0: int | None = None
         self.checkpoints: list[dict[str, Any]] = []
-        self.census: dict[str, Any] | None = None
+        self.censuses: list[dict[str, Any]] = []
         self._census_total = 0
         self._since_cp = 0
         self._last_cp_end = 0.0
         self._last_cp_cost = 0.0
+        self._cp_cost_total = 0.0
+        self._cp_full = 0  # gen-2 records before this index have their boundary count
+        self._gen2_cps = 0
         self.workers: dict[str, dict[str, Any]] = {}
+
+    def _error(self, where: str, e: BaseException) -> None:
+        if len(self.errors) < 20:
+            self.errors.append(f"{where}: {type(e).__name__}: {e}"[:300])
 
     # ------------------------------------------------------------ gc callback
 
     def on_gc(self, phase: str, info: dict[str, Any]) -> None:
         try:
             if phase == "start":
-                blocks = sys.getallocatedblocks() if info["generation"] == 2 else -1
-                self._start = (time.perf_counter(), time.thread_time(), blocks)
+                if info["generation"] == 2:
+                    blocks, probe = sys.getallocatedblocks(), _probe()
+                else:
+                    blocks, probe = -1, None
+                self._start = (time.perf_counter(), time.thread_time(), blocks, probe)
                 return
             end, cpu_end = time.perf_counter(), time.thread_time()
             start, self._start = self._start, None
@@ -254,7 +415,7 @@ class Watch:
             if gen != 2 and wall < SLOW_YOUNG_S:
                 return
             ident = threading.get_ident()
-            rec = {
+            rec: dict[str, Any] = {
                 "t_s": _r(start[0] - self.t0, 3),
                 "at": _r(time.time() - wall, 3),
                 "gen": gen,
@@ -271,6 +432,8 @@ class Watch:
             if gen == 2:
                 rec["blocks_before"] = start[2]
                 rec["blocks_after"] = sys.getallocatedblocks()
+                if start[3] is not None:
+                    rec["probe"] = _probe_delta(start[3], _probe())
                 self.full.append(rec)
             else:
                 self.slow_young.append(rec)
@@ -314,17 +477,31 @@ class Watch:
             return
         self.phase = "after"
         self.tests_done += 1
-        self._name_threads()
-        if self._blocks0 is not None:
-            entry = (sys.getallocatedblocks() - self._blocks0, nodeid)
-            if len(self._growth) < GROWTH_TOP:
-                heapq.heappush(self._growth, entry)
-            elif entry > self._growth[0]:
-                heapq.heapreplace(self._growth, entry)
-            self._blocks0 = None
+        try:
+            self._name_threads()
+            if self._blocks0 is not None:
+                entry = (sys.getallocatedblocks() - self._blocks0, nodeid)
+                if len(self._growth) < GROWTH_TOP:
+                    heapq.heappush(self._growth, entry)
+                elif entry > self._growth[0]:
+                    heapq.heapreplace(self._growth, entry)
+                self._blocks0 = None
+        except Exception as e:
+            self._error("logfinish", e)
         if self.heavy:
             self._since_cp += 1
-            due = time.perf_counter() - self._last_cp_end >= self._last_cp_cost / CHECKPOINT_SHARE
+            now = time.perf_counter()
+            # A collection the plugin's own checkpoint triggered does not ask for another.
+            new = [r for r in self.full[self._cp_full :] if r["phase"] != "gcwatch"]
+            if new:
+                slow = self._gen2_cps < GEN2_CP_MAX and any(
+                    r["wall_s"] >= GEN2_CP_ALWAYS_S for r in new
+                )
+                if slow or self._cp_cost_total <= CHECKPOINT_BUDGET * (now - self.t0):
+                    self._gen2_cps += slow
+                    self.checkpoint("after gen 2")
+                    return
+            due = now - self._last_cp_end >= self._last_cp_cost / CHECKPOINT_SHARE
             if self._since_cp >= CHECKPOINT_EVERY and due:
                 self.checkpoint("periodic")
 
@@ -334,34 +511,47 @@ class Watch:
             self.checkpoint("session end")
         workeroutput = getattr(self.config, "workeroutput", None)
         if workeroutput is not None:
-            workeroutput[WORKEROUTPUT_KEY] = json.dumps(self.record())
+            try:
+                workeroutput[WORKEROUTPUT_KEY] = json.dumps(self.record())
+            except Exception as e:
+                workeroutput[WORKEROUTPUT_KEY] = json.dumps(
+                    {"proc": self.proc, "missing": True, "error": f"record failed: {e!r}"[:300]}
+                )
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_testnodedown(self, node: Any, error: Any) -> None:
-        out = getattr(node, "workeroutput", None) or {}
-        wid = str(getattr(node, "workerinput", {}).get("workerid", "?"))
-        raw = out.get(WORKEROUTPUT_KEY)
-        if raw is None:
-            self.workers[wid] = {"proc": wid, "missing": True, "error": str(error)[:300]}
-        else:
-            self.workers[wid] = json.loads(raw)
+        wid = "?"
+        try:
+            out = getattr(node, "workeroutput", None) or {}
+            wid = str(getattr(node, "workerinput", {}).get("workerid", "?"))
+            raw = out.get(WORKEROUTPUT_KEY)
+            if raw is None:
+                self.workers[wid] = {"proc": wid, "missing": True, "error": str(error)[:300]}
+            else:
+                self.workers[wid] = json.loads(raw)
+        except Exception as e:
+            self.workers[wid] = {"proc": wid, "missing": True, "error": f"unreadable: {e!r}"}
 
     @pytest.hookimpl(trylast=True)
     def pytest_terminal_summary(self, terminalreporter: Any) -> None:
-        if self.config.option.collectonly:
+        # Workers run this hook too (their terminal goes nowhere): only the controller or
+        # the one process writes the JSON and prints.
+        if self.config.option.collectonly or hasattr(self.config, "workerinput"):
             return
-        procs = self.all_records()
-        path = os.environ.get(JSON_ENV)
-        written = None
-        if path:
-            try:
-                p = Path(path)
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(json.dumps({"version": 1, "processes": procs}, indent=1))
-                written = str(p)
-            except OSError as e:
-                written = f"not written: {e}"
-        lines = render(procs, heavy=self.heavy, print_s=_print_s(), json_path=written)
+        try:
+            procs = self.all_records()
+            written = None
+            if self.json_path:
+                try:
+                    p = Path(self.json_path)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(json.dumps({"version": 2, "processes": procs}, indent=1))
+                    written = str(p)
+                except (OSError, ValueError, TypeError) as e:
+                    written = f"not written: {e}"
+            lines = render(procs, heavy=self.heavy, print_s=_print_s(), json_path=written)
+        except Exception as e:
+            lines = [f"  gc watch failed: {type(e).__name__}: {e}"]
         if lines:
             terminalreporter.write_sep("=", "gc watch (issues #74, #86)")
             for line in lines:
@@ -372,19 +562,24 @@ class Watch:
     def checkpoint(self, why: str) -> None:
         phase, self.phase = self.phase, "gcwatch"
         t = time.perf_counter()
+        n_full = len(self.full)  # a collection during this one is linked at the next
         try:
             sizes = [len(gc.get_objects(generation=g)) for g in range(3)]
             total = sum(sizes)
+            for rec in self.full[self._cp_full : n_full]:
+                rec["tracked_next_boundary"] = total
+                rec["boundary_tests_later"] = self.tests_done - rec["tests_done"]
+            self._cp_full = n_full
             took_census = False
-            if total >= self._census_total * CENSUS_GROWTH:
+            if why == "session end" or total >= self._census_total * CENSUS_GROWTH:
                 objs = gc.get_objects()
                 try:
-                    self.census = census(objs)
+                    c = census(objs)
                 finally:
                     del objs
-                self.census["t_s"] = _r(t - self.t0, 1)
-                self.census["tests_done"] = self.tests_done
-                self._census_total = total
+                c.update(why=why, t_s=_r(t - self.t0, 1), tests_done=self.tests_done)
+                self.censuses.append(c)
+                self._census_total = max(self._census_total, total)
                 took_census = True
             cost = time.perf_counter() - t
             self.checkpoints.append(
@@ -400,11 +595,14 @@ class Watch:
                     "cost_s": _r(cost),
                 }
             )
+        except Exception as e:  # a diagnostic never breaks a run
+            self._error(f"checkpoint {why}", e)
         finally:
             self.phase = phase
             self._since_cp = 0
             self._last_cp_end = time.perf_counter()
             self._last_cp_cost = self._last_cp_end - t
+            self._cp_cost_total += self._last_cp_cost
 
     def _name_threads(self) -> None:
         """Names the threads of the collections recorded since the last call (not in the
@@ -433,9 +631,11 @@ class Watch:
             "full_collections": self.full,
             "slow_young_collections": self.slow_young,
             "callback_errors": self.callback_errors,
+            "errors": self.errors,
             "growth_top": [{"blocks": b, "test": n} for b, n in sorted(self._growth, reverse=True)],
             "checkpoints": self.checkpoints,
-            "census": self.census,
+            "checkpoint_cost_s": _r(self._cp_cost_total, 3),
+            "censuses": self.censuses,
             **_rss(),
         }
 
@@ -460,15 +660,34 @@ def _clock(at: float) -> str:
     return time.strftime("%H:%M:%S", time.gmtime(at)) + f".{int(at % 1 * 1000):03d}Z"
 
 
+def _probe_text(p: dict[str, Any]) -> str:
+    def f(k: str, fmt: str) -> str:
+        v = p.get(k)
+        return "?" if v is None else format(v, fmt)
+
+    return (
+        f"; thread user {f('user_s', '.3f')} sys {f('sys_s', '.3f')} s, run-queue wait"
+        f" {f('runq_wait_s', '.3f')} s, faults {f('minflt', '.0f')}/{f('majflt', '.0f')},"
+        f" ctx switches {f('vol_cs', '.0f')}/{f('invol_cs', '.0f')},"
+        f" steal {f('steal_s', '.2f')} s (all CPUs)"
+    )
+
+
 def _gc_line(prefix: str, r: dict[str, Any]) -> str:
     where = "main thread" if r.get("main_thread") else f"thread {r.get('thread', '?')}"
-    blocks = ""
+    extra = ""
     if "blocks_before" in r:
-        blocks = f" blocks {_num(r['blocks_before'])}->{_num(r['blocks_after'])}"
+        extra = f" blocks {_num(r['blocks_before'])}->{_num(r['blocks_after'])}"
+    if "tracked_next_boundary" in r:
+        extra += (
+            f", tracked {_num(r['tracked_next_boundary'])} {r['boundary_tests_later']} tests later"
+        )
+    if r.get("probe"):
+        extra += _probe_text(r["probe"])
     return (
         f"{prefix}gen {r['gen']} {r['wall_s']:.3f} s (CPU {r['cpu_s']:.3f} s, {where})"
         f" at {_clock(r['at'])} +{r['t_s']:.1f}s, collected {r['collected']}"
-        f" uncollectable {r['uncollectable']}{blocks}; test {r['test'] or '-'} [{r['phase']}]"
+        f" uncollectable {r['uncollectable']}{extra}; test {r['test'] or '-'} [{r['phase']}]"
     )
 
 
@@ -482,6 +701,47 @@ def _spread(points: list[dict[str, Any]], keep: int) -> list[dict[str, Any]]:
     biggest = max(range(len(points)), key=lambda i: sum(points[i]["tracked"]))
     idx = {round(i * (len(points) - 1) / (keep - 2)) for i in range(keep - 1)} | {biggest}
     return [points[i] for i in sorted(idx)]
+
+
+def _census_lines(censuses: list[dict[str, Any]]) -> list[str]:
+    big = max(censuses, key=lambda c: c["total"])
+    out = [
+        f"    census at +{big['t_s']:.0f}s ({big['tests_done']} tests, {big['why']}, the"
+        f" largest of {len(censuses)}), {_num(big['total'])} tracked; top types:"
+    ]
+    top = big["types"][:CENSUS_PRINT]
+    out += _chunks([f"{t['type']} {_num(t['count'])}" for t in top], 4, "      ")
+    first = censuses[0]
+    if first is not big:
+        before = {t["type"]: t["count"] for t in first["types"]}
+        floor = first["types"][-1]["count"] if first["types"] else 0
+        grew = sorted(
+            ((t["count"] - before.get(t["type"], 0), t) for t in big["types"]),
+            key=lambda x: x[0],
+            reverse=True,
+        )[:8]
+        items = [
+            f"{t['type']} +{_num(d)}" + ("" if t["type"] in before else f" (was < {_num(floor)})")
+            for d, t in grew
+            if d > 0
+        ]
+        out.append(
+            f"    grew from +{first['t_s']:.0f}s ({_num(first['total'])} tracked) to"
+            f" +{big['t_s']:.0f}s:"
+        )
+        out += _chunks(items, 4, "      ")
+    for h in big["contents"]:
+        tops = ", ".join(f"{x['holds']} {x['count']}" for x in h["top"][:3])
+        out.append(f"      {h['type']}, {h['sampled']} sampled: {tops}")
+    watch = [f"{w['type']} {_num(w['count'])}" for w in big.get("watch", [])]
+    if watch:
+        out.append("    watched types:")
+        out += _chunks(watch, 6, "      ")
+    fin = big.get("finalizable")
+    if fin:
+        types_ = ", ".join(f"{t['type']} {_num(t['count'])}" for t in fin["types"][:5])
+        out.append(f"    with __del__: {_num(fin['objects'])} objects; {types_}")
+    return out
 
 
 def _proc_block(proc: str, d: dict[str, Any]) -> list[str]:
@@ -498,11 +758,26 @@ def _proc_block(proc: str, d: dict[str, Any]) -> list[str]:
         head += f"; peak RSS {d['maxrss_kb'] / 1024:.0f} MB"
     if d.get("callback_errors"):
         head += f"; callback errors {d['callback_errors']}"
+    if d.get("errors"):
+        head += f"; plugin errors {len(d['errors'])}: {d['errors'][0]}"
     out = [head]
     longest = sorted(d["full_collections"], key=lambda r: r["wall_s"], reverse=True)[:10]
     out += [_gc_line("    ", r) for r in longest]
     young = sorted(d["slow_young_collections"], key=lambda r: r["wall_s"], reverse=True)
     out += [_gc_line("    ", r) for r in young[:3]]
+    full = d["full_collections"]
+    if full:
+        out.append(
+            "    every gen-2 collection (start, wall/CPU s, tracked at the next test boundary):"
+        )
+        items = [
+            f"+{r['t_s']:.0f}s {r['wall_s']:.3f}/{r['cpu_s']:.3f}"
+            + (f" {_num(r['tracked_next_boundary'])}" if "tracked_next_boundary" in r else "")
+            for r in full[:ALL_GEN2_PRINT]
+        ]
+        out += _chunks(items, 6, "      ")
+        if len(full) > ALL_GEN2_PRINT:
+            out.append(f"      ... {len(full) - ALL_GEN2_PRINT} more in the JSON")
     cps = d.get("checkpoints") or []
     if cps:
         pts = [
@@ -517,16 +792,8 @@ def _proc_block(proc: str, d: dict[str, Any]) -> list[str]:
             f" checkpoints costing {cost:.2f} s:"
         )
         out += _chunks(pts, 4, "      ")
-    c = d.get("census")
-    if c:
-        out.append(
-            f"    census at +{c['t_s']:.0f}s ({c['tests_done']} tests),"
-            f" {_num(c['total'])} tracked; top types:"
-        )
-        out += _chunks([f"{t['type']} {_num(t['count'])}" for t in c["types"][:16]], 4, "      ")
-        for h in c["contents"]:
-            tops = ", ".join(f"{x['holds']} {x['count']}" for x in h["top"][:3])
-            out.append(f"      {h['type']}, {h['sampled']} sampled: {tops}")
+    if d.get("censuses"):
+        out += _census_lines(d["censuses"])
     growth = d.get("growth_top") or []
     if growth:
         out.append("    largest allocated-block growth per test:")
@@ -560,11 +827,15 @@ def render(
         if len(slow) > PRINT_TOP:
             lines.append(f"  ... {len(slow) - PRINT_TOP} more")
         return lines + tail
-    budget = max(8, (REPORT_LINES - 2 - len(tail)) // max(1, len(procs)))
+    blocks = {proc: _proc_block(proc, d) for proc, d in procs.items()}
+    # The controller's block (no tests) is short and not cut; the processes that ran
+    # tests (and lost workers) share the rest.
+    sharing = [p for p, d in procs.items() if d.get("runs_tests", True) or d.get("missing")]
+    fixed = sum(len(b) for p, b in blocks.items() if p not in sharing)
+    budget = max(PROC_LINES_MIN, (REPORT_LINES - fixed - len(tail)) // max(1, len(sharing)))
     lines = []
-    for proc, d in procs.items():
-        block = _proc_block(proc, d)
-        if len(block) > budget:
+    for proc, block in blocks.items():
+        if proc in sharing and len(block) > budget:
             block = [
                 *block[: budget - 1],
                 f"    ... {len(block) - budget + 1} lines more in the JSON",
@@ -579,7 +850,13 @@ def render(
 def pytest_configure(config: pytest.Config) -> None:
     workerinput = getattr(config, "workerinput", None)
     proc = str(workerinput["workerid"]) if workerinput else "main"
-    watch = Watch(config, proc, heavy=os.environ.get(REPORT_ENV, "") not in ("", "0"))
+    path = os.environ.get(JSON_ENV)
+    watch = Watch(
+        config,
+        proc,
+        heavy=os.environ.get(REPORT_ENV, "") not in ("", "0"),
+        json_path=str(Path(path).resolve()) if path else None,
+    )
     config.pluginmanager.register(watch, PLUGIN_NAME)
     gc.callbacks.append(watch.on_gc)
 

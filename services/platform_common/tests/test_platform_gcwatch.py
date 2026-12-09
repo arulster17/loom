@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loom_platform import testing_gcwatch as gw
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -75,7 +77,7 @@ def test_xdist_workers_report_the_forced_collection_with_the_heavy_parts(
 ) -> None:
     stdout, doc = run_tree(tmp_path, "-n", "2", env={gw.REPORT_ENV: "1"})
     procs = doc["processes"]
-    assert doc["version"] == 1
+    assert doc["version"] == 2
     assert set(procs) == {"controller", "gw0", "gw1"}, procs.keys()
     assert procs["controller"]["runs_tests"] is False
     assert sum(procs[w]["tests"] for w in ("gw0", "gw1")) == 3
@@ -85,20 +87,31 @@ def test_xdist_workers_report_the_forced_collection_with_the_heavy_parts(
     assert rec["collected"] >= 0 and rec["uncollectable"] >= 0
     assert rec["blocks_before"] > 0 and rec["blocks_after"] > 0
     assert {"t_s", "at", "thread", "tests_done"} <= rec.keys()
+    # The session-end checkpoint at the latest gives every gen-2 collection its count.
+    assert rec["tracked_next_boundary"] > 0 and rec["boundary_tests_later"] >= 0
+    if sys.platform == "linux":
+        assert set(rec["probe"]) == set(gw.PROBE_FIELDS), rec
+        assert rec["probe"]["user_s"] is not None and rec["probe"]["invol_cs"] is not None
     for wid in ("gw0", "gw1"):
         d = procs[wid]
-        assert d["heavy"] is True and d["callback_errors"] == 0
+        assert d["heavy"] is True and d["callback_errors"] == 0 and d["errors"] == []
         assert len(d["by_generation"]) == 3
         assert d["checkpoints"][0]["why"] == "after collection"
         assert d["checkpoints"][-1]["why"] == "session end"
         cp = d["checkpoints"][-1]
         assert len(cp["tracked"]) == 3 and len(cp["gc_count"]) == 3 and cp["blocks"] > 0
-        assert d["census"]["total"] > 0
-        assert 0 < len(d["census"]["types"]) <= gw.CENSUS_TOP
-        assert d["census"]["contents"], d["census"]
+        first, last = d["censuses"][0], d["censuses"][-1]
+        assert first["why"] == "after collection" and last["why"] == "session end"
+        assert last["total"] > 0
+        assert 0 < len(last["types"]) <= gw.CENSUS_TOP
+        assert last["contents"], last
+        assert last["finalizable"]["objects"] > 0, last
+        assert any(w["type"] == "_pytest.config.Config" for w in last["watch"]), last
+        assert all("tracked_next_boundary" in r for r in d["full_collections"]), d
         assert all(g["test"].startswith("test_gcwatch_tree.py::") for g in d["growth_top"])
     assert "gc watch (issues #74, #86)" in stdout
     assert "largest allocated-block growth per test" in stdout
+    assert "every gen-2 collection" in stdout and "with __del__:" in stdout
 
 
 def test_without_xdist_and_without_the_report_only_the_cheap_parts_run(
@@ -108,7 +121,7 @@ def test_without_xdist_and_without_the_report_only_the_cheap_parts_run(
     (d,) = doc["processes"].values()
     assert d["proc"] == "main" and d["runs_tests"] is True and d["tests"] == 3
     assert d["heavy"] is False
-    assert d["checkpoints"] == [] and d["census"] is None
+    assert d["checkpoints"] == [] and d["censuses"] == []
     rec = forced_records(doc)[-1]
     assert rec["wall_s"] > 0
     assert len(d["growth_top"]) == 3
@@ -142,7 +155,12 @@ def test_the_full_report_stays_short_with_many_workers() -> None:
         "phase": "call",
         "blocks_before": 10,
         "blocks_after": 9,
+        "tracked_next_boundary": 3_000_000,
+        "boundary_tests_later": 0,
+        "probe": {**dict.fromkeys(gw.PROBE_FIELDS, 0.0), "steal_s": None},
     }
+    line = gw._gc_line("", rec)
+    assert "tracked 3.0M 0 tests later" in line and "steal ? s" in line, line
     cp = {"t_s": 1.0, "tests_done": 1, "tracked": [1, 2, 3], "blocks": 5, "cost_s": 0.01}
     proc = {
         "pid": 1,
@@ -153,21 +171,67 @@ def test_the_full_report_stays_short_with_many_workers() -> None:
         "full_collections": [rec] * 30,
         "slow_young_collections": [{**rec, "gen": 0}] * 5,
         "checkpoints": [cp] * 40,
-        "census": {
-            "t_s": 1.0,
-            "tests_done": 1,
-            "total": 9,
-            "types": [{"type": "builtins.dict", "count": 9}] * 40,
-            "contents": [{"type": "builtins.dict", "sampled": 9, "top": []}] * 4,
-        },
+        "censuses": [
+            {
+                "why": why,
+                "t_s": 1.0,
+                "tests_done": 1,
+                "total": total,
+                "types": [{"type": f"m.T{i}", "count": total - i} for i in range(100)],
+                "watch": [{"type": "asyncio.tasks.Task", "count": 3}] * 8,
+                "finalizable": {"objects": 9, "types": [{"type": "m.T", "count": 9}] * 10},
+                "contents": [{"type": "builtins.dict", "sampled": 9, "top": []}] * 4,
+            }
+            for why, total in (("after collection", 1000), ("session end", 5000))
+        ],
         "growth_top": [{"blocks": 5, "test": "a.py::t"}] * 30,
+        "runs_tests": True,
     }
-    # Up to 18 processes share REPORT_LINES; beyond that each still gets 8 lines.
-    for n in (1, 4, 16, 18, 64):
-        procs = {f"gw{i}": proc for i in range(n)}
+    controller = {**proc, "runs_tests": False, "full_collections": [], "checkpoints": []}
+    controller.update(slow_young_collections=[], censuses=[], growth_top=[])
+    full = len(gw._proc_block("gw0", proc))
+    assert full > 2 * gw.PROC_LINES_MIN
+    # The workers share REPORT_LINES; beyond that each still gets PROC_LINES_MIN lines.
+    for n in (1, 4, 16, 64):
+        procs = {"controller": controller, **{f"gw{i}": proc for i in range(n)}}
         lines = gw.render(procs, heavy=True, print_s=0.2, json_path="x.json")
-        assert len(lines) <= max(gw.REPORT_LINES, 8 * n + 1), (n, len(lines))
+        assert len(lines) <= max(gw.REPORT_LINES, gw.PROC_LINES_MIN * n + 2), (n, len(lines))
         assert lines[-1] == "  JSON: x.json"
+        assert lines[0].startswith("  controller (pid 1")
+    # With CI's 4 workers, nothing is cut.
+    lines = gw.render({f"gw{i}": proc for i in range(4)}, heavy=True, print_s=0.2, json_path=None)
+    assert len(lines) == 4 * full and not any("lines more in the JSON" in x for x in lines)
+
+
+class Task:
+    """Named like asyncio's, so the census counts it as a watched type."""
+
+    def __del__(self) -> None:
+        pass
+
+
+def test_the_census_counts_watched_types_and_finalizers() -> None:
+    objs: list[object] = [Task() for _ in range(3)] + [{"k": 1}, {"k": 2}, [1, 2]]
+    c = gw.census(objs)
+    assert c["total"] == 6
+    assert {"type": f"{__name__}.Task", "count": 3} in c["watch"]
+    assert c["finalizable"]["objects"] == 3
+    assert {"type": "builtins.dict", "count": 2} in c["types"]
+    dicts = next(h for h in c["contents"] if h["type"] == "builtins.dict")
+    assert dicts["top"] == [{"holds": "{k}", "count": 2}]
+
+
+def test_a_failing_checkpoint_is_recorded_and_never_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(objs: list[object]) -> dict[str, object]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(gw, "census", broken)
+    watch = gw.Watch(None, "main", heavy=True)  # type: ignore[arg-type]
+    watch.checkpoint("after collection")
+    assert watch.errors == ["checkpoint after collection: RuntimeError: boom"]
+    assert watch.phase == "collection" and watch.checkpoints == []
 
 
 def test_the_repo_loads_the_plugin_in_every_pytest_run() -> None:
