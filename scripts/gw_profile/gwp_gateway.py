@@ -70,9 +70,6 @@ class Recorder:
 
 def main() -> None:
     recorder = Recorder(os.environ["GWP_LAG_LOG"])
-    # A gateway that forks workers (candidate (ii) of PR "candidate (measurement): loop"):
-    # nothing buffered is copied into a child and written twice.
-    os.register_at_fork(before=recorder.flush)
     original = gateway_main.GatewayServer.startup
 
     async def startup(

@@ -3,14 +3,9 @@ LOOM_GATEWAY_METRICS_PORT (9100), uvloop + httptools."""
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
 import gc
 import logging
-import os
-import signal
 import socket
-from types import FrameType
 
 import uvicorn
 from prometheus_client import start_http_server
@@ -27,62 +22,6 @@ from loom_platform.settings import enforce_environment, redis_policy_problems
 FINAL_CLOSE_S = 2
 
 log = logging.getLogger("loom_gateway")
-
-# MEASUREMENT ONLY (draft PR "candidate (measurement): loop"; never to be merged): with
-# GWP_GATEWAY_WORKERS=N > 1 (set only by scripts/gw_profile), N gateway processes share
-# the API port. Unsafe to ship as is: the docstring of `_fork_workers` lists why.
-WORKERS_ENV = "GWP_GATEWAY_WORKERS"
-_PR_SET_PDEATHSIG = 1
-_children: list[int] = []
-
-
-def _listen(settings: GatewaySettings) -> socket.socket:
-    """This worker's own listening socket on the shared port (`SO_REUSEPORT`: the kernel
-    spreads new connections over the workers' sockets by a hash of the 4-tuple)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    sock.bind((settings.gateway_host, settings.gateway_port))
-    sock.listen(2048)
-    return sock
-
-
-def _fork_workers(settings: GatewaySettings) -> tuple[int, list[socket.socket] | None]:
-    """Fork N-1 children before the app exists (no thread, loop or connection yet); each
-    process then binds its own `SO_REUSEPORT` socket on the API port. (The first
-    measurement shared one listening socket between the processes; one process then took
-    about three quarters of the connections, so this one lets the kernel spread them.)
-    Returns (worker number, sockets for uvicorn). Each child gets SIGTERM when the parent
-    dies (`PR_SET_PDEATHSIG`) and the parent forwards its own SIGTERM at once
-    (`GatewayServer.handle_exit`), so they drain together.
-
-    What would have to change for this to be correct (each is wrong here):
-    - metrics: only worker 0 serves /metrics, so every counter and gauge covers worker 0
-      alone (prometheus_client's multiprocess mode or one port per worker);
-    - the settle spool is one file per process (an exclusive flock): each worker uses
-      `<path>.w<n>`, which a restart with another worker count would not replay;
-    - the trust probe: one worker takes the request file, so the rollover's positive
-      control covers one worker's TLS context only;
-    - replica choice by in-flight count is per process (`Router.pick`), and so are the
-      replica penalty, the pool cache and the auth cache;
-    - the pod connection pools are per process (twice the pod connections and handshakes),
-      and so are the Redis and Postgres pools (twice `pg_pool_max`, two auth listeners);
-    - loop-lag lines carry no worker id; shutdown drains each process on its own."""
-    n = int(os.environ.get(WORKERS_ENV, "1"))
-    if n <= 1:
-        return 0, None
-    parent = os.getpid()
-    for worker in range(1, n):
-        pid = os.fork()
-        if pid == 0:
-            _children.clear()
-            libc = ctypes.CDLL(None, use_errno=True)
-            libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-            if os.getppid() != parent:  # the parent died before the prctl
-                os._exit(1)
-            return worker, [_listen(settings)]
-        _children.append(pid)
-    return 0, [_listen(settings)]
 
 
 def freeze_startup_heap() -> int:
@@ -161,12 +100,6 @@ class GatewayServer(uvicorn.Server):
             self.servers = []
             await self.shutdown(sockets)
 
-    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
-        for pid in _children:  # measurement only: the other workers drain at the same time
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, sig)
-        super().handle_exit(sig, frame)
-
     async def on_tick(self, counter: int) -> bool:
         if role_gate.failed:
             return True  # as at SIGTERM: drain, settle, close
@@ -186,18 +119,12 @@ def main() -> None:
         problems += redis_policy_problems(settings.redis_url)
     enforce_environment(settings, "loom-gateway", problems)
     configure_logging(settings.log_level)
-    worker, sockets = _fork_workers(settings)
-    if worker and settings.settle_spool_path:
-        settings = settings.model_copy(
-            update={"settle_spool_path": f"{settings.settle_spool_path}.w{worker}"}
-        )
     app = create_app(settings)
-    if worker == 0:
-        start_http_server(
-            settings.gateway_metrics_port,
-            addr=settings.gateway_host,
-            registry=app.state.gateway.metrics.registry,
-        )
+    start_http_server(
+        settings.gateway_metrics_port,
+        addr=settings.gateway_host,
+        registry=app.state.gateway.metrics.registry,
+    )
     config = uvicorn.Config(
         app,
         host=settings.gateway_host,
@@ -210,7 +137,7 @@ def main() -> None:
         timeout_graceful_shutdown=FINAL_CLOSE_S,
     )
     try:
-        GatewayServer(config, app.state.gateway, settings.shutdown_grace_s).run(sockets=sockets)
+        GatewayServer(config, app.state.gateway, settings.shutdown_grace_s).run()
     except BaseException as e:
         # A failed role check decides the exit code, whatever else ended the server
         # (uvicorn's `sys.exit(3)` for a failed bind or app startup, an exception).
