@@ -1,5 +1,5 @@
 """Flake detection in CI (plan R15): `scripts/flaky_report.py`, the PR job `flake-check`,
-the weekly `flake-hunt` workflow, the `perf` tests run alone, and the acceptance job's
+the weekly `flake-hunt` workflow, the `perf` tests run alone, and the acceptance suites'
 shorter idle stop."""
 
 from __future__ import annotations
@@ -398,7 +398,7 @@ def test_pytest_randomly_only_in_the_flake_hunt() -> None:
 def test_acceptance_idle_stop_outlasts_m1s_longest_request_gap() -> None:
     """M1's longest stretch without a request to a ready model is the wait for a killed
     pod's replacement, 183-196 s in CI; M2's idle_stop check accepts at most 900 s."""
-    env = load("ci.yml")["jobs"]["acceptance"]["env"]
+    env = load("ci.yml")["jobs"]["acceptance-suite"]["env"]
     assert 240 < int(env["LOOM_POOLMGR_IDLE_STOP_S"]) <= 900
     compose = (ROOT / "docker-compose.yml").read_text()
     assert "LOOM_POOLMGR_IDLE_STOP_S: ${LOOM_POOLMGR_IDLE_STOP_S:-600}" in compose

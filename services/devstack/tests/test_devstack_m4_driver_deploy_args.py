@@ -173,21 +173,21 @@ def test_deploy_refuses_the_drivers_dev_stack_options(opt: str, command: str) ->
     assert opt in {o for a in sub.choices["rehearse"]._actions for o in a.option_strings}
 
 
-def test_ci_rehearses_locally_after_m2() -> None:
-    """CI's `acceptance` job runs the local rehearsal on its stack after M2's acceptance,
-    even when an earlier step failed, and keeps its report."""
+def test_ci_rehearses_locally_on_its_own_leg() -> None:
+    """CI's `acceptance-suite` job runs the local rehearsal on its own leg and stack (in
+    parallel with M1's and M2's legs), keeps its report, and job `acceptance` fails
+    unless that leg passed (test_devstack_ci_acceptance_split.py)."""
     import yaml
 
     root = Path(__file__).resolve().parents[3]
     job = yaml.safe_load((root / ".github" / "workflows" / "ci.yml").read_text())["jobs"][
-        "acceptance"
+        "acceptance-suite"
     ]
+    assert "m4-rehearsal" in job["strategy"]["matrix"]["suite"]
     runs = [str(s.get("run") or "") for s in job["steps"]]
-    m2 = next(i for i, r in enumerate(runs) if "loom-m2-acceptance" in r)
     m4_at = next(i for i, r in enumerate(runs) if "loom-m4-acceptance" in r)
-    assert m4_at > m2
     words = runs[m4_at].split()
     assert words[words.index("loom-m4-acceptance") + 1 :][:2] == ["rehearse", "--local"]
-    assert job["steps"][m4_at].get("if") == "always()"
+    assert job["steps"][m4_at].get("if") == "matrix.suite == 'm4-rehearsal'"
     upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
     assert "m4-rehearse.json" in upload["with"]["path"]

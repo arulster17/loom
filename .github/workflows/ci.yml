@@ -323,15 +323,23 @@ jobs:
 
   # M1 and M2 acceptance end to end: the whole compose stack (the pool manager on its local
   # backend, gateway, billing, web, Stripe stub, Mailpit) built from this commit, driven
-  # from outside by `loom-m1-acceptance` (docs/phase1-m1-acceptance.md), then
+  # from outside by `loom-m1-acceptance` (docs/phase1-m1-acceptance.md),
   # `loom-m2-acceptance` (the manager: cold start, pod kill, no capacity, spend cap, idle
-  # stop), then M4's local rehearsal (`loom-m4-acceptance rehearse --local`). The pytest
-  # twins of these runs are marker-deselected in the `bench` job; this
-  # job is where they run. Free: no cloud, no accounts. Ports are moved off the defaults
-  # so nothing else on the runner collides.
-  acceptance:
+  # stop) and M4's local rehearsal (`loom-m4-acceptance rehearse --local`). Each suite is
+  # one leg of this matrix, on its own runner and its own freshly built stack, so the
+  # three run in parallel; each driver sets up what it needs (M1 signs up its own users,
+  # M2 and the rehearsal write their own tenants into Postgres and stop the model first)
+  # and none reads what another leaves behind. Job `acceptance` below is the verdict over
+  # the three legs. The pytest twins of these runs are marker-deselected in the `bench`
+  # job; this job is where they run. Free: no cloud, no accounts. Ports are moved off the
+  # defaults so nothing else on the runner collides.
+  acceptance-suite:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [m1, m2, m4-rehearsal]
     env:
       COMPOSE_PROJECT_NAME: loom-ci
       LOOM_ADMIN_EMAILS: admin@m1.test
@@ -346,12 +354,13 @@ jobs:
       LOOM_MAILPIT_UI_PORT: "18025"
       LOOM_MAILPIT_SMTP_PORT: "11025"
       LOOM_POOLMGR_METRICS_PORT: "19102"
-      # Every model idles out after 300 s instead of compose's 600, so M2's idle_stop
-      # check waits 5 minutes less. M1 acceptance must not see a ready model go cold: its
-      # longest stretch without a request to a model is the wait for a killed pod's
-      # replacement (~35 s to fail 3 health checks + 120 s unhealthy grace + up to a 15 s
-      # tick + a 26 s cold start; 183-196 s in CI). 300 s leaves ~100 s for a slow runner.
-      # M2's idle_stop check accepts up to 900 s and waits idle_stop_s + 120 s.
+      # Every model idles out after 300 s instead of compose's 600, on every leg (the same
+      # stack settings for all three suites), so M2's idle_stop check waits 5 minutes
+      # less. M1 acceptance must not see a ready model go cold: its longest stretch
+      # without a request to a model is the wait for a killed pod's replacement (~35 s to
+      # fail 3 health checks + 120 s unhealthy grace + up to a 15 s tick + a 26 s cold
+      # start; 183-196 s in CI). 300 s leaves ~100 s for a slow runner. M2's idle_stop
+      # check accepts up to 900 s and waits idle_stop_s + 120 s.
       LOOM_POOLMGR_IDLE_STOP_S: "300"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -359,12 +368,16 @@ jobs:
       - run: uv sync --frozen
       - name: Build and start the stack
         run: docker compose up -d --build --wait --wait-timeout 600
+      # One suite per leg; a stack that did not come up fails the leg before its suite.
       - name: M1 acceptance
+        id: m1
+        if: matrix.suite == 'm1'
         run: |
           set -o pipefail
           uv run loom-m1-acceptance --json m1-acceptance.json 2>&1 | tee m1-acceptance.log
       - name: M2 acceptance
-        if: always()
+        id: m2
+        if: matrix.suite == 'm2'
         run: |
           set -o pipefail
           uv run loom-m2-acceptance --json m2-acceptance.json 2>&1 | tee m2-acceptance.log
@@ -374,7 +387,8 @@ jobs:
       # paths, with a stand-in request set built from the repository (~12 min).
       # `--local` reports never count as the box's rehearsal.
       - name: M4 rehearsal (local)
-        if: always()
+        id: m4-rehearsal
+        if: matrix.suite == 'm4-rehearsal'
         run: |
           set -o pipefail
           uv run loom-m4-acceptance rehearse --local --json m4-rehearse.json 2>&1 | tee m4-rehearse.log
@@ -383,10 +397,13 @@ jobs:
         run: |
           docker compose ps -a
           docker compose logs --no-color --timestamps > compose.log 2>&1 || true
+      # One artifact per leg (`acceptance-m1`, `acceptance-m2`, `acceptance-m4-rehearsal`):
+      # its suite's JSON and log (the other suites' files do not exist on this leg) and
+      # this leg's compose log.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: acceptance
+          name: acceptance-${{ matrix.suite }}
           path: |
             m1-acceptance.json
             m1-acceptance.log
@@ -399,6 +416,38 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+      # A leg passes only if its own suite's step ran and passed: a matrix value that
+      # names no suite step (or a step whose condition no longer matches) would otherwise
+      # leave a green leg that ran nothing.
+      - name: This leg's suite ran and passed
+        if: always()
+        env:
+          SUITE: ${{ matrix.suite }}
+          OUTCOMES: m1=${{ steps.m1.outcome }} m2=${{ steps.m2.outcome }} m4-rehearsal=${{ steps.m4-rehearsal.outcome }}
+        run: |
+          echo "leg $SUITE: $OUTCOMES"
+          case " $OUTCOMES " in
+            *" $SUITE=success "*) ;;
+            *) echo "::error::leg $SUITE: its suite's step did not run and pass ($OUTCOMES)"; exit 1 ;;
+          esac
+
+  # The acceptance verdict, and the check `main`'s branch protection requires (context
+  # `acceptance`; the legs' check names carry the matrix value, as `flake-session`'s do).
+  # `always()`: it runs after failed, cancelled or skipped legs too, and is never itself
+  # skipped (GitHub counts a skipped required check as passed). It passes only when the
+  # matrix's result, over all three legs, is exactly `success`.
+  acceptance:
+    needs: acceptance-suite
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every acceptance suite passed
+        env:
+          SUITES: ${{ needs.acceptance-suite.result }}
+        run: |
+          echo "acceptance-suite (m1, m2, m4-rehearsal): $SUITES"
+          if [ "$SUITES" != success ]; then echo "::error::an acceptance suite did not pass ($SUITES): see the acceptance-suite legs"; exit 1; fi
 
   # The GPU hosts' client environment rebuilt from uv.lock exactly as RunPod and AWS
   # hosts install it, running every task of every eval suite at 2 items against the mock
