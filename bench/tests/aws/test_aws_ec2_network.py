@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from botocore.exceptions import (
+    BotoCoreError,
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
@@ -173,20 +174,20 @@ async def test_a_lost_call_that_launched_nothing_says_so_when_giving_up(aws: dic
     assert running(aws) == []
 
 
+# The classes, not instances: an instance raised here would keep its traceback (and with
+# it the provider, its botocore clients and their service models) alive in the pytest
+# mark for the rest of the process (issues #74, #86).
 @pytest.mark.parametrize(
-    "error",
-    [
-        ReadTimeoutError(endpoint_url=EC2),
-        ConnectTimeoutError(endpoint_url=EC2),
-        EndpointConnectionError(endpoint_url=EC2),
-        ConnectionClosedError(endpoint_url=EC2),
-    ],
-    ids=lambda e: type(e).__name__,
+    "error_type",
+    [ReadTimeoutError, ConnectTimeoutError, EndpointConnectionError, ConnectionClosedError],
+    ids=lambda e: e.__name__,
 )
-async def test_network_errors_elsewhere_in_a_sweep_are_retried(aws: dict[str, Any], error):
+async def test_network_errors_elsewhere_in_a_sweep_are_retried(
+    aws: dict[str, Any], error_type: type[BotoCoreError]
+) -> None:
     # Not RunInstances: the sweep's subnet lookup failed before any launch.
     p, t, ec2 = make(aws, [])
-    ec2.subnet_failures = [error]
+    ec2.subnet_failures = [error_type(endpoint_url=EC2)]
     host = await p.provision(request())
     assert running(aws) == [host.host_id] and t.slept == [30]
     assert len(ec2.calls) == 1  # no RunInstances was pending, so nothing to resend

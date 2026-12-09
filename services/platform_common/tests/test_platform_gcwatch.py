@@ -237,3 +237,216 @@ def test_a_failing_checkpoint_is_recorded_and_never_raised(
 def test_the_repo_loads_the_plugin_in_every_pytest_run() -> None:
     ini = (ROOT / "pytest.ini").read_text()
     assert "\n    -p loom_platform.testing_gcwatch\n" in ini
+
+
+# ---------------------------------------------------------------- heap gate
+
+# A tree's own heap is about 40k tracked objects (39.4k on the PC without xdist); the
+# limit is 5 times that, and the kept test adds 300k objects: object counts, not times,
+# so neither side depends on the machine's speed.
+LIMIT = 200_000
+KEEP = 300_000
+GATE_TREE = f"""
+import gc
+
+KEPT = []
+
+
+def test_keep():
+    KEPT.extend([] for _ in range({KEEP}))
+    gc.collect()
+
+
+def test_plain():
+    assert len([object() for _ in range(1000)]) == 1000
+"""
+FAILING = """
+
+def test_fails():
+    assert False, "the tree's own failure"
+"""
+CRASH = """
+import os
+
+
+def test_crash():
+    os._exit(3)
+"""
+
+
+def run_gate_tree(
+    tmp_path: Path, tests: str, *args: str, env: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], dict[str, Any] | None]:
+    """A tree loaded the way the repo loads both plugins (gc watch and freeze)."""
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = -p loom_platform.testing_gcwatch"
+        " -p loom_platform.testing_gcfreeze -p no:cacheprovider -p no:randomly\n"
+    )
+    (tmp_path / "test_gate_tree.py").write_text(tests)
+    out = tmp_path / "out" / "gc.json"
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("LOOM_TEST_", "PYTEST_"))}
+    clean.update(env, **{gw.JSON_ENV: str(out)})
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rA", *args],
+        cwd=tmp_path,
+        env=clean,
+        capture_output=True,
+        text=True,
+        timeout=100,
+    )
+    return proc, json.loads(out.read_text()) if out.exists() else None
+
+
+GATED = {gw.REPORT_ENV: "1", gw.HEAP_LIMIT_ENV: str(LIMIT)}
+
+
+@pytest.mark.parametrize("xdist", [("-p", "no:xdist"), ("-n", "2")], ids=["one", "xdist"])
+def test_a_heap_over_the_limit_fails_the_run_with_the_block(
+    tmp_path: Path, xdist: tuple[str, str]
+) -> None:
+    proc, doc = run_gate_tree(tmp_path, GATE_TREE, *xdist, env=GATED)
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, proc.stdout + proc.stderr
+    assert "2 passed" in proc.stdout, proc.stdout
+    assert doc is not None
+    gate = doc["heap_gate"]
+    assert gate["passed"] is False and gate["limit"] == LIMIT
+    over = {p: e for p, e in gate["processes"].items() if e["status"] == "over"}
+    # Exactly the process that ran test_keep, and the reading is the kept heap.
+    (proc_id,) = over
+    e = over[proc_id]
+    assert KEEP < e["objects"] < KEEP + LIMIT, e
+    assert e["at"]["test"].endswith("::test_keep") and e["at"]["phase"] == "call", e
+    assert e["growth_top"][0]["test"].endswith("::test_keep"), e
+    assert any(g.startswith("builtins.list +") for g in e["grew"]), e
+    assert set(gate["processes"]) == ({"main"} if xdist[1] == "no:xdist" else {"gw0", "gw1"})
+    for p, other in gate["processes"].items():
+        if p != proc_id:
+            assert other["status"] == "ok" and other["objects"] < LIMIT, other
+    assert "heap gate FAILED (issues #74, #86)" in proc.stdout
+    assert f"{proc_id}: {e['objects']} objects (" in proc.stdout and "OVER the limit" in proc.stdout
+    assert "an exit status of 0 becomes 1" in proc.stdout
+
+
+def test_a_heap_within_the_limit_passes_and_says_so(tmp_path: Path) -> None:
+    tests = GATE_TREE.replace(f"range({KEEP})", "range(1000)")
+    proc, doc = run_gate_tree(tmp_path, tests, "-n", "2", env=GATED)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert doc is not None and doc["heap_gate"]["passed"] is True
+    for e in doc["heap_gate"]["processes"].values():
+        # Each worker has at least its freeze's reading.
+        assert e["status"] == "ok" and e["samples"] >= 1 and e["frozen"] > 10_000, e
+    assert "heap gate passed (issues #74, #86)" in proc.stdout
+
+
+def test_without_the_limit_nothing_is_gated(tmp_path: Path) -> None:
+    proc, doc = run_gate_tree(tmp_path, GATE_TREE, "-p", "no:xdist", env={gw.REPORT_ENV: "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert doc is not None and "heap_gate" not in doc
+    assert "heap gate" not in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        (
+            {gw.HEAP_LIMIT_ENV: str(LIMIT)},
+            f"{gw.HEAP_LIMIT_ENV} is set but {gw.REPORT_ENV}=1 is not",
+        ),
+        (
+            {gw.HEAP_LIMIT_ENV: str(LIMIT), gw.REPORT_ENV: "0"},
+            f"{gw.HEAP_LIMIT_ENV} is set but {gw.REPORT_ENV}=1 is not",
+        ),
+        (
+            {gw.HEAP_LIMIT_ENV: "1.2M", gw.REPORT_ENV: "1"},
+            f"{gw.HEAP_LIMIT_ENV} must be a positive integer, not '1.2M'",
+        ),
+        (
+            {gw.HEAP_LIMIT_ENV: "0", gw.REPORT_ENV: "1"},
+            f"{gw.HEAP_LIMIT_ENV} must be a positive integer, not '0'",
+        ),
+    ],
+)
+def test_a_gate_that_cannot_measure_is_a_usage_error(
+    tmp_path: Path, env: dict[str, str], message: str
+) -> None:
+    proc, doc = run_gate_tree(tmp_path, GATE_TREE, "-n", "2", env=env)
+    assert proc.returncode == pytest.ExitCode.USAGE_ERROR, proc.stdout + proc.stderr
+    assert message in proc.stderr, proc.stderr
+    assert "passed" not in proc.stdout and doc is None
+
+
+def test_a_run_that_fails_by_itself_keeps_its_failure(tmp_path: Path) -> None:
+    proc, doc = run_gate_tree(tmp_path, GATE_TREE + FAILING, "-p", "no:xdist", env=GATED)
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, proc.stdout + proc.stderr
+    assert "FAILED test_gate_tree.py::test_fails" in proc.stdout
+    assert "1 failed, 2 passed" in proc.stdout
+    assert doc is not None and doc["heap_gate"]["passed"] is False
+    assert "heap gate FAILED" in proc.stdout
+
+
+def test_a_run_with_no_tests_keeps_its_own_status(tmp_path: Path) -> None:
+    # Kept at import: the heap is over the limit already when collection finishes.
+    tests = GATE_TREE + f"\nBIG = [[] for _ in range({KEEP})]\n"
+    proc, doc = run_gate_tree(tmp_path, tests, "-p", "no:xdist", "-k", "nothing", env=GATED)
+    assert proc.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, proc.stdout + proc.stderr
+    assert doc is not None and doc["heap_gate"]["passed"] is False, doc
+    assert doc["heap_gate"]["processes"]["main"]["at"]["phase"] == "collection"
+    assert "heap gate FAILED" in proc.stdout
+
+
+def test_a_lost_worker_is_not_measured(tmp_path: Path) -> None:
+    tests = GATE_TREE.replace(f"range({KEEP})", "range(1000)") + CRASH
+    proc, doc = run_gate_tree(tmp_path, tests, "-n", "2", env=GATED)
+    # The crash fails the run by itself (xdist reports the crashed test); the gate lists
+    # the worker as not measured and keeps that status.
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, proc.stdout + proc.stderr
+    assert doc is not None
+    gate = doc["heap_gate"]
+    lost = [p for p, e in gate["processes"].items() if e["status"] == "not measured"]
+    assert len(lost) == 1, gate
+    assert gate["passed"] is False
+    assert f"  {lost[0]}: not measured: no record from this worker" in proc.stdout
+
+
+def _rec(**kw: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {"runs_tests": True, "full_collections": [], "censuses": []}
+    return {**base, **kw}
+
+
+def _gen2(tracked: int, frozen: int, later: int, phase: str = "call") -> dict[str, Any]:
+    return {
+        "t_s": 1.0,
+        "test": "t.py::t",
+        "phase": phase,
+        "tests_done": 1,
+        "wall_s": 0.1,
+        "tracked_next_boundary": tracked,
+        "frozen_next_boundary": frozen,
+        "boundary_tests_later": later,
+    }
+
+
+def test_the_gate_reads_only_heaps_right_after_a_full_collection() -> None:
+    d = _rec(
+        full_collections=[
+            _gen2(100, 50, 0),
+            _gen2(120, 50, 1),
+            _gen2(900, 50, 2),  # read two tests later: other tests' garbage in it
+            _gen2(800, 50, 0, phase="gcwatch"),  # triggered by a checkpoint
+            {"phase": "call", "boundary_tests_later": 0},  # never read
+        ]
+    )
+    controller = {"runs_tests": False}
+    g = gw.heap_gate({"controller": controller, "gw0": d}, 170)
+    assert g["passed"] is True and set(g["processes"]) == {"gw0"}
+    assert g["processes"]["gw0"]["objects"] == 170 and g["processes"]["gw0"]["samples"] == 2
+    assert gw.heap_gate({"gw0": d}, 169)["passed"] is False
+
+
+def test_no_reading_or_no_record_is_not_a_pass() -> None:
+    g = gw.heap_gate(
+        {"gw0": _rec(), "gw1": {"proc": "gw1", "missing": True, "error": "crashed"}}, 10**9
+    )
+    assert g["passed"] is False
+    assert {e["status"] for e in g["processes"].values()} == {"not measured"}
+    assert gw.heap_gate({"controller": {"runs_tests": False}}, 10**9)["passed"] is False
