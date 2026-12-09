@@ -395,8 +395,8 @@ imported with a targeted `# type: ignore[import-untyped]`.
 `uv sync --frozen`, `ruff check`, `ruff format --check`, `mypy bench/src`,
 `pytest -q -n auto` with a Postgres 16
 service and `LOOM_TEST_DATABASE_URL` set, so Postgres-marked tests run there. The
-Postgres and Redis service images come from ECR Public's copy of Docker Hub's official
-images, pinned by digest ([security.md](security.md#ci-service-images)). The `web`
+Postgres and Redis service images are Docker Hub's official images, pinned by digest
+([security.md](security.md#ci-service-images)). The `web`
 job checks `apps/web`: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`,
 `npm run test:integration` (Postgres service, migrated with `uv run loom-migrate`) and
 `npm run build`. A third job, `pod-client-env`, runs `pytest -m network bench/tests/deps`
