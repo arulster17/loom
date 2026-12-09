@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_c18
 from loom_devstack.m4_session import START_FILE, M4Start, SmokeRun
 
 RELEASE = "a" * 40
@@ -55,12 +56,23 @@ def report(phase: str, **status: str) -> dict[str, Any]:
     }
 
 
+LAST_POD_GONE = C18_AT["70b"] - dt.timedelta(minutes=5)
+LATE_FROM = LAST_POD_GONE + dt.timedelta(hours=25)  # D8: M4's late re-read (§9 Q17)
+
+
 def teardown(
     mode: str = "m3",
     *,
     checked_at: dt.datetime | None = C18_AT["teardown"],
     window_from: dt.datetime | None = BASELINE_AT,
+    late_at: dt.datetime | None = LATE_FROM + dt.timedelta(minutes=10),
+    money_step: bool = True,
 ) -> dict[str, Any]:
+    late_reads = (
+        []
+        if late_at is None
+        else [{"outcome": "pass", "answer": {"looked_at": late_at.isoformat()}}]
+    )
     return {
         "driver": "loom-m4-acceptance",
         "phase": "teardown",
@@ -77,6 +89,12 @@ def teardown(
                     "serving_mode": mode,
                     "checked_at": None if checked_at is None else checked_at.isoformat(),
                     "balance_window_from": None if window_from is None else window_from.isoformat(),
+                    "money_step": {"file": m4_c18.MONEY_FILE} if money_step else None,
+                    "late_needed": {
+                        "not_before": LATE_FROM.isoformat(),
+                        "last_pod_gone_at": LAST_POD_GONE.isoformat(),
+                    },
+                    "late_reads": late_reads,
                 },
                 "notes": [],
             }
@@ -160,6 +178,22 @@ def test_a_teardown_that_is_not_the_last_one_is_incomplete(
     doc, code = verdict(box(tmp_path, teardown=td))
     assert code == 4 and not doc["passed"], doc
     assert any(why in p for p in doc["incomplete"]), doc
+
+
+@pytest.mark.parametrize(
+    ("td", "why"),
+    [
+        (teardown(late_at=None), "no passed late re-read"),
+        # A late re-read before 25 h after M4's last pod does not count (D8).
+        (teardown(late_at=LATE_FROM - dt.timedelta(minutes=1)), "no passed late re-read"),
+        (teardown(money_step=False), "holds no money step"),
+    ],
+)
+def test_the_teardowns_named_parts_are_needed(tmp_path: Path, td: dict[str, Any], why: str) -> None:
+    """D8 and D9 (§9 Q17): M4 cannot pass without the money step's record and a passed
+    late re-read made at least 25 h after the last pod was gone."""
+    doc, code = verdict(box(tmp_path, teardown=td))
+    assert code == 4 and any(why in p for p in doc["incomplete"]), doc
 
 
 def test_a_teardown_needs_dated_session_reports(tmp_path: Path) -> None:

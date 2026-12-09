@@ -583,15 +583,17 @@ adds `--json /var/lib/loom/acceptance/<report>`, `--release <current release>`, 
 and copies `release.json` into `/var/lib/loom/acceptance/` (0644) for the driver's C0; it
 passes none of M3's other options, runs no m3-p, and exits with the driver's exit code (3:
 its plan refused). Reports: `m4-8b.json`, `m4-70b.json`, `m4-rehearse.json`,
-`m4-teardown.json`, `m4-plan-<phase>.json`; an `--only` run writes its own,
+`m4-teardown-money.json`, `m4-teardown.json`, `m4-plan-<phase>.json`,
+`m4-c18-look-<phase>.json`; an `--only` run writes its own,
 `m4-<phase>-only-<items>.json` (`--only c19` on the 8B: `m4-8b-only-c19.json`), so a partial
 rerun never replaces the full session's report, and an earlier report of the same name is
 moved aside to `<name>.<its mtime, UTC>.json` first, never overwritten. A driver container
 left `created` (compose could not start it) is removed. Refused (exit 2, nothing started):
 `-h`/`--help`, `--external` (the laptop's C3 mode), `--json`, `--release`, `--domain` or
-`--elastic-ip` after `--`; no subcommand (`plan`, `rehearse`, `run`, `teardown`) or a
-`run`/`plan` without `--phase 8b|70b`; an `--only` that is not a list of item names;
-`rehearse` outside serving mode m3 and `run --phase P` outside mode m4-P; an m4 mode with
+`--elastic-ip` after `--`; no subcommand (`plan`, `rehearse`, `run`, `teardown-money`,
+`teardown`, `verdict`, `c18-look`) or a `run`/`plan` without `--phase 8b|70b`; an `--only`
+that is not a list of item names; `rehearse` outside serving mode m3, `run --phase P`
+outside mode m4-P and `teardown-money` outside the m4 modes; an m4 mode with
 no `elastic_ip` in the site parameter; a driver container still running; `--p4-release`
 (m3's). The prepared request sets C10 sends (P13) are in `/var/lib/loom/acceptance/requests/`
 (`chat-sharegpt-8b.jsonl`, `fixed-1k-1k-70b.jsonl`, `sets.json` with their provenance, and
@@ -1046,12 +1048,13 @@ recorded (the 8B of 2026-12-04) takes the balance at M4's start from the report 
 session that set it, moved-aside ones included; when none holds it, its MANUAL answer also
 needs `m4_start_balance_usd` (the serving balance at `m4-start.json`'s `started_at`, from
 RunPod's billing history). `teardown` in an m4 mode exits 1 by design (it checks the mode
-m3): switch, then run it again. Run the last `teardown` after the 70B: `verdict` takes
-only a teardown whose C18 came after both sessions' and whose window starts at M4's
-baseline. M4 passes only when `loom_deploy acceptance --driver m4 -- verdict` exits 0 (any
+m3): run `teardown-money` first, switch, then run `teardown` (below). Run the last teardown
+after the 70B: `verdict` takes only a teardown whose C18 came after both sessions', whose
+window starts at M4's baseline, and which holds the money step's record and a passed late
+re-read. M4 passes only when `loom_deploy acceptance --driver m4 -- verdict` exits 0 (any
 mode; report `m4-verdict.json`).
 
-**C18's money and the console look** (spec §4 C18, §9 Q14: the user's D4-D7 of
+**C18's money and the console look** (spec §4 C18, §9 Q16: the user's D4-D7 of
 2026-12-09). The operator gives no balance: the driver reads it, with RunPod's per-pod bill,
 from the poolmgr container (`m4_billing_ops`), at C0 and at C18. C0 takes the balance only
 settled against M4's baseline, else it refuses ($0 spent). At C18, after the MANUAL half
@@ -1068,36 +1071,71 @@ answers about one month back only (its `metadata.query.startTime`; the driver se
 start), so a window that starts earlier than that cannot settle: C0 refuses and C18
 fails, never passes (M4's baseline of 2026-12-05 leaves that bound in early January).
 
-The look (the user's D7, "when the page shows the session's UTC day"): C18's
-`look_needed` names the whole UTC days to look at (every day in which RunPod billed the
-window's pods), `not_before` (the last of those days' end, plus the page's stated hour of
-lag, "Billing data is 1 hour behind"; never before the money half settled) and `hours`,
-RunPod's bill per UTC hour for the hours it billed the window's pods in. From
-`not_before` on, open the serving account's Billing Explorer (its days are UTC days; on
-2026-12-09 the page did not offer the session's UTC day while the browser's local date
-was the day before), check that its Daily rows include those days, read the Hourly Summary
-Total of each hour in `hours` (the page labels hours in local time), look for a
-data-transfer line, then run
+The look (the user's D8 of 2026-12-09, "When the page shows the hours", spec §9 Q17):
+C18's `look_needed` names `hours` (each UTC hour in which RunPod's per-pod records hold an
+amount for the window's pods, with RunPod's bill for that hour, every pod), `not_before`
+(the settled read: never look before the money half settled) and `from`/`to` (the first of
+those hours and the end of the last). The look may be the operator's own read of the
+console in the user's Chrome (the user, 2026-12-09, "Yes, for all M4 checks
+(Recommended)"); the answer says who looked. From `not_before` on, open the serving
+account's Billing Explorer, Hourly, Summary (the page labels hours in local time; give them
+in UTC), list the hourly rows it shows, look for a data-transfer line, then run
 
 ```sh
 loom_deploy acceptance --driver m4 -- c18-look --phase 8b   # or 70b, teardown
 ```
 
 and answer its MANUAL step `manual/<phase>-c18-look.json` within 300 s:
-`{"looked_by": "<who>", "looked_at": "<UTC>", "shown_from": "<UTC start of the first row
-the page listed>", "shown_to": "<UTC end of the last row the page listed>",
-"hour_totals": {"<UTC hour start>": "<the page's Total, as shown>", ...},
-"data_transfer_line": false|true, "note": "<what the page showed>"}`. `shown_from` and
-`shown_to` are rows the page listed (Daily: UTC days), never the date picker's range: a
-`shown_to` after `looked_at` is no look. It rewrites `m4-<phase>.json`: C18 FAIL when a
-data-transfer line was seen; PASS when none was, the look was made from `not_before` on,
-its rows cover those days, and each quoted Total equals `hours` within $0.001 (the page
-shows three decimals); otherwise still `PENDING`: too early or the rows short ("not
-made"), a Total that differs ("mismatch": an unexplained charge or a misread, never a
-pass), or an incomplete answer ("refused"); look again and run it again. Each look is
-kept in C18's `looks` and in `m4-c18-look-<phase>.json`. The teardown runs in mode m3,
-where the poolmgr container has no RunPod key: its C18 cannot read the balance and is
-NOT RUN until the user decides how the teardown reads it (spec §9 Q14).
+`{"looked_by": "<who>", "looked_at": "<UTC>", "hour_rows": {"<UTC hour start>": "<that
+hour's Total, as shown>", ...}, "data_transfer_line": false|true, "note": "<what the page
+showed>"}`. `hour_rows` are rows the page listed, never the date picker's range: a row for
+an hour that starts after `looked_at` refuses the answer. It rewrites `m4-<phase>.json`:
+PASS when every hour in `hours` is listed and each Total is within $0.001 of its bill (the
+page shows three decimals); FAIL when a data-transfer line was seen, or a Total is above
+its bill by more than $0.001 (a charge the bill does not explain); otherwise still
+`PENDING`: an hour missing, a Total below its bill by more than $0.001, or a look before
+`not_before` ("not made yet": the page has not shown those hours in full; look again
+later), or an incomplete answer ("refused"). Usually the page shows the hours 1 to 9 hours
+after the session. Each look is kept in C18's `looks` and in `m4-c18-look-<phase>.json`.
+
+**The teardown** (spec §3 step 5, §9 Q17: the user's D8 and D9 of 2026-12-09) is two runs.
+Right after the last session, while the box is still in its M4 mode (`loom-deploy` refuses
+it in m3), within 2 h of that session's last pod (a read after that bound never counts):
+
+```sh
+loom_deploy acceptance --driver m4 -- teardown-money
+```
+
+It stops the model, checks no live row, every terminated row marked, RunPod's pods and the
+lease prefix empty, then the settled money check for all of M4 from `m4-start.json`'s
+baseline (the same rule and limits as a session's C18); its report
+`m4-teardown-money.json` is the record. Then `loom_deploy apply --release $SHA --serving
+m3` and
+
+```sh
+loom_deploy acceptance --driver m4 -- teardown
+```
+
+which checks mode m3, no live row, every terminated row marked and the money step's record
+(it exists, of this release and M4 start, passed, made after the last pod row ended, no row
+created after it: a failed record is a FAIL, none or a stale one is NOT RUN), then asks the
+MANUAL half and ends `PENDING`. Then the look over the hours billed in M4's window
+(`c18-look --phase teardown`), and, at least 25 h after the last pod was gone
+(`late_needed.not_before` in the teardown's C18: the Global Volumes tab bills about a day
+late, plus the page's hour of lag), M4's late re-read:
+
+```sh
+loom_deploy acceptance --driver m4 -- c18-look --phase teardown --kind late
+```
+
+answered in `manual/teardown-c18-late.json`: `{"looked_by": "<who>", "looked_at": "<UTC>",
+"data_transfer_line": false|true, "global_volumes_usd": "<the Global Volumes tab's amounts
+in M4's window, summed, as shown; \"0\" when it lists none>", "balance_shown": "<the
+account balance as the page shows it, to the cent>", "note": "..."}`. It passes with no
+data-transfer line, no Global Volumes amount and the balance equal to the money step's
+settled balance to the cent; a line, an amount or a changed balance is a FAIL; before the
+25 h it is "not made yet". The teardown's C18 passes only when a look and the late re-read
+both passed (record `m4-c18-look-teardown-late.json`), and `verdict` checks both.
 
 **After M4** the box rests in `m3` (spec §3 step 4): `loom_deploy apply --release $SHA
 --serving m3`. `loom_deploy acceptance` (loom-m3-acceptance, which calls both models) is

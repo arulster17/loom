@@ -402,7 +402,7 @@ def box_ready(
     k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(GOOD_FLAGS)
     k.runner.scripts["list-pods"] = lambda args, stdin: "[]"
     k.runner.scripts["lease-check"] = lambda args, stdin: json.dumps(LEASE_OK)
-    FakeBilling(k, balance="23.5")  # §9 Q14: C0 reads the balance itself
+    FakeBilling(k, balance="23.5")  # §9 Q16: C0 reads the balance itself
     k.platform.orgs = [("org-old", "m4 acceptance 1a2b")]  # the driver's own tenant
     monkeypatch.setattr(m4, "fetch_text", lambda url: "\n".join(m4.GATEWAY_METRICS))
     ctx.args.release = RELEASE
@@ -699,7 +699,7 @@ def test_c0_takes_a_serving_balance_up_to_50(
 ) -> None:
     # The user's decision of 2026-12-04 (spec §9 Q8, P5): the balance may be up to $50, above
     # M4's open cap ($32.50 before the first session); it is a backstop, not the bound. The
-    # driver reads it (§9 Q14), the operator no longer types it.
+    # driver reads it (§9 Q16), the operator no longer types it.
     ctx, k = make_ctx(tmp_path, phase="8b")
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
     FakeBilling(k, balance=balance)
@@ -1204,7 +1204,7 @@ def test_c0_never_takes_a_later_sessions_balance_as_m4s_start(
     [
         (None, "lacks ['m4_start_balance_usd']"),
         ("23.5", None),  # nothing billed since M4's start: it settles
-        # §9 Q14: the operator's start balance must settle against RunPod's bill too.
+        # §9 Q16: the operator's start balance must settle against RunPod's bill too.
         ("40.00", "not settled"),
         ("10.00", "not settled"),
         ("60", "m4_start_balance_usd"),

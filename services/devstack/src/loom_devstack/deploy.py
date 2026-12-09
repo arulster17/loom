@@ -157,11 +157,12 @@ S3_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
 # M4's driver (docs/phase1-m4-spec.md §7): its subcommands and phases, as `--driver m4` reads
 # the words after `--`.
-M4_COMMANDS = ("plan", "rehearse", "run", "teardown", "verdict", "c18-look")
+M4_COMMANDS = ("plan", "rehearse", "run", "teardown-money", "teardown", "verdict", "c18-look")
 M4_PHASES = ("8b", "70b")
-# `c18-look --phase P` (C18's later console look, spec §4 C18, §9 Q14): the report it
-# completes, the teardown's too.
+# `c18-look --phase P` (C18's later console look, spec §4 C18, §9 Q16 and Q17): the report
+# it completes, the teardown's too; `--kind late` (M4's late re-read) the teardown's only.
 M4_LOOK_PHASES = ("8b", "70b", "teardown")
+M4_LOOK_KINDS = ("look", "late")
 # A prepared request set's file name (P13): `manifest.json`, `chat-sharegpt-8b.jsonl`, ...
 REQUEST_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -2709,24 +2710,28 @@ class M4Args:
     """What `--driver m4` reads from loom-m4-acceptance's arguments (the words after `--`):
     the subcommand, the phase (`run` and `plan`) and the `--only` items (lower case)."""
 
-    def __init__(self, command: str, phase: str | None, only: list[str] | None) -> None:
+    def __init__(
+        self, command: str, phase: str | None, only: list[str] | None, kind: str = "look"
+    ) -> None:
         self.command = command
         self.phase = phase
         self.only = only
+        self.kind = kind
 
     def report(self) -> str:
         """The report's file name (docs/phase1-m4-spec.md §7): `run --phase P` writes
         `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse`, `teardown` and
         `verdict` `m4-<command>.json`; an `--only` run adds `-only-<items>`, so a partial
         rerun never lands on the full session's report. `c18-look --phase P` writes the
-        record of one look, `m4-c18-look-P.json` (it rewrites `m4-P.json` itself, which is
-        therefore never moved aside)."""
+        record of one look, `m4-c18-look-P.json` (`m4-c18-look-teardown-late.json` for
+        `--kind late`; it rewrites `m4-P.json` itself, which is therefore never moved
+        aside). `teardown-money` writes `m4-teardown-money.json`."""
         if self.command == "run":
             stem = f"m4-{self.phase}"
         elif self.command == "plan":
             stem = f"m4-plan-{self.phase}"
         elif self.command == "c18-look":
-            stem = f"m4-c18-look-{self.phase}"
+            stem = f"m4-c18-look-{self.phase}" + ("-late" if self.kind == "late" else "")
         else:
             stem = f"m4-{self.command}"
         if self.only:
@@ -2743,6 +2748,7 @@ def m4_args(extra: Sequence[str]) -> M4Args:
     command: str | None = None
     phase: str | None = None
     only: str | None = None
+    kind: str | None = None
     skip = False
     for i, word in enumerate(extra):
         if skip:
@@ -2767,9 +2773,11 @@ def m4_args(extra: Sequence[str]) -> M4Args:
                     "sessions keep the acceptance directory (m4-start.json, the one-driver "
                     "lock) and go through the public URL (docs/phase1-m4-spec.md §3)"
                 )
-        if word in ("--phase", "--only") and i + 1 < len(extra):
+        if word in ("--phase", "--only", "--kind") and i + 1 < len(extra):
             if word == "--phase":
                 phase = extra[i + 1]
+            elif word == "--kind":
+                kind = extra[i + 1]
             else:
                 only = extra[i + 1]
             skip = True
@@ -2777,6 +2785,8 @@ def m4_args(extra: Sequence[str]) -> M4Args:
             phase = word.split("=", 1)[1]
         elif word.startswith("--only="):
             only = word.split("=", 1)[1]
+        elif word.startswith("--kind="):
+            kind = word.split("=", 1)[1]
         elif command is None and not word.startswith("-"):
             command = word
     if command not in M4_COMMANDS:
@@ -2797,8 +2807,41 @@ def m4_args(extra: Sequence[str]) -> M4Args:
     if command == "c18-look":
         if phase not in M4_LOOK_PHASES or items:
             raise Refused(f"c18-look needs --phase {'|'.join(M4_LOOK_PHASES)} after --, no --only")
-        return M4Args(command, phase, None)
+        if kind is None:
+            kind = "look"
+        if kind not in M4_LOOK_KINDS or (kind == "late" and phase != "teardown"):
+            raise Refused(
+                "c18-look takes --kind look, or --kind late with --phase teardown (M4's late"
+                " re-read)"
+            )
+        return M4Args(command, phase, None, kind)
+    if kind is not None:
+        raise Refused("--kind is c18-look's option only")
     return M4Args(command, None, items)
+
+
+def m4_mode_refusal(command: str, phase: str | None, mode: str | None) -> str | None:
+    """Why `loom-deploy acceptance --driver m4` refuses `command` in serving mode `mode`
+    (None: it runs). `rehearse` only in m3 (the mock backend, free), `run --phase P` only in
+    m4-P, `teardown-money` only in an M4 mode (C18's money step reads the balance with the
+    manager's RunPod key, which only the M4 modes hold; spec §9 Q17); `plan`, `teardown`,
+    `verdict` and `c18-look` in any mode (the teardown checks the mode m3 itself)."""
+    if command == "teardown-money":
+        modes = tuple(f"m4-{p}" for p in M4_PHASES)
+        if mode in modes:
+            return None
+        return (
+            f"loom-m4-acceptance teardown-money runs in an M4 mode ({', '.join(modes)}), before"
+            f" the switch to m3; the box runs {mode} (docs/phase1-m4-spec.md §9 Q17)"
+        )
+    need = {"rehearse": "m3", "run": f"m4-{phase}"}.get(command)
+    if need is not None and mode != need:
+        return (
+            f"loom-m4-acceptance {command}{f' --phase {phase}' if phase else ''} runs "
+            f"in the serving mode {need}, the box runs {mode}: apply --serving {need} first "
+            "(docs/phase1-m4-spec.md §3)"
+        )
+    return None
 
 
 def m4_driver_args(extra: Sequence[str], report: str, site_args: Sequence[str]) -> list[str]:
@@ -2866,12 +2909,12 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
     `--elastic-ip` (`m4_site_args`); `release.json` is copied into the acceptance directory
     (0644) for the driver's C0. None of M3's options, no m3-p. An earlier report of the same
     name is moved aside first (`move_aside`). Refused (exit 2) while another driver's
-    container runs, and for a phase the serving mode does not serve: `rehearse` only in mode
-    m3 (the mock backend, free), `run --phase P` only in mode m4-P (`plan`, `teardown` and
-    `verdict` in any mode). Exits with the driver's exit code (1: an item failed or a stop;
-    3: its plan refused; 4: incomplete, an item NOT RUN or missing, which never passes;
-    `teardown` in mode m4 exits 1 by design), 1 when it did not start or its code cannot be
-    read."""
+    container runs, and for a phase the serving mode does not serve (`m4_mode_refusal`:
+    `rehearse` only in mode m3, `run --phase P` only in mode m4-P, `teardown-money` only in
+    an M4 mode; `plan`, `teardown`, `verdict` and `c18-look` in any mode). Exits with the
+    driver's exit code (1: an item failed or a stop; 3: its plan refused; 4: incomplete, an
+    item NOT RUN, PENDING or missing, which never passes; `teardown` in mode m4 exits 1 by
+    design), 1 when it did not start or its code cannot be read."""
     paths = Paths()
     word = help_word(extra)
     if word is not None:
@@ -2897,13 +2940,9 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
         say("failed: no current release recorded (release.json): apply one first")
         return 1
     mode = recorded_serving(rec)
-    need = {"rehearse": "m3", "run": f"m4-{phase}"}.get(command)
-    if need is not None and mode != need:
-        say(
-            f"refused: loom-m4-acceptance {command}{f' --phase {phase}' if phase else ''} runs "
-            f"in the serving mode {need}, the box runs {mode}: apply --serving {need} first "
-            "(docs/phase1-m4-spec.md §3)"
-        )
+    why = m4_mode_refusal(command, phase, mode)
+    if why is not None:
+        say(f"refused: {why}")
         return 2
     try:
         site_args = m4_site_args(rec, mode or DEFAULT_SERVING)

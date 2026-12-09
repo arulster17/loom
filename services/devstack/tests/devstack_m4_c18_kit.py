@@ -1,5 +1,5 @@
 """A fake of `m4_billing_ops billing-read` for `loom-m4-acceptance`'s tests (C0's and
-C18's settled balance, docs/phase1-m4-spec.md §4, §9 Q14): the serving balance and
+C18's settled balance, docs/phase1-m4-spec.md §4, §9 Q16): the serving balance and
 RunPod's per-pod bill as the piped script prints them (floats as their exact text).
 
 Not a test module (no `test_` prefix).

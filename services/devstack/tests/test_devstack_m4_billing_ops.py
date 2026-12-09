@@ -1,5 +1,5 @@
 """`m4_billing_ops`, the script `loom-m4-acceptance` pipes into the poolmgr container for
-C0's and C18's settled balance (docs/phase1-m4-spec.md §4, §9 Q14), run here as the
+C0's and C18's settled balance (docs/phase1-m4-spec.md §4, §9 Q16), run here as the
 container runs it (`python -` with `M4_DATA` in the program text) through the real
 `RunpodApi` behind `httpx.MockTransport`. No network, no RunPod; the key never reaches
 stdout, and RunPod's numbers keep their exact text.

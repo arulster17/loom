@@ -14,8 +14,10 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
         --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
         # one --fp8-smoke/--fp8-smoke-usd pair per smoke run that got a pod, the failed
         # one too (at most 2); a run that only waited for stock is not given
-    loom-m4-acceptance teardown                  # C18's automated half
-    loom-m4-acceptance c18-look --phase 8b|70b|teardown  # C18's later console look
+    loom-m4-acceptance teardown-money            # C18's money step, in the M4 mode (§9 Q17)
+    loom-m4-acceptance teardown                  # C18 in mode m3, after the switch
+    loom-m4-acceptance c18-look --phase 8b|70b|teardown [--kind look|late]
+        # C18's later console look; `--kind late`: the teardown's late re-read (§9 Q17)
     loom-m4-acceptance verdict                   # M4's verdict from the reports (no spend)
     loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
     loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> \\
@@ -28,8 +30,10 @@ higher cap; the reaper's tail sets the estimate on both models, so fewer steps c
 it: stop and go to the user); 4 incomplete: nothing failed, but an item was NOT RUN (a
 MANUAL step's timeout, C19 left mid-rollover, C3 without the other-IP host's report) or is
 missing (an `--only` run): that never passes (§9 Q11, the user's rule of 2026-12-05).
-`teardown` in mode m4 exits 1 by design (C18 checks the mode m3); run it again after the
-switch. M4 passes only when `verdict` exits 0 (§3, §7).
+The teardown is two runs (§9 Q17, D9): `teardown-money` while the box is still in an M4
+mode (the money step; refused by `loom-deploy` in mode m3), then `teardown` after the switch
+(`teardown` in mode m4 exits 1 by design: C18 checks the mode m3). M4 passes only when
+`verdict` exits 0 (§3, §7).
 
 `run` also needs `--elastic-ip` (`loom-deploy acceptance --driver m4` passes it) and waits
 at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
@@ -728,9 +732,10 @@ def report_items_problems(doc: dict[str, Any], phase: str) -> tuple[list[str], l
         if st in ("NOT RUN", "N/A"):
             incomplete.append(f"{name} {st}")
         elif st == PENDING:
+            late = " and `--kind late`, M4's late re-read" if phase == "teardown" else ""
             incomplete.append(
                 f"{name} {st} (its verdict waits for the console look: `loom-m4-acceptance"
-                f" c18-look --phase {phase}`)"
+                f" c18-look --phase {phase}`{late})"
             )
         else:
             fails.append(f"{name} {st}")
@@ -999,7 +1004,7 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
                 Decimal(str(answer["m4_start_balance_usd"])),
                 "the operator (RunPod's billing history at M4's start)",
             )
-        # §4 C0, §9 Q14 (rule 6): the driver reads the serving balance itself, settled
+        # §4 C0, §9 Q16 (rule 6): the driver reads the serving balance itself, settled
         # against M4's baseline (the operator no longer types it).
         baseline: tuple[Decimal, dt.datetime] | None = None
         if start.balance_baseline_usd is not None and start.balance_baseline_at is not None:
@@ -1097,7 +1102,7 @@ def manual_confirmation(
     serving account has auto-pay and auto-reload off and no top-up since its $50 funding
     (P5: else the $50 bound is per session, not for M4), and before the 70B that P11 is
     live and the FP8 smoke passed. The balance is not asked: the driver reads it, settled
-    (`m4_c18.c0_balance`, §9 Q14). `ask_start_balance`: M4 started with no balance recorded
+    (`m4_c18.c0_balance`, §9 Q16). `ask_start_balance`: M4 started with no balance recorded
     and no report holds it, so the operator also gives the balance at M4's start (C18's
     teardown baseline, at most $50; `check_balance` then needs it at least today's balance,
     and the settled read checks it against RunPod's bill). Refused on a timeout or a wrong
@@ -1360,9 +1365,10 @@ def run_session(
     The stop runs only once the session has woken something (`ctx.woke`, set before the
     first step's work): a C0 that refuses, or a signal before the first step, stops no
     model this session did not wake (a live row C0 found belongs to someone else; the
-    operator runs `teardown`). On a signal stop the exit path must fit the container's
-    stop grace (720 s, §7): the settle after the fallback is shorter (`SIGNAL_SETTLE_S`),
-    the report is saved right after the stop, and C18 is left to `teardown`."""
+    operator runs `teardown-money`). On a signal stop the exit path must fit the
+    container's stop grace (720 s, §7): the settle after the fallback is shorter
+    (`SIGNAL_SETTLE_S`), the report is saved right after the stop, and C18 is left to
+    `teardown-money` and `teardown`."""
     ctx.args.selected = tuple(selected)
     reason = "end"
     try:
@@ -1419,7 +1425,8 @@ def run_session(
                 "c18",
                 lambda c, r: _not_run(
                     "a signal stop: the container's stop grace leaves no time for C18;"
-                    " run `loom-m4-acceptance teardown`"
+                    " run `loom-m4-acceptance teardown-money` in this mode (it stops the"
+                    " model, checks RunPod and M4's money), then `teardown` in mode m3"
                 ),
             )
         elif c0_passed:
@@ -1531,7 +1538,7 @@ def box_ctx(args: argparse.Namespace, phase: str) -> SessionCtx:
         flags = json.loads(poolmgr.module("m4_pod_ops", "preflight"))
         text = poolmgr.cat(flags["serving_yaml"])
         serving = ServingConfig.model_validate(yaml.safe_load(text))
-    if phase == "teardown" and serving is not None:
+    if phase in m4_c18.TEARDOWNS and serving is not None:
         model = sorted(serving.models)[0]
     acceptance_dir = Path(args.acceptance_dir)
     report = M4Report(phase, model)
@@ -1778,22 +1785,28 @@ def _session(args: argparse.Namespace, phase: str, table: ItemTable | None) -> i
     return ctx.report.exit_code
 
 
-def cmd_teardown(args: argparse.Namespace, table: ItemTable | None = None) -> int:
+def cmd_teardown(
+    args: argparse.Namespace, table: ItemTable | None = None, phase: str = "teardown"
+) -> int:
+    """`teardown` (mode m3) and `teardown-money` (an M4 mode, before the switch: C18's
+    money step for all of M4, §9 Q17): the stop, then C18 (`m4_c18.c18` picks the half by
+    the phase). One driver at a time."""
     try:
         with session_lock(Path(args.acceptance_dir)):
-            return _teardown(args, table)
+            return _teardown(args, table, phase)
     except SessionLocked as e:
         say(f"refused: {e}")
         return 1
 
 
-def _teardown(args: argparse.Namespace, table: ItemTable | None) -> int:
-    ctx = box_ctx(args, "teardown")
-    path = report_path(args, "teardown")
+def _teardown(args: argparse.Namespace, table: ItemTable | None, phase: str) -> int:
+    ctx = box_ctx(args, phase)
+    ctx.report.release = args.release  # the money step's record is checked against it
+    path = report_path(args, phase)
     restore = install_signals(ctx)
     try:
         ctx.stopping = True
-        ctx.report.stopping = ctx.stop_and_wait("teardown")
+        ctx.report.stopping = ctx.stop_and_wait(phase)
         run_item(ctx, "c18", (table or default_table()).items["c18"])
     finally:
         restore()
@@ -1896,7 +1909,10 @@ def m4_verdict(
         start = M4Start()
     td = docs["teardown"]
     if td is None:
-        incomplete.append("no m4-teardown.json: run `loom-m4-acceptance teardown` in mode m3")
+        incomplete.append(
+            "no m4-teardown.json: run `loom-m4-acceptance teardown-money` in the M4 mode, then"
+            " `teardown` in mode m3 (§9 Q17)"
+        )
     else:
         t_fails, t_incomplete = report_items_problems(td, "teardown")
         fails += [f"m4-teardown.json: {x}" for x in t_fails]
@@ -1907,6 +1923,8 @@ def m4_verdict(
         if td.get("driver") != "loom-m4-acceptance" or td.get("phase") != "teardown":
             fails.append("m4-teardown.json is not loom-m4-acceptance's teardown report")
         incomplete += teardown_order_problems(c18.get("numbers") or {}, docs, start)
+        if c18.get("status") != "FAIL":  # D8, D9 (§9 Q17): named parts of the teardown
+            incomplete += m4_c18.late_problems(c18.get("numbers") or {})
     if start.started_at is None:
         incomplete.append(f"no {START_FILE} with M4's start")
     if not (start.fp8_smoke_passed and start.fp8_smoke_runs):
@@ -1942,16 +1960,19 @@ def cmd_verdict(args: argparse.Namespace) -> int:
 
 
 def cmd_c18_look(args: argparse.Namespace, clock: Any = None) -> int:
-    """`c18-look --phase P` (§4 C18, §9 Q14, the user's D7): C18 of `m4-P.json` is
-    PENDING; the operator looks at the serving account's billing page once it can show
-    the window's UTC days whole (`look_needed` in C18's numbers: not before `not_before`)
-    and answers the MANUAL step `manual/P-c18-look.json` (300 s), quoting the hourly
-    Totals it names. The answer is judged (`m4_c18.judge_look`) and the report
-    rewritten: C18 PASS (no data-transfer line), FAIL (one), or still PENDING (too early,
-    the page did not list those days, a Total differs from RunPod's per-pod bill, or the
-    answer was incomplete: look again later). Every
-    look is kept in C18's `looks`. Exits with the report's code (0 passed, 1 failed, 4
-    incomplete); 2 when the report has no PENDING C18. One driver at a time."""
+    """`c18-look --phase P [--kind look|late]` (§4 C18, §9 Q17, the user's D7 and D8): C18
+    of `m4-P.json` is PENDING; the operator looks at the serving account's billing page
+    once the money half has settled (`look_needed`: from `not_before` on) and answers the
+    MANUAL step `manual/P-c18-look.json` (300 s), listing the hourly rows the page showed.
+    The answer is judged (`m4_c18.judge_look`) and the report rewritten: C18 PASS (every
+    billed hour listed, each Total within $0.001 of RunPod's bill, no data-transfer line),
+    FAIL (a data-transfer line, or a Total above the bill by more than $0.001), or still
+    PENDING ("not made yet": too early, an hour missing or a Total below the bill;
+    "refused": an incomplete answer; look again later). `--kind late` (the teardown only):
+    M4's late re-read, `manual/teardown-c18-late.json`, judged by `m4_c18.judge_late`; the
+    teardown's C18 passes only when a look and the late re-read both passed. Every look is
+    kept in C18's `looks` or `late_reads`. Exits with the report's code (0 passed, 1
+    failed, 4 incomplete); 2 when the report cannot take the look. One driver at a time."""
     from loom_devstack.m4_session import SystemClock
 
     try:
@@ -1969,18 +1990,21 @@ def _c18_look(args: argparse.Namespace, clock: Any) -> int:
     if doc is None:
         say(f"refused: no {path.name} to take the look")
         return 2
+    kind = getattr(args, "kind", "look")
     try:
-        prompt = m4_c18.look_prompt(doc)
+        prompt = m4_c18.look_prompt(doc, kind)
     except m4_c18.LookRefused as e:
         say(f"refused: {path.name}: {e}")
         return 2
+    name = m4_c18.LATE if kind == "late" else m4_c18.LOOK
     answer = m4_c18.wait_look(
-        clock, acc / "manual" / f"{args.phase}-{m4_c18.LOOK}.json", prompt, args.manual_timeout_s
+        clock, acc / "manual" / f"{args.phase}-{name}.json", prompt, args.manual_timeout_s
     )
     record: dict[str, Any] = {
         "driver": "loom-m4-acceptance",
         "command": "c18-look",
         "phase": args.phase,
+        "kind": kind,
         "report": path.name,
         "judged_at": clock.now().isoformat(),
         "answer": answer,
@@ -1990,7 +2014,7 @@ def _c18_look(args: argparse.Namespace, clock: Any) -> int:
         say(f"no answer within {args.manual_timeout_s:.0f} s: C18 stays PENDING")
         code = 4
     else:
-        record["outcome"] = m4_c18.apply_look(doc, answer, clock.now())
+        record["outcome"] = m4_c18.apply_look(doc, answer, clock.now(), kind)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, indent=2, default=str))
         tmp.replace(path)
@@ -2125,15 +2149,29 @@ def parser() -> argparse.ArgumentParser:
         help="70B: that run's reported cost, in the same order as --fp8-smoke",
     )
     _box_options(run)
-    td = sub.add_parser("teardown", help="C18's automated half", allow_abbrev=False)
+    tm = sub.add_parser(
+        "teardown-money",
+        help="C18's money step for all of M4, in the M4 mode before the switch to m3 (§9 Q17)",
+        allow_abbrev=False,
+    )
+    _box_options(tm)
+    td = sub.add_parser(
+        "teardown", help="C18 in mode m3, after `teardown-money` and the switch", allow_abbrev=False
+    )
     _box_options(td)
     lk = sub.add_parser(
         "c18-look",
-        help="C18's console look, made once the billing page shows the window's UTC days:"
-        " its answer writes C18's verdict into m4-<phase>.json (§4 C18, §9 Q14)",
+        help="C18's console look, made once the billing page lists the hours RunPod billed:"
+        " its answer writes C18's verdict into m4-<phase>.json (§4 C18, §9 Q17)",
         allow_abbrev=False,
     )
     lk.add_argument("--phase", choices=("8b", "70b", "teardown"), required=True)
+    lk.add_argument(
+        "--kind",
+        choices=m4_c18.KINDS,
+        default="look",
+        help="look (default), or late: the teardown's late re-read, 25 h after M4's last pod",
+    )
     _box_options(lk)
     vd = sub.add_parser(
         "verdict",
@@ -2176,6 +2214,8 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
     resolve_defaults(args)
     if args.command == "teardown":
         sys.exit(cmd_teardown(args, table))
+    if args.command == "teardown-money":
+        sys.exit(cmd_teardown(args, table, m4_c18.MONEY_PHASE))
     if args.command == "verdict":
         sys.exit(cmd_verdict(args))
     if args.command == "c18-look":
