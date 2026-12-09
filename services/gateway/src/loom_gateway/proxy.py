@@ -728,20 +728,16 @@ def error_response(error: ApiError, headers: dict[str, str]) -> Response:
 class StreamResponse(Response):
     """SSE pass-through billed for what the engine sent (contracts §9 "Stream reading").
 
-    `_read` takes the engine's events as fast as they come (every event of one network
-    read in one pass), records each one's usage (`received`, what is billed) and queues
-    it; a writer (`_pump`) hands the queue to the client. The writer is a task started
-    eagerly by the reader when it queues an event and no writer is running: its sends
-    run at once, in the reader's turn of the event loop, for as long as they do not have
-    to wait, and it ends when the queue is empty. A send that has to wait (uvicorn waits
-    for the transport to drain before it writes) suspends only the writer, and the reader
-    goes on. A client that stops reading therefore never slows the reader: once the
-    queue would hold more than LOOM_STREAM_BACKLOG_BYTES while the engine is still
-    sending, the stream is cut (`client_too_slow`), which closes the upstream and so
-    stops the engine. A send cancelled while waiting wrote nothing: the writer drops an
-    event from the queue only once its send has returned, and the trailing writes resend
-    it. It notices a client disconnect while waiting (uvicorn's `send` silently drops
-    data after one) and always settles.
+    Two tasks: `_read` takes the engine's events as fast as they come (every event of
+    one network read in one pass), records each one's usage (`received`, what is
+    billed) and queues it; `_write` hands the queue to the client. A client that stops
+    reading therefore never slows the reader: once the queue would hold more than
+    LOOM_STREAM_BACKLOG_BYTES while the engine is still sending, the stream is cut
+    (`client_too_slow`), which closes the upstream and so stops the engine. uvicorn's
+    `send` waits for the transport to drain before it writes, so a send cancelled while
+    waiting wrote nothing: the writer drops an event from the queue only once its send
+    has returned, and the trailing writes resend it. It notices a client disconnect
+    while waiting (uvicorn's `send` silently drops data after one) and always settles.
 
     `raw_body` is the upstream's byte iterator that `payloads` parses. Once the reader
     has read [DONE], the rest of `raw_body` (the end of the HTTP/1.1 body) is read in the
@@ -792,12 +788,7 @@ class StreamResponse(Response):
         self.backlog: deque[tuple[Processed, int]] = deque()
         self.backlog_bytes = 0
         self.received_bytes = 0  # bytes of the events read, as queued for the client
-        # The writer: the client's `send` (set while the response runs), the running
-        # `_pump` task if any, and the outcome of the writes: a result once [DONE] was
-        # sent, the exception of a send that failed.
-        self._send: Send | None = None
-        self._pump_task: asyncio.Task[None] | None = None
-        self._written: asyncio.Future[None] | None = None
+        self._queued = asyncio.Event()
         self.done_received = False  # the engine's [DONE] was read
         self.done_sent = False  # [DONE] is being sent to the client: the stream completed
         self.engine_error = False
@@ -828,20 +819,20 @@ class StreamResponse(Response):
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         read: asyncio.Task[None] | None = None
+        write: asyncio.Task[None] | None = None
         watch: asyncio.Task[None] | None = None
         abort: asyncio.Task[bool] | None = None
-        written = self._written = asyncio.get_running_loop().create_future()
         self.started = True
         try:
             await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
-            self._send = send
             read = asyncio.create_task(self._read())
+            write = asyncio.create_task(self._write(send))
             watch = asyncio.create_task(_wait_disconnect(receive))
             abort = asyncio.create_task(self._abort.wait())
             remaining = self.ctx.t0 + self.proxy.settings.request_timeout_s - time.perf_counter()
             try:
                 async with asyncio.timeout(max(remaining, 0.001)):
-                    pending: set[asyncio.Future[Any]] = {read, written, watch, abort}
+                    pending: set[asyncio.Task[Any]] = {read, write, watch, abort}
                     while True:
                         done, pending = await asyncio.wait(
                             pending, return_when=asyncio.FIRST_COMPLETED
@@ -854,14 +845,11 @@ class StreamResponse(Response):
             except TimeoutError:
                 self._end("timeout")
         finally:
-            self._send = None  # no writer starts from here on
-            write_error = (
-                written.exception() if written.done() and not written.cancelled() else None
-            )
             completed = (
-                written.done()
-                and not written.cancelled()
-                and write_error is None
+                write is not None
+                and write.done()
+                and not write.cancelled()
+                and write.exception() is None
                 and self.done_sent
             )
             if not completed:
@@ -869,18 +857,15 @@ class StreamResponse(Response):
                     self.client_gone = True
                 elif abort is not None and abort.done():
                     self._end("shutdown")
-                elif self.lost is None and not (_failed(read) or write_error is not None):
+                elif self.lost is None and not (_failed(read) or _failed(write)):
                     self.client_gone = True  # cancelled from outside
             for t in (read, watch, abort):
                 if t is not None:
                     t.cancel()
-            pump = self._pump_task
-            if pump is not None and not completed:
-                pump.cancel()  # the trailing writes resend what it had not sent
-            tasks = [t for t in (read, pump, watch, abort) if t]
-            results: list[Any] = list(await asyncio.gather(*tasks, return_exceptions=True))
-            if write_error is not None:
-                results.append(write_error)
+            if write is not None and not completed:
+                write.cancel()  # the trailing writes resend what it had not sent
+            tasks = [t for t in (read, write, watch, abort) if t]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
             for r in results:
                 if isinstance(r, Exception):
                     self._end("upstream_lost")
@@ -898,7 +883,7 @@ class StreamResponse(Response):
             finally:
                 self._drop_backlog()
 
-    # ------------------------------------------------------------ the reader and the writer
+    # ------------------------------------------------------------ the two tasks
 
     async def _read(self) -> None:
         """Read the engine's events until [DONE], the end of the upstream or the cut."""
@@ -929,9 +914,7 @@ class StreamResponse(Response):
                     if p.done:
                         self.done_received = True
                         self._start_drain()
-                        self._kick()
                         return
-                    self._kick()
                     if self.backlog_bytes > limit:
                         # Events read in one burst (one network read holds several) are
                         # not a slow client: let the writer take what the transport
@@ -990,44 +973,23 @@ class StreamResponse(Response):
             )
             self.drain = None
 
-    def _kick(self) -> None:
-        """Start a writer for the queue unless one is running (or the response is over).
-        It starts eagerly: its sends run now, until one has to wait or the queue is
-        empty."""
-        pump = self._pump_task
-        if pump is not None and not pump.done():
-            return
-        written = self._written
-        if self._send is None or written is None or written.done():
-            return
-        self._pump_task = asyncio.Task(
-            self._pump(self._send, written), loop=written.get_loop(), eager_start=True
-        )
-
-    async def _pump(self, send: Send, written: asyncio.Future[None]) -> None:
-        """Send the queued events to the client, up to and including [DONE], and end when
-        the queue is empty. A send that fails ends the stream through `written` (the
-        writer's outcome), never by raising."""
-        try:
-            while self.backlog:
-                p, _ = self.backlog[0]
-                if p.done:
-                    # Settle before the client sees [DONE]: the usage event exists once it has.
-                    self.done_sent = True
-                    await shielded(self._settle())
-                    await send(
-                        {"type": "http.response.body", "body": DONE_EVENT, "more_body": True}
-                    )
-                    self._pop()
-                    if not written.done():
-                        written.set_result(None)
-                    return
-                if p.out is not None:
-                    await send({"type": "http.response.body", "body": p.out, "more_body": True})
-                self._sent()
-        except Exception as e:
-            if not written.done():
-                written.set_exception(e)
+    async def _write(self, send: Send) -> None:
+        """Send the queued events to the client, up to and including [DONE]."""
+        while True:
+            while not self.backlog:
+                self._queued.clear()
+                await self._queued.wait()
+            p, _ = self.backlog[0]
+            if p.done:
+                # Settle before the client sees [DONE]: the usage event exists once it has.
+                self.done_sent = True
+                await shielded(self._settle())
+                await send({"type": "http.response.body", "body": DONE_EVENT, "more_body": True})
+                self._pop()
+                return
+            if p.out is not None:
+                await send({"type": "http.response.body", "body": p.out, "more_body": True})
+            self._sent()
 
     def _queue(self, p: Processed) -> None:
         size = len(p.out) if p.out is not None and not p.done else 0
@@ -1035,6 +997,7 @@ class StreamResponse(Response):
         self.backlog_bytes += size
         self.received_bytes += size
         self.proxy.metrics.stream_backlog.inc(size)
+        self._queued.set()
 
     def _pop(self) -> Processed:
         p, size = self.backlog.popleft()

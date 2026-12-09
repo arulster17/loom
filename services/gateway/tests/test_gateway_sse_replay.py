@@ -7,9 +7,8 @@ many ways, through the gateway's code and through `gateway_sse_reference` (the S
 as it was before the fast paths, kept verbatim), and compared: the payloads split out of
 the bytes, each event's rewrite for the client (bytes), its usage, flags and choice
 indices, the usage billed after every prefix of the stream, and, through a whole
-`StreamResponse`, the bytes the client gets and the usage event settled. The writer
-change (sends start in the reader's turn of the loop) is checked through
-`StreamResponse` with fakes; every wait is on an event or a queue, bounded by `WAIT_S`.
+`StreamResponse`, the bytes the client gets and the usage event settled (with fakes;
+every wait is on an event or a queue, bounded by `WAIT_S`).
 """
 
 from __future__ import annotations
@@ -656,51 +655,11 @@ async def test_stream_bytes_and_bill_are_the_reference(
     assert event.cost_micros == cost_micros(PRICE, *want_counts)
 
 
-async def test_the_send_happens_in_the_readers_turn() -> None:
-    """The writer runs eagerly: an event read is with the client before any other task
-    runs (before the fast paths, the writer task ran later in the loop, behind the tasks
-    already queued, such as this test's)."""
-    limiter = FakeLimiter()
-    proxy = Proxy(GatewaySettings(), limiter, FakeRouter(), None, GatewayMetrics())  # type: ignore[arg-type]
-    ctx = _ctx(True, False)
-    events = _text_stream(["a", "b", "c"])  # role, a, b, c, the usage chunk, [DONE]
-    upstream = Upstream([], end=False)
-    body = upstream.body()
-    resp = StreamResponse(
-        proxy,
-        ctx,
-        ctx.pool.replicas[0],
-        upstream,  # type: ignore[arg-type]
-        sse.sse_payloads(body),
-        events[0][6:-2],
-        raw_body=body,
-    )
-    client = Client()
-    task = asyncio.create_task(resp({"type": "http"}, client.receive, client.send))
-    try:
-        for n, e in enumerate(events[1:-1], 1):
-            upstream.changed.clear()
-            upstream.queue.put_nowait(e)
-            async with asyncio.timeout(WAIT_S):
-                await upstream.changed.wait()
-            # `changed` is set as the reader takes the read, and this task runs right
-            # after the reader's turn: the event (and every one before it) is sent.
-            assert len(client.bodies) == n + 1
-        upstream.queue.put_nowait(events[-1])
-        upstream.queue.put_nowait(None)
-        async with asyncio.timeout(WAIT_S):
-            await task
-        assert (await _expected(events, True, False))[0] == b"".join(client.bodies)
-    finally:
-        task.cancel()
-        await proxy.close_drains()
-
-
 async def test_a_failed_client_write_ends_the_stream_as_upstream_lost(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A send that raises (not a disconnect: uvicorn's send drops data silently after
-    one) ends the stream as a failed writer task did before: logged, `upstream_lost`,
+    one) ends the stream as a failed writer task does: logged, `upstream_lost`,
     billed what was received, the client not counted as gone, the upstream closed."""
     caplog.set_level(logging.ERROR, logger="loom_gateway.request")
     events = _text_stream(["a", "b", "c", "d"], final=False, done=False)
