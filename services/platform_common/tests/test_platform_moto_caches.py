@@ -12,6 +12,18 @@ plugin's base-AMI setting: with it, an EC2 region backend holds exactly moto's b
 list; without it, the per-region lists too. A second tree misuses moto (a mock stopped
 with `remove_data=False`, a mock never stopped): with the plugin the run fails and names
 both tests, in one process and through an xdist worker; without it the run passes.
+
+A third tree checks the plugin's shared botocore model data: tests each in their own
+`mock_aws()` create ec2 clients. With the plugin, a later mock's client wraps the very
+dict that an earlier mock's client parsed (held alive by the earlier test, so a second
+parse would be another object), while each botocore session still has its own
+`Loader`, and nothing that the first test configured (credentials, region, retries,
+endpoint URL, event handlers on its session and client) reaches the later client; a
+loader whose search paths a test changed parses its own copy, and s3's model and the
+endpoint data, which botocore changes in place, stay per session. Without the plugin,
+every mock parses the model again. In one process the run also shows botocore's own
+loader factory put back at exit. A tree whose test changes a shared model fails the run
+naming it, and a tree that never uses boto3 shows the plugin does not import botocore.
 """
 
 from __future__ import annotations
@@ -342,6 +354,204 @@ def test_without_the_plugin_the_misuse_goes_unseen(tmp_path: Path) -> None:
     outcomes, proc = run_tree(tmp_path, MISUSE)
     assert set(outcomes.values()) == {"PASSED"}, proc.stdout
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+LOADERS = {
+    "conftest.py": """
+import atexit
+import sys
+
+
+def _report():
+    session = sys.modules.get("botocore.session")
+    loaders = sys.modules.get("botocore.loaders")
+    restored = session is not None and session.create_loader is loaders.create_loader
+    print(f"LOADER FACTORY RESTORED: {restored}")
+
+
+atexit.register(_report)
+""",
+    "test_1_loaders.py": """
+import boto3
+from botocore.config import Config
+from moto import mock_aws
+
+FIRST = {}
+SECOND = {}
+
+
+def model_of(client):
+    # The dict that the client's loader parsed from ec2's service-2.json.
+    return client.meta.service_model._service_description
+
+
+def loader_of(session):
+    return session._session.get_component("data_loader")
+
+
+def test_first_mock_configures_its_session_and_client():
+    calls = FIRST["calls"] = []
+    with mock_aws():
+        boto3.setup_default_session(
+            aws_access_key_id="AKIDFIRST",
+            aws_secret_access_key="first-secret",
+            region_name="eu-west-1",
+        )
+        session = boto3.DEFAULT_SESSION
+        session.events.register("before-call.ec2", lambda **kw: calls.append("session"))
+        client = boto3.client("ec2", region_name="us-east-1")
+        client.meta.events.register("before-call.ec2", lambda **kw: calls.append("client"))
+        client.describe_regions()
+        assert sorted(calls) == ["client", "session"]
+        FIRST["model"] = model_of(client)
+        FIRST["loader"] = loader_of(session)
+        configured = boto3.Session(
+            aws_access_key_id="AKIDFIRST",
+            aws_secret_access_key="first-secret",
+            region_name="eu-west-1",
+        ).client(
+            "ec2",
+            config=Config(retries={"max_attempts": 7, "mode": "standard"}),
+            endpoint_url="http://first.invalid",
+        )
+        # What the first test configured took effect there.
+        assert session.get_credentials().access_key == "AKIDFIRST"
+        assert configured.meta.region_name == "eu-west-1"
+        assert configured.meta.endpoint_url == "http://first.invalid"
+        FIRST["retries"] = configured.meta.config.retries
+        FIRST["configured model"] = model_of(configured)
+
+
+def test_two_sessions_in_one_mock_share_the_model():
+    assert FIRST["configured model"] is FIRST["model"]
+
+
+def test_second_mock_sees_nothing_the_first_configured():
+    calls = FIRST["calls"]
+    before = list(calls)
+    with mock_aws():
+        client = boto3.client("ec2")
+        client.describe_regions()
+        assert calls == before  # neither handler of the first test ran
+        assert client.meta.region_name == "us-east-1"
+        assert client.meta.endpoint_url == "https://ec2.us-east-1.amazonaws.com"
+        assert client.meta.config.retries != FIRST["retries"]
+        assert boto3.DEFAULT_SESSION.get_credentials().access_key != "AKIDFIRST"
+        assert boto3.DEFAULT_SESSION.region_name == "us-east-1"
+        SECOND["model"] = model_of(client)
+        SECOND["loader"] = loader_of(boto3.DEFAULT_SESSION)
+
+
+def test_the_second_mock_reused_the_first_mocks_parsed_model():
+    assert SECOND["loader"] is not FIRST["loader"]  # a Loader per session, as before
+    assert SECOND["model"] is FIRST["model"]
+
+
+def test_a_loader_with_another_search_path_parses_its_own(tmp_path):
+    with mock_aws():
+        session = boto3.Session(region_name="us-east-1")
+        loader_of(session).search_paths.insert(0, str(tmp_path))
+        model = model_of(session.client("ec2"))
+    assert model is not FIRST["model"]
+    assert model == FIRST["model"]
+
+
+def test_after_it_default_sessions_still_share():
+    with mock_aws():
+        assert model_of(boto3.client("ec2")) is FIRST["model"]
+
+
+def endpoint_data(session):
+    return session._session._get_internal_component("endpoint_resolver")._endpoint_data
+
+
+def test_data_botocore_changes_in_place_stays_per_session():
+    # botocore rewrites s3's operations at their first call and merges defaults into the
+    # endpoint entries it resolves: those must not reach another session.
+    with mock_aws():
+        first, second = boto3.Session(), boto3.Session()
+        s3 = first.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket="loom-shared-loader")
+        s3.put_object(Bucket="loom-shared-loader", Key="k", Body=b"x")
+        other = second.client("s3", region_name="us-east-1")
+        assert model_of(other) is not model_of(s3)
+        put = model_of(other)["operations"]["PutObject"]["http"]
+        assert put["requestUri"] == "/{Bucket}/{Key+}" and "authPath" not in put
+        assert endpoint_data(second) is not endpoint_data(first)
+        ec2 = first.client("ec2", region_name="us-east-1")
+        assert model_of(second.client("ec2", region_name="us-east-1")) is model_of(ec2)
+""",
+}
+
+# A test that changes the shared parsed data in place.
+CHANGES_DATA = {
+    "test_1_changes_data.py": """
+import boto3
+from moto import mock_aws
+
+
+def test_changes_a_parsed_model():
+    with mock_aws():
+        model = boto3.client("ec2").meta.service_model._service_description
+        model["metadata"]["loomChanged"] = True
+
+
+def test_after_it():
+    pass
+""",
+}
+
+# The loader tree's tests that fail without the plugin: every mock parses again.
+PARSED_AGAIN = {
+    "test_1_loaders.py::test_two_sessions_in_one_mock_share_the_model",
+    "test_1_loaders.py::test_the_second_mock_reused_the_first_mocks_parsed_model",
+    "test_1_loaders.py::test_after_it_default_sessions_still_share",
+    "test_1_loaders.py::test_data_botocore_changes_in_place_stays_per_session",
+}
+
+NO_BOTO = {
+    "test_1_no_boto.py": """
+import sys
+
+
+def test_the_plugin_did_not_import_botocore():
+    assert "botocore" not in sys.modules
+""",
+}
+
+
+@pytest.mark.parametrize("xdist", [False, True], ids=["one process", "xdist worker"])
+def test_later_mocks_reuse_the_parsed_model_and_nothing_else(tmp_path: Path, xdist: bool) -> None:
+    outcomes, proc = run_tree(tmp_path, LOADERS, PLUGIN, xdist=xdist)
+    assert set(outcomes.values()) == {"PASSED"}, proc.stdout + proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    if not xdist:  # the controller never imports botocore; the worker's exit is not shown
+        assert "LOADER FACTORY RESTORED: True" in proc.stdout, proc.stdout
+
+
+def test_without_the_plugin_every_mock_parses_the_model_again(tmp_path: Path) -> None:
+    # The control: the same tree as the suite ran before the plugin shared the data.
+    outcomes, proc = run_tree(tmp_path, LOADERS)
+    failed = {test for test, outcome in outcomes.items() if outcome != "PASSED"}
+    assert failed == PARSED_AGAIN, proc.stdout
+    assert "LOADER FACTORY RESTORED: True" in proc.stdout, proc.stdout
+
+
+def test_shared_data_changed_in_place_fails_the_run_naming_it(tmp_path: Path) -> None:
+    outcomes, proc = run_tree(tmp_path, CHANGES_DATA, PLUGIN)
+    assert set(outcomes.values()) == {"PASSED"}, proc.stdout
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    out = " ".join(proc.stdout.split())
+    assert (
+        "ERROR botocore's parsed data that this plugin shares between sessions was changed"
+        " in place after it was loaded (("
+    ) in out, proc.stdout
+    assert "('load_service_model', 'ec2', " in out, proc.stdout
+
+
+def test_the_plugin_does_not_import_botocore(tmp_path: Path) -> None:
+    outcomes, proc = run_tree(tmp_path, NO_BOTO, PLUGIN)
+    assert set(outcomes.values()) == {"PASSED"}, proc.stdout + proc.stderr
 
 
 def test_the_repo_loads_the_plugin_in_every_pytest_run() -> None:
