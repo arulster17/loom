@@ -27,6 +27,17 @@ active across tests (a module-scoped `with mock_aws(): yield`) keeps its caches.
 dropped backends are reference cycles (their objects point back to them) and go at the
 next ordinary collection; this plugin never calls the garbage collector.
 
+Two cases stop the clearing, and each fails the run rather than letting the heap grow
+unseen: a mock still started at the end of the session (one started and never stopped:
+nothing was cleared after it), and moto still holding backends after a test with no mock
+started (a mock stopped with `remove_data=False`, or a backend used outside a mock: its
+data is meant to outlive the mock, so the caches are not cleared then). Each is found
+after a test's teardown or at the end of the session (after the session fixtures'
+teardown), printed in the terminal summary naming the test, and turns an exit status of
+0 into 1; it never raises in `pytest_sessionfinish`, which would skip the other
+plugins' session finish (the session fixtures' teardown, the JUnit file, the summary).
+An xdist worker passes what it found to the controller, which reports it.
+
 The clearing imports nothing from moto: in a process that never imported moto it does
 nothing.
 If moto renames or uncaches either method, clearing raises a RuntimeError naming it, so
@@ -65,6 +76,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Generator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +88,21 @@ CACHES = (
     ("moto.ec2.models.subnets", "Subnet", "_base_avail_ip_iterator"),
 )
 
+
+WORKEROUTPUT_KEY = "loom_testing_moto_problems"
+
+
+@dataclass
+class State:
+    # The first test after whose teardown a mock was still started, while one stays so.
+    started_since: str | None = None
+    # (test, services): after the test, no mock was started but moto held these backends.
+    kept: list[tuple[str, list[str]]] = field(default_factory=list)
+    # What this process found, and in an xdist controller what every worker found.
+    problems: list[str] = field(default_factory=list)
+
+
+STATE = pytest.StashKey[State]()
 
 AMIS_ENV = "MOTO_AMIS_PATH"
 # Set to the same path as MOTO_AMIS_PATH when this plugin set it, so a process that
@@ -104,6 +131,11 @@ def base_amis_json() -> bytes | None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    config.stash[STATE] = State()
+    _use_base_amis(config)
+
+
+def _use_base_amis(config: pytest.Config) -> None:
     env = os.environ
     if env.get(AMIS_ENV) and env.get(AMIS_ENV) != env.get(OWN_AMIS_ENV):
         return  # the user's own AMI file
@@ -142,21 +174,38 @@ def _cache(module: Any, cls_name: str, method: str) -> Any:
     return fn
 
 
-def clear_moto_caches() -> bool:
-    """Clear the caches if moto is imported and no mock is active; True if it cleared."""
+def registered_backends() -> list[str]:
+    """The services whose backends moto holds now (its registry, which every mock stop
+    with `remove_data=True` empties); moto must be imported."""
+    base = sys.modules["moto.core.base_backend"]
+    instances = getattr(getattr(base, "BackendDict", None), "_instances", None)
+    if not isinstance(instances, list):
+        raise RuntimeError(
+            "moto changed: moto.core.base_backend.BackendDict._instances is no longer a "
+            "list; update loom_platform.testing_moto (issues #74, #86)"
+        )
+    return sorted({str(getattr(b, "service_name", "?")) for b in instances})
+
+
+def clear_moto_caches() -> str:
+    """Clear the caches if moto is imported, no mock is started and moto holds no
+    backend. Returns what it found: "no moto", "mock started", "data kept" (no mock
+    started, but backends registered) or "cleared"."""
     models = sys.modules.get("moto.core.models")
     if models is None:
-        return False
+        return "no moto"
     mock = models.MockAWS
     # The lock moto's own start() and stop() take: no mock starts while this runs.
     with mock._mock_init_lock:
         if mock._nested_count:
-            return False
+            return "mock started"
+        if registered_backends():
+            return "data kept"
         for module_name, cls_name, method in CACHES:
             module = sys.modules.get(module_name)
             if module is not None:
                 _cache(module, cls_name, method).cache_clear()
-    return True
+    return "cleared"
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -166,4 +215,74 @@ def pytest_runtest_teardown(
     try:
         return (yield)
     finally:
-        clear_moto_caches()
+        _after_test(item)
+
+
+def _after_test(item: pytest.Item) -> None:
+    found = clear_moto_caches()
+    state = item.config.stash.get(STATE, None)
+    if state is None:
+        return
+    if found == "mock started":
+        state.started_since = state.started_since or item.nodeid
+    else:
+        state.started_since = None
+    if found == "data kept":
+        state.kept.append((item.nodeid, registered_backends()))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    # trylast: after the runner's own session finish, which tears down session fixtures.
+    config = session.config
+    state = config.stash.get(STATE, None)
+    if state is None:
+        return
+    models = sys.modules.get("moto.core.models")
+    started = models.MockAWS._nested_count if models is not None else 0
+    if started:
+        since = (
+            f"since the teardown of {state.started_since}"
+            if state.started_since
+            else "started after the last test's teardown"
+        )
+        state.problems.append(
+            f"a mock_aws() was still started at the end of the session ({started} started, "
+            f"{since}): moto's caches were not cleared after it, so every EC2 backend used "
+            "since stayed alive; stop every mock that is started"
+        )
+    if state.kept:
+        test, services = state.kept[0]
+        more = f" and after {len(state.kept) - 1} later tests" if len(state.kept) > 1 else ""
+        state.problems.append(
+            f"after {test}{more}, no mock_aws() was started but moto still held its "
+            f"{', '.join(services)} backends (a mock stopped with remove_data=False, or a "
+            "backend used outside a mock): moto's caches were not cleared then"
+        )
+    workeroutput = getattr(config, "workeroutput", None)
+    if workeroutput is not None:  # an xdist worker: the controller reports it
+        worker = config.workerinput.get("workerid", "?")  # type: ignore[attr-defined]
+        workeroutput[WORKEROUTPUT_KEY] = json.dumps([f"{worker}: {p}" for p in state.problems])
+        return
+    if state.problems and session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: Any) -> None:
+    state = node.config.stash.get(STATE, None)
+    raw = (getattr(node, "workeroutput", None) or {}).get(WORKEROUTPUT_KEY)
+    if state is not None and raw:
+        state.problems.extend(json.loads(raw))
+
+
+def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
+    state = config.stash.get(STATE, None)
+    if hasattr(config, "workerinput") or state is None or not state.problems:
+        return
+    terminalreporter.write_sep(
+        "=", "loom_platform.testing_moto: moto's caches not cleared (issues #74, #86)", red=True
+    )
+    for problem in state.problems:
+        terminalreporter.write_line(f"ERROR {problem}", red=True)
+    terminalreporter.write_line("The run fails for this: an exit status of 0 becomes 1.", red=True)
