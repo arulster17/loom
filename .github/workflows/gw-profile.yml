@@ -1,0 +1,102 @@
+# Gateway profile under C10's load shape (measurement only; scripts/gw_profile). Runs only
+# by hand, or on a pull request that changes the harness or this file, so it never slows
+# the normal CI. Each setting is one job on an arm64 runner (the box, a t4g.medium, is
+# arm64): the gateway, a stand-in pod behind the real pod proxy, TLS Redis with
+# deploy/redis.conf, Postgres; py-spy and a loop-lag recorder on the gateway. Results are
+# the artifacts `gw-profile-<setting>` and each job's summary.
+name: gw-profile
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/gw_profile/**"
+      - ".github/workflows/gw-profile.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # pin: the box's processes on CPUs 0-1 (its 2 vCPUs), the pod, Postgres and
+          # py-spy on 2-3. burn: a share of one CPU spent beside them (the box's pool
+          # manager, billing, web and Prometheus). spy: py-spy on the gateway.
+          - { setting: unpinned, pin: "", spy: "1", burn: "0" }
+          - { setting: pinned, pin: "1", spy: "1", burn: "0" }
+          - { setting: pinned-burn, pin: "1", spy: "1", burn: "0.25" }
+          - { setting: pinned-nospy, pin: "1", spy: "", burn: "0" }
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: loom
+          POSTGRES_PASSWORD: loom
+          POSTGRES_DB: loom
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U loom" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      SETTING: ${{ matrix.setting }}
+      PIN: ${{ matrix.pin }}
+      SPY: ${{ matrix.spy }}
+      BURN: ${{ matrix.burn }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv sync --frozen
+      - name: py-spy (a tool, never a project dependency)
+        if: matrix.spy != ''
+        run: |
+          uv tool install py-spy
+          echo "SPY_BIN=$(uv tool dir --bin)/py-spy" >> "$GITHUB_ENV"
+      - name: Certificates, TLS Redis (deploy/redis.conf), Postgres placement
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          uv run python scripts/gw_profile/gwp_run.py prepare --dir "$RUNNER_TEMP/gwp"
+          cpus=()
+          if [ -n "$PIN" ]; then cpus=(--cpuset-cpus 0,1); fi
+          docker run -d --name gwp-redis --network host "${cpus[@]}" \
+            -v "$RUNNER_TEMP/gwp/redis:/run/loom/secrets/redis:ro" \
+            -v "$PWD/deploy/redis.conf:/usr/local/etc/redis/redis.conf:ro" \
+            --tmpfs /data \
+            redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe \
+            redis-server /usr/local/etc/redis/redis.conf
+          ok=""
+          for _ in $(seq 1 60); do
+            if docker exec gwp-redis sh -c 'REDISCLI_AUTH="$(cat /run/loom/secrets/redis/password)" redis-cli --tls --cacert /run/loom/secrets/redis/ca.crt -h 127.0.0.1 ping' | grep -q PONG; then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then docker logs gwp-redis; exit 1; fi
+          if [ -n "$PIN" ]; then docker update --cpuset-cpus 2,3 "$PG_ID"; fi
+          nproc; uname -m; lscpu | head -20
+      - name: Profile
+        run: |
+          args=(--dir "$RUNNER_TEMP/gwp" --out "$RUNNER_TEMP/out/$SETTING" --setting "$SETTING"
+                --pg-url postgresql://loom:loom@127.0.0.1:5432/loom_gwp --redis-port 6379
+                --burn "$BURN" --netem-ms 17)
+          if [ -n "$PIN" ]; then args+=(--pin); fi
+          if [ -n "$SPY" ]; then args+=(--spy "$SPY_BIN"); fi
+          uv run python scripts/gw_profile/gwp_run.py run "${args[@]}"
+      - name: Analyse
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out/$SETTING"
+          docker logs gwp-redis > "$RUNNER_TEMP/out/$SETTING/redis.log" 2>&1 || true
+          sudo chmod -R a+r "$RUNNER_TEMP/out/$SETTING" || true
+          uv run python scripts/gw_profile/gwp_analyze.py "$RUNNER_TEMP/out/$SETTING" \
+            --json "$RUNNER_TEMP/out/$SETTING/summary.json" \
+            --md "$RUNNER_TEMP/out/$SETTING/summary.md" > /dev/null
+          cat "$RUNNER_TEMP/out/$SETTING/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gw-profile-${{ matrix.setting }}
+          path: ${{ runner.temp }}/out/${{ matrix.setting }}
+          retention-days: 30
