@@ -308,12 +308,22 @@ def markdown(doc: dict[str, Any]) -> str:
     lines += [
         f"- Kind: **{info['kind']}**",
         f"- Candidate: {info.get('candidate_sha')} ({info.get('candidate_desc')})",
-        f"- Base: {info.get('base_sha')} (ref `{info.get('base_ref')}`)",
+        f"- Base: {info.get('base_sha')} (ref `{info.get('base_ref')}`: "
+        f"{info.get('base_how') or '?'})",
         f"- Harness (scripts/gw_profile) from: {info.get('candidate_sha')}",
         f"- Event: {info.get('event')}; run {info.get('run_url')}",
+        f"- Runner CPU (lscpu, /proc/cpuinfo): {info.get('runner_cpu_model_name') or '?'} "
+        f"(part {info.get('runner_cpu_part') or '?'})",
         f"- Order in this job: {', '.join(ORDER)}",
-        "",
     ]
+    gw_files = info.get("gateway_files_differ") or []
+    other = [f for f in info.get("installed_files_differ") or [] if f not in gw_files]
+    if gw_files:
+        lines.append(f"- Gateway files that differ ({len(gw_files)}): " + ", ".join(gw_files))
+    if other:
+        shown = ", ".join(other[:20]) + (f", and {len(other) - 20} more" if len(other) > 20 else "")
+        lines.append(f"- Other installed files that differ ({len(other)}): {shown}")
+    lines.append("")
     for setting, s in doc["settings"].items():
         cpu = s["cpu"]
         lines += [f"## {setting}", ""]

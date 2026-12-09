@@ -71,6 +71,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: cand
+          # A pull request's merge commit and its first parent (the base branch's commit
+          # GitHub merged the head into), so the base can be exactly that commit.
+          fetch-depth: 2
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Base tree (a second worktree of the same clone)
         env:
@@ -87,32 +90,57 @@ jobs:
           cand_sha="$(git rev-parse HEAD)"
           if [ "$ref" = self ]; then
             base_sha="$cand_sha"
+            how="the candidate itself (self)"
+          elif [ "$EVENT" = pull_request ] && [ "$ref" = "$PR_BASE" ]; then
+            # The merge commit's first parent, not a fresh fetch of the branch: the branch
+            # can move between GitHub making the merge commit and this step (it did in run
+            # 48292811743), and then the A/B would also measure the commits merged in between.
+            if [ "$(git rev-list --parents -n 1 HEAD | wc -w)" != 3 ]; then
+              echo "the pull request's checkout is not a merge commit with two parents" >&2
+              exit 1
+            fi
+            base_sha="$(git rev-parse HEAD^1)"
+            how="first parent of the pull request's merge commit ($ref as GitHub merged into it)"
           else
             git fetch --no-tags --depth 1 origin "$ref"
             base_sha="$(git rev-parse FETCH_HEAD)"
+            how="tip of $ref fetched at job time"
           fi
           git worktree add --detach "$BASE" "$base_sha"
           # What uv sync installs: the same in both trees means the gateways are the same.
           installed=(pyproject.toml uv.lock bench services)
+          # What the gateway process imports from the repo, plus its dependency pins.
+          gateway_paths=(pyproject.toml uv.lock services/gateway services/platform_common)
+          changed="$(git diff --name-only "$base_sha" "$cand_sha" -- "${installed[@]}")"
+          gw_changed="$(git diff --name-only "$base_sha" "$cand_sha" -- "${gateway_paths[@]}")"
           if [ "$base_sha" = "$cand_sha" ]; then
             kind="A/A: base and candidate are the same commit"
-          elif git diff --quiet "$base_sha" "$cand_sha" -- "${installed[@]}"; then
+          elif [ -z "$changed" ]; then
             kind="A/A in effect: the commits differ, but not in what uv sync installs (${installed[*]})"
+          elif [ -z "$gw_changed" ]; then
+            kind="A/A in effect for the gateway: $(printf '%s\n' "$changed" | wc -l) installed files differ, none in ${gateway_paths[*]}"
           else
-            n="$(git diff --name-only "$base_sha" "$cand_sha" -- "${installed[@]}" | wc -l)"
-            kind="A/B: the installed code differs in $n files"
+            kind="A/B: the gateway's code or pins differ in $(printf '%s\n' "$gw_changed" | wc -l) files"
           fi
           if [ "$EVENT" = pull_request ]; then
             desc="merge of PR head $PR_HEAD into $PR_BASE"
           else
             desc="dispatched ref $REF_NAME"
           fi
+          cpu_part="$(sed -n 's/^CPU part[[:space:]]*: *//p' /proc/cpuinfo | sort -u | tr '\n' ' ' | sed 's/ $//')"
+          cpu_name="$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | sort -u | tr '\n' ' ' | sed 's/ $//')"
           jq -n --arg kind "$kind" --arg cand "$cand_sha" --arg base "$base_sha" \
-            --arg ref "$ref" --arg desc "$desc" --arg pr_head "$PR_HEAD" --arg event "$EVENT" \
-            --arg run_url "$RUN_URL" --arg cand_dir "$CAND" --arg base_dir "$BASE" \
+            --arg ref "$ref" --arg how "$how" --arg desc "$desc" --arg pr_head "$PR_HEAD" \
+            --arg event "$EVENT" --arg run_url "$RUN_URL" --arg cand_dir "$CAND" \
+            --arg base_dir "$BASE" --arg changed "$changed" --arg gw_changed "$gw_changed" \
+            --arg cpu_part "$cpu_part" --arg cpu_name "$cpu_name" \
             '{kind: $kind, candidate_sha: $cand, base_sha: $base, base_ref: $ref,
-              candidate_desc: $desc, pr_head_sha: $pr_head, event: $event, run_url: $run_url,
-              candidate_dir: $cand_dir, base_dir: $base_dir}' > "$RUNNER_TEMP/ab-info.json"
+              base_how: $how, candidate_desc: $desc, pr_head_sha: $pr_head, event: $event,
+              run_url: $run_url, candidate_dir: $cand_dir, base_dir: $base_dir,
+              installed_files_differ: ($changed | split("\n") | map(select(. != ""))),
+              gateway_files_differ: ($gw_changed | split("\n") | map(select(. != ""))),
+              runner_cpu_part: $cpu_part, runner_cpu_model_name: $cpu_name}' \
+            > "$RUNNER_TEMP/ab-info.json"
           cat "$RUNNER_TEMP/ab-info.json"
           echo "CAND_SHA=$cand_sha" >> "$GITHUB_ENV"
           echo "BASE_SHA=$base_sha" >> "$GITHUB_ENV"

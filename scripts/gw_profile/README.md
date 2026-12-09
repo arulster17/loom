@@ -29,23 +29,40 @@ Across jobs the runners differ (Neoverse N2 or V3), and the gateway's own-time p
 - One job per setting: `pinned` (C10's rate) and `pinned-burn-2x` (twice C10's rate, a
   25% CPU burner beside the gateway). In both, the box's processes run on CPUs 0-1 and
   the pod, Postgres and py-spy on CPUs 2-3. Each job takes about an hour.
-- When base and candidate are the same commit, the summary says "A/A". When the commits
-  differ only outside what `uv sync` installs (`pyproject.toml`, `uv.lock`, `bench/`,
-  `services/`), it says "A/A in effect". Otherwise it says "A/B".
+- The summary's first lines say what was compared:
+  - "A/A": base and candidate are the same commit;
+  - "A/A in effect": the commits differ, but not in what `uv sync` installs
+    (`pyproject.toml`, `uv.lock`, `bench/`, `services/`);
+  - "A/A in effect for the gateway": installed files differ, but none of
+    `pyproject.toml`, `uv.lock`, `services/gateway/` or `services/platform_common/`
+    (what the gateway process loads from the repo, and its pins); the files are listed;
+  - "A/B": the gateway's code or pins differ; the files are listed.
 
 ### How to trigger a run
 
 - **A pull request** (draft is fine) whose diff touches `scripts/gw_profile/**`, this
-  workflow, `services/gateway/**` or `uv.lock` runs the A/B on every push, against the
-  ref in `scripts/gw_profile/ab_base.txt` (`main`). A branch created from
-  `gw-profile-c10` needs no change: open its pull request against `main` and push. The
-  candidate is the pull request's merge commit (its head merged into `main`), so the A/B
-  measures exactly the pull request's change.
-- **By hand**, once this workflow is on the default branch (GitHub dispatches only
-  workflows it finds there): `gh workflow run gw-profile.yml --ref <branch> -f mode=ab`
-  (base from `ab_base.txt`), add `-f base_ref=<branch, tag or commit>` for another base,
-  or `-f base_ref=self` for an A/A run of the branch against itself. `-f mode=profile`
-  runs the original single-gateway profile (six settings).
+  workflow, `services/gateway/**` or `uv.lock` runs the A/B on every push (both jobs,
+  about 50 minutes each, side by side).
+  - A branch created from `gw-profile-c10` needs no change: commit the gateway change,
+    push, and open a draft pull request against `main`
+    (`gh pr create --draft --base main`). Its diff against `main` contains
+    `scripts/gw_profile/**`, so the workflow runs.
+  - The candidate is the pull request's merge commit (the head merged into `main`).
+  - The base is `scripts/gw_profile/ab_base.txt` (`main`). When that names the pull
+    request's own base branch, the job uses the merge commit's first parent: the `main`
+    commit GitHub merged the head into. So candidate minus base is exactly the pull
+    request's change, even when `main` moves while the run starts. Another ref is fetched
+    at its tip when the job starts.
+- **Another runner for the same commit:** `gh run rerun <run id> --job <job id>` (job ids:
+  `gh run view <run id> --json jobs`). A re-run of a pull request's run uses the same
+  merge commit and the same workflow file. Use it to get a Neoverse N2 runner when a job
+  landed on another CPU, never to replace a valid result you did not like: every job's
+  result is reported.
+- **By hand**, only once this workflow is on the default branch (GitHub dispatches only
+  workflows it finds there; today it is not): `gh workflow run gw-profile.yml --ref
+  <branch> -f mode=ab` (base from `ab_base.txt`), add `-f base_ref=<branch, tag or
+  commit>` for another base, or `-f base_ref=self` for an A/A run of the branch against
+  itself. `-f mode=profile` runs the original single-gateway profile (six settings).
 - Without dispatch, an A/A run of a branch against itself: commit `self` into
   `ab_base.txt`, push, and put `main` back afterwards.
 
