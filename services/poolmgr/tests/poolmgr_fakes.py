@@ -48,7 +48,10 @@ Pieces
     `LOOM_MODEL`. Unless the engine is held (`hang`), a poll waits for the engine job to
     finish before answering, so a bootstrap costs exactly one `poll_s` of fake time
     whatever the real start-up speed;
-  - `serve_lease`: records `LEASE_EPOCH` and answers `loom-lease <epoch>`.
+  - `serve_lease`: records `LEASE_EPOCH` and answers `loom-lease <epoch>`;
+  - the pod-log fetch (`podlogs.FETCH_SCRIPT`, from a manager with `pod_log_archive`):
+    the pod's `log_files` as the script prints them, or per `behaviour.logs` an ssh
+    failure (`fail`) or nothing until `release_logs` (`hold`).
 
   Failure injection, per pod (`FakePod.behaviour`), per model for pods created from now
   on (`FakeServingExec.behaviour_for[model]`), or for every new pod
@@ -81,8 +84,10 @@ Fixture: `env` (import `env_fixture`, with `pg_url` and `redis_client` from
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
+import gzip
 import hashlib
 import itertools
 import json
@@ -122,7 +127,7 @@ from loom_platform.db import libpq_url
 from loom_platform.pool import WAKE_TTL_S, PoolState, Replica, get_pool, wake_key
 from loom_platform.serving import ServingConfig
 from loom_podproxy.proxy import PodProxy, ProxyConfig, ProxyFiles, reload
-from loom_poolmgr import scripts
+from loom_poolmgr import podlogs, scripts
 from loom_poolmgr.bootstrap import (
     LEASE_FILE,
     LEASE_POLL_S,
@@ -424,6 +429,10 @@ class PodBehaviour:
     # serve_engine launch calls that hang until their SSH timeout (that much fake time)
     # and then fail as ssh does (255); run_detached retries the launch.
     hung_launches: int = 0
+    # The pod-log fetch before a termination (M4 D2; only a manager with
+    # `pod_log_archive` sends it): ok (the pod's `log_files`), fail (ssh 255), or held
+    # until `FakeServingExec.release_logs`.
+    logs: Literal["ok", "fail", "hold"] = "ok"
 
 
 @dataclass
@@ -463,6 +472,11 @@ class FakePod:
     released: asyncio.Event = field(default_factory=asyncio.Event)
     proxy_sock: socket.socket | None = None
     engine_sock: socket.socket | None = None
+    # What the pod-log fetch finds (kind -> bytes) and the event a held fetch waits on.
+    log_files: dict[str, bytes] = field(
+        default_factory=lambda: {"engine": b"INFO engine up\n", "podstats": b'{"kind":"s"}\n'}
+    )
+    logs_released: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
     def model(self) -> str:
@@ -589,6 +603,10 @@ class FakeServingExec:
         pod.engine_held = mode == "hang"
         pod.released.set()
 
+    def release_logs(self, pod_id: str) -> None:
+        """Let a pod's held (`logs="hold"`) log fetch answer."""
+        self.pods[pod_id].logs_released.set()
+
     def kill_engine(self, pod_id: str) -> None:
         engine = self.pods[pod_id].engine
         assert engine is not None, "the pod has no engine"
@@ -678,6 +696,8 @@ class FakeServingExec:
             return await self._bootstrap(pod, head, files)
         if kind == "serve_lease":
             return self._lease(pod, head)
+        if kind == "pod_logs":
+            return await self._pod_logs(pod)
         self.protocol_errors.append(f"unexpected SSH call ({kind}): {head[:120]!r}")
         return ExecResult(2, "", "unexpected script\n")
 
@@ -685,6 +705,8 @@ class FakeServingExec:
     def _classify(script: str) -> tuple[str, str, dict[str, bytes]]:
         if script == SSH_PROBE:
             return "probe", script, {}
+        if script == podlogs.FETCH_SCRIPT:
+            return "pod_logs", script, {}
         # run_detached's own calls: launch starts `set -eu`; poll, collect and kill `d=`.
         if (
             script.startswith("set -eu\n")
@@ -757,6 +779,26 @@ class FakeServingExec:
         pod.pid = next(self._pids)
         pod.bootstraps.append("started")
         return ExecResult(0, f"loom-proxy started {pod.pid}\n", "")
+
+    # the pod-log fetch ------------------------------------------------------------
+
+    async def _pod_logs(self, pod: FakePod) -> ExecResult:
+        """`podlogs.FETCH_SCRIPT`'s answer: each of the pod's `log_files` as the script
+        prints it (one file per kind: no rotated `.1`), the other kinds missing."""
+        if pod.behaviour.logs == "hold":
+            await pod.logs_released.wait()
+        if pod.behaviour.logs == "fail":
+            return ExecResult(255, "", "ssh: connect to host: Connection timed out\n")
+        out = []
+        for f in podlogs.POD_FILES:
+            data = pod.log_files.get(f.kind)
+            if data is None or f.path.endswith(".1"):
+                out.append(f"loom-log-missing {f.kind} {f.path}\n")
+                continue
+            payload = base64.b64encode(gzip.compress(data)).decode()
+            out.append(f"loom-log {f.kind} {f.path} {len(data)}\n{payload}\n")
+        out.append("loom-log-end\n")
+        return ExecResult(0, "".join(out), "")
 
     # serve_lease -------------------------------------------------------------
 
@@ -1235,6 +1277,7 @@ class FakeServing:
         leases: LeaseRecords | None = None,
         listed_usd_per_hr: float | None = 1.0,
         gateway_cert_dir: Path | None = None,
+        pod_log_archive: Path | None = None,
     ) -> PoolManager:
         """A `PoolManager` on the fakes, with `self.pki` as it is now (a test may replace
         `pki` between managers: a restart with new CA files)."""
@@ -1258,6 +1301,7 @@ class FakeServing:
             sleep=self.clock.sleep,
             admin_queue=self.admin_queue,  # type: ignore[call-arg]  # spec §11; phase B adds it
             gateway_cert_dir=gateway_cert_dir,
+            pod_log_archive=pod_log_archive,
         )
         self.managers.append(manager)
         return manager

@@ -1,4 +1,4 @@
-"""Fakes for C10's tests (docs/phase1-m4-spec.md §4 C10, §5, §9 Q10, Q13): a prepared request
+"""Fakes for C10's tests (docs/phase1-m4-spec.md §4 C10, §5, §9 Q10, Q14): a prepared request
 set in the `loom-m4-requests/1` format, fakes of both paths' client program
 (`m4_c10_direct`: a repetition with its per-request rows, the preflight, the stop; the
 gateway path's as the driver's local process, the direct path's piped into the poolmgr

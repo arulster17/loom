@@ -887,3 +887,50 @@ def test_the_log_gives_c2_each_streamed_requests_first_byte_by_id() -> None:
     # without a first byte), never the drained one.
     assert out["requests"] == 2 and out["upstream_first_byte_ms"]["n"] == 1
     assert "req-in-1" not in json.dumps(out) and "drained" not in json.dumps(out)
+
+
+def test_the_gateways_loop_lag_lines_change_neither_the_split_nor_c2s_join() -> None:
+    """Since PR #111 (`loom_gateway.loop_lag`, M4 D2) the gateway's log holds an `event
+    loop lag` line every 10 s, inside every window C10 reads. It carries a `ts` and no
+    request fields: the split, (c)'s RTT samples and c2's join read the request lines
+    only, so with those lines mixed in they come out exactly as without them."""
+    t0 = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.UTC)
+    window = (t0, t0 + dt.timedelta(seconds=30))
+
+    def at(s: float) -> str:
+        return (t0 + dt.timedelta(seconds=s)).isoformat(timespec="milliseconds")
+
+    def request(at_s: float, rid: str) -> str:
+        return json.dumps({
+            "ts": at(at_s), "msg": "request", "model": "qwen3-8b", "stream": True,
+            "latency_ms": 1000.0, "request_id": rid, "upstream_first_byte_ms": 40.0 + at_s,
+            "upstream_min_rtt_us": 21000 + int(at_s), "upstream_new_connection": False,
+            "upstream_headers_ms": 30.0,
+        })  # fmt: skip
+
+    def loop_lag(at_s: float) -> str:
+        # The gateway's line as `loop_lag.LoopLag` logs it (fields at the top level).
+        return json.dumps({
+            "ts": at(at_s), "level": "INFO", "logger": "loom_gateway.loop_lag",
+            "msg": "event loop lag", "window_s": 10.0, "ticks": 99, "lag_p50_ms": 0.4,
+            "lag_p95_ms": 2.1, "lag_max_ms": 9.8, "lag_max_at": at(at_s - 3), "cpu_pct": 41.5,
+            "gc_collections": [12, 1, 0], "gc_ms": 3.2, "gc_max_ms": 1.1,
+        })  # fmt: skip
+
+    requests = [request(s, f"r{s:g}") for s in (4.0, 12.0, 23.0)]
+    mixed = [loop_lag(1.0), requests[0], loop_lag(11.0), requests[1], requests[2]]
+    mixed += [loop_lag(21.0), loop_lag(31.0)]
+
+    def read(lines: list[str]) -> tuple[dict[str, Any], dict[str, float], list[float]]:
+        sink: dict[str, float] = {}
+        rtt: list[float] = []
+        out = judge.gateway_log_split(
+            lines, model="qwen3-8b", stream=True, window=window, rtt_sink=rtt,
+            first_byte_sink=sink, settled_by=window[1] + dt.timedelta(seconds=30),
+        )  # fmt: skip
+        return out, sink, rtt
+
+    assert read(mixed) == read(requests)
+    out, sink, rtt = read(mixed)
+    assert out["requests"] == 3 and len(rtt) == 3
+    assert sink == {"r4": 44.0, "r12": 52.0, "r23": 63.0}

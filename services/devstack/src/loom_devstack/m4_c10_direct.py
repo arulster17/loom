@@ -1,4 +1,4 @@
-"""C10's load client, both paths (docs/phase1-m4-spec.md §5 "Load test", §9 Q10 and Q13): one
+"""C10's load client, both paths (docs/phase1-m4-spec.md §5 "Load test", §9 Q10 and Q14): one
 program, run as its own process for every repetition of either path, so both paths are
 measured by the same client with the same pacing, timing points and lag accounting (the
 user's decision D3, c3, 2026-12-09). `loom-m4-acceptance` pipes it on stdin:

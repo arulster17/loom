@@ -1,4 +1,4 @@
-"""C10 after the user's decision D3 (2026-12-09, docs/phase1-m4-spec.md §9 Q13): c3, the gateway
+"""C10 after the user's decision D3 (2026-12-09, docs/phase1-m4-spec.md §9 Q14): c3, the gateway
 path's load client is its own process running the same program as the direct path's
 (`m4_c10_direct`, as the driver's child: `Deps.local_module`); c2, the rule next to (b) on
 each request's time outside the pod round trip; and what C10 now stores: every request's

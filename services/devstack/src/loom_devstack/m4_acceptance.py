@@ -117,6 +117,7 @@ from loom_devstack.m4_session import (
     Timing,
     billed_micros,
     c5b_problems,
+    companion_join_s,
     expected_items,
     m4_to_date_micros,
     open_cap_micros,
@@ -1295,7 +1296,7 @@ def run_with_companions(ctx: SessionCtx, step: Step, table: ItemTable) -> None:
     finally:
         lead.done.set()
         for t in threads:
-            t.join(timeout=ctx.manual_timeout_s + 120)
+            t.join(timeout=companion_join_s(ctx.manual_timeout_s))
         for comp in step.companions:
             r = results.get(comp) or ctx.results.get(comp)
             if r is None:  # still running after the join's timeout

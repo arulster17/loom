@@ -6,13 +6,13 @@ C19 (docs/phase1-m4-spec.md §4, §5, §9 Q10).
   (`C10_ORDER`): through `http://gateway:8080/v1` from the `acceptance` container (the
   gateway path), and straight to the pod from the poolmgr container with the manager's
   client certificate (the direct path). Both paths' client is the same program,
-  `m4_c10_direct`, a process of its own per repetition (§9 Q13, c3): the driver's child
+  `m4_c10_direct`, a process of its own per repetition (§9 Q14, c3): the driver's child
   on the gateway path, piped into the poolmgr container on the direct path. Both keep
   their connections alive. Combined as the Lab combines them (bench's `log_mean_ci`) and
   judged by `m4_c10_judge`: the old rule of §9 Q3 on the gateway path (c), the direct
   path against the Lab with its raw RTT (a), the gateway path against the direct path +
   10 ms (b), each request's time outside the pod round trip, gateway within 10 ms of
-  direct at p95 (c2, §9 Q13), connection reuse per pair (r). §9 Q11 ("A miss is a
+  direct at p95 (c2, §9 Q14), connection reuse per pair (r). §9 Q11 ("A miss is a
   fail"): a product event (the gateway CPU-bound, restarted, reloading its certificate or
   not answering its metrics, the pod changed, gateway 5xx) or a rule missed on valid
   inputs is a miss and fails C10; an attempt whose test client fell behind, whose

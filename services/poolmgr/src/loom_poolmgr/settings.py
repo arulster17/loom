@@ -20,7 +20,8 @@
   pods' proxies at (127.0.0.1; any other value makes them listen on all interfaces);
 - `LOOM_POOLMGR_STATE_DIR`: where the manager keeps its per-pod SSH known_hosts files
   (and, in dev, a generated SSH key and CA; with `provider: local`, the pods' directories
-  in `pods/` and their archived proxy logs in `pod-logs/`); required outside dev
+  in `pods/`); the pods' archived logs in `pod-logs/` (`loom_poolmgr.podlogs`); required
+  outside dev
   (known_hosts must survive a restart), a temporary directory in dev when unset;
 - `LOOM_POOLMGR_ALLOW_CIDRS`: dev only, `provider: local` only: comma-separated CIDRs
   added to the local pods' proxy allowlist (compose: its network's fixed subnet, so the
