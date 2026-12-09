@@ -512,6 +512,13 @@ above:
    - No file ends with `found at the manager's start; the manager did not stop this
      proxy`: such a file (a manager killed before its shutdown finished) is kept and its
      lines are counted in step 4, but it is not complete.
+   - With the mock backend every archived pod log is a local pod's. The archive also
+     holds, from M4's decision D2 (2026-12-09) on, copies of a RunPod pod's files taken
+     over SSH while the pod ran (`<time>Z-<pod id>-m4-c9-proxy.log`, `-m4-c12-...`, and
+     the manager's before a termination, each ending with `... log fetched over SSH ...
+     not known to be complete`), and `-engine.log` files beside the proxy logs. Those are
+     not this step's logs: count their lines in step 4 when their time is in the window,
+     but never count one as a pod's one complete log here.
    A pod without its log, a file without its start line or the manager's last line
    (`proxy stopped; log archived by the manager`), or a missing control makes the proxy
    half not measured: B20 is then partly, never pass.
