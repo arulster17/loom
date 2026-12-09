@@ -1100,7 +1100,9 @@ after the session. Each look is kept in C18's `looks` and in `m4-c18-look-<phase
 
 **The teardown** (spec §3 step 5, §9 Q17: the user's D8 and D9 of 2026-12-09) is two runs.
 Right after the last session, while the box is still in its M4 mode (`loom-deploy` refuses
-it in m3), within 2 h of that session's last pod (a read after that bound never counts):
+it in m3), within 2 h of that session's last pod (a read after that bound never counts; a
+rehearsal's mock pods afterwards do not move the bound, which runs from the last pod RunPod
+can bill):
 
 ```sh
 loom_deploy acceptance --driver m4 -- teardown-money

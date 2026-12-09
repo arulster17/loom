@@ -34,7 +34,15 @@ from loom_devstack import deploy
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_c18 as c18m
 from loom_devstack.acceptance import AcceptanceError, ItemResult
-from loom_devstack.m4_session import PENDING, M4Report, M4Start, NotRun, Pending, SessionCtx
+from loom_devstack.m4_session import (
+    PENDING,
+    M4Report,
+    M4Start,
+    NotRun,
+    Pending,
+    PodRow,
+    SessionCtx,
+)
 
 D = Decimal
 GOOD_FLAGS = {
@@ -722,6 +730,73 @@ def test_teardown_money_has_the_same_2h_bound(tmp_path: Path) -> None:
     k.clock.sleep(7300)
     res = run_money(ctx, k)
     assert res.status == "FAIL" and "after the deadline" in res.notes[0], res.notes
+
+
+MOCK_ID = "local0123456789ab"  # `loom_poolmgr.local`'s pod ids: "local" + 12 hex digits
+
+
+def add_mock_row(k: Kit, ended_ago_s: float, *, pod_id: str = MOCK_ID, **over: Any) -> None:
+    """A mock-backend row (a rehearsal in mode m3), created 10 min before it ended."""
+    now = k.clock.now()
+    fields: dict[str, Any] = {"data_center": "local", **over}
+    k.platform.add_row(
+        pod_id,
+        price=None,
+        state="terminated",
+        created_at=now - dt.timedelta(seconds=ended_ago_s + 600),
+        terminated_at=now - dt.timedelta(seconds=ended_ago_s),
+        terminated_by="manager",
+        **fields,
+    )
+
+
+def test_mock_rows_are_known_by_either_mark() -> None:
+    def row(pod_id: str, data_center: str | None) -> PodRow:
+        return PodRow(id="r", model_id="m", state="terminated", created_at=T0, pod_id=pod_id,
+                      data_center=data_center)  # fmt: skip
+
+    assert c18m.mock_row(row(MOCK_ID, "local"))
+    assert c18m.mock_row(row(MOCK_ID, None)) and c18m.mock_row(row("abcd1234efgh56", "local"))
+    assert not c18m.mock_row(row("abcd1234efgh56", "US-TX-3"))
+    assert not c18m.mock_row(row("abcd1234efgh56", None))
+    assert not c18m.mock_row(row("localpod", "EU-RO-1"))  # not "local" + 12 hex digits
+
+
+@pytest.mark.parametrize("marks", [{}, {"data_center": None}, {"pod_id": "x0123456789abc"}])
+def test_teardown_money_bound_ignores_mock_rows_after_the_last_paid_pod(
+    tmp_path: Path, marks: dict[str, Any]
+) -> None:
+    """D6 (§9 Q16, Q17): the 2 h bound runs from the last pod RunPod can bill. A rehearsal
+    in mode m3 after it (free mock rows, ended 1 min before the money step) does not move
+    it: started more than 2 h after the paid pod, the money step still fails."""
+    ctx, k, _ = money_ctx(tmp_path)
+    paid_gone = ctx.clock.now()
+    k.clock.sleep(7300)
+    add_mock_row(k, 60, **marks)
+    res = run_money(ctx, k)
+    assert res.status == "FAIL" and "after the deadline" in res.notes[0], res.notes
+    money_rec = res.numbers["money"]
+    assert money_rec["last_pod_gone_at"] == paid_gone.isoformat()
+    assert money_rec["mock_rows"] == [marks.get("pod_id", MOCK_ID)]
+
+
+def test_teardown_money_with_mock_rows_in_the_window_still_passes_in_time(
+    tmp_path: Path,
+) -> None:
+    """A mock row earlier in M4's window (a rehearsal before a session) changes nothing."""
+    ctx, k, _ = money_ctx(tmp_path)
+    k.platform.add_row(
+        MOCK_ID,
+        price=None,
+        state="terminated",
+        created_at=BASE_AT + dt.timedelta(seconds=60),
+        terminated_at=BASE_AT + dt.timedelta(seconds=600),
+        terminated_by="manager",
+        data_center="local",
+    )
+    res = run_money(ctx, k)
+    assert res.status == "PASS", res.notes
+    assert res.numbers["money"]["mock_rows"] == [MOCK_ID]
 
 
 def test_teardown_money_fails_on_a_lease_record_left(tmp_path: Path) -> None:

@@ -12,7 +12,8 @@ C18 has four halves, and passes only when all four are clean:
    agree: the balance's drop over the window equals RunPod's GPU + disk + CPU bill for the
    window's pods within $0.0001 ("settled": two separate RunPod pipelines agreeing; a
    spend rate of 0 or equal repeated reads are not settlement). It reads every minute, for
-   at most 2 h after the window's last pod is gone; a read after that never counts, and
+   at most 2 h after the window's last pod RunPod can bill is gone (a mock-backend row
+   never moves that time, `last_gone_at`); a read after that never counts, and
    still unsettled then is a FAIL. On the
    settled balance: over-count (the driver's accrual above the drop) at most max($0.05,
    2% of the spend), under-count (the drop above the accrual) at most max($0.005, 0.5%).
@@ -56,6 +57,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -90,6 +92,10 @@ IDENTITY_USD = Decimal("0.0001")
 # D6: read until settled, at most this long after the window's last pod is gone.
 SETTLE_BOUND_S = 7200.0
 BILLING_POLL_S = 60.0
+# The mock backend's rows (`loom_poolmgr.local.LocalServing`): never billed by RunPod, so
+# they never move D6's bound (`last_gone_at`).
+MOCK_DATA_CENTER = "local"
+MOCK_POD_ID = re.compile(r"local[0-9a-f]{12}")
 # D4: the driver's accrual above the settled drop (over-count) at most max($0.05, 2%).
 OVER_USD, OVER_SHARE = Decimal("0.05"), Decimal("0.02")
 # D5: the settled drop above the accrual (under-count) at most max($0.005, 0.5%).
@@ -403,10 +409,25 @@ def window_pods(rows: Sequence[PodRow], since: dt.datetime) -> tuple[set[str], s
     return pods, {r.pod_id for r in rows if r.pod_id}
 
 
+def mock_row(row: PodRow) -> bool:
+    """A pod of the mock backend or the dev stack's local provider (`loom_poolmgr.local`:
+    data center "local", pod id `local` + 12 hex digits), which RunPod never bills. Either
+    mark is enough, so a row is counted as RunPod's only when it has neither."""
+    return row.data_center == MOCK_DATA_CENTER or bool(
+        row.pod_id and MOCK_POD_ID.fullmatch(row.pod_id)
+    )
+
+
 def last_gone_at(rows: Sequence[PodRow], since: dt.datetime, now: dt.datetime) -> dt.datetime:
-    """When the window's last pod was gone: the latest `terminated_at` of the rows created
-    in it (C18 has already checked that none is live); `now` when it created none."""
-    ends = [r.terminated_at for r in rows if r.created_at >= since and r.terminated_at]
+    """When the window's last pod RunPod can bill was gone: the latest `terminated_at` of
+    the rows created in it that are not mock rows (C18 has already checked that none is
+    live); `now` when it created none. D6's 2 h bound runs from here: a free mock pod (a
+    rehearsal in mode m3 after the last paid session) never moves it later."""
+    ends = [
+        r.terminated_at
+        for r in rows
+        if r.created_at >= since and r.terminated_at and not mock_row(r)
+    ]
     return max(ends, default=now)
 
 
@@ -637,6 +658,10 @@ def money_half(ctx: SessionCtx, res: ItemResult, rows: Sequence[PodRow], spend: 
     res.numbers["money"] = record
     pods, known = window_pods(rows, since)
     gone = last_gone_at(rows, since, ctx.clock.now())
+    # recorded: the window's mock rows, which D6's bound does not run from
+    record["mock_rows"] = sorted(
+        r.pod_id or r.pod_name or r.id for r in rows if r.created_at >= since and mock_row(r)
+    )
     if ctx.phase == MONEY_PHASE:
         on_signal = (
             "a signal stopped the money step's wait for a settled balance: no money record;"
