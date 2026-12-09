@@ -232,7 +232,9 @@ STEPS: dict[str, tuple[Step, ...]] = {
         Step("c5a", 180, quiet=True),
         Step("c5b", 240, quiet=True),
         Step("c11", 180, quiet=True),
-        Step("c10", 600),
+        # One pair of the 8B set's rep 2 at its own window (m4_items_load.REHEARSAL_REP):
+        # 2 x (255 + 60 + 30) + 20 + 30 s of preflights (§3 step 1, §5).
+        Step("c10", 740),
     ),
 }
 # §6: the plan and the time boxes keep two C10 re-runs (the box caps the plan's length),

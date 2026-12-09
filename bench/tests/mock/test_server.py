@@ -660,3 +660,61 @@ def test_startup_delay(make_client):
         assert time.monotonic() < deadline
         time.sleep(0.02)
     assert chat(c, "hi", max_tokens=2).status_code == 200
+
+
+# ---------------------------------------------------------------- cache_salt and timing
+
+
+def test_cache_salt_isolates_the_prefix_cache(make_client):
+    """vLLM's `cache_salt`: the same prompt with another salt (or none) finds nothing
+    cached; with its own salt again it does. An empty salt is refused, as vLLM does."""
+    c = make_client()
+    prompt = TOK.random_text(300, random.Random(2))
+
+    def cached(**extra) -> int:
+        body = {"model": MODEL, "prompt": prompt, "max_tokens": 5, **extra}
+        r = c.post("/v1/completions", json=body)
+        assert r.status_code == 200, r.text
+        return r.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+    assert cached() == 0
+    assert cached(cache_salt="a1") == 0
+    assert cached(cache_salt="b2") == 0
+    assert cached(cache_salt="a1") == 288
+    assert cached() == 288
+
+    def chat_cached(**extra) -> int:
+        r = chat(c, prompt, max_tokens=5, **extra)
+        assert r.status_code == 200, r.text
+        return r.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+    assert [chat_cached(cache_salt="c3"), chat_cached(), chat_cached()][:2] == [0, 0]
+    assert chat_cached(cache_salt="c3") > 0 and chat_cached() > 0
+    assert_openai_error(chat(c, "hi", cache_salt=""), 400)
+
+
+def test_mock_timing_reads_and_changes_the_running_engine(make_client):
+    """`/mock/timing` (the mock's own, for M4's rehearsal): its timing fields and step
+    clock, changed at run time; anything else, or an invalid value, is refused."""
+    c = make_client()
+    got = c.get("/mock/timing").json()
+    assert got["timing"]["step_clock"] is False and got["clock"]["steps"] == 0
+    shape = {
+        "step_clock": True, "step_base_ms": 37.75, "decode_ms_per_seq": 0.0,
+        "prefill_ms_per_token": 0.0, "first_token_delay_ms": 60.0,
+        "first_token_delay_ms_per_token": 0.076,
+    }  # fmt: skip
+    r = c.post("/mock/timing", json=shape)
+    assert r.status_code == 200
+    assert r.json()["previous"] == got["timing"] and r.json()["timing"] == shape
+    events = stream_events(
+        c, "/v1/chat/completions",
+        {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5,
+         "ignore_eos": True, "stream_options": {"include_usage": True}},
+    )  # fmt: skip
+    assert events[-1] == "[DONE]" and events[-2]["usage"]["completion_tokens"] == 5
+    clock = c.get("/mock/timing").json()["clock"]
+    assert clock["steps"] >= 5 and clock["slips"] >= 0
+    for bad in ({"seed": 3}, {"step_base_ms": -1}, [1]):
+        assert_openai_error(c.post("/mock/timing", json=bad), 400)
+    assert c.post("/mock/timing", json=got["timing"]).json()["timing"] == got["timing"]

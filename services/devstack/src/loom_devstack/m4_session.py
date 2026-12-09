@@ -177,7 +177,8 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
 # derives them from `STEPS`). The 70B's 450 s covers its cold start's spread (C7 is
 # planned at the worst, 13.5 min, and still varies). Its 8100 s and a 1200 s lease are
 # above the reaper's tail (9000 s), so `plan`'s 70B estimate is the box's, $21.75. The
-# rehearsal is free; its box only bounds a hung run.
+# rehearsal is free; its box only bounds a hung run, and holds its steps (1760 s with C10's
+# one pair at the 8B's window, 740 s) and two C10 re-runs (3240 s).
 TIME_BOX_S: dict[str, float] = {"8b": 9420, "70b": 8100, "rehearse": 3600, "teardown": 3600}
 MANUAL_TIMEOUT_S = 300.0  # §3: MANUAL steps in paid sessions wait at most 300 s
 NO_CAPACITY_WAIT_S = 1800.0  # §3: "waits up to 30 min with the manager's backoff"

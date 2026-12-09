@@ -385,14 +385,51 @@ PREFLIGHT_OK = {
 }  # fmt: skip
 
 
+# The mock engine's timing before the rehearsal sets C10's shape (`loom_bench.mock`'s
+# defaults, as `/mock/timing` reports them).
+MOCK_DEFAULT_TIMING = {
+    "step_base_ms": 6.0, "decode_ms_per_seq": 0.15, "prefill_ms_per_token": 0.06,
+    "first_token_delay_ms": 0.0, "first_token_delay_ms_per_token": 0.0, "step_clock": False,
+}  # fmt: skip
+MOCK_CLOCK = {"steps": 7000, "empty_steps": 3, "slips": 0, "late_max_ms": 4.2,
+              "late_mean_ms": 0.6}  # fmt: skip
+
+
+class FakeMockEngine:
+    """`m4_mock_engine mock-timing <pod id>` in the poolmgr container: the rehearsal's
+    mock engine, one per pod (`engines`), its timing as set (`timing`), every call's pod
+    id and change (`calls`). `take` False: a change is not taken (the timing stays)."""
+
+    def __init__(self) -> None:
+        self.engines = 1
+        self.take = True
+        self.timing: dict[str, Any] = dict(MOCK_DEFAULT_TIMING)
+        self.calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    def __call__(self, args: list[str], stdin: str) -> str:
+        assert args[0] == "mock-timing" and len(args) == 2, args
+        change = _data(stdin)["set"]
+        self.calls.append((args[1], change))
+        if self.engines != 1:
+            return json.dumps({"engines": self.engines}) + "\n"
+        before = dict(self.timing)
+        if change is not None and self.take:
+            self.timing.update(change)
+        return json.dumps({
+            "engines": 1, "previous": before if change is not None else None,
+            "timing": self.timing, "clock": MOCK_CLOCK,
+        }) + "\n"  # fmt: skip
+
+
 class Box:
     """The fakes C10 talks to besides `ctx`: the gateway's metrics page and log, docker
     stats, the engine's metrics and the direct path's script through the poolmgr
     container, the box's memory, the gateway path's client program as the driver's local
-    process (`fake`, its preflight `closed`, its stop). The gateway's log holds the
-    preflight's request lines, then the gateway client's own (`auto_log`), then
-    `log_lines`; `log_lines` None: no log at all. `hide_reads` > 0: that many next log
-    reads lack the gateway client's lines (Docker's log copier behind)."""
+    process (`fake`, its preflight `closed`, its stop), the rehearsal's mock engine
+    (`mock`). The gateway's log holds the preflight's request lines, then the gateway
+    client's own (`auto_log`), then `log_lines`; `log_lines` None: no log at all.
+    `hide_reads` > 0: that many next log reads lack the gateway client's lines (Docker's
+    log copier behind)."""
 
     def __init__(
         self, ctx: SessionCtx, k: Kit, monkeypatch: pytest.MonkeyPatch, fake: FakeLoad
@@ -420,6 +457,7 @@ class Box:
         self.log_reads = 0
         self.closed = FakeGatewayPreflight()
         self.local_calls: list[list[str]] = []
+        self.mock = FakeMockEngine()
         inner = k.runner
 
         def metrics(url: str) -> str:
@@ -500,6 +538,7 @@ class Box:
         k.runner.scripts["c10-direct"] = direct
         k.runner.scripts["c10-direct-preflight"] = preflight
         k.runner.scripts["c10-direct-stop"] = stop
+        k.runner.scripts["mock-timing"] = self.mock
         k.runner.scripts["engine-metrics"] = lambda args, stdin: (
             'vllm:time_to_first_token_seconds_bucket{le="0.5"} 10\n'
             'vllm:time_to_first_token_seconds_bucket{le="+Inf"} 10\n'

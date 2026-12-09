@@ -76,11 +76,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import numpy as np
 
 from loom_bench.client.openai_stream import PreparedRequest
 from loom_bench.loadgen import native
-from loom_bench.loadgen.arrivals import poisson
 from loom_bench.metrics.summary import RunSummary
 from loom_bench.stats import percentile
 from loom_devstack import m4_c10_judge as judge
@@ -123,13 +121,39 @@ LAB: dict[str, LabTarget] = {
         m4_lab.LEADERBOARD_70B, "fixed-1k-1k", "vllm-tp2-fp8", 2, sweep=m4_lab.LOAD_SWEEP_70B
     ),
 }
-# §3 step 1: the rehearsal runs the open-loop generator at a low rate on the mock backend,
-# with the 8B's requests; one repetition, no Lab comparison (the mock is not an engine).
+# §3 step 1, §5 "The rehearsal's C10": one pair (gateway, direct) of the 8B set's rep 2 at
+# the set's own rate and window (the 8B's C10: 2.21 req/s, 255 s with 45 s of warm-up, 60
+# s of drain), through the same client program, records, (b) and c2 as the paid C10, on
+# the mock backend set to the 8B's C10 shape (`C10_MOCK_SHAPE`) for C10 only; no Lab
+# comparison (the mock is not vLLM). Rep 2 is the 8B session's pause-free repetition,
+# the one the shape below was taken from.
 REHEARSAL_SET = "8b"
-REHEARSAL_RATE = 0.5
-REHEARSAL_DURATION_S = 90.0
-REHEARSAL_WARMUP_S = 15.0
-REHEARSAL_DRAIN_S = 30.0
+REHEARSAL_REP = 2
+# The 8B's C10 shape (its session on release 24324b4, 2026-12-09: C10 gateway rep 2, the
+# gateway's request log, 611 requests), for the mock engine (`loom_bench.mock`, set by
+# `m4_mock_engine` through its `/mock/timing`):
+# - one decode step for every running stream, 37.75 ms (the median TPOT; p5 30.8, p95
+#   42.1 ms), never lengthened by a prefill (`step_clock`, the per-sequence and prefill
+#   costs 0);
+# - the first token on the first step after a delay: the pod's first-token time
+#   (`upstream_first_token_ms` minus the connection's min RTT) fits 116.47 ms + 0.0760 ms
+#   per prompt token (least squares); the mock's first token comes 1.5 steps after its
+#   delay on average (half a step to the next step's start, then that step), so the delay
+#   is 116.47 - 1.5 x 37.75 = 59.85 ms + 0.076 ms per uncached prompt token, counted by the
+#   mock's tokenizer (about one per word, digit or symbol), not Qwen3's;
+# - token counts and arrivals: the requests themselves (rep 2: each request's max_tokens
+#   with ignore_eos, at its arrival time).
+# Not in it: vLLM's queueing tail (the fit's residual p95 is +115 ms), steps that a prefill
+# lengthens, and the engine pause of rep 0 and rep 1.
+C10_MOCK_SHAPE: dict[str, Any] = {
+    "step_clock": True,
+    "step_base_ms": 37.75,
+    "decode_ms_per_seq": 0.0,
+    "prefill_ms_per_token": 0.0,
+    "first_token_delay_ms": 59.85,
+    "first_token_delay_ms_per_token": 0.076,
+}
+MOCK_MODULE = "m4_mock_engine"
 # §5's table: the Lab's window (duration, warmup, drain; the profiles cited there) and its
 # 3 repetitions. C0 checks the prepared set against them before any paid pod exists.
 LAB_WINDOW: dict[str, tuple[float, float, float]] = {
@@ -546,29 +570,16 @@ def has_max_tokens(req: PreparedRequest) -> bool:
 
 
 def plan_reps(rset: RequestSet, *, rehearsal: bool) -> list[RepPlan]:
+    """The repetitions C10 sends: every repetition of the set at its own rate and window;
+    in the rehearsal only `REHEARSAL_REP`, the same way (one pair)."""
     info = rset.info
     timeout = float(info.get("request_timeout_s") or 600.0)
     inflight = int(info.get("max_inflight") or 4096)
+    reps = rset.reps
     if rehearsal:
-        first = rset.reps[0]
-        rng = np.random.default_rng(first.seed)
-        arrivals = [float(a) for a in poisson(REHEARSAL_RATE, REHEARSAL_DURATION_S, rng)]
-        n = len(first.requests)
-        reqs = [first.requests[i % n] for i in range(len(arrivals))]
-        return [
-            RepPlan(
-                0,
-                first.seed,
-                arrivals,
-                reqs,
-                REHEARSAL_DURATION_S,
-                REHEARSAL_WARMUP_S,
-                REHEARSAL_DRAIN_S,
-                timeout,
-                inflight,
-                REHEARSAL_RATE,
-            )
-        ]
+        reps = [r for r in rset.reps if r.rep == REHEARSAL_REP]
+        if not reps:
+            raise ValueError(f"the request set has no repetition {REHEARSAL_REP} to rehearse")
     return [
         RepPlan(
             rep=r.rep,
@@ -582,7 +593,7 @@ def plan_reps(rset: RequestSet, *, rehearsal: bool) -> list[RepPlan]:
             max_inflight=inflight,
             rate_req_s=float(info["rate_req_s"]),
         )
-        for r in rset.reps
+        for r in reps
     ]
 
 
@@ -2273,7 +2284,83 @@ def run_attempt(
         lab=lab,
         rehearsal=ctx.rehearsal,
     )
+    if ctx.rehearsal:
+        attempt["forms"] = rehearsal_forms(attempt)
     return attempt
+
+
+def _rep_figures(reps: Sequence[dict[str, Any]], path: str) -> dict[str, Any]:
+    """Each repetition's TTFT p95 and its rule-c2 record (population, joined, missing,
+    the exact p95 outside the pod round trip) on one path, by repetition number."""
+    out: dict[str, Any] = {}
+    for r in reps:
+        if r.get("path") != path:
+            continue
+        oop = r.get("out_of_pod")
+        oop = oop if isinstance(oop, dict) else {}
+        out[str(r.get("rep"))] = {
+            "ttft_p95_ms": r.get("ttft_p95_ms"),
+            "out_of_pod": {
+                "population": oop.get("population"),
+                "joined": oop.get("joined"),
+                "missing": oop.get("missing"),
+                "p95_ms": (oop.get("ms") or {}).get("p95"),
+                "not_measured": oop.get("not_measured"),
+            },
+        }
+    return out
+
+
+def rehearsal_forms(attempt: dict[str, Any]) -> dict[str, Any]:
+    """§3 step 1, §5 "The rehearsal's C10": the rehearsal's (b) form and c2 form with
+    their inputs, as the paid C10's code computed them (`m4_c10_judge.judge_attempt`),
+    recorded, not gated (PR #92: a rehearsal label never says pass for a check not made;
+    whether the rehearsal gates them is the user's decision, not made). (b): each path's
+    TTFT p95, per repetition and combined as the paid C10 combines them, and the gateway's
+    minus the direct path's. c2: each path's p95 outside the pod round trip, per repetition
+    (with its population and joined count) and combined, and the difference. The pooled
+    form (every request in one p95 per path) is information only, as in the paid C10. (a)
+    and (c) need the Lab: their labels say not measured."""
+    gates = attempt.get("gates") or {}
+    est = attempt.get("estimates") or {}
+    reps = attempt.get("reps") or []
+    rules = attempt.get("rules") or {}
+
+    def mean(e: Any) -> float | None:
+        return float(e["mean"]) if isinstance(e, dict) and e.get("mean") is not None else None
+
+    def diff(g: float | None, d: float | None) -> float | None:
+        return None if g is None or d is None else round(g - d, 3)
+
+    g_ttft = mean((est.get("gateway") or {}).get("ttft_p95_ms"))
+    d_ttft = mean((est.get("direct") or {}).get("ttft_p95_ms"))
+    c2 = gates.get("c2") or {}
+    g2 = float(c2["value"]) if isinstance(c2.get("value"), int | float) else None
+    d2 = float(c2["direct"]) if isinstance(c2.get("direct"), int | float) else None
+    return {
+        "gated": False,
+        "label": judge.NOT_GATED,
+        "budget_ms": judge.GATEWAY_BUDGET_MS,
+        "reps": {"gateway": _rep_figures(reps, "gateway"), "direct": _rep_figures(reps, "direct")},
+        "b": {
+            "rule": judge.RULES["b"],
+            "label": rules.get("b"),
+            "gateway_ttft_p95_ms": g_ttft,
+            "direct_ttft_p95_ms": d_ttft,
+            "diff_ms": diff(g_ttft, d_ttft),
+        },
+        "c2": {
+            "rule": judge.RULES["c2"],
+            "label": rules.get("c2"),
+            "gateway_out_of_pod_p95_ms": g2,
+            "direct_out_of_pod_p95_ms": d2,
+            "diff_ms": diff(g2, d2),
+            "not_run": c2.get("not_run"),
+        },
+        "c2_pooled": attempt.get("c2_pooled"),
+        "a": rules.get("a"),
+        "c": rules.get("c"),
+    }
 
 
 def _gpus(ctx: SessionCtx, phase: str) -> int:
@@ -2337,9 +2424,11 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     s>)` before a re-run. Puts 20 sampled prompt substrings in `ctx.shared["c10_substrings"]`
     (C12), both paths' measured windows in `ctx.shared["c10_windows"]` (C8, C9), the
     gateway's RTT deltas in `ctx.shared["c10_rtt"]` and the direct path's raw RTT samples
-    in `ctx.shared["c10_direct_rtt"]` (C8). In the rehearsal (`ctx.rehearsal`) a low rate
-    on the mock backend. Keeps a `docker stats` timeline of every container over the
-    whole item and writes its records file (`write_records`) whatever the outcome."""
+    in `ctx.shared["c10_direct_rtt"]` (C8). In the rehearsal (`ctx.rehearsal`) one pair
+    of the 8B set's rep 2 at its own rate and window, on the mock backend set to the 8B's
+    C10 shape for C10 only (`set_mock_shape`). Keeps a `docker stats` timeline of every
+    container over the whole item and writes its records file (`write_records`) whatever
+    the outcome."""
     timeline = StatsTimeline()
     ctx.shared["c10_timeline"] = timeline
     ctx.shared["c10_requests"] = []
@@ -2374,7 +2463,10 @@ def _c10(ctx: SessionCtx, res: ItemResult) -> None:
         rset = load_set(Path(ctx.args.requests_dir), set_phase)
     except RequestSetError as e:
         raise AcceptanceError(f"request set {set_phase} (P13): {e}") from None
-    plans = plan_reps(rset, rehearsal=ctx.rehearsal)
+    try:
+        plans = plan_reps(rset, rehearsal=ctx.rehearsal)
+    except ValueError as e:
+        raise AcceptanceError(f"request set {set_phase} (P13): {e}") from None
     first = plans[0]
     measured = [
         q for q, a in zip(first.requests, first.arrivals, strict=True) if a >= first.warmup_s
@@ -2412,7 +2504,29 @@ def _c10(ctx: SessionCtx, res: ItemResult) -> None:
         " RTT term is at most the interpolated p95, and comes from the gateway log's raw"
         " samples or the bucket's lower edge (§9 Q11)"
     )
-    res.numbers["preflight"] = c10_preflight(ctx, first, ctx.tenant.key)
+    # The rehearsal: its mock engine at the 8B's C10 shape for C10 only, back as it was
+    # after C10 whatever the outcome (§5 "The rehearsal's C10").
+    try:
+        if ctx.rehearsal:
+            set_mock_shape(ctx, res)
+        _c10_measure(ctx, res, plans, lab, gpus, ctx.tenant.key)
+    finally:
+        shape = res.numbers.get("mock_engine")
+        if isinstance(shape, dict) and shape.get("previous"):
+            restore_mock_shape(ctx, res, shape)
+
+
+def _c10_measure(
+    ctx: SessionCtx,
+    res: ItemResult,
+    plans: list[RepPlan],
+    lab: LabFigures | None,
+    gpus: int,
+    key: str,
+) -> None:
+    """C10 from its preflights to its verdict."""
+    first = plans[0]
+    res.numbers["preflight"] = c10_preflight(ctx, first, key)
     attempts: list[dict[str, Any]] = []
     res.numbers["attempts"] = attempts
     # §9 Q11: a miss is a fail; only an invalid attempt is re-run (INVALID_RERUNS, once),
@@ -2422,7 +2536,7 @@ def _c10(ctx: SessionCtx, res: ItemResult) -> None:
     while True:
         if attempts:
             ctx.require_budget("c10 re-run", planned)
-        attempt = run_attempt(ctx, plans, lab, gpus, ctx.tenant.key, reason)
+        attempt = run_attempt(ctx, plans, lab, gpus, key, reason)
         attempts.append(attempt)
         outcome = c10_outcome([a["verdict"] for a in attempts])
         if outcome is None:
@@ -2445,7 +2559,10 @@ def _c10(ctx: SessionCtx, res: ItemResult) -> None:
         res.notes.append(
             "rehearsal: the mock backend is not compared with the Lab, so (a) and (c) check"
             " only their error rates (labelled not measured, never pass); (b) and c2 are"
-            " recorded, not gated; c2's per-request data must be complete (else not run)"
+            " recorded, not gated (rehearsal.c10_forms, with their inputs); c2's per-request"
+            " data must be complete (else not run); the mock engine ran the 8B's C10 shape"
+            " (mock_engine), on the box's own CPU, with the pod on the box (no internet round"
+            " trip): not vLLM"
         )
     if final["verdict"] == judge.NOT_RUN:
         why = (final.get("gates") or {}).get("c2", {}).get("not_run") or []
@@ -2474,8 +2591,69 @@ def c10_outcome(verdicts: Sequence[str]) -> str | None:
     return valid[0] if valid else "not measured"
 
 
+def _mock_timing(ctx: SessionCtx, pod_id: str, changes: dict[str, Any] | None) -> dict[str, Any]:
+    out = json.loads(
+        ctx.poolmgr.module(MOCK_MODULE, "mock-timing", pod_id, data={"set": changes}, timeout=60)
+    )
+    if not isinstance(out, dict):
+        raise ValueError("not a JSON object")
+    return out
+
+
+def set_mock_shape(ctx: SessionCtx, res: ItemResult) -> None:
+    """The rehearsal: the ready pod's mock engine (the mock backend, inside the poolmgr
+    container) set to the 8B's C10 shape (`C10_MOCK_SHAPE`) through `m4_mock_engine`,
+    before C10's preflights. Recorded in `res.numbers["mock_engine"]` (with the timing it
+    had, `previous`, as soon as the engine answered: `restore_mock_shape` puts it back).
+    An engine not found, or one that did not take the shape, fails C10 before any load:
+    the rehearsal's C10 is then not measured, never a pass."""
+    pod = ctx.ready_pod()
+    record: dict[str, Any] = {"pod_id": pod.pod_id, "shape": dict(C10_MOCK_SHAPE)}
+    res.numbers["mock_engine"] = record
+    try:
+        out = _mock_timing(ctx, str(pod.pod_id), dict(C10_MOCK_SHAPE))
+    except SessionStop:
+        raise
+    except (AcceptanceError, ValueError) as e:
+        raise AcceptanceError(
+            f"the rehearsal's mock engine was not set to the 8B's C10 shape: {e}"[:400]
+            + "; C10 not measured"
+        ) from None
+    record["engines"] = out.get("engines")
+    record["previous"] = out.get("previous")
+    record["timing"] = out.get("timing")
+    check(
+        out.get("engines") == 1,
+        f"the rehearsal's pod {pod.pod_id} has {out.get('engines')} mock engines in the poolmgr"
+        " container, not 1: the 8B's C10 shape was not set; C10 not measured",
+    )
+    check(
+        out.get("timing") == C10_MOCK_SHAPE,
+        "the rehearsal's mock engine did not take the 8B's C10 shape; C10 not measured",
+    )
+
+
+def restore_mock_shape(ctx: SessionCtx, res: ItemResult, record: dict[str, Any]) -> None:
+    """After the rehearsal's C10: the step clock's statistics over C10 (steps, slips, how
+    late steps began: whether the mock held the shape's 37.75 ms step on the box), then the
+    engine's timing as it was. A failure is noted; the verdict stands."""
+    previous = record.get("previous")
+    try:
+        out = _mock_timing(ctx, str(record["pod_id"]), previous if previous else None)
+    except Exception as e:  # in a `finally`: never in place of C10's own exception
+        record["restored"] = False
+        res.notes.append(
+            f"the rehearsal's mock engine was not read or restored: {type(e).__name__}"
+        )
+        return
+    record["clock"] = out.get("clock")
+    record["restored"] = bool(previous) and out.get("timing") == previous
+
+
 def rehearsal_numbers(attempts: list[dict[str, Any]]) -> dict[str, Any]:
-    """§3 step 1: the `acceptance` container's peak memory and the box's free memory."""
+    """§3 step 1: the `acceptance` container's peak memory and the box's free memory, and
+    the last attempt's (b) and c2 forms with their inputs (`rehearsal_forms`; recorded, not
+    gated)."""
     peak = 0
     free: list[int] = []
     for a in attempts:
@@ -2488,6 +2666,7 @@ def rehearsal_numbers(attempts: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "acceptance_peak_mem_bytes": peak or None,
         "box_mem_available_min_kb": min(free) if free else None,
+        "c10_forms": attempts[-1].get("forms") if attempts else None,
     }
     with contextlib.suppress(ImportError, AttributeError):
         import resource

@@ -623,6 +623,27 @@ name it with its sha256 and
 size. Copy it off the box with the report; it holds request ids and times, no prompt,
 key or token.
 
+The rehearsal's C10 (`rehearse`, mode m3; docs/phase1-m4-spec.md §5, "The rehearsal's
+C10") runs one pair, gateway then direct, of the 8B set's rep 2 at the 8B's rate and
+window (2.213 req/s, 255 s with 45 s of warm-up, 60 s of drain): about 12 minutes of C10,
+planned at 740 s; the whole rehearsal is planned at 1760 s inside its 3600 s box. Before
+C10's preflights the driver sets the rehearsal pod's mock engine (inside the poolmgr
+container) to the 8B's C10 shape: one 37.75 ms step for all streams, each first token
+after 59.85 ms + 0.076 ms per uncached prompt token. After C10 it reads the step clock's
+statistics and puts the old timing back, whatever C10's outcome. In `m4-rehearse.json`:
+- C10's `mock_engine`: `shape`, `previous` (the timing it replaced), `restored`, and
+  `clock` (`steps`, `slips`, `late_max_ms`, `late_mean_ms`). Slips, or a `late_mean_ms`
+  of several ms, mean the mock could not hold its step on the box: read the forms below
+  with that in mind.
+- C10's `rehearsal.c10_forms`: the (b) form and the c2 form with their inputs, per
+  repetition and combined, "recorded, not gated".
+- A C10 that fails with "the 8B's C10 shape was not set" found no mock engine (or two)
+  for the pod in the poolmgr container, or one without `/mock/timing` (an older image).
+  Nothing was sent: rehearse again on a release whose poolmgr image has this mock.
+- If `restored` is false, the pod's mock engine keeps the 8B's shape until the pod stops.
+  It is free and harmless (the mock is slower). `loom-poolmgr stop qwen3-8b`, in the
+  poolmgr container, ends it early.
+
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS

@@ -22,7 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from loom_bench import __version__
 from loom_bench.mock import bytelevel
-from loom_bench.mock.config import MockConfig
+from loom_bench.mock.config import TIMING_FIELDS, MockConfig
 from loom_bench.mock.content import (
     TOKENIZER,
     Output,
@@ -96,6 +96,10 @@ class _GenerateRequest(_Body):
     min_tokens: int = Field(0, ge=0)
     ignore_eos: bool = False
     response_format: ResponseFormat | None = None
+    # vLLM's prefix-cache salt (a non-empty string): requests share cached prompt blocks
+    # only with requests of the same salt (`prompt_block_hashes`). M4's C10 direct path
+    # sends a fresh one per repetition (loom_devstack.m4_c10_direct).
+    cache_salt: str | None = Field(None, min_length=1)
 
     @property
     def include_usage(self) -> bool:
@@ -286,15 +290,35 @@ class MockServer:
             text = bytelevel.with_multibyte(text, seeded_rng(seed, "multibyte", prompt))
         return text
 
-    def submit(self, gen: Generation) -> SimSequence:
+    def submit(self, gen: Generation, cache_salt: str | None = None) -> SimSequence:
         return self.engine.add(
             SimRequest(
                 prompt_tokens=gen.prompt_tokens,
                 output_tokens=gen.completion_tokens,
-                block_hashes=prompt_block_hashes(gen.prompt_pieces, self.config.block_size),
+                block_hashes=prompt_block_hashes(
+                    gen.prompt_pieces, self.config.block_size, cache_salt
+                ),
                 finish_reason=gen.finish_reason,
             )
         )
+
+    def timing(self) -> dict[str, Any]:
+        return {f: getattr(self.config, f) for f in TIMING_FIELDS}
+
+    def set_timing(self, changes: dict[str, Any]) -> dict[str, Any]:
+        """Change the running engine's timing (`TIMING_FIELDS` only; the next step on).
+        Returns the timing it had. An unknown field or an invalid value: a 400."""
+        other = sorted(set(changes) - set(TIMING_FIELDS))
+        if other:
+            raise ApiError(400, f"not timing fields: {', '.join(other)}")
+        try:
+            new = MockConfig.model_validate({**self.config.model_dump(), **changes})
+        except ValidationError as e:
+            raise ApiError(400, f"invalid timing: {e.error_count()} errors") from e
+        before = self.timing()
+        self.config = new
+        self.engine.set_config(new)
+        return before
 
     async def run_to_completion(self, seq: SimSequence) -> None:
         try:
@@ -541,7 +565,7 @@ async def _chat_completions(server: MockServer, request: Request) -> Response:
     ]
     logprobs = [server.logprobs(g, k=req.top_logprobs or 0) if req.logprobs else None for g in gens]
     server.inject_error()
-    seqs = [server.submit(g) for g in gens]
+    seqs = [server.submit(g, req.cache_salt) for g in gens]
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     call_ids = [f"call_{uuid.uuid4().hex[:24]}" for _ in gens]
 
@@ -660,7 +684,7 @@ async def _completions(server: MockServer, request: Request) -> Response:
         server.logprobs(g, k=k, include_prompt=req.echo) if k is not None else None for g in gens
     ]
     server.inject_error()
-    seqs = [server.submit(g) for g in gens]
+    seqs = [server.submit(g, req.cache_salt) for g in gens]
     envelope = _Envelope(f"cmpl-{uuid.uuid4().hex}", "text_completion", req.model)
     pairs = list(zip(gens, seqs, strict=True))
 
@@ -824,6 +848,25 @@ def create_app(config: MockConfig | None = None) -> FastAPI:
             raise ApiError(404 if config.profile_dir is None else 409, "no profiling session")
         recorder.write(Path(config.profile_dir))
         return Response(status_code=200)
+
+    # The mock's own (no vLLM counterpart): its timing and its step clock's statistics,
+    # and a change of its timing at run time (M4's free rehearsal sets C10's 8B shape for
+    # C10 only, loom_devstack.m4_mock_engine). The engine listens on loopback in a pod, and
+    # the pod proxy forwards none of these paths.
+    @app.get("/mock/timing")
+    async def get_timing() -> dict[str, Any]:
+        return {"timing": server.timing(), "clock": server.engine.clock_stats.to_json()}
+
+    @app.post("/mock/timing")
+    async def post_timing(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except ValueError as e:
+            raise ApiError(400, "Request body is not valid JSON.") from e
+        if not isinstance(body, dict):
+            raise ApiError(400, "expected a JSON object of timing fields")
+        before = server.set_timing(body)
+        return {"previous": before, "timing": server.timing()}
 
     @app.post("/tokenize")
     async def tokenize(request: Request) -> dict[str, Any]:
