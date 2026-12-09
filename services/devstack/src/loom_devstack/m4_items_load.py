@@ -5,16 +5,21 @@ C19 (docs/phase1-m4-spec.md §4, §5, §9 Q10).
   P13), open loop, 3 repetitions on each of two paths, interleaved on the same pod
   (`C10_ORDER`): through `http://gateway:8080/v1` from the `acceptance` container (the
   gateway path), and straight to the pod from the poolmgr container with the manager's
-  client certificate (the direct path, `m4_c10_direct`). Both clients keep their
-  connections alive. Combined as the Lab combines them (bench's `log_mean_ci`) and judged
-  by `m4_c10_judge`: the old rule of §9 Q3 on the gateway path (c), the direct path
-  against the Lab with its raw RTT (a), the gateway path against the direct path + 10 ms
-  (b), connection reuse per pair (r). §9 Q11 ("A miss is a fail"): a product event (the
-  gateway CPU-bound, restarted, reloading its certificate or not answering its metrics,
-  the pod changed, gateway 5xx) or a rule missed on valid inputs is a miss and fails C10;
-  an attempt whose test client fell behind, whose `acceptance` container sat at its CPU
-  limit or that misses a measurement is invalid, and only that is re-run, once. Both
-  paths' preflights run first, each once.
+  client certificate (the direct path). Both paths' client is the same program,
+  `m4_c10_direct`, a process of its own per repetition (§9 Q14, c3): the driver's child
+  on the gateway path, piped into the poolmgr container on the direct path. Both keep
+  their connections alive. Combined as the Lab combines them (bench's `log_mean_ci`) and
+  judged by `m4_c10_judge`: the old rule of §9 Q3 on the gateway path (c), the direct
+  path against the Lab with its raw RTT (a), the gateway path against the direct path +
+  10 ms (b), each request's time outside the pod round trip, gateway within 10 ms of
+  direct at p95 (c2, §9 Q14), connection reuse per pair (r). §9 Q11 ("A miss is a
+  fail"): a product event (the gateway CPU-bound, restarted, reloading its certificate or
+  not answering its metrics, the pod changed, gateway 5xx) or a rule missed on valid
+  inputs is a miss and fails C10; an attempt whose test client fell behind, whose
+  `acceptance` container sat at its CPU limit or that misses a measurement is invalid,
+  and only that is re-run, once; c2 without its per-request data is not run (C10 NOT
+  RUN). Both paths' preflights run first, each once. C10 writes a records file beside the
+  report (`write_records`): every request's client times and a docker-stats timeline.
 - C8 (§5 "RTT"): `loom_gateway_upstream_rtt_seconds` per replica over C10's gateway
   windows (C10 snapshots the histogram at each window's start and end and hands the deltas
   over in `ctx.shared["c10_rtt"]`), the direct path's raw min_rtt samples
@@ -53,6 +58,7 @@ import contextlib
 import csv
 import dataclasses
 import datetime as dt
+import gzip
 import hashlib
 import itertools
 import json
@@ -60,6 +66,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from collections import Counter
@@ -74,8 +81,7 @@ import numpy as np
 from loom_bench.client.openai_stream import PreparedRequest
 from loom_bench.loadgen import native
 from loom_bench.loadgen.arrivals import poisson
-from loom_bench.loadgen.base import RunResult
-from loom_bench.metrics.summary import RunSummary, summarize_run
+from loom_bench.metrics.summary import RunSummary
 from loom_bench.stats import percentile
 from loom_devstack import m4_c10_judge as judge
 from loom_devstack import m4_items_tls, m4_lab
@@ -89,6 +95,8 @@ from loom_devstack.m4_session import (
     SessionCtx,
     SessionStop,
     redact,
+    run_process,
+    with_data,
 )
 
 # ---------------------------------------------------------------------------- constants
@@ -147,13 +155,28 @@ C10_ORDER: tuple[tuple[str, str], ...] = (
     ("direct", "gateway"),
     ("direct", "gateway"),
 )
+# C10's load client, both paths (the user's decision D3, c3, 2026-12-09): the same
+# program, a process of its own for every repetition; the direct path's in the poolmgr
+# container, the gateway path's in the driver's own container (`Deps.local_module`).
 DIRECT_MODULE = "m4_c10_direct"
+CLIENT_MODULE = DIRECT_MODULE
 DIRECT_CPU_SLICE_S = 5.0  # m4_c10_direct.CPU_SLICE_S (piped, not imported here)
 # The direct repetition starts this long after the driver starts the exec, so the program
 # text (the repetition's requests, up to a few MB) is read and compiled before its t0.
 DIRECT_START_LEAD_S = 20.0
+# The gateway repetition's, a local process (no `docker exec`, no pipe into another
+# container): its imports and its program text before its t0. Counted in its repetition's
+# `C10_REP_OVERHEAD_S` (the in-process generator before 2026-12-09 had none), so C10's
+# planned length is unchanged (§6).
+GATEWAY_START_LEAD_S = 10.0
+# The gateway client's t0 may be this much after its planned start at most. The window's
+# observer (its docker stats, the gateway's metrics snapshots behind (r), (c)'s RTT term,
+# the CPU and restart checks) is anchored to the planned start; the in-process generator
+# before 2026-12-09 shared its t0, so they could not drift apart. A later start leaves
+# the end of the load unobserved: C10 fails (a client failure, never an invalid attempt).
+GATEWAY_START_LATE_MAX_S = 0.5
 DIRECT_EXEC_SLACK_S = 90.0  # the exec's timeout past start lead + duration + drain
-STOP_JOIN_S = 15.0  # after stopping the direct generator, wait this long for its exec
+STOP_JOIN_S = 15.0  # after stopping a repetition's generator, wait this long for its exec
 C10_REP_OVERHEAD_S = 30.0  # per repetition, snapshots and setup (§6)
 # Both paths' clients keep idle connections 60 s: below the gateway's and the pod
 # proxy's 75 s, equal to the gateway's own upstream pool's (loom_gateway.routing).
@@ -165,6 +188,9 @@ PREFLIGHT_TIMEOUT_S = 60.0
 # most one (none if an idle one is pooled); one per stream opens at least 2.
 GATEWAY_PREFLIGHT_MAX_NEW = 1
 LOG_SLACK_S = 30.0  # `docker logs --until`: a request line is written at its settle
+# Rule c2's join: a request id not in the gateway log's first read is looked for once more,
+# in the same range, this long after (the log copier's delay; the same evidence).
+LOG_REREAD_WAIT_S = 5.0
 # Neither the gateway nor `acceptance` has a CPU limit (`deploy/compose.prod.yml`); each is
 # one Python process, so one core (100% in `docker stats`) is where it stalls. A window is
 # invalid when either sits at >= 95% of that for 3 samples in a row (15 s at 5 s apart).
@@ -237,12 +263,35 @@ CONFIG_DIFFERENCES = judge.KNOWN_DIFFERENCES
 class Deps:
     """The I/O the items do outside `ctx`, replaced in tests: the open- and closed-loop
     generators, their async sleep, the gateway's metrics page and log, `docker` commands
-    from the `acceptance` container (stats, logs, ps) and the box's memory."""
+    from the `acceptance` container (stats, logs, ps), the box's memory, C10's gateway-path
+    client (a local process, `local_module`, and its stop) and the period of C10's
+    whole-item `docker stats` timeline (None: off)."""
 
     def __init__(self) -> None:
         self.run_open_loop: Callable[..., Any] = native.run_open_loop
         self.run_closed_loop: Callable[..., Any] = native.run_closed_loop
         self.sleep: Callable[[float], Any] = asyncio.sleep
+        self.timeline_period_s: float | None = STATS_EVERY_S
+
+    def local_module(self, name: str, *args: str, data: Any = None, timeout: float = 600) -> str:
+        """`python - <args>` in the driver's own container (or, under `rehearse --local`,
+        on the host), with `loom_devstack/<name>.py` and `M4_DATA` on stdin, as
+        `PoolmgrExec.module` runs it in the poolmgr container: the data (the tenant's key
+        included) never in argv. Its stdout; a failure raises with the stderr tail."""
+        source = (Path(__file__).parent / f"{name}.py").read_text()
+        code, out, err = run_process([sys.executable, "-", *args], with_data(source, data), timeout)
+        if code != 0:
+            raise AcceptanceError(
+                f"python - {' '.join(args[:1])}: exit {code}: {redact(err)[-500:]}"
+            )
+        return out
+
+    def local_stop(self, run_id: str) -> None:
+        """Stop a local C10 repetition (`m4_c10_direct.stop`: the stop marker, then SIGTERM
+        to the process whose command line holds the run id)."""
+        from loom_devstack import m4_c10_direct
+
+        m4_c10_direct.stop(run_id)
 
     def metrics(self, url: str) -> str:
         return httpx.get(url, timeout=10, trust_env=False).text
@@ -887,22 +936,131 @@ def role_of(name: str) -> str | None:
     return None
 
 
-def docker_stats(ctx: SessionCtx) -> dict[str, dict[str, Any]]:
-    """One `docker stats --no-stream` sample of the project's containers: CPU % (of one
-    core) and memory in bytes, by container name."""
+def docker_stats_all(ctx: SessionCtx) -> dict[str, dict[str, Any]]:
+    """One `docker stats --no-stream` sample of every running container on the host: CPU
+    % (of one core) and memory in bytes, by container name."""
     out, _ = DEPS.docker(ctx, "stats", "--no-stream", "--format", "{{json .}}", timeout=60)
-    prefix = f"{ctx.poolmgr.project}-"
     sample: dict[str, dict[str, Any]] = {}
     for line in out.splitlines():
         with contextlib.suppress(ValueError, TypeError, AttributeError):
             d = json.loads(line)
             name = str(d.get("Name") or "")
-            if not name.startswith(prefix):
+            if not name:
                 continue
             cpu = float(str(d.get("CPUPerc") or "0").rstrip("%") or 0)
             mem = _mem_bytes(str(d.get("MemUsage") or "").split("/")[0])
             sample[name] = {"cpu_pct": cpu, "mem_bytes": mem}
     return sample
+
+
+def project_only(ctx: SessionCtx, sample: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    prefix = f"{ctx.poolmgr.project}-"
+    return {k: v for k, v in sample.items() if k.startswith(prefix)}
+
+
+def docker_stats(ctx: SessionCtx) -> dict[str, dict[str, Any]]:
+    """`docker_stats_all` of the project's containers only."""
+    return project_only(ctx, docker_stats_all(ctx))
+
+
+class StatsTimeline:
+    """Time-stamped `docker stats` samples of every container over the whole of C10 (the
+    task of 2026-12-09: before, only each window's per-container means were kept). The
+    window observers' samples (`window`), and between repetitions (preflights, log
+    reads) a sampler thread's every `Deps.timeline_period_s` (`gap`). A repetition holds
+    the sampler (`busy`) from before its client starts until it exits: no gap sample
+    runs in a repetition's start lead, warm-up, window or drain, so C10 adds no
+    `docker stats` to the box under test beyond the window observer's one every 5 s
+    (as before 2026-12-09). Those spans are listed in `held` (not sampled, by design).
+    Record only: no rule reads it."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.errors: list[str] = []
+        self.held: list[list[str]] = []
+        self.observing = 0
+        self.lock = threading.Lock()
+        # Held by a gap sample for the whole of its `docker stats` call: `busy(+1)` waits
+        # for one in flight, so a gap sample never overlaps a repetition.
+        self.call_lock = threading.Lock()
+
+    def add(self, at: dt.datetime, sample: dict[str, dict[str, Any]], source: str) -> None:
+        row = {
+            "t": at.isoformat(timespec="milliseconds"),
+            "source": source,
+            "containers": {
+                name: [v.get("cpu_pct"), v.get("mem_bytes")] for name, v in sorted(sample.items())
+            },
+        }
+        with self.lock:
+            self.rows.append(row)
+
+    def error(self, text: str) -> None:
+        with self.lock:
+            self.errors.append(text[:200])
+
+    def busy(self, delta: int) -> None:
+        """+1: a repetition starts; returns only once no gap sample is in flight (the
+        call that started before it has ended), and none starts until -1."""
+        with self.lock:
+            self.observing += delta
+        if delta > 0:
+            with self.call_lock:
+                pass
+
+    def hold_span(self, start: dt.datetime, end: dt.datetime) -> None:
+        with self.lock:
+            self.held.append(
+                [start.isoformat(timespec="milliseconds"), end.isoformat(timespec="milliseconds")]
+            )
+
+    def tick(self, ctx: SessionCtx) -> None:
+        """One gap sample, unless a repetition holds the sampler. The check and the
+        `docker stats` call are under `call_lock`, so `busy(+1)` never returns while one
+        runs."""
+        with self.call_lock:
+            with self.lock:
+                if self.observing > 0:
+                    return
+            try:
+                sample = docker_stats_all(ctx)
+            except Exception as e:
+                self.error(f"docker stats: {type(e).__name__}")
+                return
+            self.add(ctx.clock.now(), sample, "gap")
+
+    def run(self, ctx: SessionCtx, stop: threading.Event, period: float) -> None:
+        while not stop.wait(period):
+            self.tick(ctx)
+
+    def to_json(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "fields": ["cpu_pct", "mem_bytes"],
+                "rows": list(self.rows),
+                "errors": list(self.errors),
+                "held": [list(s) for s in self.held],
+            }
+
+    def summary(self) -> dict[str, Any]:
+        with self.lock:
+            rows = list(self.rows)
+            errors = len(self.errors)
+            held = len(self.held)
+        return {
+            "samples": len(rows),
+            "window_samples": sum(1 for r in rows if r["source"] == "window"),
+            "gap_samples": sum(1 for r in rows if r["source"] == "gap"),
+            "first": rows[0]["t"] if rows else None,
+            "last": rows[-1]["t"] if rows else None,
+            "errors": errors,
+            "held_spans": held,
+        }
+
+
+def timeline_of(ctx: SessionCtx) -> StatsTimeline | None:
+    tl = ctx.shared.get("c10_timeline")
+    return tl if isinstance(tl, StatsTimeline) else None
 
 
 def at_cpu_limit(cpu: Sequence[float]) -> bool:
@@ -1001,7 +1159,11 @@ def _driver_cpu(obs: Observation) -> float | None:
 
 def _sample(ctx: SessionCtx, obs: Observation) -> None:
     try:
-        sample = docker_stats(ctx)
+        everything = docker_stats_all(ctx)
+        tl = timeline_of(ctx)
+        if tl is not None:
+            tl.add(ctx.clock.now(), everything, "window")
+        sample = project_only(ctx, everything)
         if is_local(ctx):
             pct = _driver_cpu(obs)
             if pct is not None:  # no slice: the sample has no acceptance entry (missing)
@@ -1032,6 +1194,8 @@ async def _observe(
     await until(rp.warmup_s)
     obs.start = await asyncio.to_thread(_snapshot, ctx, rep, obs)
     offset = rp.warmup_s
+    # The window's samples are the timeline's; `run_generator` holds the gap sampler for
+    # the whole repetition (no second docker stats).
     while offset < rp.duration_s:
         await asyncio.to_thread(_sample, ctx, obs)
         offset = min(offset + STATS_EVERY_S, rp.duration_s)
@@ -1045,53 +1209,6 @@ def load_url(ctx: SessionCtx) -> str:
     if getattr(ctx.args, "local", False) and ctx.stack is not None:
         return ctx.stack.gateway
     return GATEWAY_INTERNAL
-
-
-def run_rep(
-    ctx: SessionCtx, rp: RepPlan, key: str, rep: dict[str, Any] | None
-) -> tuple[RunResult, Observation, dt.datetime]:
-    """One gateway repetition: the open loop and its observer, `ctx.checkpoint()` every
-    second (a signal or the time box cancels the run and propagates). The client keeps its
-    connections alive (`CLIENT_KEEPALIVE_S`) and measures its loop's lag, as the direct
-    path's does."""
-    obs = Observation()
-    wall0 = ctx.clock.now()
-
-    async def main() -> RunResult:
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        run = asyncio.create_task(
-            DEPS.run_open_loop(
-                load_url(ctx),
-                rp.requests,
-                rp.arrivals,
-                duration_s=rp.duration_s,
-                warmup_s=rp.warmup_s,
-                max_inflight=rp.max_inflight,
-                drain_timeout_s=rp.drain_timeout_s,
-                request_timeout_s=rp.request_timeout_s,
-                model=ctx.model,
-                load_value=rp.rate_req_s,
-                api_key=key,
-                keepalive_expiry_s=CLIENT_KEEPALIVE_S,
-                loop_lag=True,
-            )
-        )
-        watch = asyncio.create_task(_observe(ctx, rp, rep, obs, t0))
-        try:
-            while not run.done():
-                await asyncio.wait({run}, timeout=1.0)
-                ctx.checkpoint()
-            result: RunResult = run.result()
-            await watch
-            return result
-        finally:
-            for t in (run, watch):
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(run, watch, return_exceptions=True)
-
-    return asyncio.run(main()), obs, wall0
 
 
 def _rounded(v: float | None, nd: int = 3) -> float | None:
@@ -1224,37 +1341,6 @@ def judge_outcome(
     return doc, invalid, product, rtt
 
 
-def judge_rep(
-    ctx: SessionCtx, rp: RepPlan, result: RunResult, obs: Observation, gpus: int
-) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
-    """A gateway repetition's numbers, its invalid reasons (`invalid`: the test client
-    and missing measurements), its product events (`product`) and its RTT deltas by
-    replica."""
-    summary = summarize_run(result.records, window_s=rp.duration_s - rp.warmup_s, gpus=gpus)
-    measured = [r for r in result.records if not r.warmup]
-    lags = [r.queue_delay_s * 1000 for r in measured if r.queue_delay_s is not None]
-    failed = Counter(
-        f"{r.status.value} {r.http_status}"
-        for r in measured
-        if r.status.value in ("error", "timeout")
-    )
-    doc, invalid, product, rtt = judge_outcome(
-        ctx,
-        rp,
-        summary=summary,
-        lag_p99=percentile(lags, 99) if lags else None,
-        saturated=result.client_saturated_count,
-        unsent=result.meta.get("unsent"),
-        failed=dict(failed),
-        obs=obs,
-        roles=("gateway", "acceptance"),
-        gateway=True,
-    )
-    doc["invalid"] = invalid
-    doc["product"] = product
-    return summary, doc, rtt
-
-
 def _gauge(text: str, name: str) -> float | None:
     for line in text.splitlines():
         m = _SAMPLE.match(line)
@@ -1312,14 +1398,22 @@ def upstream_timing(
     *,
     stream: bool,
     rtt_sink: list[float] | None = None,
+    first_byte_sink: dict[str, float] | None = None,
+    drain_s: float = 0.0,
 ) -> dict[str, Any]:
     """The gateway's per-request split over a window (record only): exact figures from
     its request log (`m4_c10_judge.gateway_log_split`) and the exact means of its
     upstream phase histogram. Either is "not available" on a release without it.
     `rtt_sink` receives the log's raw `upstream_min_rtt_us` samples in ms (for (c)'s RTT
-    term). The log is read again once when the first read fails (the same evidence)."""
+    term). `first_byte_sink` receives each streamed request line's
+    `upstream_first_byte_ms` by its request id (C10's rule c2), read up to the window's
+    end + `drain_s` + `LOG_SLACK_S`, so that a request sent in the window and settled in
+    the drain is there; the split and `rtt_sink` keep the lines settled by the window's
+    end + `LOG_SLACK_S`, as before. The log is read again once when the first read fails
+    (the same evidence)."""
     out: dict[str, Any] = {}
-    until = window[1] + dt.timedelta(seconds=LOG_SLACK_S)
+    settled_by = window[1] + dt.timedelta(seconds=LOG_SLACK_S)
+    until = settled_by + dt.timedelta(seconds=drain_s)
     lines = DEPS.gateway_logs(ctx, window[0], until)
     if lines is None:
         lines = DEPS.gateway_logs(ctx, window[0], until)
@@ -1327,7 +1421,13 @@ def upstream_timing(
         judge.NOT_AVAILABLE
         if lines is None
         else judge.gateway_log_split(
-            lines, model=ctx.model, stream=stream, window=window, rtt_sink=rtt_sink
+            lines,
+            model=ctx.model,
+            stream=stream,
+            window=window,
+            rtt_sink=rtt_sink,
+            first_byte_sink=first_byte_sink,
+            settled_by=settled_by,
         )
     )
     means: dict[str, Any] = judge.NOT_AVAILABLE  # type: ignore[assignment]
@@ -1347,42 +1447,33 @@ def upstream_timing(
     return out
 
 
-def gateway_rep(
-    ctx: SessionCtx, rp: RepPlan, key: str, rep: dict[str, Any] | None, gpus: int
-) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
-    result, obs, wall0 = run_rep(ctx, rp, key, rep)
-    summary, doc, rtt = judge_rep(ctx, rp, result, obs, gpus)
-    start = wall0 + dt.timedelta(seconds=rp.warmup_s)
-    end = wall0 + dt.timedelta(seconds=rp.duration_s)
-    conn, invalid_new, product = gateway_window(ctx, obs)
-    conn.update(
-        client=result.meta.get("connections"),
-        requests_in_window=sum(1 for r in result.records if not r.warmup),
-        peak_inflight_window=result.meta.get("peak_inflight_window"),
+def first_bytes_of(
+    ctx: SessionCtx, since: dt.datetime, until: dt.datetime
+) -> dict[str, float] | None:
+    """The gateway log's `upstream_first_byte_ms` by request id, for this model's streamed
+    requests logged between two times (rule c2's join); None when the log cannot be read."""
+    lines = DEPS.gateway_logs(ctx, since, until)
+    if lines is None:
+        return None
+    sink: dict[str, float] = {}
+    judge.gateway_log_split(
+        lines, model=ctx.model, stream=True, window=(since, until), first_byte_sink=sink
     )
-    raw_rtt: list[float] = []
-    doc.update(
-        path="gateway",
-        window=[start.isoformat(), end.isoformat()],
-        connections=conn,
-        loop_lag_ms=result.meta.get("loop_lag_ms"),
-        invalid_new=invalid_new,
-        product=[*doc.get("product", []), *product],
-        upstream_timing=upstream_timing(ctx, obs, (start, end), stream=True, rtt_sink=raw_rtt),
-    )
-    rtt_n = int(sum(h.count for h in rtt.values()))
-    # The log's raw RTT samples stand for the histogram's only when they are as many as
-    # it counted (the histogram observes every upstream attempt, the log one per request).
-    doc["rtt_log"] = {"n": len(raw_rtt), "hist_n": rtt_n, "complete": len(raw_rtt) == rtt_n}
-    ctx.shared.setdefault("c10_gateway_rtt_raw", []).append(
-        list(raw_rtt) if len(raw_rtt) == rtt_n and rtt_n else None
-    )
-    ctx.shared.setdefault("c10_windows", []).append((start, end))
-    ctx.shared.setdefault("c10_rtt", []).append({"start": start, "end": end, "replicas": rtt})
-    return summary, doc, rtt
+    return sink
 
 
-# -- the direct path (m4_c10_direct, piped into the poolmgr container)
+def reread_first_bytes(
+    ctx: SessionCtx, have: dict[str, float], since: dt.datetime, until: dt.datetime
+) -> None:
+    """Rule c2's join when a request id is not in the log's first read: the same log range
+    is read once more after `LOG_REREAD_WAIT_S` (Docker's log copier may not have written
+    the last lines yet), into `have`. The same evidence read again, never a new
+    measurement and never a new verdict state: an id in neither read stays missing."""
+    ctx.sleep(LOG_REREAD_WAIT_S)
+    have.update(first_bytes_of(ctx, since, until) or {})
+
+
+# -- both paths' generator: one program (`m4_c10_direct`), a process per repetition
 
 
 def new_run_id() -> str:
@@ -1394,17 +1485,39 @@ def stop_direct(ctx: SessionCtx, run_id: str) -> None:
         ctx.poolmgr.module(DIRECT_MODULE, "c10-direct-stop", run_id, timeout=60)
 
 
-def run_direct(
-    ctx: SessionCtx, rp: RepPlan, rep: dict[str, Any], data: dict[str, Any], run_id: str
+def stop_gateway(ctx: SessionCtx, run_id: str) -> None:
+    with contextlib.suppress(Exception):
+        DEPS.local_stop(run_id)
+
+
+def run_generator(
+    ctx: SessionCtx,
+    rp: RepPlan,
+    rep: dict[str, Any] | None,
+    data: dict[str, Any],
+    run_id: str,
+    path: str,
 ) -> tuple[str, str, Observation]:
-    """The direct repetition: the piped generator in a thread (a cancelled run never
-    blocks the loop's shutdown), the observer from the planned start, `ctx.checkpoint()`
-    every second. On any exit but its end (a signal, the time box, a failed exec) the
-    generator is stopped in the container (killing `docker exec` alone would leave it
-    running) before the exception goes on or the error is returned. Returns ("ok",
-    stdout) or ("error", reason)."""
+    """A repetition of either path: the client program (`m4_c10_direct`, mode
+    `c10-<path>`) in a thread (a cancelled run never blocks the loop's shutdown), in the
+    poolmgr container for the direct path and as the driver's own child process for the
+    gateway path; the observer from the planned start, `ctx.checkpoint()` every second.
+    On any exit but its end (a signal, the time box, a failed exec) the generator is
+    stopped (killing `docker exec` alone would leave it running in the container) before
+    the exception goes on or the error is returned. Returns ("ok", stdout) or ("error",
+    reason)."""
     obs = Observation()
-    timeout = DIRECT_START_LEAD_S + rp.planned_s + DIRECT_EXEC_SLACK_S
+    lead = GATEWAY_START_LEAD_S if path == "gateway" else DIRECT_START_LEAD_S
+    timeout = lead + rp.planned_s + DIRECT_EXEC_SLACK_S
+    mode = f"c10-{path}"
+
+    def execute() -> str:
+        if path == "gateway":
+            return DEPS.local_module(CLIENT_MODULE, mode, run_id, data=data, timeout=timeout)
+        return ctx.poolmgr.module(DIRECT_MODULE, mode, run_id, data=data, timeout=timeout)
+
+    def halt() -> None:
+        (stop_gateway if path == "gateway" else stop_direct)(ctx, run_id)
 
     async def main() -> tuple[str, str]:
         loop = asyncio.get_running_loop()
@@ -1416,28 +1529,28 @@ def run_direct(
 
         def work() -> None:
             try:
-                value = (
-                    "ok",
-                    ctx.poolmgr.module(
-                        DIRECT_MODULE, "c10-direct", run_id, data=data, timeout=timeout
-                    ),
-                )
+                value = ("ok", execute())
             except Exception as e:
                 value = ("error", f"{type(e).__name__}: {e}"[:300])
             with contextlib.suppress(RuntimeError):  # the loop is gone: nobody waits
                 loop.call_soon_threadsafe(settle, value)
 
-        threading.Thread(target=work, name="c10-direct", daemon=True).start()
-        watch = asyncio.create_task(_observe(ctx, rp, rep, obs, loop.time() + DIRECT_START_LEAD_S))
+        threading.Thread(target=work, name=f"c10-{path}", daemon=True).start()
+        # The observer's t0 is the client's planned start (`start_at_unix`, the same
+        # clock), not the moment this task starts.
+        left = (
+            dt.datetime.fromtimestamp(float(data["start_at_unix"]), dt.UTC) - ctx.clock.now()
+        ).total_seconds()
+        watch = asyncio.create_task(_observe(ctx, rp, rep, obs, loop.time() + max(0.0, left)))
         try:
             while not done.done():
                 await asyncio.wait({done}, timeout=1.0)
                 ctx.checkpoint()
             if done.result()[0] != "ok":
                 # The exec failed (its timeout, the docker CLI): the generator may still
-                # run in the container, into the next repetition's warm-up. Stop it, and
-                # do not wait out the observer's window for a repetition already lost.
-                await asyncio.to_thread(stop_direct, ctx, run_id)
+                # run, into the next repetition's warm-up. Stop it, and do not wait out
+                # the observer's window for a repetition already lost.
+                await asyncio.to_thread(halt)
                 return done.result()
             while not watch.done():  # the observer's window, still at 1 s checkpoints
                 await asyncio.wait({watch}, timeout=1.0)
@@ -1445,7 +1558,7 @@ def run_direct(
             await watch
             return done.result()
         except BaseException:
-            await asyncio.to_thread(stop_direct, ctx, run_id)
+            await asyncio.to_thread(halt)
             await asyncio.wait({done}, timeout=STOP_JOIN_S)
             raise
         finally:
@@ -1453,12 +1566,49 @@ def run_direct(
                 watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
 
-    status, payload = asyncio.run(main())
+    # The whole repetition (start lead, warm-up, window, drain) holds the timeline's gap
+    # sampler: the only docker stats in it are the window observer's (a gap sample in
+    # flight ends first, here, before the client starts).
+    tl = timeline_of(ctx)
+    held_from = ctx.clock.now()
+    if tl is not None:
+        tl.busy(1)
+    try:
+        status, payload = asyncio.run(main())
+    finally:
+        if tl is not None:
+            tl.busy(-1)
+            tl.hold_span(held_from, ctx.clock.now())
     return status, payload, obs
 
 
-# The direct script's figures a repetition needs (§9 Q11: a missing one makes the attempt
-# invalid, never a default value that passes), with their types.
+def run_direct(
+    ctx: SessionCtx, rp: RepPlan, rep: dict[str, Any], data: dict[str, Any], run_id: str
+) -> tuple[str, str, Observation]:
+    """The direct repetition (`run_generator` on the direct path)."""
+    return run_generator(ctx, rp, rep, data, run_id, "direct")
+
+
+def plan_data(ctx: SessionCtx, rp: RepPlan, gpus: int, start_at: dt.datetime) -> dict[str, Any]:
+    """What both paths' generators get for a repetition: the same requests at the same
+    times, the same window and limits."""
+    return {
+        "model": ctx.model,
+        "requests": [dataclasses.asdict(r) for r in rp.requests[: len(rp.arrivals)]],
+        "arrivals": list(rp.arrivals),
+        "duration_s": rp.duration_s,
+        "warmup_s": rp.warmup_s,
+        "drain_timeout_s": rp.drain_timeout_s,
+        "request_timeout_s": rp.request_timeout_s,
+        "max_inflight": rp.max_inflight,
+        "rate_req_s": rp.rate_req_s,
+        "gpus": gpus,
+        "start_at_unix": start_at.timestamp(),
+    }
+
+
+# The script's figures a repetition needs (§9 Q11: a missing one makes the attempt
+# invalid on the direct path, never a default value that passes), with their types.
 DIRECT_REQUIRED: dict[str, Any] = {
     "client_saturated_count": int,
     "send_lag_p99_ms": int | float,
@@ -1468,6 +1618,19 @@ DIRECT_REQUIRED: dict[str, Any] = {
     "requests_in_window": int,
     "connections": dict,
     "loop_lag_ms": dict,
+}
+# The gateway path's: the figures the in-process generator always had before 2026-12-09.
+# A gateway-path client that prints none of them failed: C10 fails (never an invalid
+# attempt: D3 adds no invalid trigger). Its send lag and loop lag keep their own rules
+# (missing: invalid, as before), and its CPU slices are recorded only (its container's
+# CPU rule stands for it, as before).
+GATEWAY_REQUIRED: dict[str, Any] = {
+    "client_saturated_count": int,
+    "t0_unix": int | float,
+    "start_late_s": int | float,  # its start against the observer's (GATEWAY_START_LATE_MAX_S)
+    "requests_in_window": int,
+    "connections": dict,
+    "requests": dict,
 }
 
 
@@ -1491,6 +1654,174 @@ def gen_cpu_missing(cpu: Sequence[float], cpu_t: Sequence[float], rp: RepPlan) -
     return []
 
 
+def merge_generator_cpu(
+    obs: Observation, rp: RepPlan, name: str, cpu: Sequence[float], cpu_t: Sequence[float]
+) -> None:
+    """`rehearse --local`: the gateway path's generator is a child of the driver's
+    process, whose own CPU (`_driver_cpu`) no longer holds it. Each window sample's
+    driver entry gets the generator's CPU slice that covers the sample's planned offset
+    (the slice ending at or after it, at most one slice later), so the acceptance rule
+    reads driver + generator, as it read the driver with the generator inside it before
+    2026-12-09. A sample no slice covers loses its driver entry: missing (invalid)."""
+    offsets: list[float] = []
+    offset = rp.warmup_s
+    while offset < rp.duration_s:
+        offsets.append(offset)
+        offset = min(offset + STATS_EVERY_S, rp.duration_s)
+    slices = sorted(zip(cpu_t, cpu, strict=False))
+    for i, sample in enumerate(obs.samples):
+        entry = sample.get(name)
+        if entry is None:
+            continue
+        at = offsets[i] if i < len(offsets) else None
+        got = next(
+            (
+                pct
+                for t, pct in slices
+                if at is not None and at <= t <= at + DIRECT_CPU_SLICE_S + 1e-6
+            ),
+            None,
+        )
+        if got is None:
+            del sample[name]
+        else:
+            entry["cpu_pct"] = round(float(entry["cpu_pct"]) + float(got), 1)
+
+
+def _parsed(status: str, payload: str) -> tuple[dict[str, Any] | None, str]:
+    if status != "ok":
+        return None, payload
+    try:
+        return _last_json(payload), payload
+    except (AcceptanceError, ValueError):
+        return None, "the script printed no JSON object"
+
+
+def _client_record(parsed: dict[str, Any], cpu: Sequence[float]) -> dict[str, Any]:
+    """What both paths record of their generator: its loop lag, CPU and start."""
+    return {
+        "loop_lag_ms": parsed.get("loop_lag_ms"),
+        "generator_cpu_pct": {"max": max(cpu) if cpu else None, "slices": len(cpu)},
+        "start_late_s": parsed.get("start_late_s"),
+        "errors": list(parsed.get("errors") or [])[:5],
+    }
+
+
+def _keep_requests(
+    ctx: SessionCtx, path: str, rp: RepPlan, run_id: str, parsed: dict[str, Any]
+) -> None:
+    """The repetition's per-request rows, for C10's records file (`write_records`)."""
+    ctx.shared.setdefault("c10_requests", []).append(
+        {
+            "attempt": ctx.shared.get("c10_attempt_no", 0),
+            "path": path,
+            "rep": rp.rep,
+            "run_id": run_id,
+            "t0_unix": parsed.get("t0_unix"),
+            "table": parsed.get("requests"),
+        }
+    )
+
+
+def gateway_rep(
+    ctx: SessionCtx, rp: RepPlan, key: str, rep: dict[str, Any] | None, gpus: int
+) -> tuple[RunSummary, dict[str, Any], dict[str, Hist]]:
+    """One gateway repetition: the client program as the driver's child process
+    (`run_generator`, path "gateway"), the Lab's requests through the gateway with the
+    tenant's key (on its stdin), judged by the same rules as before it ran in the driver's
+    process: the test client (saturation, send lag), the `gateway` and `acceptance`
+    containers' CPU, the stats record's completeness; plus each request's time outside
+    the pod round trip (rule c2: its client TTFT minus the gateway log's
+    `upstream_first_byte_ms` for its request id). A client that failed or printed no
+    figure the old generator always had fails C10 (`GATEWAY_REQUIRED`)."""
+    wall0 = ctx.clock.now()
+    start_at = wall0 + dt.timedelta(seconds=GATEWAY_START_LEAD_S)
+    run_id = new_run_id()
+    data = {"base_url": load_url(ctx), "api_key": key, **plan_data(ctx, rp, gpus, start_at)}
+    status, payload, obs = run_generator(ctx, rp, rep, data, run_id, "gateway")
+    parsed, why = _parsed(status, payload)
+    if parsed is None or parsed.get("stopped") or "summary" not in parsed:
+        why = why if parsed is None else "the repetition was stopped or incomplete"
+        raise AcceptanceError(f"C10's gateway-path client failed: {redact(why)[:300]}")
+    missing = [k for k in GATEWAY_REQUIRED if not isinstance(parsed.get(k), GATEWAY_REQUIRED[k])]
+    if missing:
+        raise AcceptanceError(f"C10's gateway-path client printed no {', '.join(missing)}")
+    late = float(parsed["start_late_s"])
+    if not 0.0 <= late <= GATEWAY_START_LATE_MAX_S:
+        raise AcceptanceError(
+            f"C10's gateway-path client started {late:.3f} s after its planned start (at most"
+            f" {GATEWAY_START_LATE_MAX_S:g} s): the window's observer, anchored to the planned"
+            " start, did not cover the end of its load"
+        )
+    summary = RunSummary.model_validate(parsed["summary"])
+    cpu = [float(v) for v in parsed.get("cpu_pct") or []]
+    cpu_t = [float(v) for v in parsed.get("cpu_t") or []]
+    if is_local(ctx):
+        merge_generator_cpu(obs, rp, local_driver_name(ctx), cpu, cpu_t)
+    lag = parsed.get("send_lag_p99_ms")
+    doc, invalid, product, rtt = judge_outcome(
+        ctx,
+        rp,
+        summary=summary,
+        lag_p99=float(lag) if isinstance(lag, int | float) else None,
+        saturated=int(parsed["client_saturated_count"]),
+        unsent=parsed.get("unsent"),
+        failed=dict(parsed.get("failed_by_status") or {}),
+        obs=obs,
+        roles=("gateway", "acceptance"),
+        gateway=True,
+    )
+    t0 = dt.datetime.fromtimestamp(float(parsed["t0_unix"]), dt.UTC)
+    start = t0 + dt.timedelta(seconds=rp.warmup_s)
+    end = t0 + dt.timedelta(seconds=rp.duration_s)
+    conn, invalid_new, product_w = gateway_window(ctx, obs)
+    conn.update(
+        client=parsed.get("connections"),
+        requests_in_window=parsed.get("requests_in_window"),
+        peak_inflight_window=parsed.get("peak_inflight_window"),
+    )
+    raw_rtt: list[float] = []
+    first_bytes: dict[str, float] = {}
+    timing = upstream_timing(
+        ctx,
+        obs,
+        (start, end),
+        stream=True,
+        rtt_sink=raw_rtt,
+        first_byte_sink=first_bytes,
+        drain_s=rp.drain_timeout_s,
+    )
+    oop_values, oop = judge.out_of_pod(parsed["requests"], first_bytes, path="gateway")
+    if (oop.get("missing_by_reason") or {}).get("not in the gateway's log"):
+        until = end + dt.timedelta(seconds=LOG_SLACK_S + rp.drain_timeout_s)
+        reread_first_bytes(ctx, first_bytes, start, until)
+        oop_values, oop = judge.out_of_pod(parsed["requests"], first_bytes, path="gateway")
+        oop["log_read_again"] = True
+    doc.update(
+        path="gateway",
+        window=[start.isoformat(), end.isoformat()],
+        connections=conn,
+        invalid=invalid,
+        invalid_new=invalid_new,
+        product=[*product, *product_w],
+        upstream_timing=timing,
+        out_of_pod=oop,
+        **_client_record(parsed, cpu),
+    )
+    rtt_n = int(sum(h.count for h in rtt.values()))
+    # The log's raw RTT samples stand for the histogram's only when they are as many as
+    # it counted (the histogram observes every upstream attempt, the log one per request).
+    doc["rtt_log"] = {"n": len(raw_rtt), "hist_n": rtt_n, "complete": len(raw_rtt) == rtt_n}
+    ctx.shared.setdefault("c10_gateway_rtt_raw", []).append(
+        list(raw_rtt) if len(raw_rtt) == rtt_n and rtt_n else None
+    )
+    ctx.shared.setdefault("c10_windows", []).append((start, end))
+    ctx.shared.setdefault("c10_rtt", []).append({"start": start, "end": end, "replicas": rtt})
+    _keep_requests(ctx, "gateway", rp, run_id, parsed)
+    ctx.shared.setdefault("c10_oop_values", {}).setdefault("gateway", []).append(oop_values)
+    return summary, doc, rtt
+
+
 def direct_rep(
     ctx: SessionCtx, rp: RepPlan, rep: dict[str, Any] | None, gpus: int
 ) -> tuple[RunSummary | None, dict[str, Any], dict[str, list[float]]]:
@@ -1509,28 +1840,13 @@ def direct_rep(
         "url": rep["url"],
         "server_name": rep["server_name"],
         "token": rep["token"],
-        "model": ctx.model,
-        "requests": [dataclasses.asdict(r) for r in rp.requests[: len(rp.arrivals)]],
-        "arrivals": list(rp.arrivals),
-        "duration_s": rp.duration_s,
-        "warmup_s": rp.warmup_s,
-        "drain_timeout_s": rp.drain_timeout_s,
-        "request_timeout_s": rp.request_timeout_s,
-        "max_inflight": rp.max_inflight,
-        "rate_req_s": rp.rate_req_s,
-        "gpus": gpus,
         "cache_salt": secrets.token_hex(8),
-        "start_at_unix": start_at.timestamp(),
+        **plan_data(ctx, rp, gpus, start_at),
     }
     status, payload, obs = run_direct(ctx, rp, rep, data, run_id)
-    parsed: dict[str, Any] | None = None
-    if status == "ok":
-        try:
-            parsed = _last_json(payload)
-        except (AcceptanceError, ValueError):
-            payload = "the direct script printed no JSON object"
+    parsed, why = _parsed(status, payload)
     if parsed is None or parsed.get("stopped") or "summary" not in parsed:
-        why = payload if parsed is None else "the direct repetition was stopped or incomplete"
+        why = why if parsed is None else "the direct repetition was stopped or incomplete"
         doc["invalid_new"] = [f"the direct path failed: {redact(why)[:300]}"]
         doc["notes"] = list(obs.errors)
         return None, doc, raw
@@ -1568,6 +1884,7 @@ def direct_rep(
         "per_connection": [float(v) for v in parsed.get("rtt_per_connection_ms") or []],
     }
     conns = parsed.get("connections") or {}
+    oop_values, oop = judge.out_of_pod(parsed.get("requests"), None, path="direct")
     doc.update(
         window=[start.isoformat(), end.isoformat()],
         connections={
@@ -1576,15 +1893,13 @@ def direct_rep(
             "requests_in_window": parsed.get("requests_in_window"),
             "peak_inflight_window": parsed.get("peak_inflight_window"),
         },
-        loop_lag_ms=parsed.get("loop_lag_ms"),
-        generator_cpu_pct={"max": max(cpu) if cpu else None, "slices": len(cpu)},
         rtt_raw=judge.rtt_raw(raw["per_request"], raw["per_connection"]),
         headers_ms=judge.exact(parsed.get("headers_ms") or []),
         first_byte_ms=judge.exact(parsed.get("first_byte_ms") or []),
-        start_late_s=parsed.get("start_late_s"),
         salted=True,
-        errors=list(parsed.get("errors") or [])[:5],
+        out_of_pod=oop,
         invalid_new=invalid,
+        **_client_record(parsed, cpu),
     )
     ctx.shared.setdefault("c10_windows", []).append((start, end))
     ctx.shared.setdefault("c10_direct_rtt", []).append(
@@ -1595,6 +1910,8 @@ def direct_rep(
             "per_connection": raw["per_connection"],
         }
     )
+    _keep_requests(ctx, "direct", rp, run_id, parsed)
+    ctx.shared.setdefault("c10_oop_values", {}).setdefault("direct", []).append(oop_values)
     return summary, doc, raw
 
 
@@ -1646,10 +1963,21 @@ def _direct_preflight(ctx: SessionCtx, data: dict[str, Any]) -> dict[str, Any]:
         raise AcceptanceError(f"C10's direct path preflight failed: {e}"[:400]) from None
 
 
-def _gateway_preflight(ctx: SessionCtx, endpoint: str, key: str) -> tuple[RunResult, float, float]:
+def _gateway_preflight(
+    ctx: SessionCtx, endpoint: str, key: str
+) -> tuple[dict[str, Any], float, float]:
     """The gateway path's 3 streams with the trickle paused (its requests would share the
-    gateway's pool), between two reads of the gateway's connection counter."""
+    gateway's pool), between two reads of the gateway's connection counter, sent by the
+    gateway path's client program (`c10-gateway-preflight`, a child process, as its
+    repetitions; the key on its stdin)."""
     trickle = ctx.trickle.paused() if ctx.trickle is not None else contextlib.nullcontext()
+    data = {
+        "base_url": load_url(ctx),
+        "api_key": key,
+        "model": ctx.model,
+        "requests": [dataclasses.asdict(r) for r in preflight_requests(ctx, endpoint)],
+        "request_timeout_s": PREFLIGHT_TIMEOUT_S,
+    }
     with trickle:
         try:
             before = _upstream_connects(DEPS.metrics(ctx.args.gateway_metrics), ctx.model)
@@ -1657,35 +1985,39 @@ def _gateway_preflight(ctx: SessionCtx, endpoint: str, key: str) -> tuple[RunRes
             raise AcceptanceError(
                 f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
             ) from None
-        result = asyncio.run(
-            DEPS.run_closed_loop(
-                load_url(ctx),
-                preflight_requests(ctx, endpoint),
-                concurrency=1,
-                num_requests=PREFLIGHT_STREAMS,
-                request_timeout_s=PREFLIGHT_TIMEOUT_S,
-                model=ctx.model,
-                api_key=key,
-                keepalive_expiry_s=CLIENT_KEEPALIVE_S,
+        try:
+            raw = _last_json(
+                DEPS.local_module(
+                    CLIENT_MODULE,
+                    "c10-gateway-preflight",
+                    new_run_id(),
+                    data=data,
+                    timeout=PREFLIGHT_TIMEOUT_S * 4,
+                )
             )
-        )
+        except SessionStop:
+            raise
+        except (AcceptanceError, ValueError) as e:
+            raise AcceptanceError(f"C10's gateway path preflight failed: {e}"[:400]) from None
         try:
             after = _upstream_connects(DEPS.metrics(ctx.args.gateway_metrics), ctx.model)
         except Exception as e:
             raise AcceptanceError(
                 f"the gateway's metrics: {type(e).__name__}: (r) cannot be counted"
             ) from None
-    return result, before, after
+    return raw, before, after
 
 
 def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
-    """Both paths, 3 short canaried streams one after the other, before any load (§4 C10):
-    each must succeed on one connection (the direct path's own count; the gateway path's
-    client and, on the gateway's metrics, its upstream), the direct path must read TCP_INFO
-    and accept `cache_salt` (and, on a paid pod, report cached prompt tokens), and the
-    poolmgr image's bench must keep its connections. Every check fails C10 at once,
-    before a load run; none is tried again (§9 Q11: a 5xx or a transport error is
-    product behaviour, never forgiven by a second try)."""
+    """Both paths, 3 short canaried streams one after the other, before any load (§4 C10),
+    each by its path's client program: each must succeed on one connection (the direct
+    path's own count; the gateway path's client and, on the gateway's metrics, its
+    upstream), the direct path must read TCP_INFO and accept `cache_salt` (and, on a paid
+    pod, report cached prompt tokens), each path's bench must keep its connections, and
+    each request's client times must sit next to its record, through the gateway with the
+    gateway's request id (rule c2 joins on it). Every check fails C10 at once, before a
+    load run; none is tried again (§9 Q11: a 5xx or a transport error is product
+    behaviour, never forgiven by a second try)."""
     endpoint = first.requests[0].endpoint if first.requests else "chat"
     rep = ctx.ready_replica()
     check(rep is not None, f"{ctx.model} has no ready replica for C10's direct path")
@@ -1727,6 +2059,11 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         "TCP_INFO min_rtt is not readable on the direct path: (a)'s RTT term cannot be measured",
     )
     check(raw.get("first_byte_read") == n, "the direct path timed no first byte")
+    check(
+        raw.get("bench_records") is True and raw.get("records_joined") == n,
+        "the direct path's client did not time each request next to its record: rule c2"
+        " cannot be measured",
+    )
     if not ctx.rehearsal:  # the mock backend reports no prompt_tokens_details
         check(
             raw.get("cached_read") == n,
@@ -1734,20 +2071,23 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
             " rule (like-for-like, §5) cannot be applied",
         )
 
-    def all_ok(result: RunResult) -> bool:
-        statuses = [r.http_status for r in result.records]
-        return all(r.status.value == "ok" for r in result.records) and len(statuses) == n
-
-    result, before, after = _gateway_preflight(ctx, endpoint, key)
-    statuses = [r.http_status for r in result.records]
-    client_new = (result.meta.get("connections") or {}).get("new_total")
+    since = ctx.clock.now()
+    gw, before, after = _gateway_preflight(ctx, endpoint, key)
+    until = ctx.clock.now() + dt.timedelta(seconds=LOG_SLACK_S)
+    statuses = list(gw.get("statuses") or [])
+    client_new = gw.get("new_connections")
     upstream_new = int(after - before)
     out["gateway"] = {
         "statuses": statuses,
         "client_new_connections": client_new,
         "upstream_new_connections": upstream_new,
+        "records_joined": gw.get("records_joined"),
+        "request_id_read": gw.get("request_id_read"),
     }
-    check(all_ok(result), f"the gateway path's preflight failed: HTTP {statuses}")
+    check(
+        gw.get("ok") == n and gw.get("requests") == n and statuses == [200] * n,
+        f"the gateway path's preflight failed: HTTP {statuses}",
+    )
     check(
         client_new == 1,
         f"the gateway path's client opened {client_new} connections for {n} streams one after"
@@ -1758,6 +2098,39 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
         f"the gateway opened {upstream_new} new upstream connections for {n} streams one"
         " after the other: it does not reuse its connections to the pod (§9 Q10)",
     )
+    check(
+        gw.get("bench_drains") is True
+        and gw.get("bench_keepalive") is True
+        and gw.get("bench_records") is True,
+        "the driver image's loom_bench is not this release's (drain after [DONE], keep-alive,"
+        " the record a transport reads)",
+    )
+    check(
+        gw.get("records_joined") == n and gw.get("request_id_read") == n,
+        f"the gateway path's client read {gw.get('request_id_read')} request ids for {n}"
+        " streams: rule c2 cannot join a request to the gateway's log",
+    )
+    # ... and the other half of the join, before any load: each of those ids in the
+    # gateway's log with its `upstream_first_byte_ms` (an unreadable log, or a gateway
+    # that does not log the field, is found here, not after a paid session's load).
+    ids = gw.get("request_ids")
+    check(
+        isinstance(ids, list) and len(ids) == n and all(isinstance(i, str) and i for i in ids),
+        "the gateway path's client printed no request ids: rule c2's join to the gateway's"
+        " log cannot be checked",
+    )
+    assert isinstance(ids, list)
+    found = first_bytes_of(ctx, since, until)
+    if found is None or not all(i in found for i in ids):
+        found = found or {}
+        reread_first_bytes(ctx, found, since, until)
+    joined = sum(1 for i in ids if i in found)
+    out["gateway"]["log_joined"] = joined
+    check(
+        joined == n,
+        f"the gateway's log holds upstream_first_byte_ms for {joined} of the {n} preflight"
+        " streams' request ids: rule c2 cannot join a request to its pod round trip",
+    )
     return out
 
 
@@ -1766,7 +2139,8 @@ def c10_preflight(ctx: SessionCtx, first: RepPlan, key: str) -> dict[str, Any]:
 
 def attempt_planned_s(plans: Sequence[RepPlan]) -> float:
     """An attempt's planned length: both paths' repetitions, each with
-    `C10_REP_OVERHEAD_S`, and the direct path's start lead (§6)."""
+    `C10_REP_OVERHEAD_S` (the gateway repetition's start lead, `GATEWAY_START_LEAD_S`,
+    inside it), and the direct path's start lead (§6)."""
     return sum(2 * (p.planned_s + C10_REP_OVERHEAD_S) + DIRECT_START_LEAD_S for p in plans)
 
 
@@ -1825,6 +2199,18 @@ def c_rtt_term(hist: Hist, raw: Sequence[list[float] | None]) -> tuple[float, di
     return round(term, 3), record
 
 
+def c2_pooled(values: dict[str, list[list[float]]]) -> dict[str, Any]:
+    """Information only, never gated: rule c2's other aggregation, the exact p95 of every
+    repetition's per-request values pooled per path, and its difference (c2 itself
+    combines the repetitions' p95s as (b) does: `m4_c10_judge.c2_figures`)."""
+    out: dict[str, Any] = {"gated": False}
+    for path in ("gateway", "direct"):
+        out[path] = judge.exact([v for rep in values.get(path) or [] for v in rep])
+    g, d = out["gateway"].get("p95"), out["direct"].get("p95")
+    out["diff_p95_ms"] = None if g is None or d is None else round(g - d, 3)
+    return out
+
+
 def run_attempt(
     ctx: SessionCtx,
     plans: list[RepPlan],
@@ -1835,6 +2221,8 @@ def run_attempt(
 ) -> dict[str, Any]:
     """Every plan on both paths, in `C10_ORDER`, then the verdict (`m4_c10_judge`)."""
     attempt: dict[str, Any] = {"reason": reason, "reps": [], "order": []}
+    ctx.shared["c10_oop_values"] = {"gateway": [], "direct": []}
+    ctx.shared["c10_attempt_no"] = int(ctx.shared.get("c10_attempt_no", -1)) + 1
     g_sum: list[RunSummary] = []
     d_sum: list[RunSummary] = []
     rtts: list[Hist] = []
@@ -1875,6 +2263,7 @@ def run_attempt(
     attempt["rtt_p95_ms"] = rtt_hist_ms
     attempt["rtt"] = {**rtt_record, "direct_raw": raw_rtt}
     attempt["means"] = _means([d for d in attempt["reps"] if d["path"] == "direct"], raw_req)
+    attempt["c2_pooled"] = c2_pooled(ctx.shared["c10_oop_values"])
     judge.judge_attempt(
         attempt,
         g_sum,
@@ -1895,6 +2284,52 @@ def _gpus(ctx: SessionCtx, phase: str) -> int:
     return LAB[phase].gpus if phase in LAB else 1
 
 
+RECORDS_DIR = "c10"
+RECORDS_FORMAT = "loom-m4-c10-records/1"
+
+
+def write_records(ctx: SessionCtx, timeline: StatsTimeline) -> dict[str, Any]:
+    """C10's records file beside the report (`<acceptance dir>/c10/c10-<phase>-<UTC>.json.gz`,
+    0600; not `m4-*.json`, which the verdict reads as reports): every repetition's
+    per-request client rows of both paths (send, wire, headers, first byte, first token,
+    last token, end, tokens, status, the request id: the gateway's on its path) and the
+    whole item's `docker stats` timeline (every container, time-stamped CPU and memory).
+    No prompt, key or token. Returns its name, sha256, size and counts for the report."""
+    label = "rehearse" if ctx.rehearsal else ctx.phase
+    stamp = ctx.clock.now().astimezone(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    reps = list(ctx.shared.get("c10_requests") or [])
+    doc = {
+        "format": RECORDS_FORMAT,
+        "phase": label,
+        "model": ctx.model,
+        "release": getattr(ctx.report, "release", None),
+        "times": "ms from each repetition's t0 (t0_unix)",
+        "repetitions": reps,
+        "stats_timeline": timeline.to_json(),
+    }
+    data = gzip.compress(json.dumps(doc, default=str).encode(), mtime=0)
+    rel = f"{RECORDS_DIR}/c10-{label}-{stamp}.json.gz"
+    path = ctx.acceptance_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    rows = 0
+    for r in reps:
+        table = r.get("table")
+        rows += len(table.get("rows") or []) if isinstance(table, dict) else 0
+    return {
+        "file": rel,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "repetitions": len(reps),
+        "request_rows": rows,
+        "stats_timeline": timeline.summary(),
+    }
+
+
 def c10(ctx: SessionCtx, res: ItemResult) -> None:
     """C10: the load test (§5, §9 Q10), each repetition on the gateway path and on the
     direct path, interleaved on the same pod (`C10_ORDER`), judged by `m4_c10_judge`.
@@ -1903,7 +2338,34 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     (C12), both paths' measured windows in `ctx.shared["c10_windows"]` (C8, C9), the
     gateway's RTT deltas in `ctx.shared["c10_rtt"]` and the direct path's raw RTT samples
     in `ctx.shared["c10_direct_rtt"]` (C8). In the rehearsal (`ctx.rehearsal`) a low rate
-    on the mock backend."""
+    on the mock backend. Keeps a `docker stats` timeline of every container over the
+    whole item and writes its records file (`write_records`) whatever the outcome."""
+    timeline = StatsTimeline()
+    ctx.shared["c10_timeline"] = timeline
+    ctx.shared["c10_requests"] = []
+    ctx.shared["c10_attempt_no"] = -1
+    stop = threading.Event()
+    period = DEPS.timeline_period_s
+    sampler = None
+    if period:
+        sampler = threading.Thread(
+            target=timeline.run, args=(ctx, stop, period), name="c10-stats", daemon=True
+        )
+        sampler.start()
+    try:
+        _c10(ctx, res)
+    finally:
+        stop.set()
+        if sampler is not None:
+            sampler.join(STOP_JOIN_S)
+        try:
+            res.numbers["records_file"] = write_records(ctx, timeline)
+        except Exception as e:  # the verdict stands; the evidence file is noted missing
+            res.numbers["records_file"] = {"error": f"{type(e).__name__}"}
+            res.notes.append(f"C10's records file was not written: {type(e).__name__}")
+
+
+def _c10(ctx: SessionCtx, res: ItemResult) -> None:
     check(ctx.tenant is not None, "no test tenant")
     assert ctx.tenant is not None
     set_phase = REHEARSAL_SET if ctx.rehearsal else ctx.phase
@@ -1982,8 +2444,14 @@ def c10(ctx: SessionCtx, res: ItemResult) -> None:
     if ctx.rehearsal:
         res.notes.append(
             "rehearsal: the mock backend is not compared with the Lab, so (a) and (c) check"
-            " only their error rates (labelled not measured, never pass); (b) is recorded,"
-            " not gated"
+            " only their error rates (labelled not measured, never pass); (b) and c2 are"
+            " recorded, not gated; c2's per-request data must be complete (else not run)"
+        )
+    if final["verdict"] == judge.NOT_RUN:
+        why = (final.get("gates") or {}).get("c2", {}).get("not_run") or []
+        raise NotRun(
+            "C10 not run: rule c2's per-request data is missing or not joined"
+            f" ({'; '.join(why[:5])}); never a pass"
         )
     check(
         final["verdict"] == "pass",
