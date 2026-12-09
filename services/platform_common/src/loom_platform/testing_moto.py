@@ -48,7 +48,12 @@ Default AMIs: an EC2 region backend's `__init__` loads moto's base AMI list
 `latest_amis/<region>.json` and `ecs/optimized_amis/<region>.json` (about 1,130 more),
 each AMI with a Volume and a Snapshot. A backend is built at its first use and again
 when its mock stops (the reset above), so every EC2 test built and threw away about
-2 x 1,177 AMIs per region: most of what each slow full collection had to free. The
+2 x 1,177 AMIs per region: about a ninth of all the objects that the full collections
+of `bench/tests/aws` freed (measured in one process on the PC: 9.1M freed with them,
+8.1M without; gen-2 collections 66 -> 49). It does not shrink the largest single
+collections (about 380k freed with or without it): most of what those free is
+botocore's service models, which moto's `mock_aws()` makes every test load again
+(each mock gets a new default boto3 session, so a new botocore loader). The
 tests need only one of them, the amazon-owned `amzn2-ami-hvm-*` image of the base list
 (`bench/tests/aws/conftest.amazon_ami()`), and nothing reads the per-region lists (no
 test or provider code asks for those images or their SSM `/aws/service/...` names).
