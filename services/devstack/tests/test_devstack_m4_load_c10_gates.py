@@ -20,6 +20,7 @@ import pytest
 from devstack_m4_c10_kit import PROFILE, REPO, records
 
 from loom_bench.metrics.summary import RunSummary, summarize_run
+from loom_devstack import m4_c10_direct
 from loom_devstack import m4_c10_judge as judge
 from loom_devstack import m4_items_load as load
 
@@ -39,6 +40,7 @@ def rep(
     path: str, n: int, *, new: int | None = 2, requests: int = 36, lag: float | None = 2.0,
     cached: float | None = 0.0, ttft: float | None = None, invalid: list[str] | None = None,
     invalid_new: list[str] | None = None, product: list[str] | None = None,
+    oop: float | None = None, oop_missing: int = 0,
 ) -> dict[str, Any]:  # fmt: skip
     conns: dict[str, Any] = {"requests_in_window": requests}
     if path == "gateway":
@@ -56,7 +58,24 @@ def rep(
         "invalid_new": invalid_new or [],
         "product": product or [],
         "engine": {"ttft": {"p95_ms": 500.0, "mean_ms": 180.0}},
+        "out_of_pod": oop_record(path, oop, oop_missing),
     }
+
+
+# Rule c2's per-repetition record by default: the gateway path's time outside the pod
+# round trip 5 ms at p95, the direct path's 3 ms (c2 passes: 5 <= 3 + 10).
+OOP = {"gateway": 5.0, "direct": 3.0}
+
+
+def oop_record(path: str, p95: float | None = None, missing: int = 0) -> dict[str, Any]:
+    v = OOP[path] if p95 is None else p95
+    rec: dict[str, Any] = {
+        "path": path, "population": 36, "joined": 36 - missing, "missing": missing,
+        "ms": {"n": 36 - missing, "p50": v / 2, "p95": v, "p99": v, "mean": v / 2},
+    }  # fmt: skip
+    if missing:
+        rec["not_measured"] = f"{missing} of 36 measured requests have no value"
+    return rec
 
 
 def attempt(
@@ -412,8 +431,9 @@ def test_an_old_rule_miss_stays_a_miss_when_the_direct_path_is_also_invalid() ->
     reps = [rep(p, n, lag=9.0 if p == "direct" else 2.0) for n in range(3)
             for p in ("direct", "gateway")]  # fmt: skip
     a = attempt(500.0, 295.0, reps=reps)
+    # c2 shares (b)'s inputs: it passed, on an input that only makes it easier: invalid.
     assert a["verdict"] == "miss" and a["rules"] == {"c": "miss", "r": "pass", "a": "pass",
-                                                     "b": "miss"}  # fmt: skip
+                                                     "b": "miss", "c2": "invalid"}  # fmt: skip
     assert a["misses"][0].startswith("TTFT p95 500.0")
 
 
@@ -500,8 +520,9 @@ def test_rehearsal_labels_never_say_pass_for_a_check_not_made() -> None:
         "r": "pass",
         "a": judge.LAB_NOT_COMPARED,
         "b": judge.NOT_GATED,
+        "c2": judge.NOT_GATED,
     }
-    for key in ("a", "b", "c"):
+    for key in ("a", "b", "c", "c2"):
         assert "pass" not in a["rules"][key]
     assert a["gates"]["b"] == {"value": 300.0, "bound": 110.0, "pass": False, "gated": False}
     assert "a" not in a["gates"] and "c" not in a["gates"]
@@ -537,10 +558,10 @@ def test_rehearsal_b_label_says_not_recorded_when_a_path_has_no_ttft() -> None:
 @pytest.mark.parametrize(
     ("g_ttft", "d_ttft", "expected"),
     [
-        (300.0, 295.0, {"c": "pass", "r": "pass", "a": "pass", "b": "pass"}),
-        (320.0, 295.0, {"c": "pass", "r": "pass", "a": "pass", "b": "miss"}),
-        (500.0, 295.0, {"c": "miss", "r": "pass", "a": "pass", "b": "miss"}),
-        (500.0, 495.0, {"c": "miss", "r": "pass", "a": "miss", "b": "pass"}),
+        (300.0, 295.0, {"c": "pass", "r": "pass", "a": "pass", "b": "pass", "c2": "pass"}),
+        (320.0, 295.0, {"c": "pass", "r": "pass", "a": "pass", "b": "miss", "c2": "pass"}),
+        (500.0, 295.0, {"c": "miss", "r": "pass", "a": "pass", "b": "miss", "c2": "pass"}),
+        (500.0, 495.0, {"c": "miss", "r": "pass", "a": "miss", "b": "pass", "c2": "pass"}),
     ],
 )
 def test_paid_session_labels_are_unchanged(
@@ -662,3 +683,254 @@ def test_a_b_miss_on_a_direct_client_problem_is_invalid(why: str) -> None:
     reps = [rep(p, n, invalid_new=[why] if p == "direct" else None) for n in range(3)
             for p in ("direct", "gateway")]  # fmt: skip
     assert attempt(300.0, 295.0, reps=reps)["verdict"] == "invalid"
+
+
+# ---------------------------------------------------------------------------- rule c2
+
+
+def _c2_reps(g: list[float], d: list[float], **kw: Any) -> list[dict[str, Any]]:
+    return [
+        rep(p, n, oop=(g if p == "gateway" else d)[n], **kw)
+        for n in range(len(g))
+        for p in ("direct", "gateway")
+    ]
+
+
+def test_c2_misses_when_the_gateway_adds_over_ten_ms_outside_the_pod() -> None:
+    """The user's decision D3 (2026-12-09), c2: next to (b), the gateway path's time
+    outside the pod round trip at p95 within 10 ms of the direct path's. (b) passes here
+    (300 against 295 ms), c2 misses (14 against 3 + 10 ms): C10 misses."""
+    a = attempt(300.0, 295.0, reps=_c2_reps([14.0] * 3, [3.0] * 3))
+    assert a["rules"]["b"] == "pass" and a["rules"]["c2"] == "miss"
+    assert a["verdict"] == "miss"
+    assert any(m.startswith("c2 gateway out-of-pod p95 14.0 > 13.000") for m in a["misses"])
+    assert a["gates"]["c2"] == {
+        "value": 14.0, "bound": 13.0, "pass": False, "direct": 3.0, "gated": True,
+    }  # fmt: skip
+    assert any("(c2): the gateway path's time outside the pod" in o for o in a["observations"])
+    # On its bound it passes; (b) and every other rule unchanged.
+    ok = attempt(300.0, 295.0, reps=_c2_reps([13.0] * 3, [3.0] * 3))
+    assert ok["verdict"] == "pass" and ok["rules"]["c2"] == "pass"
+
+
+def test_c2_combines_the_repetitions_as_b_does() -> None:
+    """Each repetition's exact p95, combined over the 3 repetitions by the bench's
+    geometric mean (`log_mean_ci`), as (b) combines TTFT p95s: one bad repetition
+    (25 ms) with two good ones (8 ms) is 11.70 ms, under 3 + 10."""
+    a = attempt(300.0, 295.0, reps=_c2_reps([25.0, 8.0, 8.0], [3.0] * 3))
+    assert a["gates"]["c2"]["value"] == pytest.approx((25 * 8 * 8) ** (1 / 3), abs=1e-3)
+    assert a["rules"]["c2"] == "pass"
+    b = attempt(300.0, 295.0, reps=_c2_reps([40.0, 8.0, 8.0], [3.0] * 3))
+    assert b["rules"]["c2"] == "miss" and b["verdict"] == "miss"
+
+
+@pytest.mark.parametrize("path", ["gateway", "direct"])
+def test_c2_without_its_per_request_data_is_not_run_never_a_pass(path: str) -> None:
+    """One measured request without its value on either path (not in the gateway's log,
+    no first byte): c2 not run, the attempt not run (never a pass, never re-run), C10 NOT
+    RUN; the label never says pass."""
+    reps = [
+        rep(p, n, oop_missing=1 if (p == path and n == 1) else 0)
+        for n in range(3)
+        for p in ("direct", "gateway")
+    ]
+    a = attempt(300.0, 295.0, reps=reps)
+    assert a["verdict"] == judge.NOT_RUN and a["rules"]["c2"] == judge.C2_NOT_RUN
+    assert "pass" not in a["rules"]["c2"].split(":")[0]
+    assert a["gates"]["c2"]["value"] is None and a["gates"]["c2"]["pass"] is False
+    assert any(f"rep 1 ({path})" in w for w in a["gates"]["c2"]["not_run"])
+    assert load.c10_outcome([a["verdict"]]) == judge.NOT_RUN  # no re-run
+    # A miss elsewhere still fails C10; an invalid input still re-runs it, as before.
+    missed = attempt(320.0, 295.0, reps=reps)
+    assert missed["verdict"] == "miss" and missed["rules"]["b"] == "miss"
+    lagging = [dict(r, invalid=["client_saturated_count 1 > 0"]) if r["path"] == "gateway"
+               else r for r in reps]  # fmt: skip
+    assert attempt(300.0, 295.0, reps=lagging)["verdict"] == "invalid"
+    # No record at all (a release whose client prints no rows): not run too.
+    bare = [{k: v for k, v in r.items() if k != "out_of_pod"} for r in _c2_reps([5.0], [3.0])]
+    assert attempt(300.0, 295.0, reps=bare)["verdict"] == judge.NOT_RUN
+
+
+def test_c2_in_the_rehearsal_is_recorded_not_gated_but_its_data_must_be_complete() -> None:
+    reps = _c2_reps([50.0], [3.0])
+    a = attempt(300.0, 295.0, reps=reps, rehearsal=True, lab=None)
+    assert a["verdict"] == "pass" and a["rules"]["c2"] == judge.NOT_GATED
+    assert a["gates"]["c2"]["gated"] is False and a["gates"]["c2"]["pass"] is False
+    gone = [rep(p, 0, oop_missing=2 if p == "gateway" else 0) for p in ("direct", "gateway")]
+    b = attempt(300.0, 295.0, reps=gone, rehearsal=True, lab=None)
+    assert b["verdict"] == judge.NOT_RUN and b["rules"]["c2"] == judge.C2_NOT_RUN
+
+
+def test_c2_only_adds_a_miss_or_a_not_run_never_an_invalid() -> None:
+    """Over every combination of raw facts (as the old-rule test above): with c2 passing
+    the verdict is the one without c2; with c2 missing it is never a pass and is invalid
+    only where it already was; without c2's data a pass becomes not run and nothing else
+    changes. So D3 adds no invalid trigger and loosens nothing."""
+    for facts, g, r, _, with_pass in case_verdicts():
+        missed = c2_facts_attempt(facts, g, r, oop_g=50.0)["verdict"]
+        assert missed != "pass", (facts, g, r)
+        if missed == "invalid":
+            assert with_pass == "invalid", (facts, g, r)
+        else:
+            assert missed == "miss", (facts, g, r)
+        unmeasured = c2_facts_attempt(facts, g, r, oop_missing=1)["verdict"]
+        assert unmeasured == (judge.NOT_RUN if with_pass == "pass" else with_pass), (facts, g, r)
+
+
+def c2_facts_attempt(
+    facts: dict[str, bool], g: float, r: int, *, oop_g: float | None = None, oop_missing: int = 0
+) -> dict[str, Any]:
+    a = facts_attempt(facts, g, r, current=True)
+    reps = []
+    for x in a["reps"]:
+        y = {k: v for k, v in x.items() if k in REP_INPUTS}
+        if x["path"] == "gateway":
+            y["out_of_pod"] = oop_record("gateway", oop_g, oop_missing)
+        reps.append(y)
+    b: dict[str, Any] = {"reps": reps}
+    if "product_events" in a:
+        b["product_events"] = a["product_events"]
+    g_sum = [SUMMARY_CACHE[g]] * 3
+    d_sum = [] if facts["direct_failed"] else [SUMMARY_CACHE[TTFT_D[g]]] * 3
+    raw = judge.rtt_raw([21.0] * 5, [])
+    judge.judge_attempt(b, g_sum, d_sum, rtt_hist_p95_ms=10.0, raw_rtt=raw, lab=LAB,
+                        rehearsal=False)  # fmt: skip
+    return b
+
+
+REP_INPUTS = frozenset(rep("gateway", 0)) | frozenset(rep("direct", 0))
+
+
+# -- its per-request values
+
+
+def _table(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    base = dict.fromkeys(m4_c10_direct.REQUEST_FIELDS)
+    base.update(status="ok", http_status=200, warmup=False)
+    full = [{**base, **r} for r in rows]
+    fields = list(m4_c10_direct.REQUEST_FIELDS)
+    return {"fields": fields, "rows": [[r[f] for f in fields] for r in full]}
+
+
+def test_out_of_pod_is_the_client_ttft_less_the_pods_first_byte() -> None:
+    """Per measured request: client TTFT (first token - send) minus the pod round trip's
+    first byte from the wire; warm-up, failed and token-less requests are not in it."""
+    rows = [
+        {"sent_ms": 100.0, "wire_ms": 101.0, "first_byte_ms": 401.0, "first_token_ms": 406.0,
+         "x_request_id": "a"},  # 306 - 300 = 6
+        {"sent_ms": 200.0, "wire_ms": 200.5, "first_byte_ms": 300.5, "first_token_ms": 302.0,
+         "x_request_id": "b"},  # 102 - 100 = 2
+        {"sent_ms": 0.0, "warmup": True, "first_token_ms": 9.0, "x_request_id": "w"},
+        {"sent_ms": 0.0, "status": "error", "x_request_id": "e"},
+        {"sent_ms": 0.0, "x_request_id": "n"},  # ok without a first token
+    ]  # fmt: skip
+    values, rec = judge.out_of_pod(_table(rows), None, path="direct")
+    assert values == pytest.approx([6.0, 2.0])
+    assert rec["population"] == 2 and rec["missing"] == 0 and "not_measured" not in rec
+    assert rec["ms"]["n"] == 2
+    # The gateway path: the gateway log's first byte by the request id the gateway sent.
+    values, rec = judge.out_of_pod(_table(rows), {"a": 296.0, "b": 99.0}, path="gateway")
+    assert values == pytest.approx([10.0, 3.0]) and "not_measured" not in rec
+    values, rec = judge.out_of_pod(_table(rows), {"a": 296.0}, path="gateway")
+    assert rec["missing_by_reason"] == {"not in the gateway's log": 1}
+    assert rec["not_measured"] == (
+        "1 of 2 measured requests have no value (not in the gateway's log: 1)"
+    )
+
+
+def test_out_of_pod_counts_what_it_cannot_judge_as_missing() -> None:
+    no_wire = [{"sent_ms": 1.0, "first_byte_ms": 5.0, "first_token_ms": 9.0}]
+    assert judge.out_of_pod(_table(no_wire), None, path="direct")[1]["missing_by_reason"] == {
+        "no wire or first-byte time": 1
+    }
+    no_id = [{"sent_ms": 1.0, "first_token_ms": 9.0}]
+    rec = judge.out_of_pod(_table(no_id), {"x": 1.0}, path="gateway")[1]
+    assert rec["missing_by_reason"] == {"no request id": 1}
+    flagless = [{"sent_ms": 1.0, "first_token_ms": 9.0, "warmup": None, "x_request_id": "x"}]
+    rec = judge.out_of_pod(_table(flagless), {"x": 1.0}, path="gateway")[1]
+    assert rec["missing_by_reason"] == {"no warm-up flag": 1} and rec["not_measured"]
+    for table in (None, {"fields": ["status"], "rows": []}, {"rows": []}):
+        assert judge.out_of_pod(table, {}, path="gateway")[1]["not_measured"]
+    nothing = judge.out_of_pod(_table([]), {}, path="gateway")[1]
+    assert nothing["not_measured"] == "no measured request with a first token"
+
+
+def test_the_log_gives_c2_each_streamed_requests_first_byte_by_id() -> None:
+    """Every streamed request line of the model, settled whenever (a request sent in the
+    window may settle in the drain), feeds the join; the split keeps its own lines."""
+    t0 = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.UTC)
+    window = (t0, t0 + dt.timedelta(seconds=10))
+
+    def line(at_s: float, rid: str, **over: Any) -> str:
+        doc = {
+            "ts": (t0 + dt.timedelta(seconds=at_s)).isoformat(timespec="milliseconds"),
+            "msg": "request", "model": "qwen3-8b", "stream": True, "latency_ms": 1000.0,
+            "request_id": rid, "upstream_first_byte_ms": 40.0 + at_s,
+        }  # fmt: skip
+        doc.update(over)
+        return json.dumps(doc)
+
+    lines = [
+        line(5.0, "req-in-1"),
+        line(70.0, "drained"),  # settled 60 s after the window's end + its 30 s slack
+        line(5.0, "other-model", model="other"),
+        line(5.0, "unstreamed", stream=False),
+        line(5.0, "no-first-byte", upstream_first_byte_ms=None),
+    ]
+    sink: dict[str, float] = {}
+    out = judge.gateway_log_split(
+        lines, model="qwen3-8b", stream=True, window=window, first_byte_sink=sink,
+        settled_by=window[1] + dt.timedelta(seconds=30),
+    )  # fmt: skip
+    assert sink == {"req-in-1": 45.0, "drained": 110.0}
+    # The split as before: the lines settled by the window's end + 30 s ("req-in-1" and the one
+    # without a first byte), never the drained one.
+    assert out["requests"] == 2 and out["upstream_first_byte_ms"]["n"] == 1
+    assert "req-in-1" not in json.dumps(out) and "drained" not in json.dumps(out)
+
+
+def test_the_gateways_loop_lag_lines_change_neither_the_split_nor_c2s_join() -> None:
+    """Since PR #111 (`loom_gateway.loop_lag`, M4 D2) the gateway's log holds an `event
+    loop lag` line every 10 s, inside every window C10 reads. It carries a `ts` and no
+    request fields: the split, (c)'s RTT samples and c2's join read the request lines
+    only, so with those lines mixed in they come out exactly as without them."""
+    t0 = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.UTC)
+    window = (t0, t0 + dt.timedelta(seconds=30))
+
+    def at(s: float) -> str:
+        return (t0 + dt.timedelta(seconds=s)).isoformat(timespec="milliseconds")
+
+    def request(at_s: float, rid: str) -> str:
+        return json.dumps({
+            "ts": at(at_s), "msg": "request", "model": "qwen3-8b", "stream": True,
+            "latency_ms": 1000.0, "request_id": rid, "upstream_first_byte_ms": 40.0 + at_s,
+            "upstream_min_rtt_us": 21000 + int(at_s), "upstream_new_connection": False,
+            "upstream_headers_ms": 30.0,
+        })  # fmt: skip
+
+    def loop_lag(at_s: float) -> str:
+        # The gateway's line as `loop_lag.LoopLag` logs it (fields at the top level).
+        return json.dumps({
+            "ts": at(at_s), "level": "INFO", "logger": "loom_gateway.loop_lag",
+            "msg": "event loop lag", "window_s": 10.0, "ticks": 99, "lag_p50_ms": 0.4,
+            "lag_p95_ms": 2.1, "lag_max_ms": 9.8, "lag_max_at": at(at_s - 3), "cpu_pct": 41.5,
+            "gc_collections": [12, 1, 0], "gc_ms": 3.2, "gc_max_ms": 1.1,
+        })  # fmt: skip
+
+    requests = [request(s, f"r{s:g}") for s in (4.0, 12.0, 23.0)]
+    mixed = [loop_lag(1.0), requests[0], loop_lag(11.0), requests[1], requests[2]]
+    mixed += [loop_lag(21.0), loop_lag(31.0)]
+
+    def read(lines: list[str]) -> tuple[dict[str, Any], dict[str, float], list[float]]:
+        sink: dict[str, float] = {}
+        rtt: list[float] = []
+        out = judge.gateway_log_split(
+            lines, model="qwen3-8b", stream=True, window=window, rtt_sink=rtt,
+            first_byte_sink=sink, settled_by=window[1] + dt.timedelta(seconds=30),
+        )  # fmt: skip
+        return out, sink, rtt
+
+    assert read(mixed) == read(requests)
+    out, sink, rtt = read(mixed)
+    assert out["requests"] == 3 and len(rtt) == 3
+    assert sink == {"r4": 44.0, "r12": 52.0, "r23": 63.0}

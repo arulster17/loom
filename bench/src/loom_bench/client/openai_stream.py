@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -35,6 +36,13 @@ MAX_ERROR_CHARS = 500
 DRAIN_AFTER_DONE_S = 3.0
 # httpcore's trace hook (`extensions["trace"]`): (event name, info), awaited.
 TraceFn = Callable[[str, dict[str, Any]], Awaitable[None]]
+# The record `send` is filling, while it sends (None outside it). A transport that times
+# each request on its own (M4's C10 client, `loom_devstack.m4_c10_direct`) reads it to put
+# its times next to the record's: the load generators run each request in its own task,
+# and a context variable set in that task is that request's.
+CURRENT_RECORD: contextvars.ContextVar[RequestRecord | None] = contextvars.ContextVar(
+    "loom_bench_current_record", default=None
+)
 
 
 @dataclass(slots=True)
@@ -107,6 +115,7 @@ async def send(
     url = base_url.rstrip("/") + API_PATHS[req.endpoint]
     extensions = {"trace": trace} if trace is not None else None
 
+    current = CURRENT_RECORD.set(rec)
     rec.sent_at_s = time.perf_counter() - t0
     try:
         async with (
@@ -139,6 +148,7 @@ async def send(
     finally:
         if rec.finished_at_s is None:
             rec.finished_at_s = time.perf_counter() - t0
+        CURRENT_RECORD.reset(current)
     return rec
 
 

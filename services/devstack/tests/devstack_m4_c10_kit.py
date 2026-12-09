@@ -1,15 +1,18 @@
-"""Fakes for C10's tests (docs/phase1-m4-spec.md §4 C10, §5, §9 Q10): a prepared request set
-in the `loom-m4-requests/1` format, a fake open-loop generator for the gateway path
-(records built from a profile, no network, no clock), a fake closed loop for the gateway
-preflight, fakes of the direct path's piped script (`m4_c10_direct`: a repetition, the
-preflight, the stop), a fake gateway metrics page (RTT, overhead, new upstream
-connections, the client certificate's expiry), the gateway's log and `docker stats`.
+"""Fakes for C10's tests (docs/phase1-m4-spec.md §4 C10, §5, §9 Q10, Q14): a prepared request
+set in the `loom-m4-requests/1` format, fakes of both paths' client program
+(`m4_c10_direct`: a repetition with its per-request rows, the preflight, the stop; the
+gateway path's as the driver's local process, the direct path's piped into the poolmgr
+container; records built from a profile, no network, no clock), a fake gateway metrics
+page (RTT, overhead, new upstream connections, the client certificate's expiry), the
+gateway's log (by default a request line per gateway row, so rule c2 can join them) and
+`docker stats`.
 
 Not a test module (no `test_` prefix); `test_devstack_m4_load_c10*.py` use it.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import threading
@@ -23,13 +26,13 @@ from devstack_m4_driver_kit import T0, Kit, make_ctx
 
 from loom_bench.client.openai_stream import PreparedRequest
 from loom_bench.loadgen.arrivals import poisson
-from loom_bench.loadgen.base import RunResult
 from loom_bench.metrics.summary import summarize_run
-from loom_bench.records import LoadMode, RequestRecord, RequestStatus
+from loom_bench.records import RequestRecord, RequestStatus
 from loom_devstack import deploy
+from loom_devstack import m4_c10_direct as client
 from loom_devstack import m4_items_load as load
 from loom_devstack.acceptance import AcceptanceError, ItemResult
-from loom_devstack.m4_session import MODEL_OF, M4Start, SessionCtx, Tenant
+from loom_devstack.m4_session import MODEL_OF, M4Start, NotRun, SessionCtx, Tenant
 
 REPO = Path(__file__).resolve().parents[3]
 KEY = "loom_sk_c10tenantsecret"
@@ -40,13 +43,17 @@ WORDS = (
     "meadow nickel orchid pepper quartz raven saffron tundra umber violet willow xenon"
 ).split()
 # A profile: TTFT and TPOT (s), output tokens, send lag (s), saturated count, failed
-# requests (the first `fail` get a 502), the connection counts the client reports and the
-# cached prompt share (the gateway always reports cached tokens; None: no usage details).
+# requests (the first `fail` get a 502), the connection counts the client reports, the
+# cached prompt share (the gateway always reports cached tokens; None: no usage details),
+# the generator's CPU slices and each request's time outside the pod round trip (rule c2,
+# ms: client TTFT minus the pod's first byte).
 PROFILE = {
     "ttft": 0.30, "tpot": 0.030, "tokens": 400, "lag": 0.0, "saturated": 0, "fail": 0,
-    "new_in_window": 2, "loop_lag_p99": 2.0, "cached": 0.0,
+    "new_in_window": 2, "loop_lag_p99": 2.0, "cached": 0.0, "rtt_ms": [], "cpu": [20.0] * 3,
+    "oop_ms": 5.0,
 }  # fmt: skip
-DIRECT = {**PROFILE, "ttft": 0.295, "rtt_ms": [20.0, 21.0, 22.0, 24.0], "cpu": [30.0] * 3}
+DIRECT = {**PROFILE, "ttft": 0.295, "rtt_ms": [20.0, 21.0, 22.0, 24.0], "cpu": [30.0] * 3,
+          "oop_ms": 3.5}  # fmt: skip
 
 
 def prompt(rep: int, i: int) -> str:
@@ -137,86 +144,99 @@ def records(
 
 
 class FakeLoad:
-    """The gateway path's open loop: each call takes the next profile (the last one
-    repeats) and returns a record per scheduled request, as `run_open_loop` would."""
+    """The gateway path's client program (`c10-gateway`, a local process in the driver):
+    each call takes the next profile (the last one repeats) and prints what the program
+    would, with a row per request whose `x_request_id` is the gateway's; `log_lines` gets
+    the gateway's request line for each of them (`upstream_first_byte_ms` = the client's
+    TTFT - the profile's `oop_ms`). `hook`, when set, runs with the data first."""
 
     def __init__(self, *profiles: dict[str, Any]) -> None:
         self.profiles = list(profiles) or [{}]
         self.calls: list[dict[str, Any]] = []
+        self.log_lines: list[str] = []
+        self.hook: Callable[[dict[str, Any]], None] | None = None
 
-    async def __call__(
-        self,
-        base_url: str,
-        requests: Sequence[PreparedRequest],
-        arrivals: Sequence[float],
-        **kw: Any,
-    ) -> RunResult:
+    def __call__(self, args: list[str], data: dict[str, Any]) -> str:
+        if self.hook is not None:
+            self.hook(data)
         p = {**PROFILE, **self.profiles[min(len(self.calls), len(self.profiles) - 1)]}
+        n = len(data["arrivals"])
         self.calls.append(
             {
-                "base_url": base_url,
-                "n": len(arrivals),
-                "arrivals": [float(a) for a in arrivals],
-                "request_ids": [r.request_id for r in requests[: len(arrivals)]],
-                **kw,
+                "args": args,
+                "n": n,
+                "arrivals": [float(a) for a in data["arrivals"]],
+                "request_ids": [r["request_id"] for r in data["requests"][:n]],
+                "load_value": data["rate_req_s"],
+                **{k: v for k, v in data.items() if k not in ("arrivals", "requests")},
             }
         )
-        return RunResult(
-            records=records(requests, arrivals, kw["warmup_s"], p),
-            mode=LoadMode.OPEN_LOOP,
-            load_value=kw.get("load_value") or 0.0,
-            t_measure_start_s=kw["warmup_s"],
-            t_measure_end_s=kw["duration_s"],
-            client_saturated_count=p["saturated"],
-            meta={
-                "unsent": 0,
-                "connections": {
-                    "new_total": p["new_in_window"] + 3,
-                    "new_in_window": p["new_in_window"],
-                },
-                "peak_inflight_window": 4,
-                "loop_lag_ms": {"n": 100, "p50": 0.5, "p99": p["loop_lag_p99"], "max": 5.0},
-            },
-        )
+        out = client_output(data, p, "gateway", len(self.calls))
+        self.log_lines += gateway_log_lines(data, out["requests"], p["oop_ms"])
+        return json.dumps(out) + "\n"
 
 
-class FakeClosedLoop:
-    """The gateway preflight's closed loop: `n` records, all at `status` (or, per call,
-    the next of `statuses`, the last repeating), `client_new` connections."""
+def gateway_log_lines(data: dict[str, Any], table: dict[str, Any], oop_ms: float) -> list[str]:
+    """The gateway's `request` line for each ok row with a first token, as the gateway logs
+    it at the settle (no RTT field: (c)'s RTT term stays the bucket's lower edge)."""
+    t0 = dt.datetime.fromtimestamp(float(data["start_at_unix"]), dt.UTC)
+    f = {k: i for i, k in enumerate(table["fields"])}
+    out = []
+    for row in table["rows"]:
+        if row[f["status"]] != "ok" or row[f["first_token_ms"]] is None:
+            continue
+        sent, done = row[f["sent_ms"]], row[f["done_ms"]]
+        ttft = row[f["first_token_ms"]] - sent
+        doc = {
+            "ts": (t0 + dt.timedelta(milliseconds=done)).isoformat(timespec="milliseconds"),
+            "msg": "request", "model": data["model"], "stream": True, "status": "ok",
+            "request_id": row[f["x_request_id"]], "latency_ms": done - sent,
+            "ttft_ms": ttft, "upstream_first_byte_ms": round(ttft - oop_ms, 3),
+        }  # fmt: skip
+        out.append(json.dumps(doc))
+    return out
+
+
+class FakeGatewayPreflight:
+    """The gateway path's preflight (`c10-gateway-preflight`): `n` streams, all at
+    `status` (or, per call, the next of `statuses`, the last repeating), `client_new`
+    connections, the gateway's request ids read (`ids`). `log_lines` gets the gateway's
+    request line for each id it printed (all of them unless `logged` says how many)."""
 
     def __init__(self, client_new: int = 1, status: int = 200) -> None:
         self.client_new = client_new
         self.status = status
+        self.ids: int | None = None  # None: one per stream
+        self.logged: int | None = None  # None: every printed id is in the gateway's log
         self.statuses: list[list[int]] = []
         self.calls: list[dict[str, Any]] = []
+        self.log_lines: list[str] = []
 
-    async def __call__(
-        self, base_url: str, requests: Sequence[PreparedRequest], **kw: Any
-    ) -> RunResult:
-        self.calls.append({"base_url": base_url, "requests": list(requests), **kw})
-        n = kw["num_requests"]
+    def __call__(self, args: list[str], data: dict[str, Any]) -> str:
+        self.calls.append({"args": args, "requests": list(data["requests"]), "data": data})
+        n = len(data["requests"])
         codes = (
             self.statuses[min(len(self.calls), len(self.statuses)) - 1]
             if self.statuses
             else [self.status] * n
         )
-        recs = []
-        for i, req in enumerate(requests[:n]):
-            rec = RequestRecord(
-                request_id=req.request_id,
-                status=RequestStatus.OK if codes[i] == 200 else RequestStatus.ERROR,
-                sent_at_s=float(i),
-                http_status=codes[i],
-            )
-            recs.append(rec)
-        return RunResult(
-            records=recs,
-            mode=LoadMode.CLOSED_LOOP,
-            load_value=1.0,
-            t_measure_start_s=0.0,
-            t_measure_end_s=3.0,
-            meta={"connections": {"new_total": self.client_new}},
-        )
+        read = n if self.ids is None else self.ids
+        ids = [f"gwp-{len(self.calls)}-{i}" for i in range(read)]
+        for rid in ids[: len(ids) if self.logged is None else self.logged]:
+            doc = {
+                # Before every repetition's window (the split and (c)'s RTT never see it).
+                "ts": "2026-12-07T11:00:00.000+00:00", "msg": "request",
+                "model": data["model"], "stream": True, "status": "ok", "request_id": rid,
+                "latency_ms": 100.0, "ttft_ms": 50.0, "upstream_first_byte_ms": 40.0,
+            }  # fmt: skip
+            self.log_lines.append(json.dumps(doc))
+        return json.dumps({
+            "statuses": codes, "ok": sum(1 for c in codes if c == 200),
+            "new_connections": self.client_new, "requests": n, "first_byte_read": n,
+            "min_rtt_read": 0, "cached_read": n, "records_joined": n,
+            "request_id_read": read, "request_ids": ids, "path": "gateway",
+            "bench_drains": True, "bench_keepalive": True, "bench_records": True,
+        }) + "\n"  # fmt: skip
 
 
 def gateway_page(n: int, connects: float, cert_expiry: float | None) -> str:
@@ -273,8 +293,40 @@ def stats_lines(gateway_cpu: str = "20.0%", acceptance_cpu: str = "30.0%") -> st
     return "\n".join(json.dumps(r) for r in rows) + "\n"
 
 
-def direct_output(data: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
-    """What `m4_c10_direct run_rep` prints, from a profile (no network)."""
+def client_rows(
+    recs: list[RequestRecord], p: dict[str, Any], path: str, call: int
+) -> dict[str, Any]:
+    """The program's per-request rows (`m4_c10_direct.REQUEST_FIELDS`) for `recs`: wire
+    0.5 ms after the send, the pod's first byte so that TTFT - first byte (from the wire)
+    is the profile's `oop_ms` on the direct path."""
+    rows = []
+    for i, r in enumerate(recs):
+        sent = r.sent_at_s * 1000
+        ft = None if r.first_token_at_s is None else r.first_token_at_s * 1000
+        wire = sent + 0.5
+        fb = None if ft is None else ft - p["oop_ms"]
+        if fb is not None and path == "direct":
+            fb = (ft - sent) - p["oop_ms"] + wire  # first byte - wire = TTFT - oop
+        row = {
+            "request_id": r.request_id,
+            "x_request_id": f"{'gw' if path == 'gateway' else 'd'}-{call}-{i}",
+            "status": r.status.value, "http_status": r.http_status, "warmup": r.warmup,
+            "scheduled_ms": None if r.scheduled_at_s is None else r.scheduled_at_s * 1000,
+            "sent_ms": sent, "wire_ms": wire, "headers_ms": fb, "first_byte_ms": fb,
+            "first_token_ms": ft, "last_token_ms": None if r.finished_at_s is None else
+            r.finished_at_s * 1000, "done_ms": None if r.finished_at_s is None else
+            r.finished_at_s * 1000, "prompt_tokens": r.prompt_tokens,
+            "completion_tokens": r.completion_tokens, "cached_tokens": r.cached_prompt_tokens,
+            "new_conn": i == 0, "conn": 0,
+        }  # fmt: skip
+        rows.append([row[f] for f in client.REQUEST_FIELDS])
+    return {"fields": list(client.REQUEST_FIELDS), "rows": rows, "joined": len(rows)}
+
+
+def client_output(
+    data: dict[str, Any], p: dict[str, Any], path: str = "direct", call: int = 1
+) -> dict[str, Any]:
+    """What `m4_c10_direct run_rep` prints on either path, from a profile (no network)."""
     reqs = data["requests"]
     recs = records(reqs, data["arrivals"], data["warmup_s"], p)
     summary = summarize_run(
@@ -309,7 +361,13 @@ def direct_output(data: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
         "errors": [],
         "t0_unix": data["start_at_unix"],
         "start_late_s": 0.0,
+        "path": path,
+        "requests": client_rows(recs, p, path, call),
     }
+
+
+def direct_output(data: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
+    return client_output(data, p, "direct")
 
 
 def _data(stdin: str) -> dict[str, Any]:
@@ -322,16 +380,23 @@ def _data(stdin: str) -> dict[str, Any]:
 PREFLIGHT_OK = {
     "statuses": [200, 200, 200], "ok": 3, "new_connections": 1, "min_rtt_read": 3,
     "first_byte_read": 3, "requests": 3, "cache_salt": "accepted", "bench_drains": True,
-    "bench_keepalive": True, "cached_read": 3,
+    "bench_keepalive": True, "cached_read": 3, "bench_records": True, "records_joined": 3,
+    "request_id_read": 3, "path": "direct",
 }  # fmt: skip
 
 
 class Box:
     """The fakes C10 talks to besides `ctx`: the gateway's metrics page and log, docker
     stats, the engine's metrics and the direct path's script through the poolmgr
-    container, the box's memory, the gateway preflight's closed loop."""
+    container, the box's memory, the gateway path's client program as the driver's local
+    process (`fake`, its preflight `closed`, its stop). The gateway's log holds the
+    preflight's request lines, then the gateway client's own (`auto_log`), then
+    `log_lines`; `log_lines` None: no log at all. `hide_reads` > 0: that many next log
+    reads lack the gateway client's lines (Docker's log copier behind)."""
 
-    def __init__(self, ctx: SessionCtx, k: Kit, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self, ctx: SessionCtx, k: Kit, monkeypatch: pytest.MonkeyPatch, fake: FakeLoad
+    ) -> None:
         self.scrapes = 0
         self.metrics_fail = False
         self.metrics_fail_from: int | None = None  # fail every scrape from this one on
@@ -350,7 +415,11 @@ class Box:
         self.stops: list[str] = []
         self.released = threading.Event()
         self.log_lines: list[str] | None = []
-        self.closed = FakeClosedLoop()
+        self.auto_log = True
+        self.hide_reads = 0
+        self.log_reads = 0
+        self.closed = FakeGatewayPreflight()
+        self.local_calls: list[list[str]] = []
         inner = k.runner
 
         def metrics(url: str) -> str:
@@ -377,9 +446,13 @@ class Box:
                     return 0, stats_lines(), ""
                 return 0, self.stats[min(len(self.docker_calls), len(self.stats)) - 1], ""
             if argv[:2] == ["docker", "logs"]:
+                self.log_reads += 1
                 if self.log_lines is None:
                     return 1, "", "no logs"
-                return 0, "\n".join(self.log_lines) + "\n", ""
+                shown = self.auto_log and self.hide_reads <= 0
+                self.hide_reads -= 1
+                lines = self.closed.log_lines + (fake.log_lines if shown else []) + self.log_lines
+                return 0, "\n".join(lines) + "\n", ""
             return inner(argv, stdin, timeout)
 
         def direct(args: list[str], stdin: str) -> str:
@@ -403,11 +476,27 @@ class Box:
         async def nosleep(seconds: float) -> None:
             return None
 
+        def local_module(name: str, *args: str, data: Any = None, timeout: float = 600) -> str:
+            assert name == "m4_c10_direct" and len(args) == 2, args
+            assert all(KEY not in a for a in args)  # the key travels in the data only
+            self.local_calls.append(list(args))
+            if args[0] == "c10-gateway":
+                return fake(list(args), data)
+            if args[0] == "c10-gateway-preflight":
+                return self.closed(list(args), data)
+            raise AssertionError(args)
+
+        def local_stop(run_id: str) -> None:
+            self.stops.append(run_id)
+            self.released.set()
+
         ctx.poolmgr.runner = runner
         monkeypatch.setattr(load.DEPS, "metrics", metrics)
         monkeypatch.setattr(load.DEPS, "sleep", nosleep)
         monkeypatch.setattr(load.DEPS, "meminfo", lambda: {"MemAvailable": 1_500_000})
-        monkeypatch.setattr(load.DEPS, "run_closed_loop", self.closed)
+        monkeypatch.setattr(load.DEPS, "local_module", local_module)
+        monkeypatch.setattr(load.DEPS, "local_stop", local_stop)
+        monkeypatch.setattr(load.DEPS, "timeline_period_s", None)
         k.runner.scripts["c10-direct"] = direct
         k.runner.scripts["c10-direct-preflight"] = preflight
         k.runner.scripts["c10-direct-stop"] = stop
@@ -431,9 +520,8 @@ def setup(
     k.platform.add_row("pod1", ready=True, gpu_count=1, public_ip="198.51.100.7", proxy_port=40001)
     k.platform.pools[ctx.model]["replicas"][0]["token"] = TOKEN
     fake = FakeLoad(*profiles)
-    monkeypatch.setattr(load.DEPS, "run_open_loop", fake)
     monkeypatch.delenv(load.LAB_DIR_ENV, raising=False)
-    return ctx, k, fake, Box(ctx, k, monkeypatch)
+    return ctx, k, fake, Box(ctx, k, monkeypatch, fake)
 
 
 def run_c10(ctx: SessionCtx) -> ItemResult:
@@ -442,5 +530,8 @@ def run_c10(ctx: SessionCtx) -> ItemResult:
         load.c10(ctx, res)
     except AcceptanceError as e:
         res.status = "FAIL"
+        res.notes.append(str(e))
+    except NotRun as e:  # as the session's item runner records it
+        res.status = "NOT RUN"
         res.notes.append(str(e))
     return res
