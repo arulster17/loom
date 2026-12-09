@@ -7,10 +7,14 @@ file and the stop marker, and what it prints (never the token or a request's tex
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import contextlib
+import importlib
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -32,16 +36,58 @@ def _event(obj: Any) -> bytes:
     return f"{len(data):x}\r\n".encode() + data + b"\r\n"
 
 
+class Connection(asyncio.StreamReaderProtocol):
+    """One connection the test server accepted: the stream protocol `asyncio.start_server`
+    uses, plus a record of its transport and of its end. The server's protocol factory
+    makes it when the connection is accepted (before `connection_made`, so before its
+    handler task exists). `lost` is set when asyncio calls `connection_lost`, which it
+    does when it closes the transport; its result is the connection's error, or None (a
+    client's reset is a normal end here, not a failure)."""
+
+    def __init__(self, handle: Any) -> None:
+        super().__init__(asyncio.StreamReader(), handle)
+        self.transport: asyncio.BaseTransport | None = None
+        self.lost: asyncio.Future[Exception | None] = asyncio.get_running_loop().create_future()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport
+        super().connection_made(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        try:
+            super().connection_lost(exc)
+        finally:
+            # Once: after the proactor's failed close (see `Server._shutdown`) the transport
+            # still counts the connection as not lost, and an abort() calls this again.
+            if not self.lost.done():
+                self.lost.set_result(exc)
+
+
 class Server:
     """An HTTP/1.1 server on 127.0.0.1 in its own thread: chat streams with usage on
     every chunk, `[DONE]`, the chunked terminator, keep-alive. `refuse_salt` answers 400
-    to a body with `cache_salt`. Records accepted connections, headers and bodies."""
+    to a body with `cache_salt`. Records every accepted connection (`connections`, from
+    its acceptance), each handler task, the headers and the bodies; `accepted` counts the
+    handlers that started.
+
+    Leaving the `with` block shuts it down completely: the listener closed, every
+    handler finished (one still waiting on its connection, as a kept-alive one whose
+    client has gone but whose EOF the loop has not yet delivered, is cancelled, and its
+    `finally` closes the connection), every accepted connection's `connection_lost` run
+    (asyncio's close of its transport), the loop closed and the thread ended. A failed
+    start fails `__enter__` at once with its error. A thread that has not ended, a failure
+    of the server thread (its shutdown or the loop's close included) or a handler that
+    died of an unexpected exception fails the test in `__exit__`, unless the block already
+    raised (that exception is the test's failure and goes on unchanged)."""
 
     def __init__(self, *, refuse_salt: bool = False) -> None:
         self.refuse_salt = refuse_salt
         self.accepted = 0
         self.bodies: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
+        self.connections: list[Connection] = []  # one per accepted connection
+        self.handlers: list[asyncio.Task[None]] = []  # one per handler that started
+        self.error: BaseException | None = None  # the server thread's first failure
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.port = 0
@@ -49,27 +95,86 @@ class Server:
 
     def __enter__(self) -> Server:
         self.thread.start()
-        assert self.ready.wait(10)
+        assert self.ready.wait(10), "the test server did not start"
+        if self.error is not None:  # the server did not start; the thread is ending
+            self.thread.join(10)
+            raise self.error
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        # A closed loop here means the server thread already failed: its error is raised
+        # below, after the join.
+        with contextlib.suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(10)
+        if exc_type is not None:
+            return  # the block's own exception is the test's failure
+        assert not self.thread.is_alive(), "the test server's loop did not shut down"
+        if self.error is not None:
+            raise self.error
+        failed = [t.exception() for t in self.handlers if not t.cancelled() and t.exception()]
+        assert not failed, f"a connection handler failed: {failed!r}"
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def _connection(self) -> Connection:
+        conn = Connection(self._handle)
+        self.connections.append(conn)
+        return conn
+
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
-        server = self.loop.run_until_complete(asyncio.start_server(self._handle, "127.0.0.1", 0))
-        self.port = server.sockets[0].getsockname()[1]
-        self.ready.set()
-        self.loop.run_forever()
+        try:
+            server = self.loop.run_until_complete(
+                self.loop.create_server(self._connection, "127.0.0.1", 0)
+            )
+            self.port = server.sockets[0].getsockname()[1]
+            self.ready.set()
+            self.loop.run_forever()
+            self.loop.run_until_complete(self._shutdown(server))
+        except BaseException as e:  # raised by __enter__ or __exit__ in the test's thread
+            self.error = e
+        finally:
+            self.ready.set()  # a failed start is told at once, whatever follows
+            try:
+                self.loop.close()
+            except BaseException as e:
+                if self.error is None:  # an earlier failure stays the one raised
+                    self.error = e
+            finally:
+                asyncio.set_event_loop(None)
+
+    async def _shutdown(self, server: asyncio.Server) -> None:
+        """Runs once `stop` has ended `run_forever`. Closes the listener. A handler may
+        then be finished, or suspended in a read or a write (its wake-up possibly already
+        due): each one not finished is cancelled and awaited, until no task is left (a
+        connection accepted while stopping gets its handler late), so each ran its
+        `finally` and closed its connection; a handler cancelled before its first step
+        never ran it, and asyncio's callback for the cancelled task closes the transport
+        instead. Then it waits for every accepted connection's `connection_lost`.
+
+        Not `server.wait_closed()`: on Windows' proactor loop (Python 3.12), when a
+        transport is closed after the client's reset arrived but before asyncio read it,
+        its `shutdown()` raises ConnectionResetError after `connection_lost` and before
+        the socket's close and the lowering of the server's count of open connections,
+        so that wait never ends (and that socket stays open until the transport is
+        finalized). A transport that never calls `connection_lost` keeps this wait, and
+        the thread, running: `__exit__` fails on the thread."""
         server.close()
+        me = asyncio.current_task()
+        while pending := asyncio.all_tasks() - {me}:
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*(c.lost for c in self.connections))
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.accepted += 1
+        me = asyncio.current_task()
+        assert me is not None
+        self.handlers.append(me)
         try:
             while True:
                 head = (await reader.readuntil(b"\r\n\r\n")).decode()
@@ -146,6 +251,144 @@ def rep_data(url: str, n: int = 12, **over: Any) -> dict[str, Any]:
 
 RUN_ID = "c10-0123456789abcdef"
 
+# Every import inside m4_c10_direct's functions, as (module, names of `from module import
+# names`, or () for `import module`): the client's, done on first use so that a real run's
+# pid file comes first. A full-suite session has them loaded at collection (the bench's
+# tests import them); a session of this file alone does not, and on a fresh runner a first
+# import also compiles the bytecode (about 2 s for loom_bench.loadgen.native, its numpy and
+# scipy.stats, cold on a PC). `test_the_client_warm_up_is_every_lazy_import_of_the_module`
+# keeps this list equal to the module's.
+CLIENT_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("httpx", ()),  # _transport_classes, build_transport
+    ("ssl", ()),  # tls_context
+    ("loom_bench.client.openai_stream", ("PreparedRequest",)),  # prepared
+    ("loom_bench.metrics.summary", ("summarize_run",)),  # outcome, _preflight
+    ("loom_bench.stats", ("percentile",)),  # outcome
+    ("loom_bench.loadgen.native", ("run_open_loop",)),  # _rep
+    ("loom_bench.loadgen.native", ("run_closed_loop",)),  # _preflight
+    ("loom_bench.client", ("openai_stream",)),  # preflight
+    ("loom_bench.loadgen", ("native",)),  # preflight
+)
+# How far ahead a repetition test stamps `start_at_unix` (the driver: 20 s,
+# DIRECT_START_LEAD_S): the run's own setup (its requests and its transport, whose TLS
+# defaults load a CA bundle) falls inside it, and the run waits for its start.
+START_LEAD_S = 0.5
+
+
+def _load_the_client() -> None:
+    """Does the client's lazy imports (`CLIENT_IMPORTS`, as the `import` statements do),
+    then builds and closes the module's transport once: httpx imports httpcore (with h11,
+    h2 and certifi) only when a transport is built, and loads the CA bundle then. So a
+    test that times the client takes its first time after them and times the client, not
+    a first import."""
+    for module, names in CLIENT_IMPORTS:
+        mod = importlib.import_module(module)
+        for name in names:  # an attribute of the module, else its submodule (as `from`)
+            if not hasattr(mod, name):
+                importlib.import_module(f"{module}.{name}")
+            getattr(mod, name)
+    data = {"url": "http://127.0.0.1", "server_name": "pod1", "token": TOKEN}
+    asyncio.run(direct.build_transport(data, 1).aclose())
+
+
+# ---------------------------------------------------------------------------- the test server
+
+
+@pytest.mark.parametrize("client_closes_first", [False, True])
+def test_the_server_shuts_down_with_a_kept_alive_connection(client_closes_first: bool) -> None:
+    """One request on a kept-alive connection, then the block ends with the connection
+    still open (its handler waits for the next request, and nothing but the shutdown can
+    end it) or just closed by the client (its handler may not have seen the EOF yet).
+    Either way nothing of the server is left after the block: no handler pending to be
+    destroyed later by the garbage collector on a closed loop, no connection open."""
+    body = json.dumps(request(0)["payload"]).encode()
+    with contextlib.ExitStack() as stack, Server() as srv:
+        sock = stack.enter_context(socket.create_connection(("127.0.0.1", srv.port), 10))
+        sock.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nhost: pod1\r\n"
+            + f"content-length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        got = b""
+        while not got.endswith(b"data: [DONE]\n\n\r\n0\r\n\r\n"):
+            chunk = sock.recv(65536)
+            assert chunk, got
+            got += chunk
+        assert got.startswith(b"HTTP/1.1 200 OK\r\n")
+        if client_closes_first:
+            sock.close()
+        # Leaving the block: the server shuts down first, then the stack closes the
+        # client's socket (when it is still open).
+    assert srv.accepted == len(srv.connections) == len(srv.handlers) == 1
+    assert len(srv.bodies) == 1 and srv.bodies[0]["messages"]
+    assert all(t.done() for t in srv.handlers), srv.handlers
+    _assert_all_closed(srv)
+
+
+def _assert_all_closed(srv: Server) -> None:
+    """Every accepted connection lost, its transport closing and its socket closed (the
+    client here never resets: see `Server._shutdown` for the proactor's reset case); the
+    thread ended and the loop closed."""
+    for c in srv.connections:
+        assert c.lost.done() and c.transport is not None and c.transport.is_closing(), c
+        assert c.transport.get_extra_info("socket").fileno() == -1, c.transport
+    assert not srv.thread.is_alive() and srv.loop.is_closed()
+
+
+def test_the_server_tells_a_failed_handler_and_keeps_the_blocks_own_failure() -> None:
+    """A handler that died of an unexpected exception fails the test when the block ends
+    (before, the loop only logged it); an exception raised in the block goes on unchanged,
+    and the server still shuts down."""
+    srv = Server()
+    failed = r"a connection handler failed: \[AttributeError\("
+    with pytest.raises(AssertionError, match=failed), srv:
+        srv.headers = None  # type: ignore[assignment]  # the handler's append fails
+        with socket.create_connection(("127.0.0.1", srv.port), 10) as sock:
+            sock.sendall(b"POST / HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}")
+            assert sock.recv(1) == b""  # the failed handler's connection was closed
+    assert srv.accepted == len(srv.connections) == len(srv.handlers) == 1
+    _assert_all_closed(srv)
+    own = KeyError("the block's own")
+    with pytest.raises(KeyError) as raised, Server() as srv:
+        raise own
+    assert raised.value is own
+    assert srv.connections == []
+    _assert_all_closed(srv)
+
+
+def test_the_server_tells_a_failed_start_and_a_failed_loop_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed start fails `__enter__` with its own error (not after the wait for the
+    start, and not replaced by a later failure of the loop's close); a loop whose close
+    failed after a good run fails `__exit__` with that error."""
+    start_failed = OSError("the start failed")
+    close_failed = RuntimeError("the loop's close failed")
+
+    async def no_server(*args: Any, **kwargs: Any) -> asyncio.Server:
+        raise start_failed
+
+    def failing_close(real: Any) -> Any:
+        def close() -> None:
+            real()
+            raise close_failed
+
+        return close
+
+    srv = Server()
+    monkeypatch.setattr(srv.loop, "create_server", no_server)
+    monkeypatch.setattr(srv.loop, "close", failing_close(srv.loop.close))
+    with pytest.raises(OSError) as raised, srv:
+        pytest.fail("the block ran without a server")
+    assert raised.value is start_failed
+    assert not srv.thread.is_alive() and srv.loop.is_closed()
+    srv = Server()
+    monkeypatch.setattr(srv.loop, "close", failing_close(srv.loop.close))
+    with pytest.raises(RuntimeError) as raised_close, srv:
+        pass
+    assert raised_close.value is close_failed
+    _assert_all_closed(srv)
+
 
 # ---------------------------------------------------------------------------- the body
 
@@ -201,8 +444,10 @@ def test_upstream_payload_equals_what_the_gateway_sends(
 
 
 def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Path) -> None:
+    _load_the_client()
     with Server() as srv:
-        out = direct.run_rep(RUN_ID, rep_data(srv.url), pid_dir=str(tmp_path))
+        data = rep_data(srv.url, start_at_unix=time.time() + START_LEAD_S)
+        out = direct.run_rep(RUN_ID, data, pid_dir=str(tmp_path))
     assert "stopped" not in out, out
     s = out["summary"]
     assert s["counts"]["ok"] == len([a for a in range(12) if 0.1 * a >= 0.3])
@@ -214,7 +459,11 @@ def test_a_repetition_counts_its_connections_and_times_each_request(tmp_path: Pa
     assert out["requests_in_window"] == 9 and len(out["headers_ms"]) >= 8
     assert len(out["first_byte_ms"]) == len(out["headers_ms"])
     assert all(f >= h for h, f in zip(out["headers_ms"], out["first_byte_ms"], strict=True))
+    # The start: how late after `start_at_unix` (the wait's wake-up; the setup was inside
+    # the lead), and never before it (t0_unix is taken after the wait and rounded to the
+    # ms, and rounding keeps the order).
     assert out["loop_lag_ms"]["n"] > 0 and out["start_late_s"] < 2
+    assert out["t0_unix"] >= round(data["start_at_unix"], 3)
     assert out["cached_prompt_fraction"] == 0.0
     # §9 Q11: what the driver needs to tell "measured" from "missing": the send lag (None
     # without samples, never 0.0) with its sample count, and each CPU slice's time.
@@ -247,6 +496,8 @@ def test_a_stop_marker_before_the_start_means_no_run(tmp_path: Path) -> None:
 
 
 def test_a_stop_marker_during_the_run_stops_it(tmp_path: Path) -> None:
+    _load_the_client()  # before the marker's 0.8 s and the bound's t0
+
     def mark() -> None:
         time.sleep(0.8)
         Path(direct.stop_path(RUN_ID, str(tmp_path))).write_text("stop\n")
@@ -347,3 +598,20 @@ def test_importing_the_module_reads_no_data() -> None:
     src = Path(direct.__file__).read_text(encoding="utf-8")
     main_block = src[src.index('if __name__ == "__main__":') :]
     assert 'globals().get("M4_DATA")' in main_block
+
+
+def test_the_client_warm_up_is_every_lazy_import_of_the_module() -> None:
+    """`CLIENT_IMPORTS` is exactly the module's imports inside its functions, so a test
+    that calls `_load_the_client` before its first time has no first import in what it
+    times."""
+    tree = ast.parse(Path(direct.__file__).read_text(encoding="utf-8"))
+    lazy: set[tuple[str, tuple[str, ...]]] = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Import):
+                    lazy |= {(a.name, ()) for a in node.names}
+                elif isinstance(node, ast.ImportFrom):
+                    assert node.level == 0 and node.module, ast.dump(node)
+                    lazy.add((node.module, tuple(a.name for a in node.names)))
+    assert lazy == set(CLIENT_IMPORTS)
