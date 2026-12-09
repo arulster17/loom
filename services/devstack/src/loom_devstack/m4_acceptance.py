@@ -1942,11 +1942,13 @@ def cmd_verdict(args: argparse.Namespace) -> int:
 
 def cmd_c18_look(args: argparse.Namespace, clock: Any = None) -> int:
     """`c18-look --phase P` (§4 C18, §9 Q14, the user's D7): C18 of `m4-P.json` is
-    PENDING; the operator looks at the serving account's billing page once it shows the
-    window's UTC hours (`look_needed` in C18's numbers) and answers the MANUAL step
-    `manual/P-c18-look.json` (300 s). The answer is judged (`m4_c18.judge_look`) and the
-    report rewritten: C18 PASS (no data-transfer line), FAIL (one), or still PENDING (the
-    page did not show those hours, or the answer was incomplete: look again later). Every
+    PENDING; the operator looks at the serving account's billing page once it can show
+    the window's UTC days whole (`look_needed` in C18's numbers: not before `not_before`)
+    and answers the MANUAL step `manual/P-c18-look.json` (300 s), quoting the hourly
+    Totals it names. The answer is judged (`m4_c18.judge_look`) and the report
+    rewritten: C18 PASS (no data-transfer line), FAIL (one), or still PENDING (too early,
+    the page did not list those days, a Total differs from RunPod's per-pod bill, or the
+    answer was incomplete: look again later). Every
     look is kept in C18's `looks`. Exits with the report's code (0 passed, 1 failed, 4
     incomplete); 2 when the report has no PENDING C18. One driver at a time."""
     from loom_devstack.m4_session import SystemClock
@@ -2126,7 +2128,7 @@ def parser() -> argparse.ArgumentParser:
     _box_options(td)
     lk = sub.add_parser(
         "c18-look",
-        help="C18's console look, made once the billing page shows the window's UTC hours:"
+        help="C18's console look, made once the billing page shows the window's UTC days:"
         " its answer writes C18's verdict into m4-<phase>.json (§4 C18, §9 Q14)",
         allow_abbrev=False,
     )

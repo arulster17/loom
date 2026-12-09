@@ -29,6 +29,7 @@ from devstack_m4_c18_kit import FakeBilling
 from devstack_m4_driver_kit import T0, Kit, answer_manual, make_ctx
 
 from loom_devstack import m4_acceptance as m4
+from loom_devstack import m4_c18 as c18m
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_lab, m4_local, m4_requests
 from loom_devstack.acceptance import AcceptanceError
@@ -431,7 +432,9 @@ def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.Mon
     assert res.status == "PASS", res.notes
     assert ctx.c5b_enabled and ctx.report.session["c5b_gate"]["enabled"]
     assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == "23.5"
-    assert res.numbers["balance_read"]["settled"] is True  # no baseline yet: this read is it
+    # No baseline yet: this read becomes it, recorded as not checked (C18's identity is).
+    assert res.numbers["balance_read"]["settled"] is None
+    assert res.numbers["balance_read"]["basis"] == c18m.NO_BASELINE
     assert res.numbers["runpod_pods"] == 0 and res.numbers["c3_csr"]["key"] == "EC P-256"
     assert res.numbers["plan"]["ok"] is True
     # The lease writer as the user: its name, never the ARN with the account id.

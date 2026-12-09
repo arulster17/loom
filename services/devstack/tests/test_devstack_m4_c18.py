@@ -228,8 +228,9 @@ def test_the_8b_session_of_2026_12_09_settles_only_at_the_0240_read() -> None:
     """The corrected rule on the failed session's stored reads: only 02:40:20Z settles
     (78.3 min after the last pod was gone, inside the 2 h bound); on it the driver's
     accrual is $0.0077 above RunPod's charge (within max($0.05, 2%)) and RunPod charged
-    nothing above it. The money half passes there; the look was not made on the session's
-    hours, so C18 stays PENDING at best and the recorded FAIL of 24324b4 stands."""
+    nothing above it. The money half passes there. The looks: below. The recorded FAIL of
+    24324b4 stands whatever the corrected rule says (a later judgement never turns a
+    recorded FAIL into a pass)."""
     reads = {n: stored_read(n, pods={"session-8b-1"}, since=SINCE) for n in STORED}
     assert [n for n, r in reads.items() if c18m.settled(C0_BALANCE, r)] == ["late"]
     gap = c18m.identity_gap(C0_BALANCE, reads["late"])
@@ -243,6 +244,49 @@ def test_the_8b_session_of_2026_12_09_settles_only_at_the_0240_read() -> None:
     # The old rule on the read it used (01:23:33Z, 93 s after): the recorded FAIL.
     old_gap = abs((C0_BALANCE - D(STORED["c18"][1])) - D(SPEND_8B) / 1_000_000)
     assert old_gap > D("0.05")
+
+
+C18_CHECKED_8B = "2026-12-09T01:22:11.609552+00:00"  # m4-8b.json c18.checked_at
+
+
+@pytest.mark.parametrize(
+    ("look", "outcome"),
+    [
+        # look-c18.json and console-c18-late.txt: the explorer's date picker said "Dec 1 ->
+        # 8" (local dates: up to 2026-12-09T08:00Z) and listed no row of the session.
+        ({"looked_at": "2026-12-09T01:23:05Z", "shown_from": "2026-12-01T08:00:00Z",
+          "shown_to": "2026-12-09T08:00:00Z", "hour_totals": {}}, "not made"),
+        ({"looked_at": "2026-12-09T02:39:29Z", "shown_from": "2026-12-01T08:00:00Z",
+          "shown_to": "2026-12-09T08:00:00Z", "hour_totals": {}}, "not made"),
+        # console-c18-look3.txt: the session's two hours listed ($0.824 at 00:00Z, $0.412
+        # at 01:00Z; Daily Dec 9 $1.236), no data-transfer line, but made at 09:30Z, before
+        # the UTC day 2026-12-09 ended: not the whole day (D7), so not made.
+        ({"looked_at": "2026-12-09T09:30:30Z", "shown_from": "2026-12-01T00:00:00Z",
+          "shown_to": "2026-12-09T09:00:00Z",
+          "hour_totals": {"2026-12-09T00:00:00Z": "0.824", "2026-12-09T01:00:00Z": "0.412"}},
+         "not made"),
+    ],
+)  # fmt: skip
+def test_the_8b_session_of_2026_12_09_had_no_look_that_decides(
+    look: dict[str, Any], outcome: str
+) -> None:
+    """The three stored looks of the failed session under the corrected look rule: none
+    decides C18 (the day 2026-12-09 had not ended by any of them), so on the corrected
+    rule C18 would be PENDING; the recorded FAIL of 24324b4 stands in any case."""
+    late = stored_read("late", pods={"session-8b-1"}, since=SINCE)
+    need = c18m.look_needed(late, SINCE, GONE)
+    assert need["from"] == "2026-12-09T00:00:00+00:00"
+    assert need["to"] == "2026-12-10T00:00:00+00:00"
+    assert need["not_before"] == "2026-12-10T01:00:00+00:00"
+    item = {
+        "item": "c18",
+        "status": PENDING,
+        "numbers": {"checked_at": C18_CHECKED_8B, "look_needed": need},
+    }
+    answer_ = {"looked_by": "the operator", "data_transfer_line": False, **look}
+    now = dt.datetime(2026, 12, 9, 10, tzinfo=dt.UTC)
+    got, why = c18m.judge_look(item, answer_, now)
+    assert got == outcome and "before 2026-12-10T01:00:00+00:00" in why[0], why
 
 
 def test_m4_through_the_teardown_window_settles_on_the_same_read() -> None:
@@ -316,8 +360,15 @@ def test_c18_after_a_session_settles_then_waits_for_the_look(tmp_path: Path) -> 
     assert money["settled_after_last_pod_s"] >= 3600
     assert D(money["balance_drop_usd"]) == billed
     assert D(money["over_count_usd"]) == D("0.0077")
-    assert n["look_needed"] == {"from": at(0).isoformat(), "to": at(3600).isoformat()}
-    assert "c18-look --phase 8b" in res.notes[-1]
+    # D7: the session's whole UTC day (T0 is 12:00Z), looked at once it ended plus the
+    # page's hour of lag; the Total of the hour RunPod billed the pod in, to quote.
+    assert n["look_needed"] == {
+        "from": at(-12 * 3600).isoformat(),
+        "to": at(12 * 3600).isoformat(),
+        "not_before": at(13 * 3600).isoformat(),
+        "hours": {at(0).isoformat(): str(billed)},
+    }
+    assert "c18-look --phase 8b" in res.notes[-1] and at(13 * 3600).isoformat() in res.notes[-1]
     # Every read is summarised; each distinct answer is kept whole, once.
     assert len(money["reads"]) == bill.reads
     assert len(money["answers"]) == 3
@@ -336,11 +387,51 @@ def test_a_zero_rate_or_equal_reads_are_not_settled(tmp_path: Path) -> None:
     assert "did not settle within 2 h" in res.notes[0]
     money = res.numbers["money"]
     assert money["settled"] is False
-    # Read every minute from the stop until 2 h after the last pod was gone.
+    # Read every minute from the stop, the last read on the deadline, 2 h after the last
+    # pod was gone; none after it.
     last = dt.datetime.fromisoformat(money["reads"][-1]["at"])
-    assert last >= dt.datetime.fromisoformat(money["settle_deadline"])
-    assert dt.datetime.fromisoformat(money["settle_deadline"]) == at(3600 + 7200)
+    assert last == dt.datetime.fromisoformat(money["settle_deadline"]) == at(3600 + 7200)
     assert len(money["answers"]) == 1  # the same answer every time, kept once
+
+
+@pytest.mark.parametrize(("settles_at", "status"), [(0, PENDING), (1, "FAIL")])
+def test_a_read_after_the_2h_bound_never_counts_as_settled(
+    tmp_path: Path, settles_at: float, status: str
+) -> None:
+    """D6 exactly: the balance agrees with the bill first on the read at the deadline
+    (settled in time) or on one taken 1 s after it (not settled at 2 h: FAIL, even
+    though that read agrees)."""
+    ctx, k, bill = session(tmp_path)
+    spend = spend_of(ctx)
+    deadline = 3600 + 7200  # the fake clock's seconds at the 2 h bound
+
+    def posting(t: float) -> dict[str, Any]:
+        if t < deadline:  # $0.01 of the bill not posted yet
+            return answer(str(D("20.00") - spend), [record("pod1", T0, gpu=str(spend - D("0.01")))])
+        k.clock.t += settles_at  # the read on the deadline takes this long
+        return answer(str(D("20.00") - spend), [record("pod1", T0, gpu=str(spend))])
+
+    bill.raw = posting
+    res = run_c18(ctx, k)
+    assert res.status == status, res.notes
+    money = res.numbers["money"]
+    if status == "FAIL":
+        assert money["settled"] is False
+        assert money["settled_after_bound_at"] == at(deadline + 1).isoformat()
+        assert "after the deadline, which does not count" in res.notes[0]
+    else:
+        assert money["settled_at"] == at(deadline).isoformat()
+
+
+def test_c18_starting_after_the_2h_bound_fails_on_an_agreeing_read(tmp_path: Path) -> None:
+    """The window's last pod was gone more than 2 h before C18 (a pod lost early): its
+    first read agrees, but nothing shows the balance settled 2 h after that pod."""
+    ctx, k, bill = session(tmp_path)
+    k.clock.sleep(7300)
+    bill_of(ctx, k, bill, billed=spend_of(ctx))
+    res = run_c18(ctx, k)
+    assert res.status == "FAIL" and "after the deadline" in res.notes[0], res.notes
+    assert bill.reads == 1
 
 
 def test_reads_that_always_fail_are_a_fail_with_the_errors(tmp_path: Path) -> None:
@@ -381,9 +472,10 @@ def test_a_pod_no_row_holds_never_settles_and_is_named(tmp_path: Path) -> None:
 def test_c18_needs_a_settled_c0_balance(tmp_path: Path) -> None:
     ctx, k, bill = session(tmp_path)
     bill_of(ctx, k, bill, billed=spend_of(ctx))
-    ctx.results["c0"].numbers["balance_read"] = {"settled": False}
-    res = run_c18(ctx, k)
-    assert res.status == "FAIL" and "not a settled read" in res.notes[0]
+    for unsettled in ({"settled": False}, {"settled": None}, {"settled": None, "basis": "x"}):
+        ctx.results["c0"].numbers["balance_read"] = unsettled
+        res = run_c18(ctx, k)
+        assert res.status == "FAIL" and "not a settled read" in res.notes[0]
     ctx.results["c0"].numbers.pop("balance_usd")
     res = run_c18(ctx, k)
     assert res.status == "FAIL" and "no balance recorded at this session's C0" in res.notes[0]
@@ -512,21 +604,29 @@ def pending_doc(phase: str = "8b") -> dict[str, Any]:
     for i in items:
         if i["item"] == "c18":
             i["status"] = PENDING
+            # A session on T0's UTC day (2026-12-07), its pod billed in T0's hour.
             i["numbers"] = {
                 "checked_at": at(3600).isoformat(),
-                "look_needed": {"from": at(0).isoformat(), "to": at(7200).isoformat()},
+                "look_needed": {
+                    "from": DAY_START.isoformat(),
+                    "to": DAY_END.isoformat(),
+                    "not_before": (DAY_END + dt.timedelta(hours=1)).isoformat(),
+                    "hours": {at(0).isoformat(): "1.1702"},
+                },
             }
     return {"driver": "loom-m4-acceptance", "phase": phase, "model": m4.MODEL_OF.get(phase, ""),
             "stop": None, "items": items, "passed": False}  # fmt: skip
 
 
+DAY_START, DAY_END = at(-12 * 3600), at(12 * 3600)  # T0 is 12:00Z
 LOOK = {
     "looked_by": "the operator, in the user's Chrome",
-    "looked_at": at(40000).isoformat(),
-    "shown_from": at(-3600).isoformat(),
-    "shown_to": at(80000).isoformat(),
+    "looked_at": at(49000).isoformat(),  # 1 h 36 min after the day ended
+    "shown_from": at(-6 * 86400 - 12 * 3600).isoformat(),  # Daily rows from Dec 1
+    "shown_to": DAY_END.isoformat(),  # the last row: the session's UTC day
+    "hour_totals": {at(0).isoformat(): "1.170"},  # the page's Total, to $0.001
     "data_transfer_line": False,
-    "note": "Hourly, Summary: GPU cloud and Storage only",
+    "note": "Daily and Hourly Summary: GPU cloud and Storage only",
 }
 
 
@@ -534,11 +634,38 @@ LOOK = {
     ("change", "outcome", "status"),
     [
         ({}, "pass", "PASS"),
+        ({"hour_totals": {at(0).isoformat(): "1.171"}}, "pass", "PASS"),  # $0.0008 off
         ({"data_transfer_line": True}, "fail", "FAIL"),
-        ({"shown_to": at(3600).isoformat()}, "not made", PENDING),  # the page stopped early
+        # A line seen on an early look fails too: it is a charge whenever it is seen.
+        (
+            {
+                "data_transfer_line": True,
+                "looked_at": at(4000).isoformat(),
+                "shown_to": at(3600).isoformat(),
+            },
+            "fail",
+            "FAIL",
+        ),
+        ({"shown_to": at(40000).isoformat()}, "not made", PENDING),  # rows stop early
         ({"shown_from": at(60).isoformat()}, "not made", PENDING),
         ({"looked_at": at(3000).isoformat()}, "not made", PENDING),  # before C18
         ({"looked_at": at(90000).isoformat()}, "not made", PENDING),  # in the future
+        # After C18 but before the day ended (plus the page's hour of lag): the page
+        # cannot show the whole day yet, even if every billed hour is listed.
+        (
+            {"looked_at": at(7200).isoformat(), "shown_to": at(7200).isoformat()},
+            "not made",
+            PENDING,
+        ),
+        ({"looked_at": at(46000).isoformat()}, "not made", PENDING),  # inside the lag
+        # The date picker's range, not the rows: it ends after the look.
+        ({"shown_to": at(50000).isoformat()}, "not made", PENDING),
+        ({"hour_totals": {}}, "not made", PENDING),  # the billed hour not quoted
+        ({"hour_totals": {at(0).isoformat(): "1.172"}}, "mismatch", PENDING),  # $0.0018 off
+        ({"hour_totals": {at(0).isoformat(): "1.169"}}, "mismatch", PENDING),  # $0.0012 off
+        ({"hour_totals": "1.170"}, "refused", PENDING),
+        ({"hour_totals": {"tomorrow": "1.170"}}, "refused", PENDING),
+        ({"hour_totals": {at(0).isoformat(): 1.17}}, "refused", PENDING),  # a float
         ({"data_transfer_line": "false"}, "refused", PENDING),
         ({"looked_by": ""}, "refused", PENDING),
         ({"shown_to": "tomorrow"}, "refused", PENDING),
@@ -690,5 +817,33 @@ def test_c0_without_a_baseline_reads_once_and_records_it(tmp_path: Path) -> None
     ctx, _, bill = c0_ctx(tmp_path, M4Start())
     res = ItemResult("c0", "c0")
     assert c18m.c0_balance(ctx, res, None) == D("30")
-    assert res.numbers["balance_read"]["basis"].startswith("no baseline yet")
+    # Not checked against a bill here, and recorded so: C18's identity is the check.
+    assert res.numbers["balance_read"]["settled"] is None
+    assert res.numbers["balance_read"]["basis"] == c18m.NO_BASELINE
     assert PRICE_8B and bill.reads == 1
+
+
+def test_c0_without_a_baseline_refuses_an_answer_with_a_problem(tmp_path: Path) -> None:
+    ctx, _, bill = c0_ctx(tmp_path, M4Start())
+    bill.raw = lambda t: answer("30", [record("pod1", T0, gpu="1")], count=2)
+    with pytest.raises(AcceptanceError, match="not read cleanly"):
+        c18m.c0_balance(ctx, ItemResult("c0", "c0"), None)
+
+
+def test_c18_takes_c0s_unchecked_first_baseline_and_its_identity_checks_it(
+    tmp_path: Path,
+) -> None:
+    """M4's first C0 had no baseline: its read was recorded unchecked. C18 takes it as the
+    window's base, says so, and settles only if it was right."""
+    ctx, k, bill = session(tmp_path)
+    ctx.results["c0"].numbers["balance_read"] = {"settled": None, "basis": c18m.NO_BASELINE}
+    bill_of(ctx, k, bill, billed=spend_of(ctx))
+    res = run_c18(ctx, k)
+    assert res.status == PENDING, res.notes
+    assert any("C18's identity is that check" in n for n in res.notes)
+    ctx2, k2, bill2 = session(tmp_path / "wrong")
+    ctx2.results["c0"].numbers["balance_read"] = {"settled": None, "basis": c18m.NO_BASELINE}
+    bill_of(ctx2, k2, bill2, billed=spend_of(ctx2))
+    # $0.02 gone from the balance that no pod's bill holds: C0's base was not settled.
+    bill2.balance = str(D(bill2.balance or "0") - D("0.02"))
+    assert run_c18(ctx2, k2).status == "FAIL"

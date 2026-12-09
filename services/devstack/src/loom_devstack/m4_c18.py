@@ -13,19 +13,24 @@ C18 has four halves, and passes only when all four are clean:
    agree: the balance's drop over the window equals RunPod's GPU + disk + CPU bill for the
    window's pods within $0.0001 ("settled": two separate RunPod pipelines agreeing; a
    spend rate of 0 or equal repeated reads are not settlement). It reads every minute, for
-   at most 2 h after the window's last pod is gone; still unsettled then is a FAIL. On the
+   at most 2 h after the window's last pod is gone; a read after that never counts, and
+   still unsettled then is a FAIL. On the
    settled balance: over-count (the driver's accrual above the drop) at most max($0.05,
    2% of the spend), under-count (the drop above the accrual) at most max($0.005, 0.5%).
    A pod RunPod billed in the window that no `serving_pods` row holds fails too. The
    `earlier_session_lag` line items are retired: every session's C0 reads a settled
    balance (C0 refuses otherwise), so no earlier session's charge can land in a window.
-4. **The console look** (the user's D7): someone looks at the serving account's billing
-   page once it shows the window's UTC hours, for a data-transfer line. The page cannot
-   show them at the session's end, so the session ends with C18 `PENDING` (never a pass:
-   the report is incomplete, exit 4, and nothing downstream takes it as passed), and
-   `loom-m4-acceptance c18-look --phase <phase>` takes the look's answer later and writes
-   the verdict: PASS with no data-transfer line, FAIL with one; a look whose page did not
-   show the window's hours is "not made" and C18 stays `PENDING`.
+4. **The console look** (the user's D7, "when the page shows the session's UTC day"):
+   someone looks at the serving account's billing page for a data-transfer line once it
+   can show the window's UTC days whole (the last one ended, plus the page's stated hour
+   of lag), and quotes the page's hourly Total for each hour RunPod billed the window's
+   pods in, which must match RunPod's per-pod bill for that hour within $0.001 (the
+   proof that the look saw those rows). The page cannot show them at the session's end,
+   so the session ends with C18 `PENDING` (never a pass: the report is incomplete, exit
+   4, and nothing downstream takes it as passed), and `loom-m4-acceptance c18-look
+   --phase <phase>` takes the look's answer later and writes the verdict: PASS with no
+   data-transfer line, FAIL with one; any other look ("not made", "mismatch", "refused")
+   leaves C18 `PENDING`.
 
 The teardown (`loom-m4-acceptance teardown`) runs C18 over all of M4 (from the balance
 `m4-start.json` records). It runs in mode m3, where the poolmgr container holds no RunPod
@@ -78,7 +83,24 @@ OVER_USD, OVER_SHARE = Decimal("0.05"), Decimal("0.02")
 UNDER_USD, UNDER_SHARE = Decimal("0.005"), Decimal("0.005")
 AMOUNTS = ("gpuAmount", "diskAmount", "cpuAmount")
 LOOK = "c18-look"  # the MANUAL name of the later look (manual/<phase>-c18-look.json)
-LOOK_KEYS = ("looked_by", "looked_at", "shown_from", "shown_to", "data_transfer_line")
+LOOK_KEYS = (
+    "looked_by",
+    "looked_at",
+    "shown_from",
+    "shown_to",
+    "hour_totals",
+    "data_transfer_line",
+)
+# The billing page says "Billing data is 1 hour behind": a look shows a UTC day whole only
+# this long after the day has ended.
+LOOK_LAG = dt.timedelta(hours=1)
+# The page shows amounts to $0.001; a quoted hour's Total must equal RunPod's per-pod
+# bill for that hour within one unit of that last digit (it may round or cut).
+PAGE_USD = Decimal("0.001")
+NO_BASELINE = (
+    "no baseline yet: M4 has no pod before this read, so it is not checked against a bill"
+    " here; it becomes M4's baseline, and the session's C18 identity checks it"
+)
 
 
 # ---------------------------------------------------------------------------- reading RunPod
@@ -99,9 +121,13 @@ def floor_hour(t: dt.datetime) -> dt.datetime:
     return t.replace(minute=0, second=0, microsecond=0)
 
 
-def ceil_hour(t: dt.datetime) -> dt.datetime:
-    f = floor_hour(t)
-    return f if f == t else f + dt.timedelta(hours=1)
+def floor_day(t: dt.datetime) -> dt.datetime:
+    return t.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def ceil_day(t: dt.datetime) -> dt.datetime:
+    f = floor_day(t)
+    return f if f == t else f + dt.timedelta(days=1)
 
 
 def money(value: Any) -> Decimal | None:
@@ -128,6 +154,9 @@ class BillingRead:
     hours: tuple[dt.datetime, dt.datetime] | None  # first bucket start, last bucket end
     unknown: dict[str, Decimal]  # pods no serving_pods row holds, billed from the window
     problems: list[str] = field(default_factory=list)
+    # Every pod's GPU + disk + CPU bill per UTC hour start, for the hours in which the
+    # window's pods were billed (what the billing page's hourly Total should show).
+    hour_totals: dict[dt.datetime, Decimal] = field(default_factory=dict)
 
 
 def parse_read(
@@ -171,6 +200,8 @@ def parse_read(
     unknown: dict[str, Decimal] = {}
     first: dt.datetime | None = None
     last: dt.datetime | None = None
+    every_hour: dict[dt.datetime, Decimal] = {}
+    pod_hours: set[dt.datetime] = set()
     for rec in records:
         if not isinstance(rec, dict) or not isinstance(rec.get("podId"), str):
             problems.append(f"a record without its pod id: {str(rec)[:200]}")
@@ -182,9 +213,11 @@ def parse_read(
             problems.append(f"record of {pod} without its hour or one of {AMOUNTS}")
             continue
         amount = sum((a for a in amounts if a is not None), Decimal(0))
+        every_hour[start] = every_hour.get(start, Decimal(0)) + amount
         if pod in pods:
             billed += amount
             per_pod[pod] = per_pod.get(pod, Decimal(0)) + amount
+            pod_hours.add(start)
             first = start if first is None or start < first else first
             last = end if last is None or end > last else last
         elif pod not in known and start >= floor_hour(since) and amount:
@@ -199,6 +232,7 @@ def parse_read(
         hours,
         unknown,
         problems,
+        hour_totals={h: every_hour[h] for h in sorted(pod_hours)},
     )
 
 
@@ -280,12 +314,21 @@ def settle(
     pods: set[str],
     known: set[str],
     last_gone: dt.datetime,
+    bound: bool,
     on_signal: str | None = None,
 ) -> BillingRead | None:
     """Read the balance and the per-pod bill every `BILLING_POLL_S` until the balance's
     drop from `base` equals the window's per-pod bill within `IDENTITY_USD`, and at most
-    until `SETTLE_BOUND_S` after `last_gone` (at least once). Returns the settled read, or
-    None. `record` gets every read's summary, each distinct answer whole (RunPod's per-pod
+    until `SETTLE_BOUND_S` after `last_gone` (at least once; the last wait is cut so a
+    read falls on the deadline). Returns the settled read, or None.
+
+    `bound` (C18, D6): the deadline is the rule, so a read taken after it never counts
+    as settled, even when it agrees: the balance was not shown settled 2 h after the last
+    pod (recorded as `settled_after_bound_at`). A read's time is taken when the piped
+    script has returned, never earlier than RunPod answered. Without `bound` (C0, which
+    only needs a settled base), the deadline only ends the wait.
+
+    `record` gets every read's summary, each distinct answer whole (RunPod's per-pod
     records: no key or token is in them), the errors, and the outcome. `on_signal`: after
     a signal the wait ends as NOT RUN with this reason (C18 in the exit path, where the
     container's stop grace leaves no time)."""
@@ -315,19 +358,23 @@ def settle(
                     {"first_at": read.at.isoformat(), "last_at": read.at.isoformat(), "answer": raw}
                 )
             if settled(base, read):
+                if bound and read.at > deadline:
+                    record.update(settled=False, settled_after_bound_at=read.at.isoformat())
+                    return None
                 record.update(
                     settled=True,
                     settled_at=read.at.isoformat(),
                     settled_after_last_pod_s=round((read.at - last_gone).total_seconds(), 1),
                 )
                 return read
-        if ctx.clock.now() >= deadline:
+        now = ctx.clock.now()
+        if now >= deadline:
             record["settled"] = False
             return None
         if on_signal is not None and ctx.stop_event.is_set():
             record["settled"] = False
             raise NotRun(on_signal)
-        ctx.sleep(BILLING_POLL_S)
+        ctx.sleep(min(BILLING_POLL_S, (deadline - now).total_seconds()))
 
 
 def window_pods(rows: Sequence[PodRow], since: dt.datetime) -> tuple[set[str], set[str]]:
@@ -367,16 +414,20 @@ def c0_balance(
         record.update(
             reads=[{"at": at, "balance_usd": str(first.balance), "problems": first.problems}],
             answers=[{"first_at": at, "last_at": at, "answer": raw}],
-            settled=True,
-            basis="no baseline yet: M4 has no pod before this read; this read is its baseline",
+            settled=None,
+            basis=NO_BASELINE,
         )
-        if first.balance is None:
-            raise AcceptanceError(f"preflight refused: the balance was not read: {first.problems}")
+        if first.balance is None or first.problems:
+            raise AcceptanceError(
+                f"preflight refused: the balance was not read cleanly: {first.problems}"
+            )
         return first.balance
     base, since = baseline
     pods, known = window_pods(rows, since)
     gone = last_gone_at(rows, since, now)
-    read = settle(ctx, record, base=base, since=since, pods=pods, known=known, last_gone=gone)
+    read = settle(
+        ctx, record, base=base, since=since, pods=pods, known=known, last_gone=gone, bound=False
+    )
     if read is None or read.balance is None:
         last = (record.get("reads") or [{}])[-1]
         raise AcceptanceError(
@@ -497,10 +548,18 @@ def money_window(ctx: SessionCtx, res: ItemResult) -> tuple[Decimal, dt.datetime
         raise AcceptanceError(
             f"no balance recorded at this session's C0 ({n.get('balance_usd')!r})"
         )
-    if (n.get("balance_read") or {}).get("settled") is not True:
+    read = n.get("balance_read") or {}
+    if read.get("settled") is not True and not (
+        read.get("settled") is None and read.get("basis") == NO_BASELINE
+    ):
         raise AcceptanceError(
             "this session's C0 balance was not a settled read (§9 Q14): the window's base"
             " is not known"
+        )
+    if read.get("basis") == NO_BASELINE:
+        res.notes.append(
+            "C0 had no baseline to check its balance against (M4 had spent nothing): this"
+            " C18's identity is that check, and it settles only if C0's balance was right"
         )
     res.numbers.update(balance_at_c0_usd=str(base), balance_window_from="this session's C0")
     return base, since
@@ -522,16 +581,26 @@ def money_half(ctx: SessionCtx, res: ItemResult, rows: Sequence[PodRow], spend: 
         pods=pods,
         known=known,
         last_gone=gone,
-        on_signal="a signal stopped C18's wait for a settled balance: run"
-        " `loom-m4-acceptance teardown`",
+        bound=True,
+        on_signal="a signal stopped C18's wait for a settled balance: this session's money"
+        " check was not made and its report stays incomplete; no later command makes it"
+        " (`teardown` checks M4's whole window, and in mode m3 cannot read the balance,"
+        " spec §9 Q14)",
     )
     if read is None or read.balance is None:
         last = (record.get("reads") or [None])[-1]
+        late = record.get("settled_after_bound_at")
         raise AcceptanceError(
             f"the balance did not settle within {SETTLE_BOUND_S / 3600:g} h after the last pod"
-            f" was gone ({gone.isoformat()}): its drop never equalled RunPod's per-pod bill"
-            f" within ${IDENTITY_USD} (last read: {last}; errors:"
-            f" {len(record.get('read_errors') or [])}) (§9 Q14, D6)"
+            f" was gone ({gone.isoformat()}, deadline {record['settle_deadline']}):"
+            + (
+                f" its drop first equalled RunPod's per-pod bill on a read at {late}, after"
+                " the deadline, which does not count"
+                if late
+                else f" its drop never equalled RunPod's per-pod bill within ${IDENTITY_USD}"
+            )
+            + f" (last read: {last}; errors: {len(record.get('read_errors') or [])})"
+            " (§9 Q14, D6)"
         )
     drop = base - read.balance
     problems, numbers = money_problems(spend, drop)
@@ -552,11 +621,27 @@ def money_half(ctx: SessionCtx, res: ItemResult, rows: Sequence[PodRow], spend: 
             + ", ".join(f"{p} ${a}" for p, a in sorted(read.unknown.items()))
         )
     check(not problems, "C18 money: " + "; ".join(problems))
-    # The look must show every hour RunPod billed the window's pods (none billed: the
-    # window's hours from its start to its last pod's end, or to now).
-    need_from = read.hours[0] if read.hours else floor_hour(since)
-    need_to = read.hours[1] if read.hours else ceil_hour(gone)
-    res.numbers["look_needed"] = {"from": need_from.isoformat(), "to": need_to.isoformat()}
+    res.numbers["look_needed"] = look_needed(read, since, gone)
+
+
+def look_needed(read: BillingRead, since: dt.datetime, gone: dt.datetime) -> dict[str, Any]:
+    """What the console look must show (D7: "when the page shows the session's UTC day"):
+    every UTC day holding an hour in which RunPod billed the window's pods (none billed:
+    the days from the window's start to its last pod's end), whole; so it can be made
+    only once the last of those days has ended and the page's stated hour of lag has
+    passed, and not before the money half settled. `hours`: RunPod's bill per UTC hour
+    (every pod) for the hours the window's pods were billed in, which the look quotes
+    from the page's hourly Total, proving it saw those rows."""
+    first = read.hours[0] if read.hours else since
+    last = read.hours[1] if read.hours else gone
+    need_from, need_to = floor_day(first), ceil_day(last)
+    earliest = max(need_to + LOOK_LAG, read.at)
+    return {
+        "from": need_from.isoformat(),
+        "to": need_to.isoformat(),
+        "not_before": earliest.isoformat(),
+        "hours": {h.isoformat(): str(a) for h, a in read.hour_totals.items()},
+    }
 
 
 def c18(ctx: SessionCtx, res: ItemResult) -> None:
@@ -663,8 +748,9 @@ def c18(ctx: SessionCtx, res: ItemResult) -> None:
     money_half(ctx, res, rows, spend)
     need = res.numbers["look_needed"]
     raise Pending(
-        "C18 waits for the console look: when the serving account's billing page shows the"
-        f" UTC hours {need['from']} to {need['to']}, look for a data-transfer line and run"
+        "C18 waits for the console look: not before"
+        f" {need['not_before']}, when the serving account's billing page can show the whole"
+        f" UTC days {need['from']} to {need['to']}, look for a data-transfer line and run"
         f" `loom-m4-acceptance c18-look --phase {ctx.phase}`"
     )
 
@@ -673,13 +759,19 @@ def c18(ctx: SessionCtx, res: ItemResult) -> None:
 
 
 LOOK_PROMPT = (
-    "C18's console look (§4 C18, §9 Q14): on the serving account's RunPod billing page, the"
-    " UTC hours {need_from} to {need_to}. Answer"
+    "C18's console look (§4 C18, §9 Q14): on the serving account's RunPod billing page"
+    " (Billing explorer), not before {not_before}, the whole UTC days {need_from} to"
+    " {need_to}. Answer"
     ' {{"looked_by": "<who looked>", "looked_at": "<UTC time of the look>",'
-    ' "shown_from": "<UTC start of the first hour or day the page showed>",'
-    ' "shown_to": "<UTC end of the last one>", "data_transfer_line": <true|false>,'
-    ' "note": "<what the page showed>"}}. A page that did not show all of those hours is'
-    " no look: C18 stays PENDING."
+    ' "shown_from": "<UTC start of the first row the page listed>",'
+    ' "shown_to": "<UTC end of the last row the page listed>",'
+    ' "hour_totals": {{"<UTC hour start>": "<that hour\'s Total on the Hourly Summary, as'
+    ' shown>", ...}}, "data_transfer_line": <true|false>, "note": "<what the page showed>"}}.'
+    " shown_from and shown_to are the rows the page listed (Daily: UTC days), never the"
+    " date picker's range. hour_totals: every one of these UTC hours, {hours} (the page"
+    " labels hours in local time). A look before that time, a page that did not list all"
+    " of those days, or Totals that differ from RunPod's per-pod bill is no look: C18"
+    " stays PENDING."
 )
 
 
@@ -699,22 +791,48 @@ def look_prompt(doc: dict[str, Any]) -> str:
     if item.get("status") != PENDING:
         raise LookRefused(f"C18 is {item.get('status')}, not {PENDING}: a look cannot change it")
     need = (item.get("numbers") or {}).get("look_needed") or {}
-    return LOOK_PROMPT.format(need_from=need.get("from"), need_to=need.get("to"))
+    hours = need.get("hours") or {}
+    return LOOK_PROMPT.format(
+        not_before=need.get("not_before"),
+        need_from=need.get("from"),
+        need_to=need.get("to"),
+        hours=", ".join(sorted(hours)) if hours else "none (RunPod billed no hour: answer {})",
+    )
 
 
 def judge_look(
     item: dict[str, Any], answer: dict[str, Any], now: dt.datetime
 ) -> tuple[str, list[str]]:
-    """The look's outcome: "pass", "fail" (a data-transfer line), "not made" (the page did
-    not show the window's hours, or the look is not after the session's C18), or "refused"
-    (the answer is incomplete). With the reasons."""
+    """The look's outcome, with the reasons, in this order:
+
+    - "refused": the answer is incomplete or ill-typed;
+    - "not made": the look is not between the session's C18 and now;
+    - "fail": the look saw a data-transfer line (made after C18, early or not);
+    - "not made": the look was before `look_needed.not_before` (the window's last UTC day
+      ended, plus the page's hour of lag, and the money half settled); the rows it gives
+      end after the look (a date picker's range, not rows the page could list); they do
+      not cover the window's whole UTC days; or it does not quote the Total of every hour
+      RunPod billed the window's pods in;
+    - "mismatch": a quoted hourly Total differs from RunPod's per-pod bill for that hour
+      (every pod) by more than $0.001: an unexplained charge or a misread, never a pass;
+    - "pass".
+
+    Only "pass" and "fail" decide C18; the others leave it PENDING."""
     n = item.get("numbers") or {}
     need = n.get("look_needed") or {}
     need_from, need_to = utc(need.get("from")), utc(need.get("to"))
+    not_before = utc(need.get("not_before"))
+    need_hours = need.get("hours")
     checked = utc(n.get("checked_at"))
     why: list[str] = []
-    if need_from is None or need_to is None or checked is None:
-        return "refused", ["the report's C18 records no hours to look at or no checked_at"]
+    if (
+        need_from is None
+        or need_to is None
+        or not_before is None
+        or checked is None
+        or not isinstance(need_hours, dict)
+    ):
+        return "refused", ["the report's C18 records no days, hours or time to look at"]
     missing = [k for k in LOOK_KEYS if k not in answer]
     if missing:
         return "refused", [f"the answer lacks {missing}"]
@@ -729,6 +847,17 @@ def judge_look(
     line = answer.get("data_transfer_line")
     if not isinstance(line, bool):
         why.append(f"data_transfer_line {line!r} is not true or false")
+    quoted: dict[dt.datetime, Decimal] = {}
+    totals = answer.get("hour_totals")
+    if not isinstance(totals, dict):
+        why.append(f"hour_totals {totals!r} is not an object")
+    else:
+        for key, value in totals.items():
+            hour, amount = utc(key), money(value)
+            if hour is None or amount is None:
+                why.append(f"hour_totals {key!r}: {value!r} is not a UTC hour and an amount")
+            else:
+                quoted[hour] = amount
     if why:
         return "refused", why
     assert looked is not None and shown_from is not None and shown_to is not None
@@ -737,19 +866,46 @@ def judge_look(
             f"looked_at {looked.isoformat()} is not between the session's C18"
             f" ({checked.isoformat()}) and now ({now.isoformat()})"
         ]
+    if line:  # a data-transfer line seen in the window's days fails C18, early or not
+        return "fail", ["the billing page shows a data-transfer line in the window's days"]
+    if looked < not_before:
+        return "not made", [
+            f"looked_at {looked.isoformat()} is before {not_before.isoformat()}: the page"
+            " cannot yet show the window's last UTC day whole (the day's end plus the"
+            " page's hour of lag, and not before the money half settled)"
+        ]
+    if shown_to > looked:
+        return "not made", [
+            f"shown_to {shown_to.isoformat()} is after the look ({looked.isoformat()}): the"
+            " page cannot list rows that have not happened (a date picker's range is not"
+            " what the page showed)"
+        ]
     if shown_from > need_from or shown_to < need_to:
         return "not made", [
-            f"the page showed {shown_from.isoformat()} to {shown_to.isoformat()}, not all of"
-            f" the window's hours {need_from.isoformat()} to {need_to.isoformat()}"
+            f"the page listed {shown_from.isoformat()} to {shown_to.isoformat()}, not all of"
+            f" the window's UTC days {need_from.isoformat()} to {need_to.isoformat()}"
         ]
-    if line:
-        return "fail", ["the billing page shows a data-transfer line in the window's hours"]
+    lacking = sorted(h for h in need_hours if utc(h) not in quoted)
+    if lacking:
+        return "not made", [f"hour_totals does not quote the window's billed hours {lacking}"]
+    off = []
+    for h, text in sorted(need_hours.items()):
+        hour, billed = utc(h), money(text)
+        assert hour is not None
+        if billed is None or abs(quoted[hour] - billed) > PAGE_USD:
+            off.append(f"{h}: the page ${quoted[hour]}, RunPod's per-pod bill ${text}")
+    if off:
+        return "mismatch", [
+            f"hourly Totals differ from RunPod's per-pod bill by more than ${PAGE_USD} ("
+            + "; ".join(off)
+            + "): an unexplained charge or a misread; C18 cannot pass while they differ"
+        ]
     return "pass", []
 
 
 def apply_look(doc: dict[str, Any], answer: dict[str, Any], now: dt.datetime) -> str:
     """Write the look into the report `doc` (in place): every look is kept under C18's
-    `looks`; "pass" and "fail" set C18's status, "not made" and "refused" leave it
+    `looks`; "pass" and "fail" set C18's status, "not made", "mismatch" and "refused" leave it
     PENDING. Recomputes the report's `passed`, `complete`, `not_run`, `pending` and
     `missing` from its items. Returns the outcome."""
     item = c18_item(doc)

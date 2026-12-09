@@ -238,7 +238,7 @@ class NotRun(Exception):
 
 # §4 C18, §9 Q14 (the user's D7, 2026-12-09): an item whose own checks all passed but
 # whose verdict waits for a step made later (C18's console look at the billing page, made
-# once the page shows the session's UTC hours; `loom-m4-acceptance c18-look`). Never a
+# once the page shows the session's UTC days; `loom-m4-acceptance c18-look`). Never a
 # pass: the report is incomplete (exit 4) until that step writes PASS or FAIL.
 PENDING = "PENDING"
 
