@@ -983,6 +983,17 @@ class Lead:
     standalone: bool = False
 
 
+# How long the driver waits for each companion once its lead has ended
+# (`m4_acceptance.run_with_companions`): `manual_timeout_s` plus this. A companion still
+# running then is recorded FAIL "did not return", so a companion's work after `done`
+# (C9's pod-log copy) must fit in it.
+COMPANION_JOIN_EXTRA_S = 120.0
+
+
+def companion_join_s(manual_timeout_s: float) -> float:
+    return manual_timeout_s + COMPANION_JOIN_EXTRA_S
+
+
 @dataclass
 class SessionCtx:
     """Everything an item needs. Built by `m4_acceptance`; tests build it with fakes.

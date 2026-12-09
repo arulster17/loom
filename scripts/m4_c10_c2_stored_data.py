@@ -1,4 +1,4 @@
-"""Apply C10's rule c2 (docs/phase1-m4-spec.md §9 Q13, the user's decision D3 of 2026-12-09) to
+"""Apply C10's rule c2 (docs/phase1-m4-spec.md §9 Q14, the user's decision D3 of 2026-12-09) to
 what a stored session report can give: free, read-only, on the operator's copy of a report.
 
     python scripts/m4_c10_c2_stored_data.py <m4-8b.json>
