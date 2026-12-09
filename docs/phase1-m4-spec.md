@@ -1,5 +1,24 @@
 # Phase 1 M4: serving smoke on RunPod (spec)
 
+Results (2026-12-09): M4 has not passed; record of release 24324b4 in
+[phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run: 076e3db (2026-12-05: the
+first 8B session stopped at C7 with $0 on a 401 from GraphQL; a later pod failed its
+bootstrap on directory permissions, fixed by PR #71), 9cf1e8d (2026-12-05: the 8B session
+failed C10 and C11, and no PASS of it carries over) and 24324b4 (rehearsal passed
+2026-12-08; the 8B session of 2026-12-09 failed C10 and C18, driver exit 1, 20 PASS and 2
+FAIL, C19 PASS by the driver and partly in the record; the teardown's C18 PASS by the
+driver and partly in the record (the lease prefix not read at the teardown), and NOT RUN
+under C18's rule merged since with PR #109 (§9 Q17);
+`loom-m4-acceptance verdict` exited 1, "M4 FAILED"). No FP8 smoke and no 70B session has
+run. M4 to date $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the driver's cap
+$35). The FAIL stands for 24324b4; the next 8B session needs a new release that changes the
+product for the measured cause, named before the run (the user's decisions of 2026-12-09:
+[PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)"), and a new
+pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that change this
+spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (in no built release;
+the C18 rule of answers 16 and 17 came after the 24324b4 run, whose FAIL stands). The
+status paragraph below is as of 2026-12-08.
+
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
 and §1-§8 follow them (cap $35, raised from $25 the same day; C19 on both models, C3 with
 a throwaway pod-CA certificate, abort billing by what the gateway received, the FP8 smoke
@@ -409,9 +428,12 @@ Why 15 s: the 8B's three C19 restarts on release 9cf1e8d (2026-12-05) took 3.8, 
 3.1 s from the new manager's first log line to its `adopted pod` line (the manager's log
 in CloudWatch). The manager now logs each adoption's time (`adopted pod <id> (<model>) in
 <s> s`) and C19 records it per step as `adoption_s` (information; no pass rule reads it).
-The 15 s answer itself is not yet measured live: it is in release 24324b4 (on the box
-since 2026-12-07; B20's mock run there had no running pod to adopt, the mock pods dying
-with the old manager), and the first M4 session on a release with it measures it in C19.
+The 15 s answer was first measured live in the 8B session of 2026-12-09 on release
+24324b4 (on the box since 2026-12-07; B20's mock run there had no running pod to adopt,
+the mock pods dying with the old manager): all four 503s inside the restart windows carried
+`Retry-After` 15, and the adoptions took 2.5, 2.4 and 2.5 s; that C19 is PASS by the driver
+and partly in the record, for the proxy half of the trust scan
+([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "C19 in detail").
 
 ## 5. Measurements
 
@@ -1465,10 +1487,12 @@ so they are not in that list). Answer 3 was changed by decision 11.
       #84 (§4, "C19's restart windows"): while a restarted manager adopts a `ready` pod
       the pool says `warming` with reason `adopting` and `Retry-After: 15` on both
       models, for at most the 120 s adoption deadline; a failed adoption or a true cold
-      pool keeps the cold-start estimate. The limit is not raised. The fix is on no
-      release yet: it reaches the box only with an `images` build of a release that
-      contains it (the user's yes) and a deploy, and it is not yet measured live. Until
-      then a 70B session (on 9cf1e8d or any release without the fix) still fails C19.
+      pool keeps the cold-start estimate. The limit is not raised. When this was
+      written (2026-12-06) the fix was on no release yet. Since: release 24324b4 contains
+      it (on the box since 2026-12-07), and the 8B session of 2026-12-09 measured it live
+      in C19 (`Retry-After` 15 on all four in-window 503s;
+      [phase1-m4-acceptance.md](phase1-m4-acceptance.md)). A 70B session on 9cf1e8d or
+      any release without the fix still fails C19.
       Lowering the 70B's `cold_start_estimate_s` is not a fix: a real 70B cold start
       takes 5-13.5 min ([phase1-runpod-plan.md](phase1-runpod-plan.md) §11), so a cold
       wake would then be told to retry too soon.
