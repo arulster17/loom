@@ -9,6 +9,8 @@ test_devstack_m4_pod_ops). Offline, on the driver kit's fakes.
 from __future__ import annotations
 
 import signal
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -87,11 +89,15 @@ def test_a_signal_stop_fits_the_containers_stop_grace(phase: str) -> None:
     assert timing.stop_fallback_s + FALLBACK_SETTLE_S > deploy.M4_STOP_TIMEOUT_S  # why it differs
 
 
+# A factory, not an instance: an instance raised here would keep its traceback (and with
+# it the session's frames and fakes) alive in the pytest mark for the rest of the process
+# (issues #74, #86). A partial has no __name__, so the ids stay raised0-45.0 and None-120.0.
 @pytest.mark.parametrize(
-    ("raised", "settle"), [(StopRequested("SIGTERM"), SIGNAL_SETTLE_S), (None, FALLBACK_SETTLE_S)]
+    ("raised", "settle"),
+    [(partial(StopRequested, "SIGTERM"), SIGNAL_SETTLE_S), (None, FALLBACK_SETTLE_S)],
 )
 def test_run_session_settles_shorter_after_a_signal(
-    tmp_path: Path, raised: BaseException | None, settle: float
+    tmp_path: Path, raised: Callable[[], BaseException] | None, settle: float
 ) -> None:
     ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
     k.platform.add_row("pod1", ready=True, created_at=T0)
@@ -109,7 +115,7 @@ def test_run_session_settles_shorter_after_a_signal(
 
     def c7(c: SessionCtx, r: ItemResult) -> None:
         if raised is not None:
-            raise raised
+            raise raised()
 
     table = m4.ItemTable(
         items={"c0": ok, "c7": c7, "c18": ok}, companions={}, c4_open=ok, c4_close=ok
