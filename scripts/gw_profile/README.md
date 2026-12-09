@@ -28,7 +28,7 @@ Across jobs the runners differ (Neoverse N2 or V3), and the gateway's own-time p
   own database and no `tc` rule left over.
 - One job per setting: `pinned` (C10's rate) and `pinned-burn-2x` (twice C10's rate, a
   25% CPU burner beside the gateway). In both, the box's processes run on CPUs 0-1 and
-  the pod, Postgres and py-spy on CPUs 2-3. Each job takes about an hour.
+  the pod, Postgres and py-spy on CPUs 2-3. Each job takes 50-51 minutes.
 - The summary's first lines say what was compared:
   - "A/A": base and candidate are the same commit;
   - "A/A in effect": the commits differ, but not in what `uv sync` installs
@@ -42,7 +42,7 @@ Across jobs the runners differ (Neoverse N2 or V3), and the gateway's own-time p
 
 - **A pull request** (draft is fine) whose diff touches `scripts/gw_profile/**`, this
   workflow, `services/gateway/**` or `uv.lock` runs the A/B on every push (both jobs,
-  about 50 minutes each, side by side).
+  50-51 minutes each, side by side, once a runner is free).
   - A branch created from `gw-profile-c10` needs no change: commit the gateway change,
     push, and open a draft pull request against `main`
     (`gh pr create --draft --base main`). Its diff against `main` contains
@@ -109,46 +109,54 @@ The runner's CPU (from `/proc/cpuinfo`'s CPU part) is printed per job. A job not
 Neoverse N2 is marked "not comparable to the target" and its A/B is still printed. The
 runner type never fails a job.
 
-### Measured A/A noise (2026-12-09; the harness changes no gateway code)
+### Measured A/A noise (2026-12-09; no job changed gateway code)
 
-Three jobs per setting so far: run 48290988692 (the branch against itself, A/A) and runs
-48292811743 and 48382333519 (against `main`; the gateway code was the same, A/A in
-effect). The runner was Neoverse N2 for 2 of the 3 `pinned-burn-2x` jobs and Neoverse V3
-for all 3 `pinned` jobs, so there is no N2 noise at C10's own rate yet. Each job took
-about 50 minutes. All 24 runs were valid.
+Five jobs per setting, 40 runs, all valid; each job took 50-51 minutes:
+- run 48290988692: the branch against itself (A/A);
+- runs 48292811743, 48382333519, 48392911732 and 48392942403: against `main`, with the
+  same gateway code on both sides (A/A in effect; 48292811743's base was fetched a minute
+  after its merge commit was made, and ten files outside the gateway differed).
 
-`pinned-burn-2x` on N2, two jobs (ms unless stated; the four runs of a job, then candidate
-mean minus base mean on the same gateway code):
+Runner: `pinned` was on Neoverse N2 in 2 of 5 jobs, `pinned-burn-2x` in 3 of 5; the rest
+were Neoverse V3. N2 only below. "Within a job" is the largest minus the smallest of the
+job's four runs; "cand - base" is the candidate side's mean minus the base side's mean,
+on the same code, one value per job. ms unless stated.
 
-| Metric | Job 48290988692 runs 1-4 | cand - base | Job 48382333519 runs 1-4 | cand - base |
-|---|---|---|---|---|
-| gateway CPU, % of one core | 29.5, 30.7, 29.6, 29.3 | +0.75 | 26.6, 31.3, 29.2, 25.8 | +4.05 |
-| own time p50, reused | 3.94, 4.20, 3.99, 4.03 | +0.11 | 3.59, 4.53, 4.01, 3.35 | +0.80 |
-| own time p95, reused | 10.75, 12.21, 11.37, 10.62 | +1.11 | 10.12, 11.48, 11.01, 9.21 | +1.58 |
-| relay p50 | 1.50, 1.51, 1.41, 1.50 | -0.04 | 1.32, 1.53, 1.40, 1.23 | +0.19 |
-| c2-form gap (p95) | 12.90, 14.52, 13.67, 13.30 | +1.00 | 12.15, 13.71, 13.42, 11.58 | +1.70 |
-| (b)-form gap (one pair) | 6.05, 8.83, 8.43, 2.25 | +4.48 | 3.93, 6.40, 11.04, 5.12 | +4.20 |
-| loop lag p95 | 3.07, 3.30, 2.81, 3.20 | -0.08 | 2.61, 3.22, 3.23, 2.44 | +0.70 |
-| loop lag max | 27.4, 58.9, 39.8, 57.5 | +6.9 | 62.4, 47.2, 31.2, 20.4 | -2.3 |
-| gen-2 GCs in window, longest | 2 each; 72.6, 68.1, 68.6, 66.9 | -1.4 | 2 each; 75.1, 82.9, 68.3, 52.6 | +11.7 |
-| py-spy failed reads, % | 25.0, 25.9, 27.2, 26.7 | +0.7 | 26.3, 25.8, 27.2, 27.1 | -0.2 |
-| client lag p99, gateway path | 3.31, 3.31, 3.22, 3.42 | -0.10 | 3.18, 3.41, 3.24, 2.93 | +0.27 |
+| Metric | `pinned`, 2 jobs: all runs | within a job | cand - base | `pinned-burn-2x`, 3 jobs: all runs | within a job | cand - base |
+|---|---|---|---|---|---|---|
+| gateway CPU, % of one core | 15.5-16.9 | 0.6, 0.7 | +0.4, +0.2 | 25.8-31.3 | 1.4, 5.5, 0.8 | +0.8, +4.1, +0.4 |
+| own time p50, reused | 2.85-3.21 | 0.15, 0.18 | +0.01, +0.00 | 3.35-4.53 | 0.26, 1.18, 0.15 | +0.11, +0.80, -0.04 |
+| own time p95, reused | 5.89-7.54 | 1.22, 0.66 | -0.29, +0.53 | 9.21-12.21 | 1.59, 2.27, 0.56 | +1.11, +1.58, -0.23 |
+| relay p50 | 0.95-1.07 | 0.06, 0.04 | -0.04, +0.01 | 1.23-1.58 | 0.09, 0.30, 0.03 | -0.04, +0.19, +0.01 |
+| c2-form gap | 6.80-8.78 | 1.26, 0.86 | +0.02, +0.74 | 11.58-14.52 | 1.62, 2.14, 0.71 | +1.00, +1.70, -0.37 |
+| (b)-form gap, one pair | 2.96-10.26 | 6.71, 6.53 | +1.40, -2.75 | 2.25-11.04 | 6.58, 7.12, 2.58 | +4.48, +4.20, +0.12 |
+| loop lag p50 | 0.47-0.53 | 0.02, 0.04 | +0.00, +0.02 | 0.47-0.56 | 0.05, 0.08, 0.03 | -0.00, +0.05, +0.00 |
+| loop lag p95 | 1.68-1.82 | 0.09, 0.13 | +0.06, +0.11 | 2.44-3.30 | 0.48, 0.79, 0.29 | -0.08, +0.70, -0.13 |
+| loop lag max | 4.2-62.8 | 58.0, 57.8 | +0.7, +26.6 | 20.4-62.4 | 31.5, 42.0, 24.4 | +6.9, -2.3, +12.0 |
+| gen-2 GCs in the window | 0 or 1 | | | 2 in every run | | |
+| longest gen-2 GC, whole process | 46.3-76.4 | | | 52.6-82.9 | | |
+| py-spy failed reads, % of attempts | 24.5-29.8 | 2.1, 5.3 | +1.1, +0.6 | 25.0-28.0 | 2.2, 1.4, 2.7 | +0.7, -0.2, -0.05 |
+| client loop lag p99, gateway path | 1.70-1.76 | 0.01, 0.06 | +0.00, +0.02 | 2.93-3.42 | 0.20, 0.48, 0.10 | -0.10, +0.27, -0.03 |
+| speed probe, k ops/s (the 2 newest jobs) | 153.1-154.0 | 0.5, 0.7 | | 153.2-154.3 | 1.1 | |
 
 What this means for an A/B:
-- On the same gateway code, the candidate side came out worse in both N2 jobs: c2 +1.0
-  and +1.7 ms, own p95 +1.1 and +1.6 ms, CPU +0.8 and +4.1 points. In both jobs both
-  middle runs (2 and 3) had a larger c2 gap than both outer runs (1 and 4). The order
-  base, candidate, candidate, base cancels a linear drift, not this. Whether it comes
-  from the position in the job or from the second tree is not known from two jobs. The
-  speed probe was added after these jobs to tell a slower runner from a slower gateway.
-- So on N2 at `pinned-burn-2x`, a candidate-minus-base difference within about 2 ms of
-  c2 or own p95, or about 4 points of gateway CPU, is not distinguishable from noise.
-  The bias, if it is one, works against the candidate, so it can make the target harder
-  to meet, never easier.
+- On the same gateway code, candidate minus base on N2 reached +1.7 ms of c2 gap, +1.6 ms
+  of own p95 and +4.1 points of gateway CPU at `pinned-burn-2x` (job 48382333519), and
+  +0.7 ms of c2 at `pinned`. A difference of that size is not distinguishable from noise.
+  The target (c2 at most 5.0 ms in each candidate run, from 11.6-14.5 ms now) needs a
+  change several times larger.
+- In two of the three N2 `pinned-burn-2x` jobs both middle runs had a larger c2 gap than
+  both outer runs; in the third they did not. The order cancels a linear drift, not that.
+  The speed probe, added for the two newest jobs, varied by at most 0.7% within a job, so
+  it found no change of the runner's speed between runs; contention inside a run is not
+  something it can see.
+- At `pinned` the gen-2 collection falls inside the measured window in some runs and not
+  in others, so the window's gen-2 numbers and the loop lag max jump between 0 and about
+  60-76 ms for the same code. Use the whole-process gen-2 figures and the lag p95.
 - The (b) form moved by up to 7.1 ms between runs of the same code in one job. One pair
   says little.
-- V3 jobs (not comparable to the target), c2 per run: 3.0-3.6 ms at `pinned` (three jobs),
-  6.9-7.7 ms at `pinned-burn-2x` (one job, gateway CPU 13.7-14.2%).
+- V3 jobs (not comparable to the target): c2 per run 3.0-3.6 ms at `pinned` (three jobs),
+  5.4-7.7 ms at `pinned-burn-2x` (two jobs, gateway CPU 11.1-14.2%).
 
 ### The target (results.md section 9, stated before any fix)
 
