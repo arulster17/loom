@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import sys
 import types
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -247,7 +249,7 @@ class FakeS3:
         *,
         outside: str = "AccessDenied",
         fail: dict[str, str] | None = None,
-        raise_: dict[str, Exception] | None = None,
+        raise_: dict[Any, Callable[[], Exception]] | None = None,
     ):
         self.objects: dict[str, bytes] = {}
         self.calls: list[tuple[str, str]] = []
@@ -258,9 +260,9 @@ class FakeS3:
     def _maybe_fail(self, op: str, key: str) -> None:
         self.calls.append((op, key))
         if (op, key) in self.raise_:
-            raise self.raise_[(op, key)]  # type: ignore[index]
+            raise self.raise_[(op, key)]()
         if op in self.raise_:
-            raise self.raise_[op]
+            raise self.raise_[op]()
         if op in self.fail:
             raise ClientError(self.fail[op])
         if not key.startswith("serving/leases/") and op == "put" and self.outside != "ok":
@@ -378,26 +380,29 @@ def test_lease_check_reports_each_problem(
         assert "m4-check-outside" not in s3.objects  # deleted again
 
 
+# Factories, not instances: an instance raised here would keep its traceback (and with it
+# the check's frames and fakes) alive in the pytest mark for the rest of the process
+# (issues #74, #86). The ids stay raise_0..raise_3 (each value is a dict).
 @pytest.mark.parametrize(
     ("raise_", "step", "said"),
     [
         (
-            {"put": ClientError("AccessDenied")},
+            {"put": partial(ClientError, "AccessDenied")},
             "put",
             "put of serving/leases/m4-check: AccessDenied",
         ),
         (
-            {"list": ClientError("AccessDenied")},
+            {"list": partial(ClientError, "AccessDenied")},
             "list",
             "list of serving/leases/m4-check: AccessDenied",
         ),
         (
-            {"get": EndpointConnectionError()},
+            {"get": EndpointConnectionError},
             "get",
             "get of serving/leases/m4-check: EndpointConnectionError",
         ),
         (
-            {("put", "m4-check-outside"): EndpointConnectionError()},
+            {("put", "m4-check-outside"): EndpointConnectionError},
             "put_outside",
             "answered EndpointConnectionError, not AccessDenied",
         ),
@@ -407,7 +412,7 @@ def test_lease_check_never_prints_the_account_id_of_a_failed_call(
     lease_env: None,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    raise_: dict[Any, Exception],
+    raise_: dict[Any, Callable[[], Exception]],
     step: str,
     said: str,
 ) -> None:
