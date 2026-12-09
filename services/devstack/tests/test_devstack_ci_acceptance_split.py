@@ -117,6 +117,20 @@ def test_acceptance_is_the_never_skipped_verdict_over_the_legs() -> None:
     assert step["env"]["SUITES"] == "${{ needs.acceptance-suite.result }}"
 
 
+def test_nothing_that_decides_the_verdict_may_fail_quietly() -> None:
+    """`continue-on-error` would turn a failed suite, guard or verdict into a green one."""
+    job = suite_job()
+    verdict = jobs()["acceptance"]
+    deciding = [step_named(job, n) for n in ("M1 acceptance", "M2 acceptance")]
+    deciding += [step_named(job, "M4 rehearsal (local)")]
+    deciding += [step_named(job, "This leg's suite ran and passed")]
+    assert [s["id"] for s in deciding[:3]] == list(SUITES)
+    for name, part in [("acceptance-suite", job), ("acceptance", verdict)]:
+        assert "continue-on-error" not in part, name
+    for step in deciding + list(verdict["steps"]):
+        assert "continue-on-error" not in step, step.get("name")
+
+
 def run_script(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", "-e", "-c", script],
