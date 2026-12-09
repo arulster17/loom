@@ -2601,13 +2601,15 @@ def _c10_measure(
     final = valid[0]  # the only valid attempt: a miss is never re-run
     res.numbers["verdict"] = final["verdict"]
     if ctx.rehearsal:
+        # `rehearse --local` runs the stack on this machine (CI's runner, say), not the box.
+        where = "this machine (--local)" if getattr(ctx.args, "local", False) else "the box"
         res.notes.append(
             "rehearsal: the mock backend is not compared with the Lab, so (a) and (c) check"
             " only their error rates (labelled not measured, never pass); (b) and c2 are"
             " recorded, not gated (rehearsal.c10_forms, with their inputs); c2's per-request"
             " data must be complete (else not run); the mock engine ran the 8B's C10 shape"
-            " (mock_engine), on the box's own CPU, with the pod on the box (no internet round"
-            " trip): not vLLM"
+            f" (mock_engine), on {where}'s own CPU, with the pod on {where} (no internet"
+            " round trip): not vLLM"
         )
     if final["verdict"] == judge.NOT_RUN:
         why = (final.get("gates") or {}).get("c2", {}).get("not_run") or []
