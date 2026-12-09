@@ -117,7 +117,7 @@ def pytest_configure(config: pytest.Config) -> None:
         f.write(data)
     saved = {k: env.get(k) for k in (AMIS_ENV, OWN_AMIS_ENV)}
     env[AMIS_ENV] = env[OWN_AMIS_ENV] = path
-    amis = sys.modules.get("moto.ec2.models.amis")
+    amis: Any = sys.modules.get("moto.ec2.models.amis")
     if amis is not None:  # imported already (not by this suite's collection): the same list
         amis.AMIS = json.loads(data)
 
