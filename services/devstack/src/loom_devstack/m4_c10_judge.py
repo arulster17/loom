@@ -346,7 +346,9 @@ def pair_checks(gw: dict[str, Any], direct: dict[str, Any], *, rehearsal: bool) 
     """(r) and the like-for-like rules of one pair (a gateway and a direct repetition of
     the same plan). Returns {"r_miss", "r_invalid", "r_easier", "b_invalid", "b_easier",
     "record"}: `*_invalid` inputs that make the rule's verdict unknown, `*_easier` inputs
-    that only make the rule easier to pass (a miss with only these still stands)."""
+    that only make the rule easier to pass (a miss with only these still stands). In the
+    rehearsal, (b)'s loop-lag and prefix-cache guards (`b_guards`) are evaluated for the
+    record only (`record["b_guards"]`, "applied" False): they never enter the lists."""
     out: dict[str, Any] = {
         "r_miss": [],
         "r_invalid": [],
@@ -401,8 +403,21 @@ def pair_checks(gw: dict[str, Any], direct: dict[str, Any], *, rehearsal: bool) 
     record["loop_lag_p99_ms"] = {"gateway_client": lag_g, "direct": lag_d}
     cg, cd = gw.get("cached_prompt_fraction"), direct.get("cached_prompt_fraction")
     record["cached_prompt_fraction"] = {"gateway": cg, "direct": cd}
-    if rehearsal:  # these guard (b), which the rehearsal records only
+    guards = b_guards(rep, lag_g, lag_d, cg, cd)
+    if rehearsal:
+        # These guard (b), which the rehearsal records only: what they would have said is
+        # recorded beside the pair, and never changes the rehearsal's verdict.
+        record["b_guards"] = {"applied": False, **guards}
         return out
+    out["b_easier"] += guards["b_easier"]
+    out["b_invalid"] += guards["b_invalid"]
+    return out
+
+
+def b_guards(rep: Any, lag_g: Any, lag_d: Any, cg: Any, cd: Any) -> dict[str, list[str]]:
+    """(b)'s like-for-like guards on one pair: the loop-lag asymmetry and the prefix-cache
+    shares. Returns {"b_easier", "b_invalid"} (`pair_checks`)."""
+    out: dict[str, list[str]] = {"b_easier": [], "b_invalid": []}
     if lag_d is not None and lag_g is not None and lag_d > lag_g + LOOP_LAG_ASYM_MS:
         out["b_easier"].append(
             f"rep {rep}: the direct generator's loop lag p99 {lag_d} ms > the gateway"

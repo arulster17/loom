@@ -7,7 +7,7 @@ plausible absolute numbers; benchmarks of the Lab itself only rely on shapes.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Any, Self
 
 import yaml
 from pydantic import (
@@ -18,14 +18,47 @@ from pydantic import (
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    model_serializer,
     model_validator,
 )
 
 Probability = Annotated[float, Field(ge=0, le=1)]
 
+# Fields added after mock cells were recorded, left out of a config's dump (and so of its
+# `config_hash`, a mock cell's identity) while at these defaults: no recorded hash moves.
+_UNHASHED_DEFAULTS: dict[str, Any] = {
+    "first_token_delay_ms": 0.0,
+    "first_token_delay_ms_per_token": 0.0,
+    "step_clock": False,
+}
+
+# The fields a running server's timing can be changed to (`POST /mock/timing`): the step
+# cost model, the first-token delay and the step clock. Nothing else changes at run time.
+TIMING_FIELDS = (
+    "step_base_ms",
+    "decode_ms_per_seq",
+    "prefill_ms_per_token",
+    "first_token_delay_ms",
+    "first_token_delay_ms_per_token",
+    "step_clock",
+)
+
 
 class MockConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_serializer(mode="wrap")
+    def _drop_unhashed_defaults(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> Any:
+        out = handler(self)
+        if isinstance(out, dict):
+            for key, default in _UNHASHED_DEFAULTS.items():
+                if key in out and out[key] == default:
+                    out.pop(key)
+        return out
 
     models: list[str] = Field(default_factory=lambda: ["mock-model"], min_length=1)
     max_model_len: PositiveInt = 32768
@@ -41,6 +74,22 @@ class MockConfig(BaseModel):
     step_base_ms: NonNegativeFloat = 6.0
     decode_ms_per_seq: NonNegativeFloat = 0.15
     prefill_ms_per_token: NonNegativeFloat = 0.06
+    # A request's first-token delay: the scheduler admits it no earlier than this long
+    # after its arrival, plus `first_token_delay_ms_per_token` per prompt token it does not
+    # find in the prefix cache. Its first token then comes at the end of the first step
+    # that starts after the delay, with every other running sequence's token of that step.
+    # It stands for the queueing and chunked prefill a request waits through under load,
+    # without lengthening the other sequences' steps (set `prefill_ms_per_token` to 0 for
+    # that). 0 and 0: admitted at the next step, as before.
+    first_token_delay_ms: NonNegativeFloat = 0.0
+    first_token_delay_ms_per_token: NonNegativeFloat = 0.0
+    # A fixed step clock: each step ends one step's duration after the previous step's end,
+    # so a step that starts late (the event loop busy sending the last step's chunks) by
+    # less than its duration does not shift the steps after it; a later start restarts the
+    # clock and counts as a slip (`AsyncEngine.clock_stats`). While a request waits out its
+    # first-token delay with nothing running, the clock ticks empty steps of `step_base_ms`.
+    # False: each step sleeps its duration after the previous one's work, as before.
+    step_clock: bool = False
 
     # Speculative decoding (off at 0 draft tokens). Each decode step a running sequence
     # drafts `spec_tokens` tokens (with probability `spec_draft_rate`, below 1 for an

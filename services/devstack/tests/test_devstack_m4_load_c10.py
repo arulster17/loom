@@ -18,9 +18,12 @@ from typing import Any
 import pytest
 from devstack_m4_c10_kit import (
     KEY,
+    MOCK_CLOCK,
+    MOCK_DEFAULT_TIMING,
     RATE_8B,
     REPO,
     TOKEN,
+    FakeGatewayPreflight,
     gateway_page,
     prompt,
     run_c10,
@@ -752,19 +755,26 @@ def test_c10_refuses_a_set_at_another_rate_than_the_lab(
     assert fake.calls == [] and box.preflight_calls == []
 
 
-def test_c10_rehearsal_runs_both_paths_at_a_low_rate_without_the_lab(
+def test_c10_rehearsal_runs_one_pair_at_the_8bs_rate_and_window_on_the_mock_shape(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """§3 step 1, §5 "The rehearsal's C10": one pair of the 8B set's rep 2 at the set's own
+    rate and window, through the paid C10's client program, records, (b) and c2, with the
+    mock engine at the 8B's C10 shape for C10 only; (b) and c2 recorded with their inputs,
+    not gated; no Lab."""
     ctx, _, fake, box = setup(
         tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no")
     )
     box.direct_profiles = [{"ttft": 0.1}]  # (b) misses by far, but is recorded only
     res = run_c10(ctx)
     assert res.status == "PASS", res.notes
-    assert res.numbers["lab"] is None and res.numbers["rate_req_s"] == load.REHEARSAL_RATE
+    assert res.numbers["lab"] is None and res.numbers["rate_req_s"] == pytest.approx(RATE_8B)
+    assert res.numbers["window"] == {
+        "duration_s": 10.0, "warmup_s": 2.0, "drain_timeout_s": 2.0, "repetitions": 1,
+    }  # fmt: skip
     assert len(fake.calls) == 1 and len(box.direct_calls) == 1
     attempt = res.numbers["attempts"][0]
-    assert attempt["order"] == ["gateway 0", "direct 0"]
+    assert attempt["order"] == [f"gateway {load.REHEARSAL_REP}", f"direct {load.REHEARSAL_REP}"]
     assert attempt["gates"]["b"]["gated"] is False and attempt["gates"]["b"]["pass"] is False
     # The report never says "pass" for a check the rehearsal did not make or gate.
     assert attempt["rules"] == {
@@ -774,13 +784,153 @@ def test_c10_rehearsal_runs_both_paths_at_a_low_rate_without_the_lab(
         "b": judge.NOT_GATED,
         "c2": judge.NOT_GATED,
     }
-    call = fake.calls[0]
-    assert (call["duration_s"], call["warmup_s"]) == (90.0, 15.0)
-    assert 20 < call["n"] < 80
+    # Both paths send rep 2 itself: its arrivals and requests, at the set's window.
+    rset = m4_requests.load_set(Path(ctx.args.requests_dir), "8b")
+    rep2 = next(r for r in rset.reps if r.rep == load.REHEARSAL_REP)
+    call, d = fake.calls[0], box.direct_calls[0]["data"]
+    assert (call["duration_s"], call["warmup_s"], call["drain_timeout_s"]) == (10.0, 2.0, 2.0)
+    assert call["arrivals"] == d["arrivals"] == [float(a) for a in rep2.arrivals]
+    assert call["request_ids"] == [q.request_id for q in rep2.requests]
+    assert call["load_value"] == pytest.approx(RATE_8B)
     reh = res.numbers["rehearsal"]
     assert reh["acceptance_peak_mem_bytes"] == 300 * 2**20
     assert reh["box_mem_available_min_kb"] == 1_500_000
     assert "bounds" not in attempt
+    # (b) and c2 with their inputs: per repetition and combined, recorded, not gated.
+    forms = reh["c10_forms"]
+    assert forms == attempt["forms"] and forms["gated"] is False
+    assert forms["label"] == judge.NOT_GATED and forms["budget_ms"] == 10.0
+    assert forms["b"]["gateway_ttft_p95_ms"] == pytest.approx(300.0)
+    assert forms["b"]["direct_ttft_p95_ms"] == pytest.approx(100.0)
+    assert forms["b"]["diff_ms"] == pytest.approx(200.0) and forms["b"]["label"] == judge.NOT_GATED
+    assert forms["c2"]["gateway_out_of_pod_p95_ms"] == pytest.approx(5.0)
+    assert forms["c2"]["direct_out_of_pod_p95_ms"] == pytest.approx(3.5)
+    assert forms["c2"]["diff_ms"] == pytest.approx(1.5) and forms["c2"]["label"] == judge.NOT_GATED
+    rep_no = str(load.REHEARSAL_REP)
+    g_rep, d_rep = forms["reps"]["gateway"][rep_no], forms["reps"]["direct"][rep_no]
+    assert g_rep["ttft_p95_ms"] == pytest.approx(300.0)
+    assert g_rep["out_of_pod"]["population"] == g_rep["out_of_pod"]["joined"] > 0
+    assert d_rep["out_of_pod"]["missing"] == 0 and d_rep["out_of_pod"]["p95_ms"] == 3.5
+    assert forms["c2_pooled"]["gated"] is False
+    assert forms["a"] == forms["c"] == judge.LAB_NOT_COMPARED
+    # Which attempt the forms come from, and its verdict, next to them.
+    assert forms["attempt"] == 0 and forms["verdict"] == attempt["verdict"] == "pass"
+    assert forms["invalid_reasons"] == attempt["invalid_reasons"] == []
+    # Each repetition's like-for-like inputs, and what the paid guards would have said.
+    assert g_rep["loop_lag_p99_ms"] is not None and "cached_prompt_fraction" in g_rep
+    lfl = forms["like_for_like"]
+    assert lfl["applied"] is False and [p["rep"] for p in lfl["pairs"]] == [load.REHEARSAL_REP]
+    assert lfl["pairs"][0]["b_easier"] == lfl["pairs"][0]["b_invalid"] == []
+    # The mock engine: the 8B's C10 shape before the preflights, again at each
+    # repetition's start (its step clock per repetition), read at each one's end, back as
+    # it was after.
+    shape, read = ("pod1", load.C10_MOCK_SHAPE), ("pod1", None)
+    assert box.mock.calls == [shape, shape, read, shape, read, ("pod1", MOCK_DEFAULT_TIMING)]
+    assert box.mock.timing == MOCK_DEFAULT_TIMING
+    assert g_rep["mock_clock"] == d_rep["mock_clock"] == {"shape_held": True, "clock": MOCK_CLOCK}
+    me = res.numbers["mock_engine"]
+    assert me["shape"] == me["timing"] == load.C10_MOCK_SHAPE and me["engines"] == 1
+    assert me["previous"] == MOCK_DEFAULT_TIMING and me["restored"] is True
+    assert me["clock"] == MOCK_CLOCK
+
+
+def test_c10_rehearsal_repetition_without_the_mock_shape_makes_the_attempt_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repetition over which the mock engine did not keep the 8B's C10 shape (here: the
+    engine is back at its default timing when read at the gateway repetition's end) did
+    not measure the rehearsal's load: the attempt is invalid (re-run once), never a pass,
+    and the forms say which attempt they come from."""
+    ctx, _, fake, box = setup(
+        tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no")
+    )
+    box.mock.lose_on_reads = {1}
+    res = run_c10(ctx)
+    attempts = res.numbers["attempts"]
+    assert [a["verdict"] for a in attempts] == ["invalid", "pass"], attempts[0]["invalid_reasons"]
+    reasons = attempts[0]["invalid_reasons"]
+    assert any("mock engine's 8B C10 shape was not confirmed" in r for r in reasons), reasons
+    first = {r["path"]: r["mock_clock"] for r in attempts[0]["reps"]}
+    assert first["gateway"]["shape_held"] is False and first["direct"]["shape_held"] is True
+    assert attempts[0]["forms"]["attempt"] == 0 and attempts[0]["forms"]["verdict"] == "invalid"
+    forms = res.numbers["rehearsal"]["c10_forms"]
+    assert forms["attempt"] == 1 and forms["verdict"] == "pass"
+    assert res.status == "PASS" and len(fake.calls) == 2
+
+
+def test_c10_rehearsal_mock_engine_unreachable_mid_c10_is_never_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mock engine found at C10's start and gone at every repetition: every attempt is
+    invalid and C10 is not measured, never a pass."""
+    ctx, k, _, box = setup(tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no"))
+    inner = box.mock
+
+    def gone_after_first(args: list[str], stdin: str) -> str:
+        out = inner(args, stdin)
+        return out if len(inner.calls) == 1 else json.dumps({"engines": 0}) + "\n"
+
+    k.runner.scripts["mock-timing"] = gone_after_first
+    res = run_c10(ctx)
+    attempts = res.numbers["attempts"]
+    assert [a["verdict"] for a in attempts] == ["invalid", "invalid"]
+    assert res.status == "FAIL" and res.numbers["verdict"] == "not measured"
+    assert all(not r["mock_clock"]["shape_held"] for a in attempts for r in a["reps"])
+
+
+def test_c10_rehearsal_mock_shape_set_before_the_preflights_and_restored_on_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shape is set before any C10 request (the preflights included) and put back
+    whatever the outcome: here a preflight that fails C10."""
+    ctx, _, fake, box = setup(
+        tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no")
+    )
+    seen: list[dict[str, Any]] = []
+
+    class Spy(FakeGatewayPreflight):
+        def __call__(self, args: list[str], data: dict[str, Any]) -> str:
+            seen.append(dict(box.mock.timing))
+            return super().__call__(args, data)
+
+    box.closed = Spy(client_new=3)  # the gateway path's preflight fails C10
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and fake.calls == []
+    assert seen == [load.C10_MOCK_SHAPE]
+    assert [c[1] for c in box.mock.calls] == [load.C10_MOCK_SHAPE, MOCK_DEFAULT_TIMING]
+    assert res.numbers["mock_engine"]["restored"] is True
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [({"engines": 0}, "has 0 mock engines"), ({"take": False}, "did not take")],
+)
+def test_c10_rehearsal_without_the_mock_shape_is_not_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any], message: str
+) -> None:
+    """An engine not found (or two), or one that did not take the shape: C10 fails before
+    any load, never a pass on the mock's other timing; an engine that answered gets its
+    timing back."""
+    ctx, _, fake, box = setup(
+        tmp_path, monkeypatch, phase="rehearse", lab_root=str(tmp_path / "no")
+    )
+    for k, v in change.items():
+        setattr(box.mock, k, v)
+    res = run_c10(ctx)
+    assert res.status == "FAIL" and any(message in n for n in res.notes), res.notes
+    assert any("C10 not measured" in n for n in res.notes)
+    assert fake.calls == [] and box.direct_calls == [] and box.preflight_calls == []
+    restores = 0 if change.get("engines") == 0 else 1
+    assert len(box.mock.calls) == 1 + restores
+
+
+def test_a_paid_c10_never_touches_a_mock_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, _, _, box = setup(tmp_path, monkeypatch)
+    res = run_c10(ctx)
+    assert res.status == "PASS" and "mock_engine" not in res.numbers
+    assert box.mock.calls == [] and "c10_forms" not in json.dumps(res.numbers)
 
 
 def test_c10_rehearsal_gates_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
