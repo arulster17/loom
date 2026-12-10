@@ -44,8 +44,15 @@ STEP_NAMES = {
 M2_LEGS = ("m2-pool", "m2-idle")
 # The M2 driver, started either as its console script or as a module.
 M2_DRIVER = re.compile(r"loom-m2-acceptance|m2_acceptance")
-# What differs between legs: the matrix value, or the strategy's job index.
-PER_LEG = re.compile(r"matrix|strategy\.")
+# What differs between legs: anything that reads the `matrix` or `strategy` context, in
+# any form (`matrix.suite`, `strategy.job-index`, `strategy['job-index']`,
+# `toJSON(strategy)`...) and any case, as GitHub's expressions ignore case.
+PER_LEG = re.compile(r"matrix|strategy", re.IGNORECASE)
+# The keys each step that decides the verdict has, exactly: a `shell`, `working-directory`,
+# `continue-on-error`, `timeout-minutes` or `env` added to one would change its pass rule.
+SUITE_STEP_KEYS = {"name", "id", "if", "run"}
+GUARD_STEP_KEYS = {"name", "if", "env", "run"}
+VERDICT_STEP_KEYS = {"name", "env", "run"}
 needs_bash = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash"),
     reason="needs bash, as on the CI runner",
@@ -83,13 +90,33 @@ def test_each_suite_step_runs_on_its_own_leg_only() -> None:
     assert set(by_id) == set(SUITES), sorted(map(str, by_id))
     for leg, words in SUITES.items():
         step = by_id[leg]
+        # What is pinned, so the step's pass rule is: its keys, exactly name, id, if and
+        # run (no `shell`, which could run the lines through `true {0}`, and no
+        # `working-directory`, `env`, `continue-on-error` or `timeout-minutes`); its `if`;
+        # its name; and its run lines: pipefail on, the suite's exit status through `tee`,
+        # and nothing (`|| true`, a commented-out line) that hides it. That no `defaults`
+        # sets a shell for it: test_no_defaults_change_how_the_deciding_steps_run.
+        assert set(step) == SUITE_STEP_KEYS, sorted(step)
         assert step["if"] == f"matrix.suite == '{leg}'"
-        # The whole step, so its pass rule is pinned: pipefail on, the suite's exit status
-        # through `tee`, and nothing (`|| true`, a commented-out line) that hides it.
         log = words.split()[-1].removesuffix(".json") + ".log"
         lines = [line.strip() for line in str(step["run"]).strip().splitlines()]
         assert lines == ["set -o pipefail", f"{words} 2>&1 | tee {log}"], lines
         assert step["name"] == STEP_NAMES[leg]
+
+
+def test_no_defaults_change_how_the_deciding_steps_run() -> None:
+    """A `defaults.run.shell` (or `working-directory`) on the workflow or on either
+    acceptance job would change how the suite steps, the leg guard and the verdict run
+    their lines without touching the steps; none is set. The guard and the verdict step
+    have exactly the keys they have today, as the suite steps do."""
+    doc: dict[str, Any] = yaml.safe_load(CI.read_text())
+    assert "defaults" not in doc, doc.get("defaults")
+    for name in ("acceptance-suite", "acceptance"):
+        assert "defaults" not in jobs()[name], name
+    guard = step_named(suite_job(), "This leg's suite ran and passed")
+    assert set(guard) == GUARD_STEP_KEYS, sorted(guard)
+    (verdict,) = jobs()["acceptance"]["steps"]
+    assert set(verdict) == VERDICT_STEP_KEYS, sorted(verdict)
 
 
 def m2_driver_args(job: dict[str, Any]) -> dict[str, list[str]]:
@@ -261,10 +288,11 @@ def test_every_leg_builds_its_own_stack_and_keeps_its_evidence() -> None:
 def test_the_stack_settings_are_the_same_on_every_leg() -> None:
     """The env sits on the job, so every leg has all of it (none per leg): no job-level
     value depends on the matrix, and no step but the leg guard has an `env` of its own.
-    Nor can a step change the stack for one leg: only the four suite steps (each pinned
-    whole above) depend on the leg in their `if`, and elsewhere the leg is read only for
-    the artifact's name and by the guard; no step writes `$GITHUB_ENV` or `$GITHUB_PATH`;
-    and exactly one step, on every leg, starts the stack."""
+    Nor can a step change the stack for one leg: only the four suite steps (their keys,
+    `if`, name and run lines pinned above) depend on the leg in their `if`, and elsewhere
+    the leg (any mention of `matrix` or `strategy`, any case) is read only for the
+    artifact's name and by the guard's `SUITE`; no step writes `$GITHUB_ENV` or
+    `$GITHUB_PATH`; and exactly one step, on every leg, starts the stack."""
     job = suite_job()
     env = job["env"]
     assert not [k for k, v in env.items() if PER_LEG.search(str(v))], env
@@ -354,8 +382,29 @@ def test_acceptance_passes_only_when_every_leg_succeeded(result: str, passes: bo
     assert (done.returncode == 0) is passes, done.stdout + done.stderr
 
 
-def guard_outcomes(m1: str, m2_pool: str, m2_idle: str, m4: str) -> str:
-    return f"m1={m1} m2-pool={m2_pool} m2-idle={m2_idle} m4-rehearsal={m4}"
+GUARD_OUTCOMES = " ".join(f"{leg}=${{{{ steps.{leg}.outcome }}}}" for leg in SUITES)
+OUTCOME_EXPR = re.compile(r"\$\{\{ steps\.([a-z0-9-]+)\.outcome \}\}")
+
+
+def test_the_leg_guard_reads_exactly_each_leg_s_own_step() -> None:
+    """The guard's env, compared whole: `SUITE` is the matrix value, and `OUTCOMES` is
+    `<leg>=${{ steps.<leg>.outcome }}` for the four legs, joined by single spaces, and
+    nothing else. A literal token added to it (` m2-idle=success`) would pass a leg whose
+    step never ran."""
+    guard = step_named(suite_job(), "This leg's suite ran and passed")
+    assert guard["env"] == {"SUITE": "${{ matrix.suite }}", "OUTCOMES": GUARD_OUTCOMES}
+
+
+def guard_outcomes(m1: str, m2_pool: str, m2_idle: str, m4: str) -> dict[str, str]:
+    return {"m1": m1, "m2-pool": m2_pool, "m2-idle": m2_idle, "m4-rehearsal": m4}
+
+
+def render_outcomes(template: str, outcomes: dict[str, str]) -> str:
+    """ci.yml's `OUTCOMES` as GitHub would give it to the step: each
+    `${{ steps.<leg>.outcome }}` replaced by that step's outcome (empty for no step)."""
+    rendered = OUTCOME_EXPR.sub(lambda m: outcomes[m.group(1)], template)
+    assert "${{" not in rendered, rendered
+    return rendered
 
 
 S, K = "success", "skipped"
@@ -383,12 +432,14 @@ S, K = "success", "skipped"
     ],
 )
 def test_a_leg_passes_only_if_its_own_suite_ran_and_passed(
-    suite: str, outcomes: str, passes: bool
+    suite: str, outcomes: dict[str, str], passes: bool
 ) -> None:
     job = suite_job()
     guard = step_named(job, "This leg's suite ran and passed")
     assert guard["if"] == "always()"
-    for leg in SUITES:
-        assert f"{leg}=${{{{ steps.{leg}.outcome }}}}" in guard["env"]["OUTCOMES"]
-    done = run_script(str(guard["run"]), {"SUITE": suite, "OUTCOMES": outcomes})
+    template = str(guard["env"]["OUTCOMES"])
+    assert template == GUARD_OUTCOMES, template
+    # The guard's own run text, fed ci.yml's own OUTCOMES with the case's outcomes.
+    rendered = render_outcomes(template, outcomes)
+    done = run_script(str(guard["run"]), {"SUITE": suite, "OUTCOMES": rendered})
     assert (done.returncode == 0) is passes, done.stdout + done.stderr
