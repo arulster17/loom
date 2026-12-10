@@ -18,7 +18,7 @@ pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that c
 spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (the C18 rule of
 answers 16 and 17 came after the 24324b4 run, whose FAIL stands). On 2026-12-10 release
 a0f7154 (the merge of PR #123, the fix §9 answer 18 names; it carries every PR since
-24324b4, 35 in all; those that change the product or M4's driver are #123, #111, #110,
+24324b4, 36 in all: 35 merged into `main` and #107, merged into #106's branch; those that change the product or M4's driver are #123, #111, #110,
 #109, #113, #92 and #102, the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
 the driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
 (the stop the user chose for PR #113 on 2026-12-09; the operator's reading: the user's rule
@@ -761,7 +761,7 @@ CPU before a paid session. Since 2026-12-09:
   about 2026-12-10T10:48Z, given for the time they were away (about 5 to 6 hours by the user's note), also
   say "Over 10 ms: no paid run". Release a0f7154's rehearsal ran after the user was back;
   the operator's reading is that this limit still held for it, until the user lifts it
-  (row "M4 on release a0f7154 (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
+  ([PLAN.md](PLAN.md), Decisions, row "M4 on release a0f7154 (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
   from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag
   p99, prefix-cache share and mock step clock; and `like_for_like`: what the paid C10's
   like-for-like guards on (b) and c2 (the loop-lag asymmetry, the prefix-cache shares)

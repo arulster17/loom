@@ -88,7 +88,9 @@ not gated**: gateway TTFT p95 232.709 ms against a bound of 41.855 ms (direct 31
 10), `pass` false, `gated` false (the mock ignores `cache_salt`). None of the three is a
 pass. The label fix (PR #92, merged into `main` as 5a7a80f on 2026-12-08) changes labels
 only; it was in no built release until a0f7154 (2026-12-10), which carries it under the
-user's answer of 2026-12-09, about 19:10Z ("What the next 8B session needs").
+user's answer of 2026-12-09, about 19:10Z ("What the next 8B session needs"), and whose
+`images` build had the user's own yes of 2026-12-10, about 10:48Z ("Release a0f7154
+(2026-12-10)").
 
 ## The 8B session on 24324b4 (2026-12-09, paid)
 
@@ -328,14 +330,19 @@ times (`user-c0.txt`: about 10:55:07Z and 16:46:09Z; `user-g13f.txt`: about 16:3
 `scan-1/notes.txt`: about 16:42:59Z; `8b-1/gonogo-result.txt`: the 10 ms answer of about
 10:48Z). The user's other words in the list "The user's words on 2026-12-10" and their
 times are not in that folder or on GitHub: they come from the operator's session notes on the PC (its memory note
-`standing-answers-2026-12-10.md` and its handoff `.claude/m4-8b-handoff-9.md`), as the list
-"The user's words on 2026-12-10" says for each.
+`standing-answers-2026-12-10.md` and its handoff `.claude/m4-8b-handoff-9.md`) and, for
+some of the answers of about 10:48Z, the operator's run sheet `m4ops/m4-a0f7154/RUNSHEET.md`,
+as the list "The user's words on 2026-12-10" says for each.
 Report `m4-rehearse.json` sha256 2cc89a96...93c905a6.
 
 **The release.** `main` a0f71542c4c7eebc3eb137ea244796bf676a2cd7, the merge commit of PR
 #123 (2026-12-10T11:29:33Z). `images` run 48535970988, dispatched from `main` at 11:29:56Z,
-green at 11:34:51Z. It carries every PR merged since 24324b4 (`git log 24324b4..a0f7154
---first-parent`: 35 merged PRs, from #85 to #133). Each merge's diff was read. Those that
+green at 11:34:51Z. It carries every PR merged since 24324b4, 36 in all, from #85 to #133:
+the 35 that `git log 24324b4..a0f7154 --first-parent` shows, merged into `main`, and #107,
+merged on 2026-12-09 (19:51:59Z) into #106's branch `diag-gc-pauses`, which reached `main`
+only through #106's merge (281b730), so a first-parent log does not show it. The
+operator's list `deploy-1/prs-carried.txt` has only the 35 and misses #107. Each merge's
+diff was read. Those that
 change the product (code or config in the images or on the box) or M4's driver, gates or
 rehearsal, seven in all:
 
@@ -376,10 +383,11 @@ carries in your report." and "Yes: deploy, new pod CA, operator files, and the f
 rehearsal on the box." ("The user's words on 2026-12-10" below). For #102 those 10:48Z
 words are the only yes.
 
-The other 28 PRs change only tests, CI, docs or the operator's scripts; none of them
-changes what the box runs. Four of them touch files that are in the images' source tree
+The other 29 PRs change only tests, CI, docs or the operator's scripts; none of them
+changes what the box runs. Five of them touch files that are in the images' source tree
 but run only in tests or in the dev stack's M1 and M2 suites: #99 and #121 (the tests'
-port helper), #106 (the tests' garbage-collection plugins), and #121 and #122 (the M1 and
+port helper), #106 and #107 (the tests' garbage-collection plugins, and #107's moto-cache
+plugin, which reached `main` in #106's merge), and #121 and #122 (the M1 and
 M2 acceptance suites, whose changed parts M4 does not call). #98 changes how `images` fetches the pod
 proxy bundle's wheels (with retries), not the bundle, which is still checked against
 `config/serving-artifacts.lock`. M4's spec, its prerequisites (B4, B7 and B20 of P1) or
@@ -415,8 +423,8 @@ anything else blocking the 8b run" (about 16:42:59Z).
 
 ### The rehearsal on a0f7154 (free)
 
-Mode m3, mock pod `local002597f4aa14`. The scan's own mock pod idle-stopped first (drained
-17:10:46Z, terminated 17:11:01Z), since the rehearsal needs 0 live pods. Start sent at
+Mode m3, mock pod `local002597f4aa14`. The scan's own mock pod idle-stopped first (draining
+from 17:10:46Z, drained and terminating at 17:11:01Z, by the manager's log), since the rehearsal needs 0 live pods. Start sent at
 17:11:35Z, report `started_at` 17:11:42Z, driver exit 0 at 17:24:19Z, $0. The report:
 `passed` true, `complete` true, `not_run` [], `pending` [], `missing` [].
 `check-report.py rehearse` (the operator's reader, rules from the release's own
@@ -485,12 +493,15 @@ numbers.
 ### The user's words on 2026-12-10
 
 Exact text; times are when the operator read them. This list holds the user's words about
-M4 and the release on 2026-12-10 up to the question of about 17:35Z, its last item. Words
-after that question are outside this record; one of them is the user's yes for this
-record's PR (#135), at about 17:45Z, "i approve that merge if it has green CI" (source:
-the operator's memory note `standing-answers-2026-12-10.md`). Sources: the files named for each item below; where an
-item names no file, its words and time are in that memory note only, not in the evidence
-folder or on GitHub.
+M4 and the release that the M4 operator session (the session that ran this release's
+merge, build, deploy, scan and rehearsal) received on 2026-12-10, up to the question of
+about 17:35Z, its last item, as that session's notes and the evidence record them. Words
+after that question are outside this record. The user's words to other sessions that day
+are not in this list. That session's handoff also says the user asked that day for
+simple, short updates (no exact words or time recorded); that is about how the operator
+reports, and it is not listed. Sources: the files named for each item below; where an
+item names no file, its words and time are in the operator's memory note
+`standing-answers-2026-12-10.md` only, not in the evidence folder or on GitHub.
 
 - Just before the answers of about 10:48Z, a message the operator read from a screenshot
   of text and took as the user's (no time of its own was recorded): "Skip the long
@@ -498,9 +509,13 @@ folder or on GitHub.
   merge yes. Then ask me for the images yes." The standing answers of about 10:48Z, next,
   hold the yes for #123's merge and the yes for the `images` build.
 - About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
-  the user's note). The fourth answer, the 10 ms one, and the time are also in
-  `8b-1/gonogo-result.txt` and in the handoff `.claude/m4-8b-handoff-9.md`; the exact
-  words of the other five answers and the 5 to 6 hours are in the memory note only:
+  the user's note). All six are in the memory note. The fourth answer, the 10 ms one, and
+  the time are also in `8b-1/gonogo-result.txt` and in the handoff
+  `.claude/m4-8b-handoff-9.md`. The operator's run sheet `m4ops/m4-a0f7154/RUNSHEET.md`
+  (written that day; it dates them about 10:48Z) also quotes exactly the third, fourth, fifth and sixth
+  answers and part of the second ("List the PRs it carries in your report"). The exact
+  words of the first answer and the rest of the second, and the 5 to 6 hours, are in the
+  memory note only:
   - "Yes: merge #123 when CI is green and the fresh review has no finding open."
   - "Yes: the images build from main after that merge. List the PRs it carries in your
     report."
