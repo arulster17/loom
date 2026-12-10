@@ -24,7 +24,7 @@ a0f7154 (the merge of PR #123, the fix §9 answer 18 names; it carries every PR 
 change the product or M4's driver are #123, #111, #110, #109, #113, #92 and #102, the
 poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by the
 driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit,
-and the NO-GO at 17:27:07Z names both as its reason. As of about 17:35Z that day no paid
+and the NO-GO at 17:27:07Z names both, and the pair not like-for-like, as its reason. As of about 17:35Z that day no paid
 8B had run on it, no 8B gate result existed for a0f7154 and there was no M4 spend that day
 ([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The
 status paragraph below is as of 2026-12-08.
@@ -1825,7 +1825,8 @@ decision 11.
     - **Since (2026-12-10).** PR #123 merged as a0f7154, and that release's free
       rehearsal on the box (mode m3, mock pod, C10's shape) recorded, not gated, a (b)
       form of 14.502 ms and a c2 form of 16.163 ms, with the pair not like-for-like by the
-      paid rule. Both are over 10 ms; the NO-GO at 17:27:07Z names them as its reason, and
+      paid rule. Both are over 10 ms; the NO-GO at 17:27:07Z names them, and the pair not
+      like-for-like, as its reason, and
       no paid 8B had run on a0f7154 by about 17:35Z that day
       ([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
       (2026-12-10)"). There is no box number at the rehearsal's C10 shape for 24324b4's

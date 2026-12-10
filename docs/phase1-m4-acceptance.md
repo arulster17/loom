@@ -14,7 +14,8 @@ Since, on 2026-12-10 up to about 17:35Z (this record's cut-off): release a0f7154
 merge of PR #123, the gateway fix named for C10's rule (b) miss; it carries every PR since
 24324b4) was built and deployed in mode m3, its release log scan passed, and its free
 rehearsal passed by the driver, but the rehearsal's (b) form was 14.502 ms and its c2 form
-16.163 ms, over C10's paid 10 ms limit; the NO-GO at 17:27:07Z names both as its reason.
+16.163 ms, over C10's paid 10 ms limit; the NO-GO at 17:27:07Z names both, and the pair
+not like-for-like, as its reason.
 **No paid 8B had run on a0f7154 by then**, so no 8B gate result existed for it: its
 rehearsal's passes, the C5b cut among them (spec §3 step 1's gate for the paid sessions),
 are not 8B session results. No M4 spend that day up to then; M4 to date was unchanged.
@@ -36,7 +37,8 @@ operator's folder `m4ops/m4-24324b4/evidence/` on the PC: `rehearsal-1/`, `8b-1/
 files, except those about 2026-12-10 (release a0f7154): they are from the operator's folder
 `m4ops/m4-a0f7154/evidence/` (section "Release a0f7154 (2026-12-10)", with its report's
 sha256), and the merge and run times from GitHub, except some of the user's words of that
-day and their times, which that section says come from the operator's session notes.
+day and their times, and the operator's answer of about 17:35Z with the state it records,
+which that section says come from the operator's session notes.
 "Not measured" means nobody saw it.
 
 ## Stages on release 24324b4
@@ -332,7 +334,8 @@ times are not in that folder or on GitHub: they come from the operator's session
 the PC (its memory note `standing-answers-2026-12-10.md` and its handoff
 `.claude/m4-8b-handoff-9.md`) and, for some of the answers of about 10:48Z, the operator's
 run sheet `m4ops/m4-a0f7154/RUNSHEET.md`, as the list "The user's words on 2026-12-10" says
-for each.
+for each. The operator's answer of about 17:35Z and the state it records come from that
+handoff.
 Report `m4-rehearse.json` sha256 2cc89a96...93c905a6.
 
 **The release.** `main` a0f71542c4c7eebc3eb137ea244796bf676a2cd7, the merge commit of PR
@@ -387,7 +390,7 @@ two passages that say where CI runs the local rehearsal (leg `m4-rehearsal` of j
 | Deploy (mode m3) | 2026-12-10 11:52:17Z to 11:54:37Z | done: apply exit 0 | $0 |
 | Release log scan | 2026-12-10 16:37Z | pass: 0 hits in both log groups, the control request found | $0 |
 | Rehearsal (mode m3, mock pod) | 2026-12-10 17:11:42Z to 17:24:19Z | pass by the driver (exit 0) and `check-report.py`; its (b) and c2 forms over 10 ms, recorded, not gated (below) | $0 |
-| 8B session | none up to about 17:35Z | not run: NO-GO at 17:27:07Z, (b) and c2 over 10 ms | $0 |
+| 8B session | none up to about 17:35Z | not run: NO-GO at 17:27:07Z, (b) and c2 over 10 ms and the pair not like-for-like | $0 |
 | FP8 smoke, 70B session | none up to about 17:35Z | not run: spec §3 needs every 8B gate passed first | $0 |
 
 **Deploy.** Run Command 7b3b81fe-8ddb-4d7a-a77c-db9d54afa3e6, sent 11:52:09Z; the apply
