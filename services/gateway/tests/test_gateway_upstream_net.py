@@ -17,7 +17,8 @@ event loop's own transports, in place of httpcore's anyio default).
   Linux) and the TLS object (TLS 1.3, never h2); a read timeout; a refused
   connect; an untrusted pod certificate (`verify_failed`, trust); a pod that refuses the
   client certificate (the request fails, nothing reaches the engine); a reader that
-  stops reading: the connection's buffer stays bounded, then every byte arrives.
+  stops reading: the connection's buffer stays bounded, then every byte arrives, the
+  sender's TCP end (no close_notify) included.
 - The gateway's own upstream pool runs on this backend.
 - Cuts, certificate reload and the rest through the whole gateway, on both loops:
   test_gateway_upstream_cuts.py and tests/uvloop/test_gateway_uvloop_stack.py.
@@ -736,8 +737,11 @@ async def test_a_reader_that_stops_reading_bounds_the_buffer_on_a_real_connectio
     certs: Certs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The pause and resume of the fake-transport test above, on a real mTLS connection:
-    a sender of 8 MiB, a reader that reads nothing until the transport has paused. The
-    connection's buffer never holds more than PAUSE_BOUND; then every byte is read."""
+    a sender of 8 MiB then a TCP end with no close_notify, a reader that reads nothing
+    until the transport has paused. The connection's buffer never holds more than
+    PAUSE_BOUND; then every byte is read, in order, before the end. (Under uvloop, with
+    the TLS transport paused instead of the TCP one, 32-48 KiB went missing in 17 of 20
+    runs: uvloop's SSL protocol drops what it holds at a TCP end; see upstream_net.)"""
     _check_paused_reads(await _paused_reads(certs, monkeypatch))
 
 

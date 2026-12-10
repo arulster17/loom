@@ -32,7 +32,13 @@ What it keeps (httpcore's contract with a backend, and what the gateway relies o
   options), `ssl_object` (httpcore's ALPN check), `client_addr`, `server_addr` and
   `is_readable` (httpcore's check that the pod closed a pooled connection).
 - reading pauses while more than `READ_HIGH_WATER` bytes wait unread, so a reader that
-  stops reading leaves the rest in the kernel instead of the gateway's memory.
+  stops reading leaves the rest in the kernel instead of the gateway's memory. The pause
+  is the TCP transport's, under TLS, never the TLS transport's: uvloop's SSL protocol,
+  on a TCP end with no close_notify (a pod that dies, or closes as httpcore does), drops
+  what it holds and has not delivered, so with the TLS transport paused the bytes
+  received before the end would be lost (anyio's TLS layer delivered them). With the TCP
+  transport paused, the TLS layer delivers all it holds, and the end stays in the kernel
+  behind the bytes still unread.
 
 HTTP/1.1 reads from one task at a time (httpcore's connection state): one waiter.
 """
@@ -68,6 +74,7 @@ class _Conn(asyncio.Protocol):
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
         self.transport: asyncio.Transport | None = None  # TCP, then the TLS one
+        self.raw: asyncio.Transport | None = None  # TCP: the one reading pauses
         self.tls = False
         self.chunks: list[bytes] = []
         self.size = 0
@@ -86,13 +93,15 @@ class _Conn(asyncio.Protocol):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = typing.cast(asyncio.Transport, transport)
+        if self.raw is None:  # the first: TCP (the TLS layer's comes after the handshake)
+            self.raw = self.transport
 
     def data_received(self, data: bytes) -> None:
         self.chunks.append(data)
         self.size += len(data)
-        if self.size > READ_HIGH_WATER and not self.reading_paused and self.transport:
+        if self.size > READ_HIGH_WATER and not self.reading_paused and self.raw:
             self.reading_paused = True
-            self.transport.pause_reading()
+            self.raw.pause_reading()
         self._wake()
 
     def eof_received(self) -> bool:
@@ -174,8 +183,8 @@ class _Conn(asyncio.Protocol):
             self.size = len(rest)
         if self.reading_paused and self.size <= READ_LOW_WATER and not self.lost:
             self.reading_paused = False
-            if self.transport is not None:
-                self.transport.resume_reading()
+            if self.raw is not None:
+                self.raw.resume_reading()
         return data
 
 
