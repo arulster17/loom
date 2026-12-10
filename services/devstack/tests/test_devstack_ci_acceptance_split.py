@@ -44,6 +44,8 @@ STEP_NAMES = {
 M2_LEGS = ("m2-pool", "m2-idle")
 # The M2 driver, started either as its console script or as a module.
 M2_DRIVER = re.compile(r"loom-m2-acceptance|m2_acceptance")
+# What differs between legs: the matrix value, or the strategy's job index.
+PER_LEG = re.compile(r"matrix|strategy\.")
 needs_bash = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash"),
     reason="needs bash, as on the CI runner",
@@ -135,12 +137,18 @@ def test_the_m2_legs_run_every_driver_check_exactly_once() -> None:
     assert lists["m2-idle"] == ["idle_stop"]
 
 
+@pytest.mark.parametrize(
+    ("outcome", "code"),
+    [("every item PASS", 0), ("one item FAIL", 1), ("no item recorded", 1)],
+)
 def test_the_driver_cli_runs_exactly_the_checks_each_leg_names(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str, code: int
 ) -> None:
     """Each M2 leg's driver arguments, as ci.yml writes them, go through the driver's own
     `main()`, and `run()` gets exactly that leg's `--only` list: a CLI that dropped or
-    misread `--only` would run every check on both legs."""
+    misread `--only` would run every check on both legs. The leg's exit status is the
+    pass rule: 0 only when every recorded item is PASS, and 1 on a FAIL or on an empty
+    report (a leg that recorded nothing never passes)."""
     calls = m2_driver_args(suite_job())
     assert set(calls) == set(M2_LEGS), sorted(calls)
     stack = SimpleNamespace(gateway="http://gateway.invalid/v1", project="loom-ci")
@@ -148,22 +156,75 @@ def test_the_driver_cli_runs_exactly_the_checks_each_leg_names(
     seen: list[tuple[str, ...]] = []
 
     def fake_run(
-        got: object, model: str, report: object, only: tuple[str, ...] = m2_acceptance.CHECKS
+        got: object,
+        model: str,
+        report: m2_acceptance.Report,
+        only: tuple[str, ...] = m2_acceptance.CHECKS,
     ) -> None:
         assert got is stack and model == m2_acceptance.MODEL
         seen.append(tuple(only))
+        if outcome == "no item recorded":
+            return
+        for name in only:
+            report.items.append(m2_acceptance.ItemResult(name, m2_acceptance.TITLES[name]))
+        if outcome == "one item FAIL":
+            report.items[-1].status = "FAIL"
 
     monkeypatch.setattr(m2_acceptance, "run", fake_run)
     monkeypatch.chdir(tmp_path)  # the call's `--json` file lands here
     lists = only_lists(suite_job())
     for n, leg in enumerate(M2_LEGS, start=1):
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exit_:
             m2_acceptance.main(calls[leg])
+        assert exit_.value.code == code, (leg, outcome, exit_.value.code)
         assert len(seen) == n, (leg, seen)
         assert seen[-1] == tuple(lists[leg]), (leg, seen[-1])
     every = [c for only in seen for c in only]
     assert len(every) == len(set(every)), every
     assert set(every) == set(m2_acceptance.CHECKS), (every, m2_acceptance.CHECKS)
+
+
+def test_the_driver_run_executes_every_check_each_leg_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The driver's own `run()`, given each M2 leg's `--only` list from ci.yml, calls every
+    named check once, in `CHECKS` order, records one item for each, and closes; over the
+    two legs every check of `CHECKS` runs exactly once. A `run()` that stopped after the
+    first named check, or skipped one, would leave a check on no leg."""
+    called: list[str] = []
+    closed: list[bool] = []
+
+    class FakeM2:
+        def __init__(self, stack: object, model: str) -> None:
+            assert model == m2_acceptance.MODEL
+
+        def close(self) -> None:
+            closed.append(True)
+
+        def __getattr__(self, name: str) -> Any:
+            if name not in m2_acceptance.CHECKS:
+                raise AttributeError(name)
+            return lambda res: called.append(name)
+
+    monkeypatch.setattr(m2_acceptance, "M2", FakeM2)
+    monkeypatch.setattr(m2_acceptance, "say", lambda msg: None)
+    lists = only_lists(suite_job())
+    everywhere: list[str] = []
+    for leg in M2_LEGS:
+        called.clear()
+        closed.clear()
+        report = m2_acceptance.Report()
+        stack: Any = SimpleNamespace()
+        m2_acceptance.run(stack, m2_acceptance.MODEL, report, tuple(lists[leg]))
+        want = [c for c in m2_acceptance.CHECKS if c in lists[leg]]
+        assert sorted(want) == sorted(lists[leg]), (leg, lists[leg])
+        assert called == want, (leg, called)
+        assert [i.item for i in report.items] == want, (leg, report.items)
+        assert all(i.status == "PASS" for i in report.items), report.items
+        assert closed == [True], leg
+        everywhere += called
+    assert sorted(everywhere) == sorted(m2_acceptance.CHECKS), everywhere
+    assert len(everywhere) == len(set(everywhere)), everywhere
 
 
 def test_only_m2_legs_run_the_m2_driver() -> None:
@@ -199,13 +260,38 @@ def test_every_leg_builds_its_own_stack_and_keeps_its_evidence() -> None:
 
 def test_the_stack_settings_are_the_same_on_every_leg() -> None:
     """The env sits on the job, so every leg has all of it (none per leg): no job-level
-    value depends on the matrix, and no step but the leg guard has an `env` of its own."""
+    value depends on the matrix, and no step but the leg guard has an `env` of its own.
+    Nor can a step change the stack for one leg: only the four suite steps (each pinned
+    whole above) depend on the leg in their `if`, and elsewhere the leg is read only for
+    the artifact's name and by the guard; no step writes `$GITHUB_ENV` or `$GITHUB_PATH`;
+    and exactly one step, on every leg, starts the stack."""
     job = suite_job()
     env = job["env"]
-    assert not [k for k, v in env.items() if "matrix" in str(v)], env
+    assert not [k for k, v in env.items() if PER_LEG.search(str(v))], env
+    # Nothing else at job level (runs-on, services, container, defaults...) is per leg.
+    rest = {k: v for k, v in job.items() if k not in ("strategy", "steps")}
+    assert not PER_LEG.search(str(rest)), rest
     with_env = [s for s in job["steps"] if "env" in s]
     assert [s.get("name") for s in with_env] == ["This leg's suite ran and passed"]
     assert set(with_env[0]["env"]) == {"SUITE", "OUTCOMES"}
+    # The steps that read the leg, and where.
+    per_leg_if = [s.get("id") for s in job["steps"] if PER_LEG.search(str(s.get("if") or ""))]
+    assert per_leg_if == list(SUITES), per_leg_if
+    for step in job["steps"]:
+        if step.get("id") in SUITES:
+            continue
+        seen = dict(step)
+        if "upload-artifact" in str(step.get("uses")):
+            seen["with"] = {k: v for k, v in step["with"].items() if k != "name"}
+        if step.get("name") == "This leg's suite ran and passed":
+            seen["env"] = {k: v for k, v in step["env"].items() if k != "SUITE"}
+            assert step["env"]["SUITE"] == "${{ matrix.suite }}"
+        assert not PER_LEG.search(str(seen)), step.get("name")
+    assert not re.search(r"GITHUB_ENV|GITHUB_PATH", str(job)), "a step sets env or PATH"
+    ups = [s for s in job["steps"] if "docker compose up" in str(s.get("run") or "")]
+    assert len(ups) == 1, [s.get("name") for s in ups]
+    assert "if" not in ups[0], ups[0]
+    assert str(ups[0]["run"]).strip() == "docker compose up -d --build --wait --wait-timeout 600"
     assert env["COMPOSE_PROJECT_NAME"] == "loom-ci"
     assert env["LOOM_ADMIN_EMAILS"] == "admin@m1.test"
     assert env["LOOM_POOLMGR_IDLE_STOP_S"] == "300"

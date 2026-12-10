@@ -251,12 +251,69 @@ def test_concurrency_is_set_once_for_the_whole_workflow() -> None:
         assert "concurrency" not in job, name
 
 
+def other_workflows_groups() -> list[tuple[str, str]]:
+    """(where, group) for every top-level and job-level `concurrency` of every workflow
+    file but ci.yml, in both forms: a plain string, or a mapping with `group`."""
+    found: list[tuple[str, str]] = []
+    files = sorted({*CI.parent.glob("*.yml"), *CI.parent.glob("*.yaml")} - {CI})
+    assert files, "no other workflow files read"
+    for path in files:
+        doc: dict[Any, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        parts: list[tuple[str, Any]] = [(path.name, doc)]
+        jobs = doc.get("jobs") or {}
+        parts += [(f"{path.name}: job {name}", job) for name, job in jobs.items()]
+        for where, part in parts:
+            conc = part.get("concurrency") if isinstance(part, dict) else None
+            if conc is None:
+                continue
+            value = conc.get("group") if isinstance(conc, dict) else conc
+            assert value is not None, f"{where}: a concurrency without a group"
+            found.append((where, str(value)))
+    return found
+
+
+def may_share_ci_groups(value: str) -> bool:
+    """Whether a group, as written, can evaluate to a name in ci's `ci-` space. Names are
+    compared ignoring case. A group with an expression is safe only behind a literal
+    prefix that already differs from `ci-`: an expression could produce anything."""
+    literal = value.split("${{", 1)[0].lower()
+    if "${{" not in value:
+        return literal.startswith("ci-")
+    return not literal or literal.startswith("ci-") or "ci-".startswith(literal)
+
+
+@pytest.mark.parametrize(
+    ("value", "shares"),
+    [
+        ("images", False),
+        ("pages", False),
+        ("pages-${{ github.ref }}", False),
+        ("ci-pr-1", True),
+        ("CI-pr-1", True),
+        ("Ci-push-abc", True),
+        ("ci-${{ github.ref }}", True),
+        ("${{ github.workflow }}-x", True),
+        ("c${{ github.ref }}", True),
+        ("CI${{ github.ref }}", True),
+        ("cip", False),
+        ("ci", False),
+    ],
+)
+def test_the_collision_rule_reads_groups_as_github_compares_them(value: str, shares: bool) -> None:
+    assert may_share_ci_groups(value) is shares
+
+
 def test_the_group_has_this_workflows_own_prefix() -> None:
-    """Groups are repository-wide: other workflows' groups must never match ci's."""
+    """Groups are repository-wide and compared ignoring case: ci's carries the literal
+    prefix `ci-`, and no other workflow's group, top-level or per job, can evaluate to a
+    name with that prefix."""
     for ctx in (pr(1, SHA_A), push(SHA_A)):
         assert group(ctx).startswith("ci-"), group(ctx)
     # A literal prefix: it does not depend on the workflow's `name:` line.
     assert str(workflow()["concurrency"]["group"]).startswith("ci-")
+    others = other_workflows_groups()
+    clashes = [(where, value) for where, value in others if may_share_ci_groups(value)]
+    assert not clashes, clashes
 
 
 def test_a_newer_run_of_the_same_pr_shares_its_group_and_cancels() -> None:
