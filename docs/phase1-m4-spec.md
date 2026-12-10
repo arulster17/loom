@@ -759,7 +759,8 @@ CPU before a paid session. Since 2026-12-09:
   not made here. What the forms do to the paid 8B is set outside this spec, by the user:
   for PR #113 on 2026-12-09, "Record, and stop to ask (Recommended)" ([PLAN.md](PLAN.md),
   Decisions, "After the failed 8B on 24324b4 (2026-12-09)", item (15), not this spec's §9
-  answer 15). On 2026-12-10 at about 10:48Z the user wrote: "Go for the
+  answer 15). On 2026-12-10 at about 10:48Z, in standing answers for while they were away
+  (about 5 to 6 hours, by the user's note), the user wrote: "Go for the
   paid 8B only if the rehearsal's numbers are at or under 10 ms. Over 10 ms: no paid run;
   continue the gateway fix work in the test rig, merge nothing." ([PLAN.md](PLAN.md),
   Decisions, row "M4 on release a0f7154 (2026-12-10)"). (a) and

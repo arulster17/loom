@@ -521,9 +521,8 @@ in PR comment 7584226741 (11:18:56Z) and not applied; #123 merged at 11:29:33Z a
 `images` run 48535970988 ran 11:29:56Z-11:34:51Z; the deploy's apply ran 11:52:17Z to
 11:54:37Z; the scan key's file time is 16:30:13Z and the scan passed at 16:37Z; the
 rehearsal ran 17:11:42Z-17:24:19Z; the NO-GO was written at 17:27:07Z; no new pod CA was
-made. The two C0 confirmations were for an 8B session that did not start. The operator's
-practice: a later paid session needs a fresh C0 confirmation, given in that session's own
-conversation. Up to about 17:35Z no gateway work had started after the NO-GO (the gateway
+made. The two C0 confirmations were for an 8B session that had not started by about
+17:35Z. Up to about 17:35Z no gateway work had started after the NO-GO (the gateway
 drafts' last commits are from before it), and nothing had been merged into `main` after
 a0f7154.
 
@@ -558,8 +557,8 @@ need reruns you can go ahead and do them, as long as the budget stays under that
 manager's spend this month at the end of the 2026-12-09 teardown: $2.47 (`loom-poolmgr
 status`, 2026-12-09T09:38:49Z). The serving balance as read on 2026-12-09:
 $47.5586753462; the bench balance read on 2026-12-09 (09:37:42Z): $139.1086478533 (no
-smoke ran). Neither balance was read on 2026-12-10 up to about 17:35Z, this record's
-cut-off (the rehearsal's C18 has no money half).
+smoke ran). No read of either balance is recorded for 2026-12-10 up to about 17:35Z, this
+record's cut-off (the rehearsal's C18 has no money half).
 
 ## The RunPod REST v2 status
 
@@ -666,7 +665,7 @@ changes the product for the measured cause, named before the run (each merge and
 2026-12-09), with the pod-side logging the user chose; its own rehearsal (#113 merged on
 2026-12-09; the user's stop above is about that rehearsal's (b) and c2 numbers); new
 operator files for that release (on 2026-12-09 the run sheet and helpers were pinned to 24324b4); a
-new pod CA made no earlier than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-09`,
+new pod CA made no earlier than 2026-12-10 UTC (the CA in use at about 17:35Z on 2026-12-10 was `Loom pod CA 2026-12-09`,
 and C19 fails when the issuer names before and after the switch are equal); the user's go
 for the paid session;
 M4 still within $48 and the driver's $35. No FP8 smoke and no 70B until an 8B session
@@ -677,7 +676,7 @@ happened on 2026-12-09. As of about 17:35Z on 2026-12-10 (this record's cut-off)
 a0f7154 was the new release, with PR #123 named before the run (spec §9 answer 18); its
 rehearsal had run, its (b) and c2 forms were over 10 ms, and no paid 8B had started on it
 (NO-GO at 17:27:07Z); its operator files existed (`m4ops/m4-a0f7154/`). Not done by then:
-a new pod CA, the user's go for a paid session, a fresh C0 confirmation in that session's
-conversation (the operator's practice), any paid session, and the Global Volumes re-read.
+a new pod CA, the user's go for a paid session, any paid session, and the Global Volumes
+re-read.
 The user had not chosen a way forward after the over-10 ms rehearsal ("The user's words
 on 2026-12-10" above).
