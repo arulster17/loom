@@ -10,6 +10,17 @@ the 70b session has no report" and "m4-start.json records no passed FP8 smoke ru
 §3 stop rules; CLAUDE.md, "Re-runs after a FAIL"). M4 to date: $2.4662 by the driver
 ($2.4413 settled by RunPod) of the driver's $35 cap and the user's $48 for all of M4.
 
+Since, on 2026-12-10 up to about 17:35Z (this record's cut-off): release a0f7154 (the
+merge of PR #123, the gateway fix named for C10's rule (b) miss; it carries every PR since
+24324b4) was built and deployed in mode m3, its release log scan passed, and its free
+rehearsal passed by the driver, but the rehearsal's (b) form was 14.502 ms and its c2 form
+16.163 ms, over C10's paid 10 ms limit; the NO-GO at 17:27:07Z names both, and the pair
+not like-for-like, as its reason.
+**No paid 8B had run on a0f7154 by then**, so no 8B gate result existed for it: its
+rehearsal's passes, the C5b cut among them (spec §3 step 1's gate for the paid sessions),
+are not 8B session results. No M4 spend that day up to then; M4 to date was unchanged.
+Section "Release a0f7154 (2026-12-10)".
+
 M4 is the first real-pod serving run: one Qwen3-8B pod, then one Llama 3.3 70B FP8 pod,
 each through the real gateway on the M3 box, with the FP8 smoke between them
 ([phase1-m4-spec.md](phase1-m4-spec.md); §3 order and stop rules, §4 items C0-C19, §6
@@ -23,12 +34,18 @@ operator's folder `m4ops/m4-24324b4/evidence/` on the PC: `rehearsal-1/`, `8b-1/
 `teardown-1/user.txt`). Reports: `m4-rehearse.json` sha256 43542a18...16f4cbe8,
 `m4-8b.json` 2acb8db6...b6b28753, `m4-teardown.json` dff0ec8c...946325d6, `m4-verdict.json`
 700f4245...b5caf874, `m4-start.json` bef980cc...fc916491. Every number below is from those
-files; "not measured" means nobody saw it.
+files, except those about 2026-12-10 (release a0f7154): they are from the operator's folder
+`m4ops/m4-a0f7154/evidence/` (section "Release a0f7154 (2026-12-10)", with its report's
+sha256), and the merge and run times from GitHub, except some of the user's words of that
+day and their times, and the operator's answer of about 17:35Z with the state it records,
+which that section says come from the operator's session notes.
+"Not measured" means nobody saw it.
 
 ## Stages on release 24324b4
 
-Release `main` 24324b4 (`images` run 47749585308), on the box since the B20 deploy of
-2026-12-07 (23:23:47Z to 23:26:06Z, exit 0); M4 used that one deploy and no other. Over
+Release `main` 24324b4 (`images` run 47749585308), on the box from the B20 deploy of
+2026-12-07 (23:23:47Z to 23:26:06Z, exit 0) until a0f7154's deploy of 2026-12-10 (11:52:17Z
+to 11:54:37Z); M4's stages on 24324b4 used that one deploy and no other. Over
 9cf1e8d it adds PR #72 (the gateway reuses pod connections: the product change for C10's
 and C11's measured cause on 9cf1e8d, a new TCP and TLS connection per stream), PR #73 (the
 driver tightened: NOT RUN fails a session, no re-run after a miss, C3 needs the other-IP
@@ -71,8 +88,8 @@ measured** (they checked only their error rates, 0 on both paths), and **(b) is 
 not gated**: gateway TTFT p95 232.709 ms against a bound of 41.855 ms (direct 31.855 ms +
 10), `pass` false, `gated` false (the mock ignores `cache_salt`). None of the three is a
 pass. The label fix (PR #92, merged into `main` as 5a7a80f on 2026-12-08) changes labels
-only and is in no built release (whether the next release may carry it: the user's answer
-of 2026-12-09, about 19:10Z, in "What the next 8B session needs").
+only; it was in no built release until a0f7154 (2026-12-10; "Release a0f7154
+(2026-12-10)").
 
 ## The 8B session on 24324b4 (2026-12-09, paid)
 
@@ -297,6 +314,230 @@ release 24324b4, mode m3, trust bundle 1 CA `Loom pod CA 2026-12-09` (ad759c78, 
 expires 2028-12-08Z), 0 live pod rows, `pod-ca-next` empty, no in-progress marker. The
 operator EC2 `i-0afd71bb126207128` is still running (to delete after M4, which is not done).
 
+## Release a0f7154 (2026-12-10)
+
+This section records 2026-12-10 up to about 17:35Z (its cut-off). Events of that day after
+it are not in this record. **No 8B session had run on a0f7154 by then.** So no 8B gate
+result existed for this release: the rehearsal's passes below, its C5b cut among them
+(spec §3 step 1's gate for the paid sessions), are not 8B session results. The FAIL of
+24324b4 stands. No M4 spend on 2026-12-10 up to then, and M4 to date was unchanged:
+$2.4662 by the driver, the sum of its figures per stage ("Money": $0.0071 + $1.2157 +
+$1.2434; $2.4413 settled). The
+rehearsal's own C0 recount read $2.4661 (below).
+
+Evidence: the operator's folder `m4ops/m4-a0f7154/evidence/` on the PC: `deploy-1/`,
+`scan-1/`, `rehearsal-1/`, `8b-1/gonogo-result.txt` and some of the user's words with their
+times (`user-c0.txt`: about 10:55:07Z and 16:46:09Z; `user-g13f.txt`: about 16:30:40Z;
+`scan-1/notes.txt`: about 16:42:59Z; `8b-1/gonogo-result.txt`: the 10 ms answer of about
+10:48Z). The user's other words in the list "The user's words on 2026-12-10" and their
+times are not in that folder or on GitHub: they come from the operator's session notes on
+the PC (its memory note `standing-answers-2026-12-10.md` and its handoff
+`.claude/m4-8b-handoff-9.md`) and, for some of the answers of about 10:48Z, the operator's
+run sheet `m4ops/m4-a0f7154/RUNSHEET.md`, as the list "The user's words on 2026-12-10" says
+for each. The operator's answer of about 17:35Z and the state it records come from that
+handoff.
+Report `m4-rehearse.json` sha256 2cc89a96...93c905a6.
+
+**The release.** `main` a0f71542c4c7eebc3eb137ea244796bf676a2cd7, the merge commit of PR
+#123 (2026-12-10T11:29:33Z). `images` run 48535970988, dispatched from `main` at 11:29:56Z,
+green at 11:34:51Z. It carries every PR merged since 24324b4, 36 in all, from #85 to #133:
+the 35 that `git log 24324b4..a0f7154 --first-parent` shows, merged into `main`, and #107,
+merged on 2026-12-09 (19:51:59Z) into #106's branch `diag-gc-pauses`, which reached `main`
+only through #106's merge (281b730), so a first-parent log does not show it. The
+operator's list `deploy-1/prs-carried.txt` has only the 35 and misses #107. Each merge's
+diff was read. Those that change the product (code or config in the images or on the box)
+or M4's driver, gates or rehearsal, seven in all:
+
+- PR #123, "gateway: cheaper relay per chunk (the named fix for C10 rule (b))" (product:
+  the gateway's upstream read and relay path): the fix named before the run for the
+  measured cause of C10's rule (b) miss
+  ([phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 18). Three wording-only points on its
+  module docstring, from its fourth review, are recorded in its PR comment 7584226741 and
+  not applied.
+- PR #111 (product and driver: the gateway's loop-lag metric, the pool manager's pod logs
+  and pod sampler, the pod's engine script; the driver's pod checks; the pod and the
+  gateway record why the engine paused; spec §9 Q13).
+- PR #110 (driver: C10's c3 and c2, and the bench's stream client the load uses; Q14).
+- PR #109 (driver: C18's settled money check, later look and teardown money before the
+  switch, and `loom-deploy`'s two new M4 commands for them; Q15 to Q17).
+- PR #113 (driver and the bench's mock engine, which the box's m3 mock pods run: the free
+  rehearsal runs C10 at the 8B's rate, window and shape on the mock; the mock's new timing
+  options are off unless set).
+- PR #92 (driver: the rehearsal's C10 rule labels).
+- PR #102, "poolmgr: the local backend holds its ports; a guard against pick-and-close port
+  helpers" (product: the pool manager's local backend, which runs the box's m3 mock pods,
+  keeps each pod's two ports reserved from create until the pod is dropped). Its own PR
+  body said: "This changes product code: after merge it is not built (`images`) or
+  deployed until M4 is done." It merged on 2026-12-08 (23:55:32Z) and was built and
+  deployed on 2026-12-10, with M4 not done.
+
+The other 29 PRs change only tests, CI, docs or the operator's scripts; none of them
+changes what the box runs. Five of them touch files that are in the images' source tree
+but run only in tests or in the dev stack's M1 and M2 suites: #99 and #121 (the tests'
+port helper), #106 and #107 (the tests' garbage-collection plugins, and #107's moto-cache
+plugin, which reached `main` in #106's merge), and #121 and #122 (the M1 and M2
+acceptance suites, whose changed parts M4 does not call). #98 changes how `images` fetches
+the pod proxy bundle's wheels (with retries), not the bundle, which is still checked against
+`config/serving-artifacts.lock`. M4's spec, its prerequisites (B4, B7 and B20 of P1) or
+its record are the subject of #85, #87, #88, #91 and #112. #87 and #88 change docs
+only; #85, #91 and #112 change docs and the records-honesty test
+(`services/devstack/tests/test_devstack_records_honest.py`). #121 also edits M4's spec, in
+two passages that say where CI runs the local rehearsal (leg `m4-rehearsal` of job
+`acceptance-suite`).
+
+| Stage | When (UTC) | Result | Cost |
+|---|---|---|---|
+| Deploy (mode m3) | 2026-12-10 11:52:17Z to 11:54:37Z | done: apply exit 0 | $0 |
+| Release log scan | 2026-12-10 16:37Z | pass: 0 hits in both log groups, the control request found | $0 |
+| Rehearsal (mode m3, mock pod) | 2026-12-10 17:11:42Z to 17:24:19Z | pass by the driver (exit 0) and `check-report.py`; its (b) and c2 forms over 10 ms, recorded, not gated (below) | $0 |
+| 8B session | none up to about 17:35Z | not run: NO-GO at 17:27:07Z, (b) and c2 over 10 ms and the pair not like-for-like | $0 |
+| FP8 smoke, 70B session | none up to about 17:35Z | not run: spec §3 needs every 8B gate passed first | $0 |
+
+**Deploy.** Run Command 7b3b81fe-8ddb-4d7a-a77c-db9d54afa3e6, sent 11:52:09Z; the apply
+ran 11:52:17Z to 11:54:37Z, exit 0, from 24324b4. After it: every service at a0f7154, all
+8 containers healthy on the manifest's images, serving mode m3, trust bundle 1 CA `Loom
+pod CA 2026-12-09` (ad759c78, signer), 0 live pods, `pod-ca-next` empty, the site's sign-in
+page 200. The operator EC2's `~op/loom` moved to a0f7154 with a clean tree (11:55:21Z). A
+script to roll the box back to 24324b4 was written and not run (it needs the user's yes).
+
+**Release log scan** (the CloudWatch scan [runbook-platform.md](runbook-platform.md) §5
+requires on every release before an acceptance session): PASS at 16:37Z. Window from
+16:29:58.919Z; in both log groups 0 events for the canaries, the prefixes, the completion
+fragment, the key and its secret half; 50 or more unfiltered events in each group; the
+control request (6f382e39-ba3a-41d9-94c7-21193dd92e21) found, status ok. The user made the
+test-org key and saved it at the PC (file time 16:30:13Z); it never passed through the
+conversation. Its file was removed at 16:37:39Z, and the user revoked the key: "revoked.
+anything else blocking the 8b run" (about 16:42:59Z).
+
+### The rehearsal on a0f7154 (free)
+
+Mode m3, mock pod `local002597f4aa14`. The scan's own mock pod idle-stopped first (draining
+from 17:10:46Z, drained and terminating at 17:11:01Z, by the manager's log), since the
+rehearsal needs 0 live pods. Start sent at 17:11:35Z, report `started_at` 17:11:42Z,
+driver exit 0 at 17:24:19Z, $0. The report:
+`passed` true, `complete` true, `not_run` [], `pending` [], `missing` [].
+`check-report.py rehearse` (the operator's reader, rules from the release's own
+`m4_acceptance.py`) exited 0: every item PASS by the driver's rules.
+
+| Item | Driver | Result | Numbers (`m4-rehearse.json`) |
+|---|---|---|---|
+| C0 | PASS | pass | release a0f7154; plan $0 (3,240 s); M4 to date $2.4661 in the report, open cap $30.0339 of $35 (the driver's recount from every pod row since M4's start, as the 2026-12-09 teardown's driver also read; the $2.4662 elsewhere in this record adds the driver's figures per stage in "Money", each to $0.0001; the operator's reading: the $0.0001 between them is that rounding); acceptance container peak 197 MB, box free 2.44 GB |
+| C7 | PASS | pass | wake 503 `model_unavailable`, `Retry-After` 240; ready after 26.2 s |
+| C1 | PASS | pass | four SDK calls; TLS 1.3; wrong name refused; usage on every streamed choice chunk (24 of 24, 25 of 25); the repeat call cached 112 prompt tokens |
+| C4 | PASS | pass | usage prompt 559 = engine 559, completion 120 = 120, 6 requests, 0 other orgs' rows, 0 streamed chunks without usage |
+| C5a | PASS | pass | residual 0 tokens (bound 81); billed prompt 40 = engine 40; `aborted` |
+| C5b | PASS | pass | `client_too_slow` fired; cut at 704,344 bytes from the gateway's log, under 6 MB; billed 397 = engine 397 |
+| C11 | PASS | pass | overhead p50 **6.348 ms** (direct 11.924, gateway 18.272); 400 pairs in 20 epochs, 20 gateway rotations verified, 20 direct new connections |
+| C10 | PASS | pass (the checks the rehearsal's rule names; its labels and the 10 ms forms: below) | chat-sharegpt at 2.2134 req/s, one repetition per path (255 s: 45 s warm-up, 210 s window); 490 ok, 0 errors on each path; (r) held |
+| C18 | PASS | pass | 35 rows, 0 live, session spend $0, stop after 22.5 s |
+
+A rehearsal's C18 has no RunPod list, lease prefix, MANUAL, money or look half (the
+report's note). C10's labels: (a) and (c) "not measured: no Lab comparison (errors within
+1%)"; (b) and c2 "recorded, not gated". None of the four is a pass. The mock pod ran the
+8B's C10 shape on the box's own CPU, with no internet round trip; it is not vLLM.
+
+**The 10 ms forms.** The rehearsal's (b) form and c2 form, the two that item (15) of
+`docs/PLAN.md`'s row "After the failed 8B on 24324b4 (2026-12-09)" names, and the two the
+NO-GO checked. Both were over 10 ms:
+
+| Form | Gateway path | Direct path | Difference | The rule's 10 ms |
+|---|---|---|---|---|
+| (b): client TTFT p95 | 312.22 ms | 297.718 ms | **14.502 ms** | over |
+| c2: out-of-pod p95 (490 of 490 joined on each path) | 21.343 ms | 5.18 ms | **16.163 ms** | over |
+
+The pair is also not like-for-like by the paid rule: the direct client's loop lag p99
+9.469 ms is more than the gateway client's 7.981 ms + 1 ms. That lean makes (b) easier for
+the gateway path. The prompt-cache share was 0.0042 on both paths. c2 pooled (information
+only): gateway p50 8.743, p95 21.343, p99 44.83 ms; direct p50 1.454, p95 5.18, p99 11.317
+ms. The operator's `rehearsal-forms.py` exited 2 ("RESULT: exit 2 (missing or invalid): NO
+paid run."): on
+the strict reading the pair is invalid, and both forms are over 10.0 ms in any case.
+
+CPU, % of a core (mean / max over 42 samples per repetition; none at its limit):
+
+| Container | Gateway repetition | Direct repetition |
+|---|---|---|
+| `loom-gateway-1` | 23.7 / 59.0 | 5.5 / 38.8 |
+| `loom-poolmgr-1` (hosts the mock pod) | 27.6 / 45.0 | 42.9 / 76.5 |
+| `loom-m4-acceptance` (the driver) | 16.0 / 24.4 | 0.2 / 0.5 |
+
+What this rehearsal does not show. The mock pod and both load clients share the box's 2
+vCPUs with the gateway, so the operator reads it as harder for the gateway path than a
+paid run, where the pod is elsewhere; how much harder is not measured. There is no
+"before" number on the box: 24324b4 cannot run this rehearsal (PR #113, which adds it,
+came after 24324b4). So how much #123 changed the box's gap is not measured. The CI
+harness numbers for #123 (spec §9 answer 18) come from another machine and another load.
+
+**The NO-GO.** Written 2026-12-10T17:27:07Z (`8b-1/gonogo-result.txt`): no paid 8B on
+a0f7154 in that window. Its reason: both forms over 10.0 ms and the pair not
+like-for-like; it quotes the user's answer of about 10:48Z on 10 ms. Not done: no new pod
+CA made, no switch to m4-8b, no C3 prepare,
+no money spent. The box at 17:26:29Z: release a0f7154, mode m3, 0 replicas on both models,
+trust bundle 1 CA `Loom pod CA 2026-12-09` (ad759c78, signer). The user was shown the
+numbers.
+
+### The user's words on 2026-12-10
+
+Exact text, in time order; times are when the operator read them. The list holds the
+user's words about M4 and the release that the M4 operator session (the session that ran
+this release's merge, build, deploy, scan and rehearsal) received on 2026-12-10 up to
+about 17:35Z, as that session's notes and the evidence record them. Later words, and the
+user's words to other sessions, are not in it. Where an item names no file, its words and
+time are in the operator's memory note `standing-answers-2026-12-10.md` only.
+
+- Just before about 10:48Z (no time of its own recorded), a message the operator read
+  from a screenshot of text and took as the user's: "Skip the long handoff. Update #123
+  with main, get a fresh review, and tell me when it's ready for my merge yes. Then ask me
+  for the images yes."
+- About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
+  the user's note). All six are in the memory note. The fourth answer and its time are
+  also in `8b-1/gonogo-result.txt` and in the handoff `.claude/m4-8b-handoff-9.md`. The
+  operator's run sheet `m4ops/m4-a0f7154/RUNSHEET.md` (written that day; it dates them
+  about 10:48Z) also quotes exactly the third to sixth answers and part of the second
+  ("List the PRs it carries in your report"):
+  - "Yes: merge #123 when CI is green and the fresh review has no finding open."
+  - "Yes: the images build from main after that merge. List the PRs it carries in your
+    report."
+  - "Yes: deploy, new pod CA, operator files, and the free rehearsal on the box."
+  - "Go for the paid 8B only if the rehearsal's numbers are at or under 10 ms. Over 10 ms:
+    no paid run; continue the gateway fix work in the test rig, merge nothing."
+  - "After the 8B: stop and report. No FP8 smoke, no 70B until I'm back."
+  - "Anything not covered here: stop and wait for me."
+- About 10:55:07Z (`user-c0.txt`): "For C0: I just checked the RunPod serving account.
+  Auto-pay is off, auto-reload is off, and there has been no top-up since the $50 funding
+  on 2026-12-04. Use this for the 8B's C0."
+- About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
+  the merge. Record them and merge once CI is green" (memory note).
+- About 16:30:40Z (`user-g13f.txt`): "yes for 2. did the key work". Question 2, asked at
+  about 11:47Z and again at about 11:57Z, without naming one session: may the operator's
+  read of the RunPod console's network-volumes page in the user's Chrome count for C18's
+  volume check?
+- About 16:42:59Z (`scan-1/notes.txt`), after the release log scan: "revoked. anything
+  else blocking the 8b run".
+- About 16:46:09Z (`user-c0.txt`), after the operator asked whether anything had changed
+  since the 10:55Z confirmation: "i reconfirm the auto pay/reload off and no top up."
+- After the NO-GO (17:27:07Z), shown the numbers: "whyd we pick 10ms. can we fix this"
+  (in the handoff only, which records no time for these words).
+
+What happened, with times: three wording points from #123's fourth review were recorded
+in PR comment 7584226741 (11:18:56Z) and not applied; #123 merged at 11:29:33Z as a0f7154;
+`images` run 48535970988 ran 11:29:56Z-11:34:51Z; the deploy's apply ran 11:52:17Z to
+11:54:37Z; the scan key's file time is 16:30:13Z and the scan passed at 16:37Z; the
+rehearsal ran 17:11:42Z-17:24:19Z; the NO-GO was written at 17:27:07Z; no new pod CA was
+made. The two C0 confirmations were for an 8B session that had not started by about
+17:35Z. Up to about 17:35Z no gateway work had started after the NO-GO (the gateway
+drafts' last commits are from before it), and nothing had been merged into `main` after
+a0f7154.
+
+At about 17:35Z the operator answered that 10 ms is the plan's own gateway promise
+([PLAN.md](PLAN.md), Stack table: "p50 overhead well under 10 ms. Revisit Go if the
+overhead test fails"), used by C11, C10's rule (b), c2 and the rehearsal rule, and put
+three ways forward to the user: (1) more gateway code changes measured in the CI A/B rig
+(draft PRs #108 and #120); (2) a bigger or faster box (a monthly cost and a `terraform
+apply`; a price first); (3) the hot path in a faster language (the plan's "revisit Go").
+The operator suggested starting (1) and pricing (2) at the same time. As of about 17:35Z
+the user had not chosen one, and no limit was changed.
+
 ## Money
 
 | Stage | By the driver | Settled by RunPod |
@@ -305,17 +546,22 @@ operator EC2 `i-0afd71bb126207128` is still running (to delete after M4, which i
 | 9cf1e8d 8B session (2026-12-05) | $1.2157 | $1.2057 for all of 2026-12-05 (`/v2/billing/pods`, before the 2026-12-09 session) |
 | 24324b4 rehearsal (2026-12-08) | $0 | none |
 | 24324b4 8B session (2026-12-09) | $1.2434 | $1.2357 |
+| a0f7154 deploy, release scan and rehearsal (2026-12-10) | $0 | none |
 | FP8 smoke, 70B session | none ran | none |
 | Teardown, verdict, every read | $0 | none |
 | **M4 to date** | **$2.4662** | **$2.4413** |
 
-Against the driver's built-in cap of $35 (`m4_session.M4_CAP_USD`; open cap after this
-session by spec §2 P5's formula: $35 - $2.4662 - 2 x $1.25 = $30.0338) and the user's $48
-for all of M4, in their words of 2026-12-05: "i approve up to 48 dollar budget for this
-entire section so if somethings need reruns you can go ahead and do them, as long as the
-budget stays under that". The manager's spend this month at the end: $2.47
-(`loom-poolmgr status`, 09:38:49Z). The serving balance is $47.5586753462; the bench balance
-$139.1086478533 (no smoke ran).
+Against the driver's built-in cap of $35 (`m4_session.M4_CAP_USD`; open cap after the
+24324b4 8B session of 2026-12-09, unchanged up to about 17:35Z on 2026-12-10, by spec §2
+P5's formula:
+$35 - $2.4662 - 2 x $1.25 = $30.0338) and the user's $48 for all of M4, in their words of
+2026-12-05: "i approve up to 48 dollar budget for this entire section so if somethings
+need reruns you can go ahead and do them, as long as the budget stays under that". The
+manager's spend this month at the end of the 2026-12-09 teardown: $2.47 (`loom-poolmgr
+status`, 2026-12-09T09:38:49Z). The serving balance as read on 2026-12-09:
+$47.5586753462; the bench balance read on 2026-12-09 (09:37:42Z): $139.1086478533 (no
+smoke ran). No read of either balance is recorded for 2026-12-10 up to about 17:35Z, this
+record's cut-off (the rehearsal's C18 has no money half).
 
 ## The RunPod REST v2 status
 
@@ -389,8 +635,9 @@ it is not approved: the instance is not changed unless the user says yes.
 Spec §9 holds these decisions: Q13 (D2) merged with PR #111 (06e766f, 2026-12-09
 11:16:19Z); Q14 (D3, C10's c3 and c2) with PR #110 (d8297be, 12:26:29Z); Q15 (D1), Q16
 (D4 to D7) and Q17 (who looks, D8, D9) with PR #109 (0c11be8, 19:41:25Z). None of the
-three is in a built release: the last `images` run is 47749585308 (24324b4), and nothing
-was deployed after 24324b4. What the merged C18 code does (spec §4 C18, §9 Q16 and Q17):
+three was in a built release on 2026-12-09; all three are in release a0f7154 (`images` run
+48535970988), deployed in mode m3 on 2026-12-10 ("Release a0f7154 (2026-12-10)" above).
+What the merged C18 code does (spec §4 C18, §9 Q16 and Q17):
 the driver reads the serving balance and RunPod's per-pod bill itself and judges only a
 settled balance (the drop equal to the per-pod bill within $0.0001), reading every minute
 for at most 2 h after the window's last billable pod is gone, else FAIL; over-count at most
@@ -408,19 +655,31 @@ Open on GitHub when read (2026-12-09 about 19:45Z): PR #113 (`m4-rehearsal-c10-s
 draft PR #108 (`gw-profile-c10`, the gateway profile harness; measurement only) and issue
 #114 (a flaky test seen on CI run 48277403697,
 `test_poolmgr_mgr_health.py::test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s`;
-no fix yet). The gateway fix for the measured cause of C10's rule (b) miss is being worked
-on: no product pull request exists, and nothing is measured as a result of it.
+no fix yet). The gateway fix for the measured cause of C10's rule (b) miss was then being
+worked on, with no product pull request. Since: PR #113 merged on 2026-12-09 (3424aba,
+22:32:31Z); on 2026-12-10 issue #114 closed (03:03:52Z), and the gateway fix is PR #123,
+merged as a0f7154; up to about 17:35Z that day it was measured on the box only by that
+release's free rehearsal (over 10 ms, above). Open drafts at about 17:35Z, measurement
+only: #108 (the harness), #118, #119 and #120 (candidates) and #124 (the A/B of #123).
 
 Under "Re-runs after a FAIL" (CLAUDE.md) the next 8B session needs: a new release that
 changes the product for the measured cause, named before the run (each merge and the
-`images` build need the user's own yes), with the pod-side logging the user chose; its own
-rehearsal (if #113 is merged, the user's stop above applies to that rehearsal's (b) and
-c2 numbers); new operator files for that
-release (the run sheet and helpers are pinned to 24324b4); a new pod CA made no earlier
-than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-09`, and C19 fails when the
-issuer names before and after the switch are equal); the user's go for the paid session;
+`images` build need the user's own yes; merges: "Merging into `main`" in CLAUDE.md, since
+2026-12-09), with the pod-side logging the user chose; its own rehearsal (#113 merged on
+2026-12-09; the user's stop above is about that rehearsal's (b) and c2 numbers); new
+operator files for that release (on 2026-12-09 the run sheet and helpers were pinned to 24324b4); a
+new pod CA made no earlier than 2026-12-10 UTC (the CA in use at about 17:35Z on 2026-12-10 was `Loom pod CA 2026-12-09`,
+and C19 fails when the issuer names before and after the switch are equal); the user's go
+for the paid session;
 M4 still within $48 and the driver's $35. No FP8 smoke and no 70B until an 8B session
 passes every item, and M4 passes only with one full passing session per model on the
 release that ships, then a final teardown after both sessions' C18. Also owed, not made:
-the Global Volumes re-read on the RunPod billing page (fact 3 above). None of these has
-happened.
+the Global Volumes re-read on the RunPod billing page (fact 3 above). None of these had
+happened on 2026-12-09. As of about 17:35Z on 2026-12-10 (this record's cut-off): release
+a0f7154 was the new release, with PR #123 named before the run (spec §9 answer 18); its
+rehearsal had run, its (b) and c2 forms were over 10 ms, and no paid 8B had started on it
+(NO-GO at 17:27:07Z); its operator files existed (`m4ops/m4-a0f7154/`). Not done by then:
+a new pod CA, the user's go for a paid session, any paid session, and the Global Volumes
+re-read.
+The user had not chosen a way forward after the over-10 ms rehearsal ("The user's words
+on 2026-12-10" above).
