@@ -16,7 +16,8 @@ rehearsal passed by the driver, but the rehearsal's (b) form was 14.502 ms and i
 16.163 ms, over C10's paid 10 ms limit (the stop the user chose for PR #113 on
 2026-12-09; the user's rule of about 10:48Z made it no paid run), so **no paid 8B ran on
 a0f7154**. No 8B gate result exists for a0f7154, and nothing recorded for it is a pass of
-an M4 gate. $0 was spent; M4 to date is unchanged. Section "Release a0f7154 (2026-12-10)".
+an M4 gate. No M4 spend up to the NO-GO; M4 to date is unchanged. Section "Release a0f7154
+(2026-12-10)".
 
 M4 is the first real-pod serving run: one Qwen3-8B pod, then one Llama 3.3 70B FP8 pod,
 each through the real gateway on the M3 box, with the FP8 smoke between them
@@ -311,8 +312,9 @@ operator EC2 `i-0afd71bb126207128` is still running (to delete after M4, which i
 ## Release a0f7154 (2026-12-10)
 
 **No 8B session ran on a0f7154.** So no 8B gate result exists for this release, and
-nothing in this section is a pass of an M4 gate. The FAIL of 24324b4 stands. Nothing was
-spent on 2026-12-10, and M4 to date is unchanged: $2.4662 by the driver ($2.4413 settled).
+nothing in this section is a pass of an M4 gate. The FAIL of 24324b4 stands. No M4 spend
+on 2026-12-10 up to the NO-GO, and M4 to date is unchanged: $2.4662 by the driver ($2.4413
+settled).
 
 Evidence: the operator's folder `m4ops/m4-a0f7154/evidence/` on the PC: `deploy-1/`,
 `scan-1/`, `rehearsal-1/`, `8b-1/gonogo-result.txt` and the user's words with their times
@@ -325,7 +327,7 @@ green at 11:34:51Z. It carries every PR merged since 24324b4 (`git log 24324b4..
 change the product (code or config in the images or on the box) or M4's driver, gates or
 rehearsal, seven in all:
 
-- PR #123, "gateway: cheaper relay per chunk" (product: the gateway's upstream read and
+- PR #123, "gateway: cheaper relay per chunk (the named fix for C10 rule (b))" (product: the gateway's upstream read and
   relay path): the fix named before the run for the measured cause of C10's rule (b) miss
   ([phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 18). Three wording-only points on its
   module docstring, from its fourth review, are recorded in its PR comment 7584226741 and
@@ -340,7 +342,8 @@ rehearsal, seven in all:
   rehearsal runs C10 at the 8B's rate, window and shape on the mock; the mock's new timing
   options are off unless set).
 - PR #92 (driver: the rehearsal's C10 rule labels).
-- PR #102, "poolmgr: the local backend holds its ports" (product: the pool manager's local
+- PR #102, "poolmgr: the local backend holds its ports; a guard against pick-and-close port
+  helpers" (product: the pool manager's local
   backend, which runs the box's m3 mock pods, keeps each pod's two ports reserved from
   create until the pod is dropped). It is not a fix for the 8B FAIL and it is not #92.
   Its own PR body said: "This changes product code: after merge it is not built
@@ -367,8 +370,10 @@ but run only in tests or in the dev stack's M1 and M2 suites: #99 and #121 (the 
 port helper), #106 (the tests' garbage-collection plugins), and #121 and #122 (the M1 and
 M2 acceptance suites, whose changed parts M4 does not call). #98 changes how `images` fetches the pod
 proxy bundle's wheels (with retries), not the bundle, which is still checked against
-`config/serving-artifacts.lock`. Docs only, about M4's spec, prerequisites or record:
-#85, #87, #91 and #112.
+`config/serving-artifacts.lock`. About M4's spec, its prerequisites (B4, B7 and B20 of P1)
+or its record: #85, #87, #88, #91 and #112. #87 and #88 change docs only; #85, #91 and
+#112 change docs and the records-honesty test
+(`services/devstack/tests/test_devstack_records_honest.py`).
 
 | Stage | When (UTC) | Result | Cost |
 |---|---|---|---|
@@ -467,6 +472,11 @@ Exact text; times are when the operator read them. This list holds the user's wo
 M4 and the release. Not in it: the user's yes for this record's PR (#135), at about
 17:45Z, "i approve that merge if it has green CI".
 
+- Just before the answers of about 10:48Z, a message the operator read from a screenshot
+  of text and took as the user's (no time of its own was recorded): "Skip the long
+  handoff. Update #123 with main, get a fresh review, and tell me when it's ready for my
+  merge yes. Then ask me for the images yes." The standing answers of about 10:48Z, next,
+  hold the yes for #123's merge and the yes for the `images` build.
 - About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
   the user's note):
   - "Yes: merge #123 when CI is green and the fresh review has no finding open."
@@ -490,9 +500,13 @@ M4 and the release. Not in it: the user's yes for this record's PR (#135), at ab
   else blocking the 8b run". The over-10-ms clause, "continue the gateway fix work in the
   test rig, merge nothing", was not acted on: no gateway work started after the NO-GO
   (the gateway drafts' last commits are from before it) and nothing was merged into
-  `main` after a0f7154. The
-  operator's reading: that clause lapsed with the rest when the user came back, so it is
-  not a choice among the three ways forward below.
+  `main` after a0f7154. The operator's reading of why the NO-GO still followed the
+  10:48Z words, after the user was back: what lapsed is what the answers allow; a limit
+  they set ("no paid run" over 10 ms) still holds until the user lifts it, and the stop
+  the user chose for PR #113 on 2026-12-09 stops the paid 8B in any case until the user
+  has seen the numbers. The operator's reading of the clause's own permission ("continue
+  the gateway fix work in the test rig") is that it lapsed with the rest, so it does not
+  choose way (1) below in advance, though (1) is the same kind of work.
 - About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
   the merge. Record them and merge once CI is green". The operator's reading of its scope:
   for #123 only; findings about code, tests or behaviour still block.

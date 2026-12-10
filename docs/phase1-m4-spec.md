@@ -21,7 +21,7 @@ a0f7154 (PR #123, the fix §9 answer 18 names, with #111, #110, #109, #113, #92 
 the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
 the driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
 (the stop the user chose for PR #113 on 2026-12-09; the user's rule of about 10:48Z made it
-no paid run), so no paid 8B ran on it: no 8B gate result exists for a0f7154 ($0 spent;
+no paid run), so no paid 8B ran on it: no 8B gate result exists for a0f7154 (no M4 spend;
 [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
@@ -749,8 +749,13 @@ CPU before a paid session. Since 2026-12-09:
   the pod round trip per repetition, with its population and joined count, combined, and
   the difference), the pooled c2 form, and the labels. Both forms are "recorded, not
   gated": a rehearsal label never says pass for a check it did not make (PR #92). Whether
-  the rehearsal should gate them at the paid limits is the user's decision, not made
-  here. (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
+  the rehearsal's own verdict should gate them at the paid limits is the user's decision,
+  not made here. What the forms do to the paid 8B is set outside this spec, by the user:
+  the stop chosen for PR #113 on 2026-12-09 (a (b) or c2 form over its paid 10 ms limit
+  stops the paid 8B until the user has seen the numbers; [PLAN.md](PLAN.md), Decisions,
+  "After the failed 8B on 24324b4 (2026-12-09)", (15)) and, for 2026-12-10, the user's
+  rule of about 10:48Z (over 10 ms, no paid run; row "M4 on release a0f7154
+  (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
   from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag
   p99, prefix-cache share and mock step clock; and `like_for_like`: what the paid C10's
   like-for-like guards on (b) and c2 (the loop-lag asymmetry, the prefix-cache shares)
@@ -1733,9 +1738,14 @@ decision 11.
 18. **Recorded 2026-12-10: the gateway fix named for C10's measured cause.** A record,
     not a user decision: answers 13 to 15 ask that the next 8B session run on a release
     whose fix for the measured cause is named before the run. This names it. When this
-    was written, merging it and building the release still needed the user's yes (15).
-    Since: both were done on 2026-12-10 with the user's standing answers of about 10:48Z
-    (merged as a0f7154, `images` run 48535970988; "Since (2026-12-10)" below).
+    was written, building the release still needed the user's yes (15). For merges, (15)
+    had been replaced on 2026-12-09 by CLAUDE.md's "Merging into `main`"; on 2026-12-10
+    a message the operator read from a screenshot and took as the user's asked for the
+    user's own merge yes (just before the standing answers of about 10:48Z;
+    [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "The user's words on
+    2026-12-10"). Since: both were done on 2026-12-10 with the user's standing answers of
+    about 10:48Z (merged as a0f7154, `images` run 48535970988; "Since (2026-12-10)"
+    below).
     - **The measured cause.** On release 24324b4 (2026-12-09) C10 missed rule (b): the
       gateway path spent 11.1-12.2 ms more than the direct path outside the pod round trip
       at the mean, in every pair (14). A CI profile of the gateway under C10's load shape
@@ -1743,9 +1753,9 @@ decision 11.
       per-chunk relay work on its one event loop, its own time per request growing with
       how busy that loop is. Reading from the pod (anyio, httpcore, h11, TLS in Python)
       was about 30% of it.
-    - **The fix: PR #123, "gateway: cheaper relay per chunk".** The gateway's upstream
-      pool reads pods through `loom_gateway.upstream_net`: httpcore over the event loop's
-      own transports, TLS in the loop's SSL transport (uvloop's in production), no anyio
+    - **The fix: PR #123, "gateway: cheaper relay per chunk (the named fix for C10 rule
+      (b))".** The gateway's upstream pool reads pods through
+      `loom_gateway.upstream_net`: httpcore over the event loop's own transports, TLS in the loop's SSL transport (uvloop's in production), no anyio
       cancel scope or Python TLS per read. A read of data already received still takes a
       loop turn once the reads since the last turn would pass 64 KiB, the bound anyio's
       reads gave, which the stream cut (`client_too_slow`) relies on. The wire contract is
