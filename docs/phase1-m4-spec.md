@@ -15,9 +15,13 @@ $35). The FAIL stands for 24324b4; the next 8B session needs a new release that 
 product for the measured cause, named before the run (the user's decisions of 2026-12-09:
 [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)"), and a new
 pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that change this
-spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (in no built release;
-the C18 rule of answers 16 and 17 came after the 24324b4 run, whose FAIL stands). The
-status paragraph below is as of 2026-12-08.
+spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (the C18 rule of
+answers 16 and 17 came after the 24324b4 run, whose FAIL stands). On 2026-12-10 release
+a0f7154 (PR #123, the fix §9 answer 18 names, with #111, #110, #109, #113 and #92) was
+deployed in mode m3; its free rehearsal passed by the driver, but its (b) and c2 forms
+were 14.502 and 16.163 ms, over the 10 ms of the user's rule for that day, so no paid 8B
+ran on it: no 8B gate result exists for a0f7154 ($0 spent;
+[phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
 and §1-§8 follow them (cap $35, raised from $25 the same day; C19 on both models, C3 with
@@ -430,7 +434,7 @@ Why 15 s: the 8B's three C19 restarts on release 9cf1e8d (2026-12-05) took 3.8, 
 in CloudWatch). The manager now logs each adoption's time (`adopted pod <id> (<model>) in
 <s> s`) and C19 records it per step as `adoption_s` (information; no pass rule reads it).
 The 15 s answer was first measured live in the 8B session of 2026-12-09 on release
-24324b4 (on the box since 2026-12-07; B20's mock run there had no running pod to adopt,
+24324b4 (on the box from 2026-12-07 to 2026-12-10; B20's mock run there had no running pod to adopt,
 the mock pods dying with the old manager): all four 503s inside the restart windows carried
 `Retry-After` 15, and the adoptions took 2.5, 2.4 and 2.5 s; that C19 is PASS by the driver
 and partly in the record, for the proxy half of the trust scan
@@ -1493,7 +1497,8 @@ decision 11.
       models, for at most the 120 s adoption deadline; a failed adoption or a true cold
       pool keeps the cold-start estimate. The limit is not raised. When this was
       written (2026-12-06) the fix was on no release yet. Since: release 24324b4 contains
-      it (on the box since 2026-12-07), and the 8B session of 2026-12-09 measured it live
+      it (on the box from 2026-12-07 to 2026-12-10; so does a0f7154, on the box since), and the
+      8B session of 2026-12-09 measured it live
       in C19 (`Retry-After` 15 on all four in-window 503s;
       [phase1-m4-acceptance.md](phase1-m4-acceptance.md)). A 70B session on 9cf1e8d or
       any release without the fix still fails C19.
@@ -1795,6 +1800,12 @@ decision 11.
     - **What this record is not.** It is no prediction that the next paid 8B session
       passes C10. That session is judged by C10's own rules, (b) and c2, and a miss is a
       FAIL. The FAIL of C10 and C18 on 24324b4 stands.
+    - **Since (2026-12-10).** PR #123 merged as a0f7154, and that release's free
+      rehearsal on the box (mode m3, mock pod, C10's shape) recorded, not gated, a (b)
+      form of 14.502 ms and a c2 form of 16.163 ms, with the pair not like-for-like by the
+      paid rule. Both are over 10 ms, so no paid 8B ran on a0f7154
+      ([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
+      (2026-12-10)"). There is no box number for 24324b4's code to compare.
 
 The questions as first asked:
 
