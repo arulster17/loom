@@ -2,7 +2,8 @@
 
 It runs `git fetch origin`, reads the batch PR's head from GitHub (`<head>`, used by every
 check), then runs checks (a) to (e) with the git and gh commands step 4 names, argument for
-argument (where step 4 pipes to `head -1`, the first line is taken here), with one change:
+argument, with two changes: (a)'s `| head -1` is done by the script, which runs the `git rev-list`
+alone, fails (a) unless every line it prints is a full SHA, and takes the first line; and
 where step 4 writes `origin/main`, the script names `refs/remotes/origin/main` in full, so a
 local tag or branch called `origin/main` (which git resolves first, with only a warning)
 cannot stand in for the remote-tracking branch. Before the checks it reads that ref with
