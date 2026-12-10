@@ -360,6 +360,11 @@ async def test_pool_hash_is_ready_after_a_pod_becomes_ready_during_a_ticks_write
 
     monkeypatch.setattr(manager_module, "set_pool", set_pool)
     monkeypatch.setattr(manager, "_publish", publish)
+    # `_publish` bounds each `set_pool` by `PUBLISH_TIMEOUT_S` (10 s), and the hold runs
+    # inside that bound: set it above the hold's own waits, so they are its only bounds.
+    monkeypatch.setattr(
+        manager_module, "PUBLISH_TIMEOUT_S", 2 * CREATE_PUBLISH_S + READY_WRITE_S + 10
+    )
     await env.wake(model)
     ticking = asyncio.ensure_future(manager.reconcile_once())
     try:
@@ -382,10 +387,30 @@ async def test_pool_hash_is_ready_after_a_pod_becomes_ready_during_a_ticks_write
 
 # The bound on one pool-hash write (`PUBLISH_TIMEOUT_S`). A write runs while its publish
 # holds the model's lock, so a write that never returns would hold every later publish of
-# the model behind it. Real seconds: the bound patched in for this test, and the test's own
-# bound on each publish call.
+# the model behind it. Real seconds: the bound patched in for the hung write, and the
+# test's own bound on each publish call. That one is above the production bound (10 s),
+# under which the second publish's real write runs, so the manager's bound, not the
+# test's, decides a slow write; a run without the bound still fails on it, before
+# pytest's 120 s.
 HUNG_WRITE_TIMEOUT_S = 0.2
-PUBLISH_CALL_S = 5.0
+PUBLISH_CALL_S = 30.0
+
+
+async def published_within(manager: PoolManager, model: str) -> bool:
+    """Run `manager._publish(model)` in its own task and wait up to `PUBLISH_CALL_S` for
+    it; False (the call cancelled) if it has not returned by then. The wait never cancels
+    the publish's task, so the manager's own bound is the only cancel it sees (a
+    `wait_for` here would cancel the same task, and after a long enough loop stall both
+    cancels could land at once and the bound's would not become its `TimeoutError`)."""
+    call = asyncio.ensure_future(manager._publish(model))
+    done, _ = await asyncio.wait({call}, timeout=PUBLISH_CALL_S)
+    if call not in done:
+        call.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await call
+        return False
+    call.result()
+    return True
 
 
 async def test_publish_gives_up_a_hung_write_and_releases_the_models_lock(
@@ -394,13 +419,15 @@ async def test_publish_gives_up_a_hung_write_and_releases_the_models_lock(
     """A `set_pool` that never returns (it waits on a future nothing resolves) is given up
     after `PUBLISH_TIMEOUT_S` (patched to `HUNG_WRITE_TIMEOUT_S`; `_publish` reads the
     module constant at each call): `_publish` returns, the write is cancelled, the failure
-    is logged, the model's lock is free, and the next publish writes the state as it is
-    then. Without the bound the first publish never returns, and this test fails on its own
-    `PUBLISH_CALL_S`, not on pytest's timeout."""
+    is logged, the model's lock is free, and the next publish (under the production bound
+    again) writes the state as it is then. Without the bound the first publish never
+    returns, and this test fails on its own `PUBLISH_CALL_S`, not on pytest's timeout."""
     model = unique_model_id()
     manager = env.manager(serving_config([model]))
     await manager.start()
     caplog.set_level(logging.ERROR, logger="loom_poolmgr.manager")
+    real_timeout = manager_module.PUBLISH_TIMEOUT_S
+    assert real_timeout < PUBLISH_CALL_S
     monkeypatch.setattr(manager_module, "PUBLISH_TIMEOUT_S", HUNG_WRITE_TIMEOUT_S)
 
     real_set_pool: SetPool = manager_module.set_pool
@@ -420,17 +447,18 @@ async def test_publish_gives_up_a_hung_write_and_releases_the_models_lock(
             writes.append((state.state, state.reason))
 
     monkeypatch.setattr(manager_module, "set_pool", set_pool)
-    try:
-        await asyncio.wait_for(manager._publish(model), PUBLISH_CALL_S)
-    except TimeoutError:
+    if not await published_within(manager, model):
         pytest.fail(f"a publish with a hung write did not return within {PUBLISH_CALL_S} s")
     assert hung == ["started", "cancelled"], hung
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert f"writing the pool hash of {model} failed: TimeoutError" in errors, errors
     assert not manager._publish_locks[model].locked()
 
+    # The real write gets the production bound: only the hung one is under test.
+    monkeypatch.setattr(manager_module, "PUBLISH_TIMEOUT_S", real_timeout)
     manager._holds[model] = "price_too_high"  # the state changes after the hung write
-    await asyncio.wait_for(manager._publish(model), PUBLISH_CALL_S)
+    if not await published_within(manager, model):
+        pytest.fail(f"the publish after the hung one did not return within {PUBLISH_CALL_S} s")
     assert writes == [("unavailable", "price_too_high")], writes
     pool = await env.pool(model)
     assert (pool.state, pool.reason) == ("unavailable", "price_too_high")

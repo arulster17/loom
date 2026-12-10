@@ -10,6 +10,7 @@ refreshed before each tick (or deleted for the no-demand cases).
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 from typing import Any
 
 import pytest
@@ -287,10 +288,20 @@ async def test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s(env: FakeS
     while env.clock() < t0 + 260 and env.runpod.has(pod.pod_id):
         await env.wake(model)
         await step(manager, env.clock, advance=5)
+    # The loop's last fake time. `settle` drives the clock while the create task sleeps
+    # on it, so the bound on when the pod fails is checked on the row, not by the wait:
+    # once `check()` has raised, the task never sleeps on the clock again, so a timeout
+    # that fires on time is terminated at or before this time.
+    t_end = env.clock()
     await settle(manager, env.clock)
     assert not env.runpod.has(pod.pod_id)
     row = await row_of(env, pod)
     assert row["state"] == "terminated" and row["failure"]
+    # The same conversion as the manager's (`_dt`), so equal fake times compare equal.
+    assert row["terminated_at"] <= dt.datetime.fromtimestamp(t_end, dt.UTC), (
+        "terminated after the loop's last step",
+        row["terminated_at"].timestamp() - t0,
+    )
     for _ in range(4):
         await env.wake(model)
         await tick(manager, env.clock, advance=5)
