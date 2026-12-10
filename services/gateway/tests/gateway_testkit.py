@@ -628,3 +628,45 @@ async def wait_for_events(
         if len(events) >= count or asyncio.get_running_loop().time() > deadline:
             return events
         await asyncio.sleep(0.02)
+
+
+# ------------------------------------------------------------------ loop turns
+
+
+class ReadsPerTurn:
+    """The most bytes read between two turns of the running event loop.
+
+    A callback that re-schedules itself with `call_soon` runs once in every turn of the
+    loop, so its count changes between two reads exactly when the reading task gave up
+    the loop in between (a wait, or a turn of its own). `add` each read's byte count;
+    `most` is the largest total read within one turn. Counts loop turns, never time."""
+
+    def __init__(self) -> None:
+        self.turns = 0
+        self.most = 0
+        self.reads = 0
+        self._turn = -1
+        self._run = 0
+        self._handle: asyncio.Handle | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _tick(self) -> None:
+        self.turns += 1
+        assert self._loop is not None
+        self._handle = self._loop.call_soon(self._tick)
+
+    def __enter__(self) -> ReadsPerTurn:
+        self._loop = asyncio.get_running_loop()
+        self._handle = self._loop.call_soon(self._tick)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._handle is not None:
+            self._handle.cancel()
+
+    def add(self, nbytes: int) -> None:
+        self.reads += 1
+        if self.turns != self._turn:
+            self._turn, self._run = self.turns, 0
+        self._run += nbytes
+        self.most = max(self.most, self._run)

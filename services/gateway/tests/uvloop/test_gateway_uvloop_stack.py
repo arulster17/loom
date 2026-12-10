@@ -12,6 +12,9 @@ conftest). Each still runs on asyncio in its own module.
   the first event retried; a client that hangs up closes the upstream. Bytes to the
   client, the usage event and the retry, on the loop backend and on httpcore's anyio
   backend as the reference (test_gateway_upstream_cuts.py, test_gateway_billing.py).
+- A burst larger than the stream backlog limit, piled up unread behind a held reader,
+  to a client that reads: not cut, every token delivered, a loop turn at least every
+  READ_TURN_BYTES read (test_gateway_upstream_cuts.py).
 - Certificate reload: a new client certificate or CA bundle used by new connections
   while an open stream finishes on its old one; a broken file keeps the old context
   (test_gateway_m3_cert_reload.py).
@@ -56,6 +59,7 @@ from test_gateway_m4_conn_reuse import (  # noqa: F401
     test_streams_through_the_real_pod_proxy_reuse_one_connection,
 )
 from test_gateway_upstream_cuts import (  # noqa: F401
+    test_a_burst_to_a_client_that_reads_is_not_cut,
     test_a_pod_cut_before_the_first_event_is_retried,
     test_a_pod_cut_mid_stream_is_upstream_lost_billed_and_not_retried,
     test_a_pod_that_stalls_mid_stream_is_cut_at_the_deadline,
