@@ -30,12 +30,15 @@ operator's folder `m4ops/m4-24324b4/evidence/` on the PC: `rehearsal-1/`, `8b-1/
 `teardown-1/user.txt`). Reports: `m4-rehearse.json` sha256 43542a18...16f4cbe8,
 `m4-8b.json` 2acb8db6...b6b28753, `m4-teardown.json` dff0ec8c...946325d6, `m4-verdict.json`
 700f4245...b5caf874, `m4-start.json` bef980cc...fc916491. Every number below is from those
-files; "not measured" means nobody saw it.
+files, except those about 2026-12-10 (release a0f7154): they are from the operator's folder
+`m4ops/m4-a0f7154/evidence/` (section "Release a0f7154 (2026-12-10)", with its report's
+sha256), and the merge and run times from GitHub. "Not measured" means nobody saw it.
 
 ## Stages on release 24324b4
 
-Release `main` 24324b4 (`images` run 47749585308), on the box since the B20 deploy of
-2026-12-07 (23:23:47Z to 23:26:06Z, exit 0); M4 used that one deploy and no other. Over
+Release `main` 24324b4 (`images` run 47749585308), on the box from the B20 deploy of
+2026-12-07 (23:23:47Z to 23:26:06Z, exit 0) until a0f7154's deploy of 2026-12-10 (11:52:17Z
+to 11:54:37Z); M4's stages on 24324b4 used that one deploy and no other. Over
 9cf1e8d it adds PR #72 (the gateway reuses pod connections: the product change for C10's
 and C11's measured cause on 9cf1e8d, a new TCP and TLS connection per stream), PR #73 (the
 driver tightened: NOT RUN fails a session, no re-run after a miss, C3 needs the other-IP
@@ -442,10 +445,18 @@ Exact text; times are when the operator read them.
   Used: the merge of #123, `images`, the deploy, the operator files and the rehearsal. Not
   used: the new pod CA (none made; the paid 8B did not start). The 10 ms condition was not
   met, so no paid run. The operator's reading: once the user was back (at the PC from
-  about 16:30Z), the answers authorise nothing new; the steps they already named, the
-  rehearsal (17:11:42Z-17:24:19Z) and its 10 ms condition (the NO-GO at 17:27:07Z), went
-  on after that, and nothing outside them. The user, back, at about 16:42:59Z: "revoked.
-  anything else blocking the 8b run".
+  about 16:30Z), the answers authorise nothing new. After that, two things went on: the
+  release log scan, which the answers do not name, ran with the user's own part in it (the
+  user made and saved its key, file time 16:30:13Z, asked "did the key work", and revoked
+  the key; sends at 16:30:58Z and 16:31:34Z, PASS at 16:37Z); and, of the steps the
+  answers name, the rehearsal (17:11:42Z-17:24:19Z) and the check of its numbers against
+  10 ms (the NO-GO at 17:27:07Z). The user, back, at about 16:42:59Z: "revoked. anything
+  else blocking the 8b run". The over-10-ms clause, "continue the gateway fix work in the
+  test rig, merge nothing", was not acted on: no gateway work started after the NO-GO
+  (the gateway drafts' last commits are from before it) and nothing was merged into
+  `main` after a0f7154. The
+  operator's reading: that clause lapsed with the rest when the user came back, so it is
+  not a choice among the three ways forward below.
 - About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
   the merge. Record them and merge once CI is green". The operator's reading of its scope:
   for #123 only; findings about code, tests or behaviour still block.
@@ -583,8 +594,8 @@ draft PR #108 (`gw-profile-c10`, the gateway profile harness; measurement only) 
 #114 (a flaky test seen on CI run 48277403697,
 `test_poolmgr_mgr_health.py::test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s`;
 no fix yet). The gateway fix for the measured cause of C10's rule (b) miss was then being
-worked on, with no product pull request. Since, on 2026-12-10: PR #113 is merged (3424aba,
-2026-12-09 22:32:31Z), issue #114 is closed (03:03:52Z), and the gateway fix is PR #123,
+worked on, with no product pull request. Since: PR #113 merged on 2026-12-09 (3424aba,
+22:32:31Z); on 2026-12-10 issue #114 closed (03:03:52Z), and the gateway fix is PR #123,
 merged as a0f7154 and measured on the box only by that release's free rehearsal (over 10
 ms, above). Open drafts, measurement only: #108 (the harness), #118, #119 and #120
 (candidates) and #124 (the A/B of #123).
@@ -595,8 +606,8 @@ changes the product for the measured cause, named before the run (each merge and
 2026-12-09), with the pod-side logging the user chose; its own rehearsal (#113 is merged,
 so the user's stop above applies to that rehearsal's (b) and c2 numbers); new operator
 files for that
-release (the run sheet and helpers are pinned to 24324b4); a new pod CA made no earlier
-than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-09`, and C19 fails when the
+release (on 2026-12-09 the run sheet and helpers were pinned to 24324b4); a new pod CA made
+no earlier than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-09`, and C19 fails when the
 issuer names before and after the switch are equal); the user's go for the paid session;
 M4 still within $48 and the driver's $35. No FP8 smoke and no 70B until an 8B session
 passes every item, and M4 passes only with one full passing session per model on the
