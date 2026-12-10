@@ -13,7 +13,8 @@ the 70b session has no report" and "m4-start.json records no passed FP8 smoke ru
 Since, on 2026-12-10: release a0f7154 (PR #123, the gateway fix named for C10's rule (b)
 miss) was built and deployed in mode m3, its release log scan passed, and its free
 rehearsal passed by the driver, but the rehearsal's (b) form was 14.502 ms and its c2 form
-16.163 ms, over the 10 ms of the user's rule for that day, so **no paid 8B ran on
+16.163 ms, over C10's paid 10 ms limit (the stop the user chose for PR #113 on
+2026-12-09; the user's rule of about 10:48Z made it no paid run), so **no paid 8B ran on
 a0f7154**. No 8B gate result exists for a0f7154, and nothing recorded for it is a pass of
 an M4 gate. $0 was spent; M4 to date is unchanged. Section "Release a0f7154 (2026-12-10)".
 
@@ -320,21 +321,54 @@ Evidence: the operator's folder `m4ops/m4-a0f7154/evidence/` on the PC: `deploy-
 **The release.** `main` a0f71542c4c7eebc3eb137ea244796bf676a2cd7, the merge commit of PR
 #123 (2026-12-10T11:29:33Z). `images` run 48535970988, dispatched from `main` at 11:29:56Z,
 green at 11:34:51Z. It carries every PR merged since 24324b4 (`git log 24324b4..a0f7154
---first-parent`: 35 merged PRs, from #85 to #133). Those that change the product or M4:
+--first-parent`: 35 merged PRs, from #85 to #133). Each merge's diff was read. Those that
+change the product (code or config in the images or on the box) or M4's driver, gates or
+rehearsal, seven in all:
 
-- PR #123, "gateway: cheaper relay per chunk": the fix named before the run for the
-  measured cause of C10's rule (b) miss ([phase1-m4-spec.md](phase1-m4-spec.md) §9
-  answer 18). Three wording-only points on its module docstring, from its fourth review,
-  are recorded in its PR comment 7584226741 and not applied.
-- PR #111 (the pod and the gateway record why the engine paused; spec §9 Q13), PR #110
-  (C10's c3 and c2; Q14) and PR #109 (C18's settled money check, later look and teardown
-  money before the switch; Q15 to Q17).
-- PR #113 (the free rehearsal runs C10 at the 8B's rate, window and shape on the mock).
-- PR #92 (the rehearsal's C10 rule labels), carried under the user's "Yes, carry #92
-  (Recommended)" of 2026-12-09.
+- PR #123, "gateway: cheaper relay per chunk" (product: the gateway's upstream read and
+  relay path): the fix named before the run for the measured cause of C10's rule (b) miss
+  ([phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 18). Three wording-only points on its
+  module docstring, from its fourth review, are recorded in its PR comment 7584226741 and
+  not applied.
+- PR #111 (product and driver: the gateway's loop-lag metric, the pool manager's pod logs
+  and pod sampler, the pod's engine script; the driver's pod checks; the pod and the
+  gateway record why the engine paused; spec §9 Q13).
+- PR #110 (driver: C10's c3 and c2, and the bench's stream client the load uses; Q14).
+- PR #109 (driver: C18's settled money check, later look and teardown money before the
+  switch, and `loom-deploy`'s two new M4 commands for them; Q15 to Q17).
+- PR #113 (driver and the bench's mock engine, which the box's m3 mock pods run: the free
+  rehearsal runs C10 at the 8B's rate, window and shape on the mock; the mock's new timing
+  options are off unless set).
+- PR #92 (driver: the rehearsal's C10 rule labels).
+- PR #102, "poolmgr: the local backend holds its ports" (product: the pool manager's local
+  backend, which runs the box's m3 mock pods, keeps each pod's two ports reserved from
+  create until the pod is dropped). It is not a fix for the 8B FAIL and it is not #92.
+  Its own PR body said: "This changes product code: after merge it is not built
+  (`images`) or deployed until M4 is done." It merged on 2026-12-08 (23:55:32Z), and it
+  was built and deployed on 2026-12-10, with M4 not done, under the user's words of about
+  10:48Z below and nothing earlier.
 
-The merge of #123 and the `images` build were under the user's standing answers of about
-10:48Z ("The user's words on 2026-12-10" below).
+Under which of the user's words. Before 2026-12-10, the user's answers of 2026-12-09 had
+let fix PRs into a new release ("Allow a new release (Recommended)", about 09:25Z: #123,
+#111, #110 and #109, and #113, which the operator's notes count among the fix PRs; the
+user's answer for #113 at about 19:10Z, "Record, and stop to ask (Recommended)", sets what
+its rehearsal's numbers do) and let a new release carry #92 ("Yes, carry #92
+(Recommended)", about 19:10Z). No answer before 2026-12-10 named #102. The merge of #123,
+the `images` build of everything `main` then held and the deploy were under the user's
+standing answers of about 10:48Z: "Yes: merge #123 when CI is green and the fresh review
+has no finding open.", "Yes: the images build from main after that merge. List the PRs it
+carries in your report." and "Yes: deploy, new pod CA, operator files, and the free
+rehearsal on the box." ("The user's words on 2026-12-10" below). For #102 those 10:48Z
+words are the only yes.
+
+The other 28 PRs change only tests, CI, docs or the operator's scripts; none of them
+changes what the box runs. Four of them touch files that are in the images' source tree
+but run only in tests or in the dev stack's M1 and M2 suites: #99 and #121 (the tests'
+port helper), #106 (the tests' garbage-collection plugins), and #121 and #122 (the M1 and
+M2 acceptance suites, whose changed parts M4 does not call). #98 changes how `images` fetches the pod
+proxy bundle's wheels (with retries), not the bundle, which is still checked against
+`config/serving-artifacts.lock`. Docs only, about M4's spec, prerequisites or record:
+#85, #87, #91 and #112.
 
 | Stage | When (UTC) | Result | Cost |
 |---|---|---|---|
@@ -429,7 +463,9 @@ numbers.
 
 ### The user's words on 2026-12-10
 
-Exact text; times are when the operator read them.
+Exact text; times are when the operator read them. This list holds the user's words about
+M4 and the release. Not in it: the user's yes for this record's PR (#135), at about
+17:45Z, "i approve that merge if it has green CI".
 
 - About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
   the user's note):

@@ -17,10 +17,11 @@ product for the measured cause, named before the run (the user's decisions of 20
 pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that change this
 spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (the C18 rule of
 answers 16 and 17 came after the 24324b4 run, whose FAIL stands). On 2026-12-10 release
-a0f7154 (PR #123, the fix §9 answer 18 names, with #111, #110, #109, #113 and #92) was
-deployed in mode m3; its free rehearsal passed by the driver, but its (b) and c2 forms
-were 14.502 and 16.163 ms, over the 10 ms of the user's rule for that day, so no paid 8B
-ran on it: no 8B gate result exists for a0f7154 ($0 spent;
+a0f7154 (PR #123, the fix §9 answer 18 names, with #111, #110, #109, #113, #92 and #102,
+the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
+the driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
+(the stop the user chose for PR #113 on 2026-12-09; the user's rule of about 10:48Z made it
+no paid run), so no paid 8B ran on it: no 8B gate result exists for a0f7154 ($0 spent;
 [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
@@ -1797,7 +1798,8 @@ decision 11.
       Prometheus, Grafana and the host agents; the harness stands in for those with a 25%
       CPU burner only. Its network to the pod is the internet (33-53 ms round trips), not
       loopback with a fixed 34 ms. How much of the runner's gain the box gets is not known
-      (there is no box number for 24324b4's code). Whether its c2 or (b) gap would be
+      (there is no box number at the rehearsal's C10 shape for 24324b4's code: 24324b4
+      cannot run PR #113's rehearsal). Whether its c2 or (b) gap would be
       within 10 ms was not known when this was written: no mock rehearsal at C10's shape
       existed on the box then (the profile's results, section 9). Since, one has run, and
       both were over 10 ms ("Since (2026-12-10)" below).
@@ -1809,7 +1811,11 @@ decision 11.
       form of 14.502 ms and a c2 form of 16.163 ms, with the pair not like-for-like by the
       paid rule. Both are over 10 ms, so no paid 8B ran on a0f7154
       ([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
-      (2026-12-10)"). There is no box number for 24324b4's code to compare.
+      (2026-12-10)"). There is no box number at the rehearsal's C10 shape for 24324b4's
+      code to compare: 24324b4 cannot run this rehearsal (PR #113, which adds it, came
+      after 24324b4). The box numbers that exist for 24324b4 come from other setups (the
+      paid 8B on a real pod, and the 2026-12-08 rehearsal's older shape), so they are not
+      comparable with a0f7154's rehearsal.
 
 The questions as first asked:
 
