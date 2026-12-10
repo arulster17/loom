@@ -374,11 +374,19 @@ jobs:
       LOOM_POOLMGR_METRICS_PORT: "19102"
       # Every model idles out after 300 s instead of compose's 600, on every leg (the same
       # stack settings for all three suites), so M2's idle_stop check waits 5 minutes
-      # less. M1 acceptance must not see a ready model go cold: its longest stretch
-      # without a request to a model is the wait for a killed pod's replacement (~35 s to
-      # fail 3 health checks + 120 s unhealthy grace + up to a 15 s tick + a 26 s cold
-      # start; 183-196 s in CI). 300 s leaves ~100 s for a slow runner. M2's idle_stop
-      # check accepts up to 900 s and waits idle_stop_s + 120 s.
+      # less. M1 acceptance must not see a ready model go cold. Its longest stretch
+      # without a request to a ready model is qwen3-8b's, from item a's slow-reader
+      # stream to item h's first request: the other model's killed pod is replaced
+      # (3 failed health checks, one per 15 s tick at most, 44 s in run 48428410422; 120 s
+      # unhealthy grace, ended on a tick; a 26 s cold start: 183-196 s in CI), then its
+      # `reset` is applied (the tick that pops it, then a tick that ends after the pop:
+      # up to ~30 s; the driver fails after 60 s), then a few seconds of requests. It took
+      # 211 s in run 48428410422 (replacement 191.7 s), and about 196 + 30 + a few s at
+      # the slowest replacement seen. 300 s leaves ~90 s over that run, ~50-70 s over the
+      # slowest case. In that run the warm-up's wake key (it lives 600 s from item 0's
+      # warm-up, on a fresh stack) also counted as demand through it: the stretch ended
+      # ~300 s after the warm-up. M2's idle_stop check accepts up to 900 s and waits
+      # idle_stop_s + 120 s.
       LOOM_POOLMGR_IDLE_STOP_S: "300"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

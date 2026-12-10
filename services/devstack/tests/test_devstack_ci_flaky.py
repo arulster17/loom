@@ -396,9 +396,12 @@ def test_pytest_randomly_only_in_the_flake_hunt() -> None:
 
 
 def test_acceptance_idle_stop_outlasts_m1s_longest_request_gap() -> None:
-    """M1's longest stretch without a request to a ready model is the wait for a killed
-    pod's replacement, 183-196 s in CI; M2's idle_stop check accepts at most 900 s."""
+    """M1's longest stretch without a request to a ready model is qwen3-8b's in item a:
+    the other model's killed pod is replaced (183-196 s in CI), its `reset` is applied
+    (up to two 15 s manager ticks), then a few seconds of requests; 211 s in run
+    48428410422. M2's idle_stop check accepts at most 900 s."""
+    longest_gap_s = 196 + 2 * 15 + 20
     env = load("ci.yml")["jobs"]["acceptance-suite"]["env"]
-    assert 240 < int(env["LOOM_POOLMGR_IDLE_STOP_S"]) <= 900
+    assert longest_gap_s < int(env["LOOM_POOLMGR_IDLE_STOP_S"]) <= 900
     compose = (ROOT / "docker-compose.yml").read_text()
     assert "LOOM_POOLMGR_IDLE_STOP_S: ${LOOM_POOLMGR_IDLE_STOP_S:-600}" in compose
