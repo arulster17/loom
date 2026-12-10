@@ -3,17 +3,19 @@ job `acceptance-suite` runs M1 acceptance, M2 acceptance and M4's local rehearsa
 leg on its own freshly built compose stack, and job `acceptance` (the check `main`'s
 branch protection requires) is the verdict over the legs. It must fail unless every leg
 succeeded: a failed, cancelled or skipped leg fails it, and it is never itself skipped. A
-leg passes only if its own suite's step ran and passed. Since 2026-12-10 M2 runs on two
+leg passes only if its own suite's step ran and passed. Since PR #136 M2 runs on two
 legs, each with the driver's `--only`: together they run every check of the driver's
 `CHECKS` exactly once."""
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -40,6 +42,8 @@ STEP_NAMES = {
     "m4-rehearsal": "M4 rehearsal (local)",
 }
 M2_LEGS = ("m2-pool", "m2-idle")
+# The M2 driver, started either as its console script or as a module.
+M2_DRIVER = re.compile(r"loom-m2-acceptance|m2_acceptance")
 needs_bash = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash"),
     reason="needs bash, as on the CI runner",
@@ -72,31 +76,47 @@ def test_one_leg_per_suite_none_cancels_another() -> None:
 def test_each_suite_step_runs_on_its_own_leg_only() -> None:
     job = suite_job()
     runs = [s for s in job["steps"] if "acceptance" in str(s.get("run") or "")]
-    by_id = {s.get("id"): s for s in runs if "loom-m" in str(s.get("run"))}
+    driver = re.compile(rf"loom-m|{M2_DRIVER.pattern}")
+    by_id = {s.get("id"): s for s in runs if driver.search(str(s.get("run")))}
     assert set(by_id) == set(SUITES), sorted(map(str, by_id))
     for leg, words in SUITES.items():
         step = by_id[leg]
         assert step["if"] == f"matrix.suite == '{leg}'"
-        run = str(step["run"])
-        assert "set -o pipefail" in run
-        assert words in " ".join(run.split())
+        # The whole step, so its pass rule is pinned: pipefail on, the suite's exit status
+        # through `tee`, and nothing (`|| true`, a commented-out line) that hides it.
+        log = words.split()[-1].removesuffix(".json") + ".log"
+        lines = [line.strip() for line in str(step["run"]).strip().splitlines()]
+        assert lines == ["set -o pipefail", f"{words} 2>&1 | tee {log}"], lines
         assert step["name"] == STEP_NAMES[leg]
 
 
-def only_lists(job: dict[str, Any]) -> dict[str, list[str]]:
-    """leg -> the checks its `loom-m2-acceptance` call names with `--only`, for every step
-    of the job that runs that driver (read from ci.yml, not from SUITES)."""
+def m2_driver_args(job: dict[str, Any]) -> dict[str, list[str]]:
+    """leg -> the arguments of its M2 driver call, for every step of the job that starts
+    the M2 driver in either form (`loom-m2-acceptance` or the module `m2_acceptance`),
+    read from ci.yml, not from SUITES."""
     found: dict[str, list[str]] = {}
     for step in job["steps"]:
         words = str(step.get("run") or "").split()
-        if "loom-m2-acceptance" not in words:
+        at = [i for i, w in enumerate(words) if M2_DRIVER.search(w)]
+        if not at:
             continue
-        assert words.count("loom-m2-acceptance") == 1, step.get("name")
+        assert len(at) == 1, step.get("name")
+        args = words[at[0] + 1 :]
+        for end in ("2>&1", "|"):
+            if end in args:
+                args = args[: args.index(end)]
+        found[str(step.get("id"))] = args
+    return found
+
+
+def only_lists(job: dict[str, Any]) -> dict[str, list[str]]:
+    """leg -> the checks its M2 driver call names with `--only`."""
+    found: dict[str, list[str]] = {}
+    for leg, args in m2_driver_args(job).items():
         # A call without `--only` runs every check: on a leg next to another M2 leg, that
         # would run some checks twice, so each M2 step must name its own list.
-        assert words.count("--only") == 1, step.get("name")
-        checks = words[words.index("--only") + 1].split(",")
-        found[str(step.get("id"))] = checks
+        assert args.count("--only") == 1, leg
+        found[leg] = args[args.index("--only") + 1].split(",")
     return found
 
 
@@ -115,10 +135,41 @@ def test_the_m2_legs_run_every_driver_check_exactly_once() -> None:
     assert lists["m2-idle"] == ["idle_stop"]
 
 
+def test_the_driver_cli_runs_exactly_the_checks_each_leg_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Each M2 leg's driver arguments, as ci.yml writes them, go through the driver's own
+    `main()`, and `run()` gets exactly that leg's `--only` list: a CLI that dropped or
+    misread `--only` would run every check on both legs."""
+    calls = m2_driver_args(suite_job())
+    assert set(calls) == set(M2_LEGS), sorted(calls)
+    stack = SimpleNamespace(gateway="http://gateway.invalid/v1", project="loom-ci")
+    monkeypatch.setattr(m2_acceptance.m1, "stack_from_env", lambda args: stack)
+    seen: list[tuple[str, ...]] = []
+
+    def fake_run(
+        got: object, model: str, report: object, only: tuple[str, ...] = m2_acceptance.CHECKS
+    ) -> None:
+        assert got is stack and model == m2_acceptance.MODEL
+        seen.append(tuple(only))
+
+    monkeypatch.setattr(m2_acceptance, "run", fake_run)
+    monkeypatch.chdir(tmp_path)  # the call's `--json` file lands here
+    lists = only_lists(suite_job())
+    for n, leg in enumerate(M2_LEGS, start=1):
+        with pytest.raises(SystemExit):
+            m2_acceptance.main(calls[leg])
+        assert len(seen) == n, (leg, seen)
+        assert seen[-1] == tuple(lists[leg]), (leg, seen[-1])
+    every = [c for only in seen for c in only]
+    assert len(every) == len(set(every)), every
+    assert set(every) == set(m2_acceptance.CHECKS), (every, m2_acceptance.CHECKS)
+
+
 def test_only_m2_legs_run_the_m2_driver() -> None:
     job = suite_job()
     for step in job["steps"]:
-        if "loom-m2-acceptance" in str(step.get("run") or ""):
+        if M2_DRIVER.search(str(step.get("run") or "")):
             assert step.get("id") in M2_LEGS, step.get("name")
             assert step["if"] == f"matrix.suite == '{step['id']}'"
 
@@ -147,8 +198,14 @@ def test_every_leg_builds_its_own_stack_and_keeps_its_evidence() -> None:
 
 
 def test_the_stack_settings_are_the_same_on_every_leg() -> None:
-    """The env sits on the job, so every leg has all of it (none per leg)."""
-    env = suite_job()["env"]
+    """The env sits on the job, so every leg has all of it (none per leg): no job-level
+    value depends on the matrix, and no step but the leg guard has an `env` of its own."""
+    job = suite_job()
+    env = job["env"]
+    assert not [k for k, v in env.items() if "matrix" in str(v)], env
+    with_env = [s for s in job["steps"] if "env" in s]
+    assert [s.get("name") for s in with_env] == ["This leg's suite ran and passed"]
+    assert set(with_env[0]["env"]) == {"SUITE", "OUTCOMES"}
     assert env["COMPOSE_PROJECT_NAME"] == "loom-ci"
     assert env["LOOM_ADMIN_EMAILS"] == "admin@m1.test"
     assert env["LOOM_POOLMGR_IDLE_STOP_S"] == "300"

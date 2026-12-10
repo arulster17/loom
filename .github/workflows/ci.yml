@@ -15,7 +15,9 @@ on:
 # never cancels anything: its group is its own commit SHA, and `cancel-in-progress` is
 # false for it. The `ci-` prefix keeps these groups apart from other workflows' (groups
 # are repository-wide). The `if: always()` steps and job `acceptance` still run in a
-# cancelled run, so part of a superseded run's minutes is still spent (not measured).
+# cancelled run, so part of a superseded run's minutes is still spent, and the newer run
+# waits, pending, until the cancelled run's `always()` steps and job `acceptance` have
+# ended: a group has at most one running workflow at a time (neither is measured).
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -366,9 +368,10 @@ jobs:
   # runs idle_stop. Every M2 check runs exactly once per run, with the same driver, stack
   # settings and pass rule (exit 0 only when every check it ran is PASS);
   # services/devstack/tests/test_devstack_ci_acceptance_split.py fails if the two lists
-  # overlap or miss a check of the driver's CHECKS. Why the split (2026-12-10): the one M2
-  # leg ended last in 32 of 34 successful runs (median 15.8 min; stack build about 148 s,
-  # the suite 770 s, of which idle_stop is a fixed ~324 s wait). Each driver sets up what
+  # overlap or miss a check of the driver's CHECKS. Why the split (measured on 2026-12-10
+  # over the 34 successful runs among ci runs 48438577059 to 48644974678): the one M2 leg
+  # ended last in 32 of the 34 (median 15.8 min; stack build about 148 s, the suite 770 s,
+  # of which idle_stop is a fixed ~324 s wait). Each driver sets up what
   # it needs (M1 signs up its own users, M2 and the rehearsal write their own tenants into
   # Postgres and stop the model first; idle_stop warms the model itself) and none reads
   # what another leaves behind. Job `acceptance` below is the verdict over the four legs.

@@ -1,5 +1,5 @@
 """CI cancels a pull request's superseded run (`.github/workflows/ci.yml`, top-level
-`concurrency`, 2026-12-10). A newer run of the same pull request cancels the older one;
+`concurrency`, since PR #136). A newer run of the same pull request cancels the older one;
 runs of different pull requests never share a group; a push to `main` is never cancelled
 and never cancels anything (its group is its own commit SHA, and `cancel-in-progress` is
 false for it).
