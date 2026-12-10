@@ -10,14 +10,15 @@ the 70b session has no report" and "m4-start.json records no passed FP8 smoke ru
 §3 stop rules; CLAUDE.md, "Re-runs after a FAIL"). M4 to date: $2.4662 by the driver
 ($2.4413 settled by RunPod) of the driver's $35 cap and the user's $48 for all of M4.
 
-Since, on 2026-12-10: release a0f7154 (PR #123, the gateway fix named for C10's rule (b)
-miss) was built and deployed in mode m3, its release log scan passed, and its free
+Since, on 2026-12-10: release a0f7154 (the merge of PR #123, the gateway fix named for
+C10's rule (b) miss; it carries every PR since 24324b4) was built and deployed in mode m3, its release log scan passed, and its free
 rehearsal passed by the driver, but the rehearsal's (b) form was 14.502 ms and its c2 form
 16.163 ms, over C10's paid 10 ms limit (the stop the user chose for PR #113 on
 2026-12-09; the operator's reading: the user's rule of about 10:48Z also made it no paid
 run), so **no paid 8B ran on
-a0f7154**. No 8B gate result exists for a0f7154, and nothing recorded for it is a pass of
-an M4 gate. No M4 spend up to the NO-GO; M4 to date is unchanged. Section "Release a0f7154
+a0f7154**. No 8B gate result exists for a0f7154: its rehearsal's passes, the C5b cut
+among them (spec §3 step 1's gate for the paid sessions), are not 8B session results. No
+M4 spend up to the NO-GO; M4 to date is unchanged. Section "Release a0f7154
 (2026-12-10)".
 
 M4 is the first real-pod serving run: one Qwen3-8B pod, then one Llama 3.3 70B FP8 pod,
@@ -314,17 +315,19 @@ operator EC2 `i-0afd71bb126207128` is still running (to delete after M4, which i
 
 ## Release a0f7154 (2026-12-10)
 
-**No 8B session ran on a0f7154.** So no 8B gate result exists for this release, and
-nothing in this section is a pass of an M4 gate. The FAIL of 24324b4 stands. No M4 spend
-on 2026-12-10 up to the NO-GO, and M4 to date is unchanged: $2.4662 by the driver ($2.4413
-settled).
+**No 8B session ran on a0f7154.** So no 8B gate result exists for this release: the
+rehearsal's passes below, its C5b cut among them (spec §3 step 1's gate for the paid
+sessions), are not 8B session results. The FAIL of 24324b4 stands. No M4 spend on
+2026-12-10 up to the NO-GO, and M4 to date is unchanged: $2.4662 by the driver, the sum of
+its figures per stage ("Money": $0.0071 + $1.2157 + $1.2434; $2.4413 settled). The rehearsal's own C0 recount
+read $2.4661 (below).
 
 Evidence: the operator's folder `m4ops/m4-a0f7154/evidence/` on the PC: `deploy-1/`,
 `scan-1/`, `rehearsal-1/`, `8b-1/gonogo-result.txt` and some of the user's words with their
 times (`user-c0.txt`: about 10:55:07Z and 16:46:09Z; `user-g13f.txt`: about 16:30:40Z;
 `scan-1/notes.txt`: about 16:42:59Z; `8b-1/gonogo-result.txt`: the 10 ms answer of about
-10:48Z). The user's other words of the day and their times are not in that folder or on
-GitHub: they come from the operator's session notes on the PC (its memory note
+10:48Z). The user's other words in the list "The user's words on 2026-12-10" and their
+times are not in that folder or on GitHub: they come from the operator's session notes on the PC (its memory note
 `standing-answers-2026-12-10.md` and its handoff `.claude/m4-8b-handoff-9.md`), as the list
 "The user's words on 2026-12-10" says for each.
 Report `m4-rehearse.json` sha256 2cc89a96...93c905a6.
@@ -361,9 +364,9 @@ rehearsal, seven in all:
   10:48Z below and nothing earlier.
 
 Under which of the user's words. Before 2026-12-10, the user's answers of 2026-12-09 had
-let fix PRs into a new release ("Allow a new release (Recommended)", about 09:25Z: #123,
-#111, #110 and #109, and #113, which the operator's notes count among the fix PRs; the
-user's answer for #113 at about 19:10Z, "Record, and stop to ask (Recommended)", sets what
+let fix PRs into a new release ("Allow a new release (Recommended)", about 09:25Z; it
+named no PR, and #123 did not exist yet; the operator's reading: the fix PRs it lets in
+are #123, #111, #110, #109 and #113; the user's answer for #113 at about 19:10Z, "Record, and stop to ask (Recommended)", sets what
 its rehearsal's numbers do) and let a new release carry #92 ("Yes, carry #92
 (Recommended)", about 19:10Z). No answer before 2026-12-10 named #102. The merge of #123,
 the `images` build of everything `main` then held and the deploy were under the user's
@@ -391,7 +394,7 @@ two passages that say where CI runs the local rehearsal (leg `m4-rehearsal` of j
 | Deploy (mode m3) | 2026-12-10 11:52:17Z to 11:54:37Z | done: apply exit 0 | $0 |
 | Release log scan | 2026-12-10 16:37Z | pass: 0 hits in both log groups, the control request found | $0 |
 | Rehearsal (mode m3, mock pod) | 2026-12-10 17:11:42Z to 17:24:19Z | pass by the driver (exit 0) and `check-report.py`; its (b) and c2 forms over 10 ms, recorded, not gated (below) | $0 |
-| 8B session | none | not run: NO-GO at 17:27:07Z by the user's 10 ms rule | $0 |
+| 8B session | none | not run: NO-GO at 17:27:07Z, (b) and c2 over 10 ms (the stop the user chose for PR #113 on 2026-12-09; the operator's reading: the user's rule of about 10:48Z too) | $0 |
 | FP8 smoke, 70B session | none | not run: spec §3 needs every 8B gate passed first | $0 |
 
 **Deploy.** Run Command 7b3b81fe-8ddb-4d7a-a77c-db9d54afa3e6, sent 11:52:09Z; the apply
@@ -421,7 +424,7 @@ Mode m3, mock pod `local002597f4aa14`. The scan's own mock pod idle-stopped firs
 
 | Item | Driver | Result | Numbers (`m4-rehearse.json`) |
 |---|---|---|---|
-| C0 | PASS | pass | release a0f7154; plan $0 (3,240 s); M4 to date $2.4661 in the report, open cap $30.0339 of $35; acceptance container peak 197 MB, box free 2.44 GB |
+| C0 | PASS | pass | release a0f7154; plan $0 (3,240 s); M4 to date $2.4661 in the report, open cap $30.0339 of $35 (the driver's recount from every pod row since M4's start, as the 2026-12-09 teardown's driver also read; the $2.4662 elsewhere in this record adds the driver's figures per stage in "Money", each to $0.0001; the operator's reading: the $0.0001 between them is that rounding); acceptance container peak 197 MB, box free 2.44 GB |
 | C7 | PASS | pass | wake 503 `model_unavailable`, `Retry-After` 240; ready after 26.2 s |
 | C1 | PASS | pass | four SDK calls; TLS 1.3; wrong name refused; usage on every streamed choice chunk (24 of 24, 25 of 25); the repeat call cached 112 prompt tokens |
 | C4 | PASS | pass | usage prompt 559 = engine 559, completion 120 = 120, 6 requests, 0 other orgs' rows, 0 streamed chunks without usage |
@@ -436,8 +439,10 @@ report's note). C10's labels: (a) and (c) "not measured: no Lab comparison (erro
 1%)"; (b) and c2 "recorded, not gated". None of the four is a pass. The mock pod ran the
 8B's C10 shape on the box's own CPU, with no internet round trip; it is not vLLM.
 
-**The 10 ms forms.** The user's rule for the day (about 10:48Z, below) asks for "the
-rehearsal's numbers" at or under 10 ms before a paid 8B. The operator reads those numbers
+**The 10 ms forms.** The user's standing answers of about 10:48Z (below), given for the
+time they were away, ask for "the rehearsal's numbers" at or under 10 ms before a paid 8B.
+The rehearsal ran after the user was back; the operator's reading is that the limit "no
+paid run" over 10 ms still held for it (below, after the answers). The operator reads those numbers
 as the rehearsal's (b) form and c2 form, the two named in the stop for PR #113 the user
 chose on 2026-12-09 (`docs/PLAN.md`, row "After the failed 8B on 24324b4 (2026-12-09)",
 (15), as the session's notes record it).
@@ -480,9 +485,10 @@ numbers.
 ### The user's words on 2026-12-10
 
 Exact text; times are when the operator read them. This list holds the user's words about
-M4 and the release. Not in it: the user's yes for this record's PR (#135), at about
-17:45Z, "i approve that merge if it has green CI" (source: the operator's memory note
-`standing-answers-2026-12-10.md`). Sources: the files named for each item below; where an
+M4 and the release on 2026-12-10 up to the question of about 17:35Z, its last item. Words
+after that question are outside this record; one of them is the user's yes for this
+record's PR (#135), at about 17:45Z, "i approve that merge if it has green CI" (source:
+the operator's memory note `standing-answers-2026-12-10.md`). Sources: the files named for each item below; where an
 item names no file, its words and time are in that memory note only, not in the evidence
 folder or on GitHub.
 
@@ -492,8 +498,9 @@ folder or on GitHub.
   merge yes. Then ask me for the images yes." The standing answers of about 10:48Z, next,
   hold the yes for #123's merge and the yes for the `images` build.
 - About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
-  the user's note). The fourth answer, the 10 ms one, is also in `8b-1/gonogo-result.txt`;
-  the others, the time and the 5 to 6 hours only in the memory note:
+  the user's note). The fourth answer, the 10 ms one, and the time are also in
+  `8b-1/gonogo-result.txt` and in the handoff `.claude/m4-8b-handoff-9.md`; the exact
+  words of the other five answers and the 5 to 6 hours are in the memory note only:
   - "Yes: merge #123 when CI is green and the fresh review has no finding open."
   - "Yes: the images build from main after that merge. List the PRs it carries in your
     report."
@@ -524,7 +531,8 @@ folder or on GitHub.
   lapsed with the rest, so it does not choose way (1) below in advance, though (1) is the
   same kind of work.
 - About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
-  the merge. Record them and merge once CI is green". The operator's reading of its scope:
+  the merge. Record them and merge once CI is green" (memory note; the handoff has it
+  shortened, "Record them and merge", at about 11:18Z). The operator's reading of its scope:
   for #123 only; findings about code, tests or behaviour still block.
 - Two C0 confirmations for the 8B on a0f7154: at about 10:55:07Z, "For C0: I just checked
   the RunPod serving account. Auto-pay is off, auto-reload is off, and there has been no

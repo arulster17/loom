@@ -1,6 +1,6 @@
 # Phase 1 M4: serving smoke on RunPod (spec)
 
-Results (2026-12-09): M4 has not passed; record of release 24324b4 in
+Results (2026-12-09, and release a0f7154 on 2026-12-10): M4 has not passed; record of release 24324b4 in
 [phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run: 076e3db (2026-12-05: the
 first 8B session stopped at C7 with $0 on a 401 from GraphQL; a later pod failed its
 bootstrap on directory permissions, fixed by PR #71), 9cf1e8d (2026-12-05: the 8B session
@@ -17,8 +17,9 @@ product for the measured cause, named before the run (the user's decisions of 20
 pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that change this
 spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (the C18 rule of
 answers 16 and 17 came after the 24324b4 run, whose FAIL stands). On 2026-12-10 release
-a0f7154 (PR #123, the fix §9 answer 18 names, with #111, #110, #109, #113, #92 and #102,
-the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
+a0f7154 (the merge of PR #123, the fix §9 answer 18 names; it carries every PR since
+24324b4, 35 in all; those that change the product or M4's driver are #123, #111, #110,
+#109, #113, #92 and #102, the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
 the driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
 (the stop the user chose for PR #113 on 2026-12-09; the operator's reading: the user's rule
 of about 10:48Z also made it no paid run), so no paid 8B ran on it: no 8B gate result exists
@@ -752,12 +753,15 @@ CPU before a paid session. Since 2026-12-09:
   gated": a rehearsal label never says pass for a check it did not make (PR #92). Whether
   the rehearsal's own verdict should gate them at the paid limits is the user's decision,
   not made here. What the forms do to the paid 8B is set outside this spec, by the user:
-  the stop chosen for PR #113 on 2026-12-09 (with a (b) or c2 form over its paid 10 ms
+  the stop chosen for PR #113 on 2026-12-09 ("Record, and stop to ask (Recommended)", as
+  the session's notes record it: with a (b) or c2 form over its paid 10 ms
   limit the paid 8B does not start: the operator stops, shows the user the numbers and
   asks; [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)", that
-  row's item (15), PR #113, not this spec's §9 answer 15) and, for 2026-12-10, the user's
-  rule of about 10:48Z (over 10 ms, no paid run; row "M4 on release a0f7154
-  (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
+  row's item (15), PR #113, not this spec's §9 answer 15). The user's standing answers of
+  about 2026-12-10T10:48Z, given for the time they were away (about 5 to 6 hours by the user's note), also
+  say "Over 10 ms: no paid run". Release a0f7154's rehearsal ran after the user was back;
+  the operator's reading is that this limit still held for it, until the user lifts it
+  (row "M4 on release a0f7154 (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
   from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag
   p99, prefix-cache share and mock step clock; and `like_for_like`: what the paid C10's
   like-for-like guards on (b) and c2 (the loop-lag asymmetry, the prefix-cache shares)
@@ -1821,8 +1825,9 @@ decision 11.
     - **Since (2026-12-10).** PR #123 merged as a0f7154, and that release's free
       rehearsal on the box (mode m3, mock pod, C10's shape) recorded, not gated, a (b)
       form of 14.502 ms and a c2 form of 16.163 ms, with the pair not like-for-like by the
-      paid rule. Both are over 10 ms, so no paid 8B ran on a0f7154
-      ([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
+      paid rule. Both are over 10 ms, so no paid 8B ran on a0f7154 (the stop the user
+      chose for PR #113 on 2026-12-09; the operator's reading: the user's rule of about
+      10:48Z also made it no paid run; [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
       (2026-12-10)"). There is no box number at the rehearsal's C10 shape for 24324b4's
       code to compare: 24324b4 cannot run this rehearsal (PR #113, which adds it, came
       after 24324b4). The box numbers that exist for 24324b4 come from other setups (the
