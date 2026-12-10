@@ -140,6 +140,8 @@ def main():
 PYTHON3_STUB = """#!/bin/bash
 # The pod's sampler (`python3 -I -c <source> ...`, M4 D2) runs on the image's real Python.
 if [ "${1:-}" = "-I" ]; then exec /usr/local/bin/python3 "$@"; fi
+# Pod fix part 1: so does the engine uid's plugin entry-point check (`python3 -s -c ...`).
+if [ "${1:-}" = "-s" ]; then exec /usr/local/bin/python3 "$@"; fi
 umask 077
 echo "python3-stub cwd=$(pwd) safepath=${PYTHONSAFEPATH:-unset}"
 shift 2
@@ -227,6 +229,19 @@ cache = pathlib.Path(os.environ["HOME"]) / ".cache"
 cache.mkdir(exist_ok=True)
 (cache / "probe").write_text("x")
 print("engine-standin ok uid=%d cwd=%s" % (os.getuid(), os.getcwd()), flush=True)
+# Pod fix part 1: what vLLM does with its general plugins, short of calling one (no vLLM
+# here): find the entry point through PYTHONPATH and import it as this uid. Then the
+# lines the plugin writes in a vLLM engine process, prefixed as vLLM prefixes them.
+from importlib.metadata import entry_points
+[ep] = [e for e in entry_points(group="vllm.general_plugins") if e.name == "loom_sampler_warmup"]
+register = ep.load()
+print("engine-standin plugin %s %s" % (ep.value, sys.modules[register.__module__].__file__))
+pre = "(EngineCore pid=%d) loom-sampler-warmup " % os.getpid()
+print(pre + "plugin loaded pid=%d vllm=0.30.0" % os.getpid())
+print(pre + "registered pid=%d kernels=4 keys=120 per_kernel=_topk_topp:20,"
+      "_topp_split_stats:33,_topp_split_step:60,_topp_split_mask:7 num_sm=142 "
+      "max_num_seqs=256 vllm=0.30.0 cuda_initialized=1" % os.getpid())
+print(pre + "done pid=%d keys=120 seconds=1.00" % os.getpid(), flush=True)
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -379,7 +394,33 @@ def engine_script() -> bytes:
         ENGINE_UID=bootstrap.ENGINE_UID,
         PROXY_DIR=bootstrap.PROXY_DIR,
         SAMPLER_B64=scripts.sampler_b64(),
+        PLUGIN_B64=scripts.plugin_b64(),
+        JIT_WARMUP_RANKS=1,
     ).encode()
+
+
+# Pod fix part 1: the vLLM sampler warm-up plugin's directory, as root and as loomengine.
+PLUGIN_SCRIPT = r"""set -u
+d=/opt/loom/vllm-plugin
+find "$d" -printf 'mode %p %m %u\n'
+ls -A "$d/loom_vllm_warmup" | sed 's/^/pkgentry /'
+as() {
+  local what=$1
+  shift
+  if setpriv --reuid=10003 --regid=10003 --clear-groups --no-new-privs \
+    env -i PATH=/usr/bin:/bin "$@" >/dev/null 2>&1; then
+    echo "access $what yes"
+  else
+    echo "access $what no"
+  fi
+}
+as read_package cat "$d/loom_vllm_warmup/__init__.py"
+as read_entry_points cat "$d/loom_vllm_warmup-1.0.dist-info/entry_points.txt"
+as write_dir touch "$d/written"
+as write_package_dir touch "$d/loom_vllm_warmup/written"
+as write_dist_info touch "$d/loom_vllm_warmup-1.0.dist-info/written"
+as write_file sh -c "echo x >>$d/loom_vllm_warmup/__init__.py"
+"""
 
 
 # The sampler on the running pod (M4 D2): its process (uid, nice), its directory and file,
@@ -423,6 +464,7 @@ class Pod:
     boot_denied: Run
     engine_denied: Run
     sampler: dict[str, list[str]] = field(default_factory=dict)
+    plugin: dict[str, list[str]] = field(default_factory=dict)  # pod fix part 1
     fetched: Run | None = None
     stopped: Run | None = None
     outputs: list[str] = field(default_factory=list)
@@ -550,6 +592,7 @@ def pod() -> Iterator[Pod]:
         c.sh(b"chmod 700 /opt/loom\n")
         engine = c.sh(engine_script(), path=POD_PATH)
         check = c.sh(CHECK_SCRIPT.encode(), cwd="/")
+        plugin = c.sh(PLUGIN_SCRIPT.encode(), cwd="/")  # pod fix part 1
         # The sampler (M4 D2): its pid from serve_engine's own line.
         started = re.search(r"^loom-sys sampler started (\d+)$", engine.out, re.M)
         pid = started.group(1) if started else "0"
@@ -579,7 +622,7 @@ def pod() -> Iterator[Pod]:
         c.sh(b"chmod 700 /opt/loom/hf\n")
         engine_denied = c.sh(engine_script(), path=POD_PATH)
         runs = [boot1, boot2, engine, check, boot3, repaired, boot_denied, engine_denied]
-        runs += [sampler, fetched, stopped]
+        runs += [sampler, fetched, stopped, plugin]
         yield Pod(
             boot1=boot1,
             boot2=boot2,
@@ -590,6 +633,7 @@ def pod() -> Iterator[Pod]:
             boot_denied=boot_denied,
             engine_denied=engine_denied,
             sampler=_tagged(sampler.out),
+            plugin=_tagged(plugin.out),
             fetched=fetched,
             stopped=stopped,
             outputs=[r.out + r.err for r in runs],
@@ -735,3 +779,43 @@ def test_the_sampler_stops_when_the_engine_dies(pod: Pod) -> None:
     assert pod.stopped is not None
     last = json.loads(pod.stopped.out.strip().splitlines()[-1])
     assert last["kind"] == "stop" and last["why"] == "the engine is gone", last
+
+
+# ---------------------------------------------------------------------------- pod fix part 1
+
+
+def test_the_plugin_is_root_owned_readable_and_unwritable_by_loomengine(pod: Pod) -> None:
+    d = "/opt/loom/vllm-plugin"
+    assert pod.modes(pod.plugin) == {
+        d: "755 root",
+        f"{d}/loom_vllm_warmup": "755 root",
+        f"{d}/loom_vllm_warmup/__init__.py": "644 root",
+        f"{d}/loom_vllm_warmup-1.0.dist-info": "755 root",
+        f"{d}/loom_vllm_warmup-1.0.dist-info/METADATA": "644 root",
+        f"{d}/loom_vllm_warmup-1.0.dist-info/entry_points.txt": "644 root",
+    }, pod.plugin
+    access = dict(v.split() for v in pod.plugin.get("access", []))
+    assert access == {
+        "read_package": "yes",
+        "read_entry_points": "yes",
+        "write_dir": "no",
+        "write_package_dir": "no",
+        "write_dist_info": "no",
+        "write_file": "no",
+    }
+    # The engine imported the package as loomengine, which could leave no bytecode there.
+    assert pod.plugin.get("pkgentry") == ["__init__.py"], pod.plugin
+
+
+def test_the_engine_finds_the_plugin_and_its_check_passes(pod: Pod) -> None:
+    out = pod.engine.out.splitlines()
+    assert "loom-sys engine_pythonpath /opt/loom/vllm-plugin" in out, pod.engine.out
+    assert "loom-sys vllm_plugins loom_sampler_warmup" in out, pod.engine.out
+    assert "loom-sys jit_warmup keys=120 seconds=1.00 num_sm=142 max_num_seqs=256 ranks=1" in out, (
+        pod.engine.out
+    )
+    assert re.search(r"^loom-stage jit_warmup_checked ", pod.engine.out, re.M)
+    plugin = "/opt/loom/vllm-plugin/loom_vllm_warmup/__init__.py"
+    assert f"engine-standin plugin loom_vllm_warmup:register {plugin}" in pod.check["enginelog"], (
+        pod.check.get("enginelog")
+    )

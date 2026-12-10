@@ -31,7 +31,8 @@ T0 = 1_790_000_000
 # §11 table. serve_engine: the bench's start_engine requires line minus JOB_UID and
 # JOB_HOME, plus ENGINE_UID and PROXY_DIR; START_TIMEOUT_S and SMI_TIMEOUT_S are
 # serve_engine's own (PR #62 gives the bench's start_engine the same guards), and the
-# WEIGHTS_* stall guard is in both; SAMPLER_B64 (the pod's sampler) is serve_engine's own.
+# WEIGHTS_* stall guard is in both; SAMPLER_B64 (the pod's sampler), PLUGIN_B64 and
+# JIT_WARMUP_RANKS (the vLLM sampler warm-up plugin) are serve_engine's own.
 VALUES: dict[str, dict[str, Any]] = {
     "serve_start": {
         "LEASE_FILE": "/run/loom/lease",
@@ -83,6 +84,10 @@ VALUES: dict[str, dict[str, Any]] = {
         "PROXY_DIR": "/etc/loom/proxy",
         # The pod's 1 s sampler's source, base64 (M4 decision D2, 2026-12-09).
         "SAMPLER_B64": "cHJpbnQoMSkK",
+        # Pod fix part 1: the vLLM sampler warm-up plugin (a tar, base64) and the ranks
+        # that must report it.
+        "PLUGIN_B64": "cHJpbnQoMSkK",
+        "JIT_WARMUP_RANKS": 1,
     },
 }
 NAMES = sorted(VALUES)
