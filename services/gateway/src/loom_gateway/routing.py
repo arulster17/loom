@@ -23,11 +23,13 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 
+import httpcore
 import httpx
 from redis.asyncio import Redis
 
 from loom_gateway.metrics import GatewayMetrics
 from loom_gateway.settings import DEFAULT_COLD_START_S, GatewaySettings
+from loom_gateway.upstream_net import LoopBackend
 from loom_platform import errors
 from loom_platform.pool import PoolState, Replica, get_pool, request_wake
 from loom_platform.serving import load_serving, serving_path
@@ -264,6 +266,35 @@ class _CountedStream(httpx.AsyncByteStream):
                 done()
 
 
+def pod_transport(ctx: ssl.SSLContext, limits: httpx.Limits) -> httpx.AsyncHTTPTransport:
+    """The transport of one TLS context: httpx's, with its httpcore pool built on
+    `LoopBackend` (loom_gateway.upstream_net: TLS in the event loop's transport, no
+    per-read cancel scope) instead of httpcore's anyio default. httpx takes no network
+    backend, so the pool it built (unused, no connection yet) is replaced by one with
+    the same arguments.
+
+    HTTP/1.1 only: the pod proxy offers only `http/1.1`. With http2=True httpcore treats a
+    connection still in its handshake as able to take more requests (it might become
+    HTTP/2), so requests queue behind another request's handshake and then all but one
+    are moved to the next new connection: one slow handshake would delay every request
+    that arrived during it."""
+    options = upstream_socket_options()
+    transport = httpx.AsyncHTTPTransport(
+        verify=ctx, http2=False, limits=limits, trust_env=False, socket_options=options
+    )
+    transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=ctx,
+        max_connections=limits.max_connections,
+        max_keepalive_connections=limits.max_keepalive_connections,
+        keepalive_expiry=limits.keepalive_expiry,
+        http1=True,
+        http2=False,
+        socket_options=options,
+        network_backend=LoopBackend(),
+    )
+    return transport
+
+
 class _Generation:
     def __init__(self, version: int, transport: httpx.AsyncHTTPTransport | None) -> None:
         self.version = version
@@ -288,21 +319,7 @@ class ReloadingTransport(httpx.AsyncBaseTransport):
         version, ctx, _ = self._source.state
         if ctx is None:  # no context has loaded yet: requests fail, see handle_async_request
             return _Generation(version, None)
-        return _Generation(
-            version,
-            # HTTP/1.1 only: the pod proxy offers only `http/1.1`. With http2=True httpcore
-            # treats a connection still in its handshake as able to take more requests
-            # (it might become HTTP/2), so requests queue behind another request's
-            # handshake and then all but one are moved to the next new connection: one
-            # slow handshake would delay every request that arrived during it.
-            httpx.AsyncHTTPTransport(
-                verify=ctx,
-                http2=False,
-                limits=self._limits,
-                trust_env=False,
-                socket_options=upstream_socket_options(),
-            ),
-        )
+        return _Generation(version, pod_transport(ctx, self._limits))
 
     def _close_later(self, gen: _Generation) -> None:
         if gen in self._retired:

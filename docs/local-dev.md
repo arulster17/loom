@@ -198,7 +198,18 @@ Inter-token latency is about `step_base_ms + decode_ms_per_seq x running sequenc
 to first token about `step_base_ms + prefill_ms_per_token x uncached prompt tokens`;
 `time_scale` scales both. Streams honour `stream_options.continuous_usage_stats` as vLLM
 does (a running usage block on every chunk when `include_usage` is on too), which is how
-the gateway bills a stream the client aborted.
+the gateway bills a stream the client aborted. They honour `cache_salt` as vLLM does: a
+request finds cached prompt blocks only from requests with the same salt (or both none).
+
+For a load shaped like a real engine's, `first_token_delay_ms` and
+`first_token_delay_ms_per_token` hold each request back from the scheduler for that long
+after it arrives (its queueing and prefill, without lengthening the other streams' steps),
+and `step_clock=true` keeps the steps on a fixed clock: every running stream gets its
+token on the same step. `GET /mock/timing` shows the timing fields and the step clock's
+statistics (steps, slips, how late steps began); `POST /mock/timing` with a JSON object of
+timing fields changes them in a running engine (the pod proxy forwards neither path). M4's
+free rehearsal uses it to run C10 at the 8B's shape ([phase1-m4-spec.md](phase1-m4-spec.md)
+§5, "The rehearsal's C10").
 
 ### Pool states: "model temporarily unavailable"
 
@@ -394,7 +405,9 @@ imported with a targeted `# type: ignore[import-untyped]`.
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests:
 `uv sync --frozen`, `ruff check`, `ruff format --check`, `mypy bench/src`,
 `pytest -q -n auto` with a Postgres 16
-service and `LOOM_TEST_DATABASE_URL` set, so Postgres-marked tests run there. The `web`
+service and `LOOM_TEST_DATABASE_URL` set, so Postgres-marked tests run there. The
+Postgres and Redis service images are Docker Hub's official images, pinned by digest
+([security.md](security.md#ci-service-images)). The `web`
 job checks `apps/web`: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`,
 `npm run test:integration` (Postgres service, migrated with `uv run loom-migrate`) and
 `npm run build`. A third job, `pod-client-env`, runs `pytest -m network bench/tests/deps`

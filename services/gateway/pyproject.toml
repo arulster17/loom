@@ -9,6 +9,8 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "httpx[http2]>=0.27",
+    # loom_gateway.upstream_net implements its network backend interface (1.0.x).
+    "httpcore>=1.0.9,<1.1",
     "prometheus-client>=0.20",
 ]
 

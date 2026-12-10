@@ -297,6 +297,20 @@ def test_c10s_step_is_both_paths_at_the_labs_window(phase: str, planned: float) 
     assert step.planned_s == planned
 
 
+def test_the_rehearsals_c10_step_is_one_pair_at_the_8bs_window_and_fits_its_box() -> None:
+    """§3 step 1, §5 "The rehearsal's C10": one pair (gateway, direct) of the 8B set's rep 2
+    at the 8B's window, plus its preflights (30 s); the rehearsal's box holds its steps and
+    the plan's two C10 re-runs."""
+    duration, warmup, drain = load.LAB_WINDOW["8b"]
+    plan = [load.RepPlan(load.REHEARSAL_REP, 0, [], [], duration, warmup, drain, 600.0, 4096, 2.2)]
+    step = next(s for s in m4.STEPS["rehearse"] if s.key == "c10")
+    assert load.attempt_planned_s(plan) + 30 == step.planned_s == 740
+    steps = m4.session_steps("rehearse", m4.run_order("rehearse"))
+    total = sum(s.planned_s for s in steps)
+    assert total == 1760
+    assert total + m4.C10_PLAN_RERUNS * step.planned_s <= TIME_BOX_S["rehearse"]
+
+
 def test_start_file_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "m4-start.json"
     assert M4Start.load(path) == M4Start()

@@ -165,7 +165,8 @@ services:
       # Dev only: the pods' allowlist gets the compose subnet (the gateway is not
       # loopback), and every model idles out after 10 minutes instead of serving.yaml's
       # 30, longer than an M1 acceptance run, short enough for loom-m2-acceptance (CI
-      # sets 300 in its acceptance job; .github/workflows/ci.yml says why that is safe).
+      # sets 300 on every leg of its acceptance-suite job; .github/workflows/ci.yml says
+      # why that is safe).
       LOOM_POOLMGR_ALLOW_CIDRS: *compose-subnet
       LOOM_POOLMGR_IDLE_STOP_S: ${LOOM_POOLMGR_IDLE_STOP_S:-600}
     volumes:

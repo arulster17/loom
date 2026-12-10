@@ -463,8 +463,95 @@ def wait_healthy(cid: str, timeout_s: float = 90) -> float:
 
 
 def poolmgr(stack: Stack, *args: str) -> str:
-    """`loom-poolmgr <args>` in the manager's container (its admin CLI)."""
+    """`loom-poolmgr <args>` in the manager's container (its admin CLI). For a queued
+    command this returns once the command is queued, not applied: `poolmgr_applied`."""
     return docker("exec", container(stack, POOLMGR), "loom-poolmgr", *args)
+
+
+# The manager's admin queue (contracts §10, `loom:poolmgr:admin`): these CLI commands push
+# onto it and exit; the manager pops it at the start of its next tick. `warm` is not queued
+# (it sets the wake key itself).
+ADMIN_QUEUE = "loom:poolmgr:admin"  # loom_poolmgr.manager.ADMIN_QUEUE
+QUEUED_COMMANDS = frozenset({"drain", "stop", "reset", "rekey", "local-capacity"})
+# Completed ticks: the count of the manager's tick histogram, observed when a tick ends,
+# after that tick's admin commands (loom_poolmgr.manager.reconcile_once).
+TICKS_METRIC = "loom_poolmgr_reconcile_seconds_count"
+ADMIN_APPLY_TIMEOUT_S = 60.0  # the manager ticks every 15 s (config/serving.yaml)
+# The gateway serves a pool hash from its cache for up to `pool_cache_ttl_s`, which its
+# settings bound to at most 1 s (loom_gateway.settings; loom_poolmgr.manager.POOL_CACHE_TTL_S).
+GATEWAY_POOL_CACHE_MAX_S = 1.0
+# Run in the manager's container: its own metrics, from its own port (0 means none: fail).
+_METRICS_SCRIPT = """\
+import os, sys, urllib.request
+port = os.environ.get("LOOM_POOLMGR_METRICS_PORT") or "9102"
+if port == "0":
+    sys.exit("LOOM_POOLMGR_METRICS_PORT is 0: the manager serves no metrics")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+sys.stdout.write(opener.open(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode())
+"""
+
+
+def reconcile_ticks(metrics_text: str) -> int:
+    """The manager's completed ticks from its Prometheus text (`TICKS_METRIC`)."""
+    for line in metrics_text.splitlines():
+        if line.startswith(TICKS_METRIC + " "):
+            return int(float(line.split()[1]))
+    raise AcceptanceError(f"the manager's metrics carry no {TICKS_METRIC}")
+
+
+def poolmgr_ticks(stack: Stack) -> int:
+    """The running manager's completed ticks, read in its container."""
+    text = docker("exec", container(stack, POOLMGR), "python", "-c", _METRICS_SCRIPT, timeout=30)
+    return reconcile_ticks(text)
+
+
+def poolmgr_applied(stack: Stack, r: redis.Redis, *args: str, deadline: float | None = None) -> str:
+    """`loom-poolmgr <args>` for a queued command (`QUEUED_COMMANDS`), returning only once
+    the manager has applied it; returns the CLI's output.
+
+    The CLI pushes the command and exits; the manager applies it on its next tick, so a
+    check that acts right after the CLI raced that tick (CI run 48422084338: a `stop`
+    queued on an already-cold model was applied only by the tick the check's own 503 woke,
+    and deleted that 503's wake key). The manager's signals: a tick pops every queued
+    command at its start and applies each before popping the next, so the queue empties
+    only once a tick has popped this one; and its tick count rises when a tick ends, after
+    its admin commands. Ticks never overlap. So once the queue was seen empty, the first
+    tick to end after a count read then is the one that popped the command, or a later
+    one: when the count has risen past that read, the command was applied.
+
+    Raises AcceptanceError when the command is still queued, or no tick has ended, by
+    `deadline` (monotonic; default `ADMIN_APPLY_TIMEOUT_S` from now): never a pass."""
+    if not args or args[0] not in QUEUED_COMMANDS:
+        raise ValueError(f"not a queued admin command: {args!r}")
+    end = time.monotonic() + ADMIN_APPLY_TIMEOUT_S if deadline is None else deadline
+    what = "loom-poolmgr " + " ".join(args)
+    out = poolmgr(stack, *args)
+    while True:
+        queued: int = r.llen(ADMIN_QUEUE)  # type: ignore[assignment]
+        if not queued:
+            break
+        if time.monotonic() >= end:
+            raise AcceptanceError(f"{what}: {queued} command(s) still queued (no manager tick)")
+        time.sleep(0.2)
+    seen = poolmgr_ticks(stack)
+    while poolmgr_ticks(stack) <= seen:
+        if time.monotonic() >= end:
+            raise AcceptanceError(f"{what}: popped, but no manager tick ended after it")
+        time.sleep(0.2)
+    return out
+
+
+def wait_gateway_pool_cache(seen_at: float) -> None:
+    """Return once the gateway can no longer answer from a pool hash read before
+    `seen_at` (monotonic), the time the caller saw the hash's current state in Redis: a
+    cached entry lives `pool_cache_ttl_s` from its read, at most
+    `GATEWAY_POOL_CACHE_MAX_S`. The gateway gives no signal of its own; this is its
+    documented bound, the one the manager's drain waits on too (`2 x POOL_CACHE_TTL_S`).
+    In CI run 48422084338 the second request of `no_capacity` came 0.5 s after the first
+    and was answered from the first one's cached `cold`."""
+    left = seen_at + GATEWAY_POOL_CACHE_MAX_S - time.monotonic()
+    if left > 0:
+        time.sleep(left)
 
 
 def pod_tool(stack: Stack, *args: str) -> str:
@@ -521,12 +608,16 @@ def live_pods(db: Db, model: str) -> int:
 
 
 def stop_model(stack: Stack, r: redis.Redis, db: Db, model: str, timeout_s: float = 120) -> float:
-    """`loom-poolmgr stop <model>`, then wait until its pods are terminated and its pool
-    is cold (the manager acts on its next tick); returns the seconds it took."""
+    """`loom-poolmgr stop <model>`, applied by the manager (`poolmgr_applied`), then wait
+    until its pods are terminated and its pool is cold, as the gateway sees it too
+    (`wait_gateway_pool_cache`); returns the seconds it took. Without the first wait a
+    model already cold passed at once while the stop was still queued, and the stop then
+    deleted the wake key of the caller's next 503."""
     t0 = time.monotonic()
-    poolmgr(stack, "stop", model)
+    poolmgr_applied(stack, r, "stop", model, deadline=t0 + timeout_s)
     while time.monotonic() - t0 < timeout_s:
         if live_pods(db, model) == 0 and pool_of(r, model).get("state") == "cold":
+            wait_gateway_pool_cache(time.monotonic())
             return time.monotonic() - t0
         time.sleep(1)
     raise AcceptanceError(f"{model}: not stopped within {timeout_s} s: {pool_of(r, model)}")
@@ -1158,7 +1249,7 @@ class Acceptance:
         back = wait_replaced(self.stack, self.redis, model, pod)
         # The kill is deliberate: clear it from the crash-loop count, so repeated runs on
         # one stack within the hour never trip `crash_loop`.
-        poolmgr(self.stack, "reset", model)
+        poolmgr_applied(self.stack, self.redis, "reset", model)
         call = sdk_chat(openai_client(self.stack, key), model, self.prompt(), stream=False)
         self.remember(call)
         res.numbers["pod_kill"] = {
