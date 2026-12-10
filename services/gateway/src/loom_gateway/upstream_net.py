@@ -31,15 +31,20 @@ What it keeps (httpcore's contract with a backend, and what the gateway relies o
   that error and the read raises `ReadError`. anyio delivered those events first and
   raised on the next read. A pod's TLS layer sends a fatal alert only in reply to a bad
   record from the gateway, which sends nothing mid-response. If it happens mid-stream,
-  the client gets fewer of the engine's events, then `upstream_lost` and `[DONE]`, and
-  is billed for the events received. That is never more tokens, and never more cost
-  while a model's `cached_input_per_mtok` equals its `input_per_mtok` (true of both
-  priced models in `config/models.yaml` today), because a stream that loses the final
-  usage chunk is billed with no cached tokens. If it happens before the gateway reads
-  the first event, the attempt fails like any read error there: the request is retried
-  on another replica or answered 502 `upstream_lost`. The client may then get, and be
-  billed for, a whole answer where anyio's path would have cut the first replica's
-  stream.
+  the client gets no more of the engine's events than on anyio's path (fewer, if those
+  records completed one), then `upstream_lost` and `[DONE]`, and is billed for the
+  events received. That is never more tokens, and never more cost while a model's
+  `cached_input_per_mtok` equals its `input_per_mtok` (true of both priced models in
+  `config/models.yaml` today), because a stream that loses the final usage chunk is
+  billed with no cached tokens. If it happens before the gateway reads the first event,
+  the attempt fails like any read error there, and nothing is billed for it: the
+  request is retried once on another replica, if the model has one not yet tried, or
+  else answered 502 `upstream_lost` with nothing billed. anyio's path would have
+  delivered those events first: part of an answer and then `upstream_lost`, or the
+  whole answer if they held `[DONE]`. So the client may get a 502 and no bill where
+  anyio's path gave part or all of an answer (with one replica, as `max_replicas: 1` in
+  `config/serving.yaml` gives both served models today), or a whole answer from another
+  replica, billed once, where anyio's path gave part or all of the first replica's.
 - write: `WriteTimeout` when the transport stays full for `timeout`; `WriteError` once
   the connection is lost.
 - close: as anyio's close of a TLS stream that is not "standard compatible", which is
