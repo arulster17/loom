@@ -1,0 +1,62 @@
+# RunPod smoke test for qwen3-8b-lab-terms-runpod.yaml: every code path that run uses, at
+# the smallest scale the bench allows, on the same datacenter and image. The rule
+# (docs/runbook-runpod.md, "Smoke test"; CLAUDE.md): a smoke spec runs first, on the same
+# commit with a clean tree, before the real run spends.
+#
+# Approval and money. The owner, 2026-12-10 about 23:33Z, chose "Both runs (Recommended)":
+# a bench Lab-terms run with a cap of 3 USD for the smoke and the run together, from the
+# bench budget. This smoke has max_spend 1.00 USD and the run 2.00 USD: 3.00 USD together,
+# the owner's cap. Each run still needs the owner's go.
+#
+# The same as the real run: the model and its `bf16` variant with no overrides (so the
+# same image by digest, vLLM 0.30.0, engine args, model revision and BF16, and the same
+# config hash, the Lab row's 7a203a3f...); the provider block, pinned to US-TX-4 (to move
+# both to US-TX-3, see the real spec's header); the chat-sharegpt profile with no
+# overrides (the pinned ShareGPT download, its checksum, the Qwen3 tokenizer, the same
+# request bodies); open loop at the same 2.213363839400643 req/s; the SLO block; the seed.
+# bench/tests/runner/test_lab_terms_8b.py fails if the two drift apart.
+#
+# Smaller: 2 repetitions (the least the bench allows without allow_single_run) of a 15 s
+# window with 3 s of warm-up (runpod-smoke-profile.yaml's chat window), and a 45 min TTL.
+# The 60 s drain stays: a ShareGPT request lives up to about 45 s, so a shorter drain
+# would cancel requests the real run lets finish.
+#
+# What it proves before the real run pays (docs/runbook-runpod.md, "Smoke test"): a v2 pod
+# create in US-TX-4 with the TTL watchdog armed; SSH; the weights at the pinned revision;
+# vLLM on loopback; job isolation; the ShareGPT download on the pod; open-loop load jobs
+# whose job inputs the runner uploads to the bench bucket and whose result.json and
+# gpu.csv come back through presigned S3 URLs; provenance with driver, CUDA and datacenter;
+# the terminate. Its numbers measure nothing (15 s windows); `smoke: true` keeps it out of
+# default reports and the results site.
+#
+# Budget: `bench plan` puts the pod at about 17 min, an estimate of about 0.30 USD; the
+# worst case, the pod living to its 45 min TTL, is about 0.83 USD, under the 1.00 USD
+# cap. Both are planner estimates, not measurements.
+name: runpod-smoke-lab-terms
+description: qwen3-8b-lab-terms-runpod at smoke scale on one RunPod 1x L40S in US-TX-4, every code path once.
+model: qwen3-8b
+smoke: true
+provider:
+  kind: runpod
+  container_disk_gb: 80
+  data_center_ids: [US-TX-4]
+variants:
+  - name: bf16
+workloads:
+  - profile: chat-sharegpt
+    load:
+      mode: open_loop
+      values: [2.213363839400643]
+      duration_s: 15
+      warmup_s: 3
+      drain_timeout_s: 60
+repetitions: 2
+slo:
+  ttft_ms: {p95: 1000}
+  tpot_ms: {p95: 50}
+  max_error_rate: 0.01
+budget:
+  max_spend: "$1.00"
+  ttl_minutes: 45
+  accrual_interval_s: 15
+seed: 0
