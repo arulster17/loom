@@ -238,7 +238,7 @@ def test_the_triggers_are_the_ones_this_test_covers() -> None:
     """Only a push to `main` and pull requests start ci.yml; a new trigger needs a case
     here (PyYAML reads the key `on` as True)."""
     doc = workflow()
-    on = doc.get("on", doc.get(True))
+    on: dict[str, Any] = doc["on"] if "on" in doc else doc[True]
     assert set(on) == {"push", "pull_request"}
     assert on["push"] == {"branches": ["main"]}
 
