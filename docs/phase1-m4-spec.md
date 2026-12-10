@@ -1,8 +1,9 @@
 # Phase 1 M4: serving smoke on RunPod (spec)
 
-Results (2026-12-09, and release a0f7154 on 2026-12-10): M4 has not passed; record of release 24324b4 in
-[phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run: 076e3db (2026-12-05: the
-first 8B session stopped at C7 with $0 on a 401 from GraphQL; a later pod failed its
+Results (2026-12-09, and release a0f7154 on 2026-12-10): M4 has not passed; record of
+release 24324b4 in [phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run:
+076e3db (2026-12-05: the first 8B session stopped at C7 with $0 on a 401 from GraphQL; a
+later pod failed its
 bootstrap on directory permissions, fixed by PR #71), 9cf1e8d (2026-12-05: the 8B session
 failed C10 and C11, and no PASS of it carries over) and 24324b4 (rehearsal passed
 2026-12-08; the 8B session of 2026-12-09 failed C10 and C18, driver exit 1, 20 PASS and 2
@@ -18,13 +19,15 @@ pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that c
 spec are §9 answers 13 to 17, merged with PRs #111, #110 and #109 (the C18 rule of
 answers 16 and 17 came after the 24324b4 run, whose FAIL stands). On 2026-12-10 release
 a0f7154 (the merge of PR #123, the fix §9 answer 18 names; it carries every PR since
-24324b4, 36 in all: 35 merged into `main` and #107, merged into #106's branch; those that change the product or M4's driver are #123, #111, #110,
-#109, #113, #92 and #102, the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
-the driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
-(the stop the user chose for PR #113 on 2026-12-09; the operator's reading: the user's rule
-of about 10:48Z also made it no paid run), so no paid 8B ran on it: no 8B gate result exists
-for a0f7154 (no M4 spend;
-[phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The status paragraph below is as of 2026-12-08.
+24324b4, 36 in all: 35 merged into `main` and #107, merged into #106's branch; those that
+change the product or M4's driver are #123, #111, #110, #109, #113, #92 and #102, the
+poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by the
+driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
+(the stop the user chose for PR #113 on 2026-12-09; the operator's reading: the user's
+standing answers of about 10:48Z, "Over 10 ms: no paid run", also applied), so no paid 8B
+ran on it: no 8B gate result exists for a0f7154 (no M4 spend;
+[phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The
+status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
 and §1-§8 follow them (cap $35, raised from $25 the same day; C19 on both models, C3 with
@@ -437,8 +440,9 @@ Why 15 s: the 8B's three C19 restarts on release 9cf1e8d (2026-12-05) took 3.8, 
 in CloudWatch). The manager now logs each adoption's time (`adopted pod <id> (<model>) in
 <s> s`) and C19 records it per step as `adoption_s` (information; no pass rule reads it).
 The 15 s answer was first measured live in the 8B session of 2026-12-09 on release
-24324b4 (on the box from 2026-12-07 to 2026-12-10; B20's mock run there had no running pod to adopt,
-the mock pods dying with the old manager): all four 503s inside the restart windows carried
+24324b4 (on the box from 2026-12-07 to 2026-12-10; B20's mock run there had no running
+pod to adopt, the mock pods dying with the old manager): all four 503s inside the restart
+windows carried
 `Retry-After` 15, and the adoptions took 2.5, 2.4 and 2.5 s; that C19 is PASS by the driver
 and partly in the record, for the proxy half of the trust scan
 ([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "C19 in detail").
@@ -758,10 +762,13 @@ CPU before a paid session. Since 2026-12-09:
   limit the paid 8B does not start: the operator stops, shows the user the numbers and
   asks; [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)", that
   row's item (15), PR #113, not this spec's §9 answer 15). The user's standing answers of
-  about 2026-12-10T10:48Z, given for the time they were away (about 5 to 6 hours by the user's note), also
-  say "Over 10 ms: no paid run". Release a0f7154's rehearsal ran after the user was back;
-  the operator's reading is that this limit still held for it, until the user lifts it
-  ([PLAN.md](PLAN.md), Decisions, row "M4 on release a0f7154 (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
+  about 2026-12-10T10:48Z, given for the time they were away (about 5 to 6 hours by the
+  user's note), also say "Over 10 ms: no paid run". Release a0f7154's rehearsal ran after
+  the user was back, with no new yes for it asked for or given; the operator's account and
+  reading, not the user's words, is that it went on under those answers, as the next step
+  of the run under way that the user, back at the PC, was working towards, and with their
+  limit ([PLAN.md](PLAN.md), Decisions, row "M4 on release a0f7154 (2026-12-10)"). (a) and
+  (c) need the Lab: "not measured". With the forms: which attempt they come
   from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag
   p99, prefix-cache share and mock step clock; and `like_for_like`: what the paid C10's
   like-for-like guards on (b) and c2 (the loop-lag asymmetry, the prefix-cache shares)
@@ -1509,9 +1516,9 @@ decision 11.
       models, for at most the 120 s adoption deadline; a failed adoption or a true cold
       pool keeps the cold-start estimate. The limit is not raised. When this was
       written (2026-12-06) the fix was on no release yet. Since: release 24324b4 contains
-      it (on the box from 2026-12-07 to 2026-12-10; so does a0f7154, on the box since), and the
-      8B session of 2026-12-09 measured it live
-      in C19 (`Retry-After` 15 on all four in-window 503s;
+      it (on the box from 2026-12-07 to 2026-12-10; so does a0f7154, on the box since),
+      and the 8B session of 2026-12-09 measured it live in C19 (`Retry-After` 15 on all
+      four in-window 503s;
       [phase1-m4-acceptance.md](phase1-m4-acceptance.md)). A 70B session on 9cf1e8d or
       any release without the fix still fails C19.
       Lowering the 70B's `cold_start_estimate_s` is not a fix: a real 70B cold start
@@ -1743,15 +1750,16 @@ decision 11.
     question named it) makes `teardown-money` a step to run right after the last session.
 18. **Recorded 2026-12-10: the gateway fix named for C10's measured cause.** A record,
     not a user decision: answers 13 to 15 ask that the next 8B session run on a release
-    whose fix for the measured cause is named before the run. This names it. When this
-    was written, building the release still needed the user's yes (15). For merges, (15)
-    had been replaced on 2026-12-09 by CLAUDE.md's "Merging into `main`"; on 2026-12-10
-    a message the operator read from a screenshot and took as the user's asked for the
-    user's own merge yes (just before the standing answers of about 10:48Z;
-    [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "The user's words on
-    2026-12-10"). Since: both were done on 2026-12-10 with the user's standing answers of
-    about 10:48Z (merged as a0f7154, `images` run 48535970988; "Since (2026-12-10)"
-    below).
+    whose fix for the measured cause is named before the run. This names it. Merging it
+    and building the release still need the user's yes (15).
+    Added later: for merges, (15) had already been replaced on 2026-12-09 by CLAUDE.md's
+    "Merging into `main`", so the merge half of that sentence did not hold when it was
+    written; the build half did. On 2026-12-10 a message the operator read from a
+    screenshot and took as the user's asked for the user's own merge yes (just before the
+    standing answers of about 10:48Z; [phase1-m4-acceptance.md](phase1-m4-acceptance.md),
+    "The user's words on 2026-12-10"). Both the merge and the build were done on
+    2026-12-10 with the user's standing answers of about 10:48Z (merged as a0f7154,
+    `images` run 48535970988; "Since (2026-12-10)" below).
     - **The measured cause.** On release 24324b4 (2026-12-09) C10 missed rule (b): the
       gateway path spent 11.1-12.2 ms more than the direct path outside the pod round trip
       at the mean, in every pair (14). A CI profile of the gateway under C10's load shape
@@ -1760,12 +1768,12 @@ decision 11.
       how busy that loop is. Reading from the pod (anyio, httpcore, h11, TLS in Python)
       was about 30% of it.
     - **The fix: PR #123, "gateway: cheaper relay per chunk (the named fix for C10 rule
-      (b))".** The gateway's upstream pool reads pods through
-      `loom_gateway.upstream_net`: httpcore over the event loop's own transports, TLS in the loop's SSL transport (uvloop's in production), no anyio
-      cancel scope or Python TLS per read. A read of data already received still takes a
-      loop turn once the reads since the last turn would pass 64 KiB, the bound anyio's
-      reads gave, which the stream cut (`client_too_slow`) relies on. The wire contract is
-      unchanged (§9 of
+      (b))".** The gateway's upstream pool reads pods through `loom_gateway.upstream_net`:
+      httpcore over the event loop's own transports, TLS in the loop's SSL transport
+      (uvloop's in production), no anyio cancel scope or Python TLS per read. A read of
+      data already received still takes a loop turn once the reads since the last turn
+      would pass 64 KiB, the bound anyio's reads gave, which the stream cut
+      (`client_too_slow`) relies on. The wire contract is unchanged (§9 of
       [phase1-contracts.md](phase1-contracts.md), "Transport": TLS 1.3, HTTP/1.1, the same
       pool, timeouts and keep-alive), and so are the request log's timing fields. Three
       candidates were measured; only this one's gain was confirmed by an independent
@@ -1826,8 +1834,9 @@ decision 11.
       rehearsal on the box (mode m3, mock pod, C10's shape) recorded, not gated, a (b)
       form of 14.502 ms and a c2 form of 16.163 ms, with the pair not like-for-like by the
       paid rule. Both are over 10 ms, so no paid 8B ran on a0f7154 (the stop the user
-      chose for PR #113 on 2026-12-09; the operator's reading: the user's rule of about
-      10:48Z also made it no paid run; [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
+      chose for PR #113 on 2026-12-09; the operator's reading: the user's standing answers
+      of about 10:48Z, "Over 10 ms: no paid run", also applied;
+      [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
       (2026-12-10)"). There is no box number at the rehearsal's C10 shape for 24324b4's
       code to compare: 24324b4 cannot run this rehearsal (PR #113, which adds it, came
       after 24324b4). The box numbers that exist for 24324b4 come from other setups (the
