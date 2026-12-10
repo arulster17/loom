@@ -1630,6 +1630,7 @@ version = "0.1.0"
 source = { editable = "services/gateway" }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpcore" },
     { name = "httpx", extra = ["http2"] },
     { name = "loom-platform" },
     { name = "prometheus-client" },
@@ -1639,6 +1640,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpcore", specifier = ">=1.0.9,<1.1" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27" },
     { name = "loom-platform", editable = "services/platform_common" },
     { name = "prometheus-client", specifier = ">=0.20" },

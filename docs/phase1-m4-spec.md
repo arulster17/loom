@@ -1222,11 +1222,12 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
 2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06 and
-decisions (13 to 17) of 2026-12-09 added, and applied to §1-§8 above. The answers are the
-record; the questions as first asked follow them (8, 10 and 11 were the user's own
-decisions, not questions; 12 was asked in
+decisions (13 to 17) of 2026-12-09 and a record (18) of 2026-12-10 added, and applied
+to §1-§8 above. The answers are the record; the questions as first asked follow them (8,
+10 and 11 were the user's own decisions, not questions; 12 was asked in
 [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 to 17 in the question form,
-so they are not in that list). Answer 3 was changed by decision 11.
+so they are not in that list; 18 is a record, not a question). Answer 3 was changed by
+decision 11.
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
    alarms stay live after M4.
@@ -1723,6 +1724,77 @@ so they are not in that list). Answer 3 was changed by decision 11.
     **For the user.** The 25 h is the page's own "about a day" plus its hour of lag; the
     user may set it longer (never shorter). The money step's 2 h bound (D6, as the
     question named it) makes `teardown-money` a step to run right after the last session.
+18. **Recorded 2026-12-10: the gateway fix named for C10's measured cause.** A record,
+    not a user decision: answers 13 to 15 ask that the next 8B session run on a release
+    whose fix for the measured cause is named before the run. This names it. Merging it
+    and building the release still need the user's yes (15).
+    - **The measured cause.** On release 24324b4 (2026-12-09) C10 missed rule (b): the
+      gateway path spent 11.1-12.2 ms more than the direct path outside the pod round trip
+      at the mean, in every pair (14). A CI profile of the gateway under C10's load shape
+      (harness `scripts/gw_profile`, draft PR #108) put about 98% of the gateway's CPU in
+      per-chunk relay work on its one event loop, its own time per request growing with
+      how busy that loop is. Reading from the pod (anyio, httpcore, h11, TLS in Python)
+      was about 30% of it.
+    - **The fix: PR #123, "gateway: cheaper relay per chunk".** The gateway's upstream
+      pool reads pods through `loom_gateway.upstream_net`: httpcore over the event loop's
+      own transports, TLS in the loop's SSL transport (uvloop's in production), no anyio
+      cancel scope or Python TLS per read. A read of data already received still takes a
+      loop turn once the reads since the last turn would pass 64 KiB, the bound anyio's
+      reads gave, which the stream cut (`client_too_slow`) relies on. The wire contract is
+      unchanged (§9 of
+      [phase1-contracts.md](phase1-contracts.md), "Transport": TLS 1.3, HTTP/1.1, the same
+      pool, timeouts and keep-alive), and so are the request log's timing fields. Three
+      candidates were measured; only this one's gain was confirmed by an independent
+      re-computation from the raw runs. The other two (per-chunk SSE and JSON fast paths,
+      draft PR #120; a garbage-collector freeze and two gateway processes, draft PR #118)
+      were not shown beyond the same-code noise and are not in it.
+    - **The target, stated before any fix** (the profile's results, section 9): in the
+      harness at `pinned-burn-2x` (twice C10's rate, a 25% CPU burner beside the gateway)
+      on a Neoverse N2 runner, the c2-form gap (p95 of the time outside the pod round
+      trip, gateway path minus direct path) at most 5.0 ms in every candidate run of a
+      same-job A/B, against 11.1-13.9 ms on 24324b4's code.
+    - **Measured** (workflow `gw-profile`, job `ab`, draft PR #124; base `main` d3f39f2,
+      candidate `main` plus PR #123 at 76340aa, the final code; order base, candidate,
+      candidate, base; every run valid). Three runs, six jobs: 48460260654 and 48460264557
+      (both settings on N2), 48460262636 (`pinned` on N2, `pinned-burn-2x` on V3, not
+      comparable to the target). `pinned-burn-2x`, the two N2 jobs, base mean -> candidate
+      mean (candidate runs):
+
+      | Job (run) | c2-form gap, ms | gateway CPU, % of a core | own p95 / p50, ms | loop lag p95, ms |
+      |---|---|---|---|---|
+      | 48460260654 | 14.39 -> 9.99 (9.78, 10.19) | 30.75 -> 24.20 | 11.94 -> 7.81 / 4.15 -> 2.91 | 3.10 -> 1.62 |
+      | 48460264557 | 12.16 -> 8.96 (9.21, 8.72) | 27.75 -> 22.70 | 10.13 -> 7.14 / 3.78 -> 2.74 | 2.74 -> 1.49 |
+
+      The (b) form there (one pair, noisy: up to 7 ms between runs of the same code) went
+      9.11 -> 9.54 and 5.02 -> 6.11 ms. At C10's own rate (`pinned`), three N2 jobs: c2
+      7.52 -> 5.55 (5.73, 5.38), 7.16 -> 5.57 (5.51, 5.62) and 8.83 -> 6.28 (6.73, 5.83)
+      ms; gateway CPU 15.70 -> 12.45, 14.65 -> 12.05 and 17.55 -> 13.35%; own p95 6.55 ->
+      4.43, 5.59 -> 4.57 and 7.07 -> 5.10 ms. The same-code A/A noise on N2 (the harness
+      README) was up to 1.7 ms of c2 and 4.1 points of CPU at `pinned-burn-2x`, 0.74 ms of
+      c2 at `pinned`: every c2, CPU and own-time gain above is larger. The longest gen-2
+      collection (2x: 84.8 -> 74.4 and 61.1 -> 58.9 ms) is within the same-code spread.
+      An earlier head (a4aa897, without the 64 KiB turn) measured the same in three N2
+      jobs at 2x (runs 48448383330, 48448383988, 48448388197): c2 7.31-10.29 ms per
+      candidate run.
+    - **The target is NOT met.** The final code's candidate runs at `pinned-burn-2x` on
+      N2 were 8.72 to 10.19 ms: 3.7 to 5.2 ms over 5.0 in every run. Even at C10's own
+      rate, with the gateway at 12-13% of an N2 core, c2 was 5.38 to 6.73 ms. So, by these
+      runs (an estimate, not measured), meeting the target at `pinned-burn-2x` would need
+      the gateway's CPU per chunk cut by about half again. What is left in the candidate's
+      profile at 2x (py-spy self time, the two N2 jobs): sending to the client 25-26%, the
+      event loop's C code 25-27%, the SSE parse and rewrite 14-15%, httpcore and h11 about
+      14%, the stream relay and asyncio hand-offs about 14%. The first two hold the
+      socket writes and reads, which no Python change removes.
+    - **What the runner cannot show.** The box is a Neoverse N1 (t4g.medium), slower per
+      core than N2, and its gateway shares 2 vCPUs with the pool manager, billing, web,
+      Prometheus, Grafana and the host agents; the harness stands in for those with a 25%
+      CPU burner only. Its network to the pod is the internet (33-53 ms round trips), not
+      loopback with a fixed 34 ms. How much of the runner's gain the box gets, and whether
+      its c2 or (b) gap will be within 10 ms, is not known. No mock rehearsal at C10's
+      shape exists on the box (the profile's results, section 9).
+    - **What this record is not.** It is no prediction that the next paid 8B session
+      passes C10. That session is judged by C10's own rules, (b) and c2, and a miss is a
+      FAIL. The FAIL of C10 and C18 on 24324b4 stands.
 
 The questions as first asked:
 
