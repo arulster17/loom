@@ -1731,8 +1731,10 @@ decision 11.
     question named it) makes `teardown-money` a step to run right after the last session.
 18. **Recorded 2026-12-10: the gateway fix named for C10's measured cause.** A record,
     not a user decision: answers 13 to 15 ask that the next 8B session run on a release
-    whose fix for the measured cause is named before the run. This names it. Merging it
-    and building the release still need the user's yes (15).
+    whose fix for the measured cause is named before the run. This names it. When this
+    was written, merging it and building the release still needed the user's yes (15).
+    Since: both were done on 2026-12-10 with the user's standing answers of about 10:48Z
+    (merged as a0f7154, `images` run 48535970988; "Since (2026-12-10)" below).
     - **The measured cause.** On release 24324b4 (2026-12-09) C10 missed rule (b): the
       gateway path spent 11.1-12.2 ms more than the direct path outside the pod round trip
       at the mean, in every pair (14). A CI profile of the gateway under C10's load shape
@@ -1794,9 +1796,11 @@ decision 11.
       core than N2, and its gateway shares 2 vCPUs with the pool manager, billing, web,
       Prometheus, Grafana and the host agents; the harness stands in for those with a 25%
       CPU burner only. Its network to the pod is the internet (33-53 ms round trips), not
-      loopback with a fixed 34 ms. How much of the runner's gain the box gets, and whether
-      its c2 or (b) gap will be within 10 ms, is not known. No mock rehearsal at C10's
-      shape exists on the box (the profile's results, section 9).
+      loopback with a fixed 34 ms. How much of the runner's gain the box gets is not known
+      (there is no box number for 24324b4's code). Whether its c2 or (b) gap would be
+      within 10 ms was not known when this was written: no mock rehearsal at C10's shape
+      existed on the box then (the profile's results, section 9). Since, one has run, and
+      both were over 10 ms ("Since (2026-12-10)" below).
     - **What this record is not.** It is no prediction that the next paid 8B session
       passes C10. That session is judged by C10's own rules, (b) and c2, and a miss is a
       FAIL. The FAIL of C10 and C18 on 24324b4 stands.

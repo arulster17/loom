@@ -383,8 +383,12 @@ report's note). C10's labels: (a) and (c) "not measured: no Lab comparison (erro
 1%)"; (b) and c2 "recorded, not gated". None of the four is a pass. The mock pod ran the
 8B's C10 shape on the box's own CPU, with no internet round trip; it is not vLLM.
 
-**The 10 ms forms.** The user's rule for the day (about 10:48Z, below) asks for the
-rehearsal's (b) form and c2 form at or under 10 ms before a paid 8B. Both were over:
+**The 10 ms forms.** The user's rule for the day (about 10:48Z, below) asks for "the
+rehearsal's numbers" at or under 10 ms before a paid 8B. The operator reads those numbers
+as the rehearsal's (b) form and c2 form, the two named in the stop for PR #113 the user
+chose on 2026-12-09 (`docs/PLAN.md`, row "After the failed 8B on 24324b4 (2026-12-09)",
+(15), as the session's notes record it).
+Both were over:
 
 | Form | Gateway path | Direct path | Difference | The rule's 10 ms |
 |---|---|---|---|---|
@@ -395,7 +399,8 @@ The pair is also not like-for-like by the paid rule: the direct client's loop la
 9.469 ms is more than the gateway client's 7.981 ms + 1 ms. That lean makes (b) easier for
 the gateway path. The prompt-cache share was 0.0042 on both paths. c2 pooled (information
 only): gateway p50 8.743, p95 21.343, p99 44.83 ms; direct p50 1.454, p95 5.18, p99 11.317
-ms. The operator's `rehearsal-forms.py` exited 2 ("missing or invalid: NO paid run"): on
+ms. The operator's `rehearsal-forms.py` exited 2 ("RESULT: exit 2 (missing or invalid): NO
+paid run."): on
 the strict reading the pair is invalid, and both forms are over 10.0 ms in any case.
 
 CPU, % of a core (mean / max over 42 samples per repetition; none at its limit):
@@ -424,7 +429,7 @@ numbers.
 Exact text; times are when the operator read them.
 
 - About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
-  the operator's note):
+  the user's note):
   - "Yes: merge #123 when CI is green and the fresh review has no finding open."
   - "Yes: the images build from main after that merge. List the PRs it carries in your
     report."
@@ -436,8 +441,11 @@ Exact text; times are when the operator read them.
 
   Used: the merge of #123, `images`, the deploy, the operator files and the rehearsal. Not
   used: the new pod CA (none made; the paid 8B did not start). The 10 ms condition was not
-  met, so no paid run. The operator's reading: the answers ended when the user came back
-  (about 16:30Z), so they authorise nothing new.
+  met, so no paid run. The operator's reading: once the user was back (at the PC from
+  about 16:30Z), the answers authorise nothing new; the steps they already named, the
+  rehearsal (17:11:42Z-17:24:19Z) and its 10 ms condition (the NO-GO at 17:27:07Z), went
+  on after that, and nothing outside them. The user, back, at about 16:42:59Z: "revoked.
+  anything else blocking the 8b run".
 - About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
   the merge. Record them and merge once CI is green". The operator's reading of its scope:
   for #123 only; findings about code, tests or behaviour still block.
@@ -583,9 +591,10 @@ ms, above). Open drafts, measurement only: #108 (the harness), #118, #119 and #1
 
 Under "Re-runs after a FAIL" (CLAUDE.md) the next 8B session needs: a new release that
 changes the product for the measured cause, named before the run (each merge and the
-`images` build need the user's own yes), with the pod-side logging the user chose; its own
-rehearsal (if #113 is merged, the user's stop above applies to that rehearsal's (b) and
-c2 numbers); new operator files for that
+`images` build need the user's own yes; merges: "Merging into `main`" in CLAUDE.md, since
+2026-12-09), with the pod-side logging the user chose; its own rehearsal (#113 is merged,
+so the user's stop above applies to that rehearsal's (b) and c2 numbers); new operator
+files for that
 release (the run sheet and helpers are pinned to 24324b4); a new pod CA made no earlier
 than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-09`, and C19 fails when the
 issuer names before and after the switch are equal); the user's go for the paid session;
