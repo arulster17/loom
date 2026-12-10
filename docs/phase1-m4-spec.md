@@ -20,8 +20,9 @@ answers 16 and 17 came after the 24324b4 run, whose FAIL stands). On 2026-12-10 
 a0f7154 (PR #123, the fix §9 answer 18 names, with #111, #110, #109, #113, #92 and #102,
 the poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passed by
 the driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit
-(the stop the user chose for PR #113 on 2026-12-09; the user's rule of about 10:48Z made it
-no paid run), so no paid 8B ran on it: no 8B gate result exists for a0f7154 (no M4 spend;
+(the stop the user chose for PR #113 on 2026-12-09; the operator's reading: the user's rule
+of about 10:48Z also made it no paid run), so no paid 8B ran on it: no 8B gate result exists
+for a0f7154 (no M4 spend;
 [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
@@ -751,9 +752,10 @@ CPU before a paid session. Since 2026-12-09:
   gated": a rehearsal label never says pass for a check it did not make (PR #92). Whether
   the rehearsal's own verdict should gate them at the paid limits is the user's decision,
   not made here. What the forms do to the paid 8B is set outside this spec, by the user:
-  the stop chosen for PR #113 on 2026-12-09 (a (b) or c2 form over its paid 10 ms limit
-  stops the paid 8B until the user has seen the numbers; [PLAN.md](PLAN.md), Decisions,
-  "After the failed 8B on 24324b4 (2026-12-09)", (15)) and, for 2026-12-10, the user's
+  the stop chosen for PR #113 on 2026-12-09 (with a (b) or c2 form over its paid 10 ms
+  limit the paid 8B does not start: the operator stops, shows the user the numbers and
+  asks; [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)", that
+  row's item (15), PR #113, not this spec's §9 answer 15) and, for 2026-12-10, the user's
   rule of about 10:48Z (over 10 ms, no paid run; row "M4 on release a0f7154
   (2026-12-10)"). (a) and (c) need the Lab: "not measured". With the forms: which attempt they come
   from (`attempt`, from 0), its verdict and invalid reasons; each repetition's loop-lag

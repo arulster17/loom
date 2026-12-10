@@ -14,7 +14,8 @@ Since, on 2026-12-10: release a0f7154 (PR #123, the gateway fix named for C10's 
 miss) was built and deployed in mode m3, its release log scan passed, and its free
 rehearsal passed by the driver, but the rehearsal's (b) form was 14.502 ms and its c2 form
 16.163 ms, over C10's paid 10 ms limit (the stop the user chose for PR #113 on
-2026-12-09; the user's rule of about 10:48Z made it no paid run), so **no paid 8B ran on
+2026-12-09; the operator's reading: the user's rule of about 10:48Z also made it no paid
+run), so **no paid 8B ran on
 a0f7154**. No 8B gate result exists for a0f7154, and nothing recorded for it is a pass of
 an M4 gate. No M4 spend up to the NO-GO; M4 to date is unchanged. Section "Release a0f7154
 (2026-12-10)".
@@ -34,7 +35,9 @@ operator's folder `m4ops/m4-24324b4/evidence/` on the PC: `rehearsal-1/`, `8b-1/
 700f4245...b5caf874, `m4-start.json` bef980cc...fc916491. Every number below is from those
 files, except those about 2026-12-10 (release a0f7154): they are from the operator's folder
 `m4ops/m4-a0f7154/evidence/` (section "Release a0f7154 (2026-12-10)", with its report's
-sha256), and the merge and run times from GitHub. "Not measured" means nobody saw it.
+sha256), and the merge and run times from GitHub, except some of the user's words of that
+day and their times, which that section says come from the operator's session notes.
+"Not measured" means nobody saw it.
 
 ## Stages on release 24324b4
 
@@ -317,8 +320,14 @@ on 2026-12-10 up to the NO-GO, and M4 to date is unchanged: $2.4662 by the drive
 settled).
 
 Evidence: the operator's folder `m4ops/m4-a0f7154/evidence/` on the PC: `deploy-1/`,
-`scan-1/`, `rehearsal-1/`, `8b-1/gonogo-result.txt` and the user's words with their times
-(`user-c0.txt`, `user-g13f.txt`). Report `m4-rehearse.json` sha256 2cc89a96...93c905a6.
+`scan-1/`, `rehearsal-1/`, `8b-1/gonogo-result.txt` and some of the user's words with their
+times (`user-c0.txt`: about 10:55:07Z and 16:46:09Z; `user-g13f.txt`: about 16:30:40Z;
+`scan-1/notes.txt`: about 16:42:59Z; `8b-1/gonogo-result.txt`: the 10 ms answer of about
+10:48Z). The user's other words of the day and their times are not in that folder or on
+GitHub: they come from the operator's session notes on the PC (its memory note
+`standing-answers-2026-12-10.md` and its handoff `.claude/m4-8b-handoff-9.md`), as the list
+"The user's words on 2026-12-10" says for each.
+Report `m4-rehearse.json` sha256 2cc89a96...93c905a6.
 
 **The release.** `main` a0f71542c4c7eebc3eb137ea244796bf676a2cd7, the merge commit of PR
 #123 (2026-12-10T11:29:33Z). `images` run 48535970988, dispatched from `main` at 11:29:56Z,
@@ -370,10 +379,12 @@ but run only in tests or in the dev stack's M1 and M2 suites: #99 and #121 (the 
 port helper), #106 (the tests' garbage-collection plugins), and #121 and #122 (the M1 and
 M2 acceptance suites, whose changed parts M4 does not call). #98 changes how `images` fetches the pod
 proxy bundle's wheels (with retries), not the bundle, which is still checked against
-`config/serving-artifacts.lock`. About M4's spec, its prerequisites (B4, B7 and B20 of P1)
-or its record: #85, #87, #88, #91 and #112. #87 and #88 change docs only; #85, #91 and
-#112 change docs and the records-honesty test
-(`services/devstack/tests/test_devstack_records_honest.py`).
+`config/serving-artifacts.lock`. M4's spec, its prerequisites (B4, B7 and B20 of P1) or
+its record are the subject of #85, #87, #88, #91 and #112. #87 and #88 change docs
+only; #85, #91 and #112 change docs and the records-honesty test
+(`services/devstack/tests/test_devstack_records_honest.py`). #121 also edits M4's spec, in
+two passages that say where CI runs the local rehearsal (leg `m4-rehearsal` of job
+`acceptance-suite`).
 
 | Stage | When (UTC) | Result | Cost |
 |---|---|---|---|
@@ -470,7 +481,10 @@ numbers.
 
 Exact text; times are when the operator read them. This list holds the user's words about
 M4 and the release. Not in it: the user's yes for this record's PR (#135), at about
-17:45Z, "i approve that merge if it has green CI".
+17:45Z, "i approve that merge if it has green CI" (source: the operator's memory note
+`standing-answers-2026-12-10.md`). Sources: the files named for each item below; where an
+item names no file, its words and time are in that memory note only, not in the evidence
+folder or on GitHub.
 
 - Just before the answers of about 10:48Z, a message the operator read from a screenshot
   of text and took as the user's (no time of its own was recorded): "Skip the long
@@ -478,7 +492,8 @@ M4 and the release. Not in it: the user's yes for this record's PR (#135), at ab
   merge yes. Then ask me for the images yes." The standing answers of about 10:48Z, next,
   hold the yes for #123's merge and the yes for the `images` build.
 - About 10:48Z, standing answers for the time the user was away (about 5 to 6 hours, by
-  the user's note):
+  the user's note). The fourth answer, the 10 ms one, is also in `8b-1/gonogo-result.txt`;
+  the others, the time and the 5 to 6 hours only in the memory note:
   - "Yes: merge #123 when CI is green and the fresh review has no finding open."
   - "Yes: the images build from main after that merge. List the PRs it carries in your
     report."
@@ -497,16 +512,17 @@ M4 and the release. Not in it: the user's yes for this record's PR (#135), at ab
   the key; sends at 16:30:58Z and 16:31:34Z, PASS at 16:37Z); and, of the steps the
   answers name, the rehearsal (17:11:42Z-17:24:19Z) and the check of its numbers against
   10 ms (the NO-GO at 17:27:07Z). The user, back, at about 16:42:59Z: "revoked. anything
-  else blocking the 8b run". The over-10-ms clause, "continue the gateway fix work in the
-  test rig, merge nothing", was not acted on: no gateway work started after the NO-GO
-  (the gateway drafts' last commits are from before it) and nothing was merged into
-  `main` after a0f7154. The operator's reading of why the NO-GO still followed the
+  else blocking the 8b run" (`scan-1/notes.txt`). The over-10-ms clause, "continue the
+  gateway fix work in the test rig, merge nothing", was not acted on: no gateway work
+  started after the NO-GO (the gateway drafts' last commits are from before it) and
+  nothing was merged into `main` after a0f7154. The operator's reading of why the NO-GO still followed the
   10:48Z words, after the user was back: what lapsed is what the answers allow; a limit
-  they set ("no paid run" over 10 ms) still holds until the user lifts it, and the stop
-  the user chose for PR #113 on 2026-12-09 stops the paid 8B in any case until the user
-  has seen the numbers. The operator's reading of the clause's own permission ("continue
-  the gateway fix work in the test rig") is that it lapsed with the rest, so it does not
-  choose way (1) below in advance, though (1) is the same kind of work.
+  they set ("no paid run" over 10 ms) still holds until the user lifts it, and under the
+  stop the user chose for PR #113 on 2026-12-09 the paid 8B does not start in any case:
+  the operator stops, shows the user the numbers and asks. The operator's reading of the
+  clause's own permission ("continue the gateway fix work in the test rig") is that it
+  lapsed with the rest, so it does not choose way (1) below in advance, though (1) is the
+  same kind of work.
 - About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
   the merge. Record them and merge once CI is green". The operator's reading of its scope:
   for #123 only; findings about code, tests or behaviour still block.
@@ -514,13 +530,15 @@ M4 and the release. Not in it: the user's yes for this record's PR (#135), at ab
   the RunPod serving account. Auto-pay is off, auto-reload is off, and there has been no
   top-up since the $50 funding on 2026-12-04. Use this for the 8B's C0."; and at about
   16:46:09Z, after the operator asked whether anything had changed, "i reconfirm the auto
-  pay/reload off and no top up." That session did not start. The operator's rule: a later
-  paid session needs a fresh confirmation, given in that session's own conversation.
-- At about 16:30:40Z: "yes for 2. did the key work". Question 2, asked at about 11:47Z and
-  again at about 11:57Z: may the operator's read of the RunPod console's network-volumes
+  pay/reload off and no top up." Both are in `user-c0.txt`. That session did not start.
+  The operator's rule: a later paid session needs a fresh confirmation, given in that
+  session's own conversation.
+- At about 16:30:40Z: "yes for 2. did the key work" (`user-g13f.txt`). Question 2, asked
+  at about 11:47Z and again at about 11:57Z: may the operator's read of the RunPod console's network-volumes
   page in the user's Chrome count for C18's volume check? It was asked without naming one
   session; if in doubt for a later session, the operator asks again.
-- At about 17:35Z, after the numbers: "whyd we pick 10ms. can we fix this". The operator
+- At about 17:35Z, after the numbers: "whyd we pick 10ms. can we fix this" (words and
+  time in the handoff `.claude/m4-8b-handoff-9.md` only, not in the memory note). The operator
   answered that 10 ms is the plan's own gateway promise ([PLAN.md](PLAN.md), Stack table:
   "p50 overhead well under 10 ms. Revisit Go if the overhead test fails"), used by C11,
   C10's rule (b), c2 and the rehearsal rule, and named three ways forward: (1) more gateway
