@@ -4,6 +4,22 @@ on:
     branches: [main]
   pull_request:
 
+# Cancel a pull request's superseded run. Who needs it: every open PR and the operator,
+# because overlapping runs queue each other. Measured on the 40 completed ci runs
+# 48438577059 to 48644974678 (all 2026-12-10): 12 were superseded while still running
+# and used 856 of 2,989 runner-minutes (29%); the account never ran more than 20 jobs at
+# once (its concurrent-job limit, inferred), so runs took up to 27.4 min against a
+# 16.0 min median. One group per pull request, keyed by its number (never the branch
+# name, which two PRs can share), so a newer run of that PR cancels the older one and
+# runs of different PRs never share a group. A push to `main` is never cancelled and
+# never cancels anything: its group is its own commit SHA, and `cancel-in-progress` is
+# false for it. The `ci-` prefix keeps these groups apart from other workflows' (groups
+# are repository-wide). The `if: always()` steps and job `acceptance` still run in a
+# cancelled run, so part of a superseded run's minutes is still spent (not measured).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   bench:
     runs-on: ubuntu-latest
