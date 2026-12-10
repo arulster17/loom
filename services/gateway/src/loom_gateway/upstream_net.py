@@ -31,6 +31,15 @@ What it keeps (httpcore's contract with a backend, and what the gateway relies o
 - `get_extra_info`: `socket` (the TCP socket: min_rtt, the local port, the dead-peer
   options), `ssl_object` (httpcore's ALPN check), `client_addr`, `server_addr` and
   `is_readable` (httpcore's check that the pod closed a pooled connection).
+- a loop turn at least every `READ_TURN_BYTES` read: a read of data already received
+  returns at once, but once the reads since the reader last gave up the loop would pass
+  64 KiB, the read takes one turn first. anyio took a turn for each socket read of at
+  most 64 KiB, and the stream cut relies on that bound (contracts §9 "Stream reading",
+  "The cut": one turn of the loop lets the stream's writer send a burst from one network
+  read). Without it, a reader could work through everything buffered (up to
+  `READ_HIGH_WATER` plus one delivery) with no turn, and a client that reads could be cut
+  `client_too_slow` after a loop stall. Small reads (the SSE events of a normal stream)
+  never take the turn.
 - reading pauses while more than `READ_HIGH_WATER` bytes wait unread, so a reader that
   stops reading leaves the rest in the kernel instead of the gateway's memory. The pause
   is the TCP transport's, under TLS, never the TLS transport's: uvloop's SSL protocol,
@@ -66,6 +75,9 @@ from httpcore._utils import is_socket_readable
 # which it starts again (httpcore reads up to 64 KiB at a time).
 READ_HIGH_WATER = 256 * 1024
 READ_LOW_WATER = READ_HIGH_WATER // 2
+# The most bytes a reader takes from the buffer between two turns of the loop (anyio's
+# socket read size, with a turn per read; see the module docstring).
+READ_TURN_BYTES = 64 * 1024
 
 
 class _Conn(asyncio.Protocol):
@@ -82,6 +94,7 @@ class _Conn(asyncio.Protocol):
         self.lost = False
         self.error: BaseException | None = None
         self.reading_paused = False
+        self.taken_since_turn = 0  # bytes read since the reader last gave up the loop
         self.writing_paused = False
         self.waiter: asyncio.Future[None] | None = None  # the read waiting for data
         self.deadline: float | None = None  # when that read times out (loop time)
@@ -177,10 +190,21 @@ class _Conn(asyncio.Protocol):
             chunks.clear()
             self.size = 0
         else:
-            joined = b"".join(chunks)
-            data, rest = joined[:max_bytes], joined[max_bytes:]
-            self.chunks = [rest]
-            self.size = len(rest)
+            # Only the chunks the read needs (the rest stay as they are).
+            parts: list[bytes] = []
+            need = max_bytes
+            while need:
+                first = chunks[0]
+                if len(first) <= need:
+                    parts.append(first)
+                    del chunks[0]
+                    need -= len(first)
+                else:
+                    parts.append(first[:need])
+                    chunks[0] = first[need:]
+                    need = 0
+            data = parts[0] if len(parts) == 1 else b"".join(parts)
+            self.size -= max_bytes
         if self.reading_paused and self.size <= READ_LOW_WATER and not self.lost:
             self.reading_paused = False
             if self.raw is not None:
@@ -208,9 +232,15 @@ class LoopStream(AsyncNetworkStream):
             finally:
                 c.waiter = None
                 c.deadline = None
+                c.taken_since_turn = 0
             if not c.size:
                 return self._ended()
-        return c.take(max_bytes)
+        elif c.taken_since_turn and c.taken_since_turn + min(c.size, max_bytes) > READ_TURN_BYTES:
+            await asyncio.sleep(0)  # the turn anyio took per socket read (module docstring)
+            c.taken_since_turn = 0
+        data = c.take(max_bytes)
+        c.taken_since_turn += len(data)
+        return data
 
     def _ended(self) -> bytes:
         error = self._conn.error
@@ -343,4 +373,4 @@ class LoopBackend(AsyncNetworkBackend):
         await asyncio.sleep(seconds)
 
 
-__all__ = ["READ_HIGH_WATER", "READ_LOW_WATER", "LoopBackend", "LoopStream"]
+__all__ = ["READ_HIGH_WATER", "READ_LOW_WATER", "READ_TURN_BYTES", "LoopBackend", "LoopStream"]

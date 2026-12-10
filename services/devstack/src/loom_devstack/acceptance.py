@@ -505,6 +505,13 @@ def poolmgr_ticks(stack: Stack) -> int:
     return reconcile_ticks(text)
 
 
+def poolmgr_started(stack: Stack) -> str:
+    """The manager container's id and start time: both change when the manager restarts
+    (`loom-poolmgr run` is the container's process; when it exits, the container stops)."""
+    cid = container(stack, POOLMGR)
+    return docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", cid, timeout=30).strip()
+
+
 def poolmgr_applied(stack: Stack, r: redis.Redis, *args: str, deadline: float | None = None) -> str:
     """`loom-poolmgr <args>` for a queued command (`QUEUED_COMMANDS`), returning only once
     the manager has applied it; returns the CLI's output.
@@ -517,7 +524,17 @@ def poolmgr_applied(stack: Stack, r: redis.Redis, *args: str, deadline: float | 
     only once a tick has popped this one; and its tick count rises when a tick ends, after
     its admin commands. Ticks never overlap. So once the queue was seen empty, the first
     tick to end after a count read then is the one that popped the command, or a later
-    one: when the count has risen past that read, the command was applied.
+    one: when the count has risen past that read, the command was applied. That read
+    usually comes after the popping tick has ended, so the wait is up to two ticks.
+
+    A restarted manager counts from 0 and has lost a command its predecessor popped but
+    had not applied, so a restart fails this: a count below the read at once, and a
+    change of the manager container's id or start time (`poolmgr_started`, read before
+    the push and again at the end) when the new count has already passed the read.
+
+    Not caught: a tick that raises while applying the command (a Redis error in a `stop`,
+    say) still ends and raises the count, and the manager logs the failure ("reconcile
+    tick failed") but exports no metric of it, so this returns as if it was applied.
 
     Raises AcceptanceError when the command is still queued, or no tick has ended, by
     `deadline` (monotonic; default `ADMIN_APPLY_TIMEOUT_S` from now): never a pass."""
@@ -525,6 +542,7 @@ def poolmgr_applied(stack: Stack, r: redis.Redis, *args: str, deadline: float | 
         raise ValueError(f"not a queued admin command: {args!r}")
     end = time.monotonic() + ADMIN_APPLY_TIMEOUT_S if deadline is None else deadline
     what = "loom-poolmgr " + " ".join(args)
+    started = poolmgr_started(stack)
     out = poolmgr(stack, *args)
     while True:
         queued: int = r.llen(ADMIN_QUEUE)  # type: ignore[assignment]
@@ -534,10 +552,24 @@ def poolmgr_applied(stack: Stack, r: redis.Redis, *args: str, deadline: float | 
             raise AcceptanceError(f"{what}: {queued} command(s) still queued (no manager tick)")
         time.sleep(0.2)
     seen = poolmgr_ticks(stack)
-    while poolmgr_ticks(stack) <= seen:
+    while True:
+        ticks = poolmgr_ticks(stack)
+        if ticks < seen:
+            raise AcceptanceError(
+                f"{what}: the manager restarted while the command was being applied"
+                f" (tick count {ticks} after {seen})"
+            )
+        if ticks > seen:
+            break
         if time.monotonic() >= end:
             raise AcceptanceError(f"{what}: popped, but no manager tick ended after it")
         time.sleep(0.2)
+    now_started = poolmgr_started(stack)
+    if now_started != started:
+        raise AcceptanceError(
+            f"{what}: the manager restarted while the command was being applied"
+            f" (container {started!r}, now {now_started!r})"
+        )
     return out
 
 

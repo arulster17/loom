@@ -6,7 +6,10 @@ event loop's own transports, in place of httpcore's anyio default).
   earlier reads did (the per-read rule anyio's `fail_after` enforced); `max_bytes`
   holds; received bytes come before the end; a connection lost with an error raises
   `ReadError` around it, which `upstream_error.describe` still reads (a TLS alert is a
-  trust failure); reading pauses above the high-water mark and resumes below the low one.
+  trust failure); reading pauses above the high-water mark and resumes below the low one;
+  reads of buffered data give up the loop at least every `READ_TURN_BYTES` (as anyio's
+  64 KiB socket reads did; the stream cut relies on it), and a small read takes no turn;
+  a read across buffered chunks returns the same bytes as one joined buffer.
 - Writes: to the transport; a full transport is waited for within the write timeout
   (`WriteTimeout`); a lost connection is a `WriteError`.
 - Close cancels the timer and closes the TCP transport.
@@ -18,7 +21,8 @@ event loop's own transports, in place of httpcore's anyio default).
   connect; an untrusted pod certificate (`verify_failed`, trust); a pod that refuses the
   client certificate (the request fails, nothing reaches the engine); a reader that
   stops reading: the connection's buffer stays bounded, then every byte arrives, the
-  sender's TCP end (no close_notify) included.
+  sender's TCP end (no close_notify) included, with a loop turn at least every
+  `READ_TURN_BYTES` read.
 - The gateway's own upstream pool runs on this backend.
 - Cuts, certificate reload and the rest through the whole gateway, on both loops:
   test_gateway_upstream_cuts.py and tests/uvloop/test_gateway_uvloop_stack.py.
@@ -50,6 +54,7 @@ from gateway_testkit import (
     SERVER_NAME,
     Certs,
     FakeEngine,
+    ReadsPerTurn,
     mtls_server_config,
     serve,
 )
@@ -59,6 +64,7 @@ from loom_gateway.upstream_error import describe
 from loom_gateway.upstream_net import (
     READ_HIGH_WATER,
     READ_LOW_WATER,
+    READ_TURN_BYTES,
     LoopBackend,
     LoopStream,
     _Conn,
@@ -327,6 +333,74 @@ async def test_reading_pauses_above_high_water_and_resumes_below_low_water() -> 
         read += len(await r.stream.read(65536))
     assert read == READ_HIGH_WATER + 2
     assert r.transport.resumed == 1
+
+
+async def test_a_small_buffered_read_takes_no_loop_turn() -> None:
+    """The saving this backend exists for: data already received is returned with no
+    turn of the loop, read after read, while the total stays within READ_TURN_BYTES."""
+    r = rig()
+    with ReadsPerTurn() as meter:
+        r.conn.data_received(b"x" * 600)
+        first = meter.turns
+        for _ in range(100):  # 100 SSE-sized reads, 60 KB in all
+            r.conn.data_received(b"y" * 600)
+            assert len(await r.stream.read(65536)) in (600, 1200)
+        assert meter.turns == first
+
+
+@pytest.mark.parametrize("max_bytes", [65536, 4096, 1000])
+async def test_buffered_reads_give_up_the_loop_every_read_turn_bytes(max_bytes: int) -> None:
+    """A reader that works through a full buffer (here 1 MiB in deliveries of mixed
+    sizes) takes a loop turn before the reads since its last turn would pass
+    READ_TURN_BYTES, as anyio's turn per 64 KiB socket read did: so one turn of the
+    loop never lets a stream's reader queue more than that for its writer (contracts §9
+    "Stream reading", "The cut")."""
+    r = rig()
+    sizes = [1, 700, 16 * 1024, 100_000, 3, 65536, 250_000]
+    sent = bytearray()
+    i = 0
+    while len(sent) < 1024 * 1024:
+        part = bytes([i % 251]) * sizes[i % len(sizes)]
+        sent += part
+        r.conn.data_received(part)
+        i += 1
+    got = bytearray()
+    with ReadsPerTurn() as meter:
+        while r.conn.size:
+            data = await r.stream.read(max_bytes)
+            assert 0 < len(data) <= max_bytes
+            meter.add(len(data))
+            got += data
+    assert bytes(got) == bytes(sent)
+    assert 0 < meter.most <= READ_TURN_BYTES, meter.most
+    assert meter.turns >= len(sent) // READ_TURN_BYTES
+
+
+def _reference_reads(parts: list[bytes], sizes: list[int]) -> list[bytes]:
+    joined, out = b"".join(parts), []
+    for n in sizes:
+        out.append(joined[:n])
+        joined = joined[n:]
+    return out
+
+
+async def test_a_read_across_chunks_returns_the_joined_bytes() -> None:
+    """take() joins only the chunks a read needs; what it returns is what slicing the
+    whole buffer would give, for every split of chunks and read sizes tried."""
+    parts = [bytes([i % 256]) * n for i, n in enumerate([5, 1, 64, 7, 300, 2, 2, 1000, 9])]
+    total = sum(map(len, parts))
+    for sizes in ([1] * total, [3, 5, 64, 1, 7, 300, 2000], [6, 6, 70, 299, 1000, 9], [total]):
+        r = rig()
+        for p in parts:
+            r.conn.data_received(p)
+        reads = []
+        for n in sizes:
+            if not r.conn.size:
+                break
+            reads.append(await r.stream.read(n))
+            assert sum(map(len, r.conn.chunks)) == r.conn.size
+        assert reads == _reference_reads(parts, sizes)[: len(reads)]
+        assert b"".join(reads) == b"".join(parts) and r.conn.size == 0
 
 
 # ------------------------------------------------------------------ writes and close
@@ -702,6 +776,7 @@ async def _paused_reads(certs: Certs, monkeypatch: pytest.MonkeyPatch) -> dict[s
             paused.set()
 
     monkeypatch.setattr(_Conn, "data_received", watched)
+    meter = ReadsPerTurn()
     with _Sender(certs) as sender:
         async with asyncio.timeout(BOUND_S):
             tcp = await LoopBackend().connect_tcp("127.0.0.1", sender.port, timeout=BOUND_S)
@@ -712,14 +787,17 @@ async def _paused_reads(certs: Certs, monkeypatch: pytest.MonkeyPatch) -> dict[s
             await paused.wait()  # nothing read yet: the buffer passed the mark
             at_pause = stream._conn.size
             got = bytearray()
-            while chunk := await stream.read(65536, timeout=BOUND_S):
-                got += chunk
+            with meter:
+                while chunk := await stream.read(65536, timeout=BOUND_S):
+                    meter.add(len(chunk))
+                    got += chunk
             await stream.aclose()
     return {
         "at_pause": at_pause,
         "peak": peak,
         "all_bytes": bytes(got) == _pattern(PAUSE_TOTAL),
         "received": len(got),
+        "most_per_turn": meter.most,
         "sender_errors": sender.errors,
     }
 
@@ -731,6 +809,9 @@ def _check_paused_reads(r: dict[str, Any]) -> None:
     # buffer; resumed as it read: every byte arrived, in order.
     assert r["peak"] <= PAUSE_BOUND, r
     assert r["received"] == PAUSE_TOTAL and r["all_bytes"], r
+    # The reader started on a buffer of more than READ_HIGH_WATER and still gave up the
+    # loop at least every READ_TURN_BYTES.
+    assert 0 < r["most_per_turn"] <= READ_TURN_BYTES, r
 
 
 async def test_a_reader_that_stops_reading_bounds_the_buffer_on_a_real_connection(

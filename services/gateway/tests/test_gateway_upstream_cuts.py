@@ -10,7 +10,11 @@ request with the role chunk and `tok1`..`tok3` (usage on every chunk, as vLLM wi
   without closing TLS; uvicorn's own close, with close_notify, is the fake engine's
   `drop_after` in test_gateway_billing.py);
 - `rst`: resets the connection (SO_LINGER 0);
-- `stall`: sends nothing more and keeps the connection open.
+- `stall`: sends nothing more and keeps the connection open;
+- `burst`: no cut: sends the whole answer at once (`BURST_TOKENS` tokens of
+  `BURST_TEXT` characters each, the final chunk, `[DONE]` and the body's end), more
+  than the stream backlog limit plus what the gateway's connection buffers before it
+  pauses reading.
 
 The cut comes only once the client has read `tok3`, so every token reached the gateway
 before it (a reset may drop bytes still in flight; here none are). A second replica,
@@ -26,13 +30,21 @@ before upstream_net), which must give the same result:
 - a cut before the first event (headers only): retried on e2, which answers in full,
   billed `ok` once;
 - a stall after tokens: cut at the request deadline (`request_timeout_s` 1) as
-  `upstream_lost`, billed the 3 tokens, and the gateway closes the pod connection.
+  `upstream_lost`, billed the 3 tokens, and the gateway closes the pod connection;
+- a burst to a client that reads (loop backend): the gateway's first read of the pod's
+  answer is held until its connection has paused reading (more than READ_HIGH_WATER
+  buffered, the rest in the kernel), as a loop stall would hold it. The client still
+  gets every token and `[DONE]`, no `client_too_slow` cut, billed `ok`; and the reader
+  never takes more than READ_TURN_BYTES of the pod's bytes within one loop turn
+  (contracts §9 "Stream reading", "The cut": one turn lets the writer send a burst from
+  one network read, the bound anyio's 64 KiB reads gave).
 
 tests/uvloop/test_gateway_uvloop_stack.py runs these same tests on uvloop.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import socket
@@ -46,10 +58,17 @@ from typing import Any
 import httpcore
 import httpx
 import pytest
-from gateway_testkit import POD_TOKEN, Certs, replica, set_ready
+from gateway_testkit import POD_TOKEN, Certs, ReadsPerTurn, replica, set_ready
 
 from loom_gateway import routing
-from loom_gateway.upstream_net import LoopBackend
+from loom_gateway.settings import GatewaySettings
+from loom_gateway.upstream_net import (
+    READ_HIGH_WATER,
+    READ_TURN_BYTES,
+    LoopBackend,
+    LoopStream,
+    _Conn,
+)
 from loom_platform.pricing import Price, cost_micros
 
 pytestmark = [pytest.mark.postgres, pytest.mark.redis]
@@ -59,6 +78,8 @@ QWEN = Price(77_000, 77_000, 368_000)  # test_gateway_billing.QWEN: the 8B's pri
 PROMPT_TOKENS = 11
 BOUND_S = 20.0  # failure bound for the pod's waits, never a timing check
 BACKENDS = {"loop": LoopBackend, "anyio": httpcore.AnyIOBackend}
+BURST_TOKENS = 2000
+BURST_TEXT = 1000  # characters per token: the answer is about 2.4 MB
 
 
 class CutPod:
@@ -66,7 +87,7 @@ class CutPod:
     thread per connection; `requests` holds each request body it read."""
 
     def __init__(self, certs: Certs, how: str, tokens: int) -> None:
-        assert how in ("fin", "rst", "stall")
+        assert how in ("fin", "rst", "stall", "burst")
         self.how = how
         self.tokens = tokens
         self.ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=str(certs.ca))
@@ -155,14 +176,16 @@ class CutPod:
             b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
             b"transfer-encoding: chunked\r\n\r\n"
         ]
-        for i in range(self.tokens + 1 if self.tokens else 0):
-            delta = {"role": "assistant", "content": ""} if i == 0 else {"content": f"tok{i} "}
+
+        def event(i: int, delta: dict[str, Any], finish: str | None = None) -> None:
             chunk: dict[str, Any] = {
                 "id": rid,
                 "object": "chat.completion.chunk",
                 "created": 0,
                 "model": request["model"],
-                "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": None}],
+                "choices": [
+                    {"index": 0, "delta": delta, "logprobs": None, "finish_reason": finish}
+                ],
             }
             if continuous:
                 chunk["usage"] = {
@@ -170,8 +193,22 @@ class CutPod:
                     "completion_tokens": i,
                     "total_tokens": PROMPT_TOKENS + i,
                 }
-            event = b"data: " + json.dumps(chunk, separators=(",", ":")).encode() + b"\n\n"
-            out.append(f"{len(event):x}\r\n".encode() + event + b"\r\n")
+            data = b"data: " + json.dumps(chunk, separators=(",", ":")).encode() + b"\n\n"
+            out.append(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+
+        if self.how == "burst":
+            event(0, {"role": "assistant", "content": ""})
+            for i in range(1, BURST_TOKENS + 1):
+                event(i, {"content": burst_token(i)})
+            event(BURST_TOKENS, {}, finish="stop")
+            done = b"data: [DONE]\n\n"
+            out.append(f"{len(done):x}\r\n".encode() + done + b"\r\n0\r\n\r\n")
+            conn.sendall(b"".join(out))
+            self._wait_gateway_close(conn)
+            return
+        for i in range(self.tokens + 1 if self.tokens else 0):
+            delta = {"role": "assistant", "content": ""} if i == 0 else {"content": f"tok{i} "}
+            event(i, delta)
         conn.sendall(b"".join(out))
         if self.tokens:
             self.cut.wait(BOUND_S)
@@ -194,6 +231,10 @@ class CutPod:
         except OSError:  # ssl.SSLError included: a reset or an abort is a close too
             pass
         self.gateway_closed.set()
+
+
+def burst_token(i: int) -> str:
+    return f"{i:05d}".ljust(BURST_TEXT, "x")
 
 
 @contextlib.contextmanager
@@ -319,3 +360,50 @@ async def test_a_pod_that_stalls_mid_stream_is_cut_at_the_deadline(
         assert _backend_in_use(stack) is BACKENDS[backend]
         # The gateway closed the pod connection (so a real engine would abort).
         assert pod.gateway_closed.wait(BOUND_S)
+
+
+async def test_a_burst_to_a_client_that_reads_is_not_cut(
+    make_stack: Any, certs: Certs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = GatewaySettings.model_fields["stream_backlog_bytes"].default
+    pause_bound = READ_HIGH_WATER + 1024 * 1024  # test_gateway_upstream_net.PAUSE_BOUND
+    assert limit + pause_bound < BURST_TOKENS * BURST_TEXT
+    paused = asyncio.Event()
+    meter = ReadsPerTurn()
+    received, read = _Conn.data_received, LoopStream.read
+    held: set[int] = set()
+
+    def watched(self: _Conn, data: bytes) -> None:
+        received(self, data)
+        if self.reading_paused:
+            paused.set()
+
+    async def watched_read(self: LoopStream, max_bytes: int, timeout: float | None = None) -> bytes:  # noqa: ASYNC109
+        mine = self._raw.get_extra_info("peername")[1] == pod.port
+        if mine and id(self) not in held:
+            held.add(id(self))
+            await paused.wait()  # a stalled loop: the pod's answer piles up unread
+        data = await read(self, max_bytes, timeout)
+        if mine:
+            meter.add(len(data))
+        return data
+
+    with cut_pod(certs, "burst", tokens=0) as pod:
+        stack = await _stack(make_stack, monkeypatch, "loop", pod)
+        monkeypatch.setattr(_Conn, "data_received", watched)
+        monkeypatch.setattr(LoopStream, "read", watched_read)
+        t = await stack.tenant()
+        with meter:
+            status, objs = await _stream(stack, t.key, pod)
+        assert paused.is_set() and held
+        assert status == 200
+        assert not [o for o in objs if isinstance(o, dict) and "error" in o], objs[-2:]
+        assert _text(objs) == "".join(burst_token(i) for i in range(1, BURST_TOKENS + 1))
+        assert objs[-1] == "[DONE]"
+        [event] = await stack.wait_events(1)
+        assert event.status == "ok"
+        assert (event.prompt_tokens, event.completion_tokens) == (PROMPT_TOKENS, BURST_TOKENS)
+        assert len(pod.requests) == 1 and stack.engines["e2"].requests == []
+        assert await stack.reserved(t) == (0, 0)
+        assert meter.reads > 0
+        assert 0 < meter.most <= READ_TURN_BYTES, meter.most
