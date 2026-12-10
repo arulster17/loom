@@ -8,7 +8,8 @@ event loop's own transports, in place of httpcore's anyio default).
   `ReadError` around it, which `upstream_error.describe` still reads (a TLS alert is a
   trust failure); reading pauses above the high-water mark and resumes below the low one;
   reads of buffered data give up the loop at least every `READ_TURN_BYTES` (as anyio's
-  64 KiB socket reads did; the stream cut relies on it), and a small read takes no turn;
+  64 KiB socket reads did; the stream cut relies on it), and small reads take no turn
+  while the total read since the reader last gave up the loop stays within it;
   a read across buffered chunks returns the same bytes as one joined buffer.
 - Writes: to the transport; a full transport is waited for within the write timeout
   (`WriteTimeout`); a lost connection is a `WriteError`.

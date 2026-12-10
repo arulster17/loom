@@ -22,7 +22,16 @@ What it keeps (httpcore's contract with a backend, and what the gateway relies o
   per connection carries the deadline: a read only moves the deadline, and a timer that
   fires before the current deadline re-arms itself for it. The end of the stream reads
   `b""`; a connection lost with an error raises `ReadError` around it (a TLS alert from
-  the pod included).
+  the pod included). One difference from anyio's path, in the loop's SSL layer
+  (`_do_read__copied` in CPython 3.12's `asyncio/sslproto.py` and uvloop 0.23.0's
+  `sslproto.pyx`, whose `try` catches only the SSL "again" errors): when one pass of
+  that layer decrypts event records and then meets a fatal TLS alert (records that
+  arrived together, as after a loop stall), the alert's `SSLError` escapes before the
+  events are delivered, so they never reach the reader; the connection is lost with
+  that error and the read raises `ReadError` (`upstream_lost`). anyio delivered those
+  events first and raised on the next read. A pod's TLS layer sends a fatal alert only
+  in reply to a bad record from the gateway, which sends nothing mid-response; if it
+  happens, the client's bytes and the bill can only be fewer, never more.
 - write: `WriteTimeout` when the transport stays full for `timeout`; `WriteError` once
   the connection is lost.
 - close: as anyio's close of a TLS stream that is not "standard compatible", which is
@@ -39,7 +48,9 @@ What it keeps (httpcore's contract with a backend, and what the gateway relies o
   read). Without it, a reader could work through everything buffered (up to
   `READ_HIGH_WATER` plus one delivery) with no turn, and a client that reads could be cut
   `client_too_slow` after a loop stall. Small reads (the SSE events of a normal stream)
-  never take the turn.
+  take no turn while the total read since the reader last gave up the loop (a wait or
+  a turn) stays within 64 KiB; when they pile up with no wait in between, as on a
+  loaded loop, they take the turn too.
 - reading pauses while more than `READ_HIGH_WATER` bytes wait unread, so a reader that
   stops reading leaves the rest in the kernel instead of the gateway's memory. The pause
   is the TCP transport's, under TLS, never the TLS transport's: uvloop's SSL protocol,

@@ -641,6 +641,12 @@ class ReadsPerTurn:
     the loop in between (a wait, or a turn of its own). `add` each read's byte count;
     `most` is the largest total read within one turn. Counts loop turns, never time."""
 
+    # While active, the callback is always ready, so the loop never blocks: each turn
+    # polls with a zero timeout and the loop spins for the whole `with` block (in the
+    # burst stack test, the whole 2.4 MB stream). That is what makes the count sound: a
+    # tick must run between any two reader steps that a turn separates. Keep it scoped to
+    # short blocks.
+
     def __init__(self) -> None:
         self.turns = 0
         self.most = 0
