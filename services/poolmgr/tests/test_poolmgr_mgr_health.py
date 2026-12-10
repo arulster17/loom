@@ -287,7 +287,8 @@ async def test_bootstrap_timeout_fails_only_after_bootstrap_timeout_s(env: FakeS
     while env.clock() < t0 + 260 and env.runpod.has(pod.pod_id):
         await env.wake(model)
         await step(manager, env.clock, advance=5)
-    await wait_until(lambda: not env.runpod.has(pod.pod_id))
+    await settle(manager, env.clock)
+    assert not env.runpod.has(pod.pod_id)
     row = await row_of(env, pod)
     assert row["state"] == "terminated" and row["failure"]
     for _ in range(4):
