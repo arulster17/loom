@@ -28,10 +28,18 @@ What it keeps (httpcore's contract with a backend, and what the gateway relies o
   that layer decrypts event records and then meets a fatal TLS alert (records that
   arrived together, as after a loop stall), the alert's `SSLError` escapes before the
   events are delivered, so they never reach the reader; the connection is lost with
-  that error and the read raises `ReadError` (`upstream_lost`). anyio delivered those
-  events first and raised on the next read. A pod's TLS layer sends a fatal alert only
-  in reply to a bad record from the gateway, which sends nothing mid-response; if it
-  happens, the client's bytes and the bill can only be fewer, never more.
+  that error and the read raises `ReadError`. anyio delivered those events first and
+  raised on the next read. A pod's TLS layer sends a fatal alert only in reply to a bad
+  record from the gateway, which sends nothing mid-response. If it happens mid-stream,
+  the client gets fewer of the engine's events, then `upstream_lost` and `[DONE]`, and
+  is billed for the events received. That is never more tokens, and never more cost
+  while a model's `cached_input_per_mtok` equals its `input_per_mtok` (true of both
+  priced models in `config/models.yaml` today), because a stream that loses the final
+  usage chunk is billed with no cached tokens. If it happens before the gateway reads
+  the first event, the attempt fails like any read error there: the request is retried
+  on another replica or answered 502 `upstream_lost`. The client may then get, and be
+  billed for, a whole answer where anyio's path would have cut the first replica's
+  stream.
 - write: `WriteTimeout` when the transport stays full for `timeout`; `WriteError` once
   the connection is lost.
 - close: as anyio's close of a TLS stream that is not "standard compatible", which is
