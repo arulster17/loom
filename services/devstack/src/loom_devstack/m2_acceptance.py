@@ -47,7 +47,7 @@ import secrets
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +86,23 @@ TITLES = {
     "idle_stop": "Ready model idle for idle_stop_s: drained to cold",
 }
 COMMITTED_SERVING_YAML = Path(__file__).resolve().parents[4] / "config" / "serving.yaml"
+
+
+@contextlib.contextmanager
+def then_always(cleanup: Callable[[], object]) -> Iterator[None]:
+    """Run the block, then `cleanup()` whatever the block did. If the block raised, its
+    error is the one raised, so the check's note names the first cause; a cleanup error
+    after it (`poolmgr_applied` can time out) is added to it as a note, never in its
+    place. If the block succeeded, a cleanup error is raised and fails the check."""
+    try:
+        yield
+    except BaseException as first:
+        try:
+            cleanup()
+        except Exception as second:
+            first.add_note(f"the cleanup after it failed too: {type(second).__name__}: {second}")
+        raise
+    cleanup()
 
 
 class M2:
@@ -318,11 +335,9 @@ class M2:
     def no_capacity(self, res: ItemResult) -> None:
         stop_model(self.stack, self.redis, self.db, self.model)
         poolmgr_applied(self.stack, self.redis, "local-capacity", "off")
-        try:
+        with then_always(lambda: poolmgr_applied(self.stack, self.redis, "local-capacity", "on")):
             self.unavailable_503(res, "no_capacity")
             check(live_pods(self.db, self.model) == 0, "a pod is live without capacity")
-        finally:
-            poolmgr_applied(self.stack, self.redis, "local-capacity", "on")
         # Capacity back: the manager retries on its backoff while the wake lives.
         t0 = time.monotonic()
         self.wait_pool(
@@ -362,14 +377,16 @@ class M2:
                 now,
             ),
         )
-        try:
+
+        def undo() -> None:
+            self.db.conn.execute("DELETE FROM serving_pods WHERE id = %s", (row_id,))
+            poolmgr_applied(self.stack, self.redis, "reset", self.model)
+
+        with then_always(undo):
             self.unavailable_503(res, "spend_cap")
             created = int(self.db.one("SELECT count(*) FROM serving_pods")) - rows_before - 1
             check(created == 0, f"{created} serving_pods row(s) written past the cap")
             check(live_pods(self.db, self.model) == 0, "a pod is live past the cap")
-        finally:
-            self.db.conn.execute("DELETE FROM serving_pods WHERE id = %s", (row_id,))
-            poolmgr_applied(self.stack, self.redis, "reset", self.model)
         try:
             res.numbers["served_again_after_reset_s"] = round(
                 ensure_ready(self.stack, self.redis, self.model), 1
@@ -463,6 +480,7 @@ def run(stack: Stack, model: str, report: Report, only: tuple[str, ...] = CHECKS
             except Exception as e:  # recorded, and the run goes on
                 res.status = "FAIL"
                 res.notes.append(f"{type(e).__name__}: {e}")
+                res.notes.extend(getattr(e, "__notes__", ()))
                 with contextlib.suppress(Exception):
                     poolmgr_applied(stack, acc.redis, "local-capacity", "on")
             res.seconds = round(time.monotonic() - t0, 1)
