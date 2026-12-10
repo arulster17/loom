@@ -759,9 +759,7 @@ CPU before a paid session. Since 2026-12-09:
   not made here. What the forms do to the paid 8B is set outside this spec, by the user:
   for PR #113 on 2026-12-09, "Record, and stop to ask (Recommended)" ([PLAN.md](PLAN.md),
   Decisions, "After the failed 8B on 24324b4 (2026-12-09)", item (15), not this spec's §9
-  answer 15; as the session's notes record it: "if the rehearsal's (b) or c2 number is
-  over its paid 10 ms limit, the paid 8B does not start, and the operator stops and shows
-  the user the numbers first"). On 2026-12-10 at about 10:48Z the user wrote: "Go for the
+  answer 15). On 2026-12-10 at about 10:48Z the user wrote: "Go for the
   paid 8B only if the rehearsal's numbers are at or under 10 ms. Over 10 ms: no paid run;
   continue the gateway fix work in the test rig, merge nothing." ([PLAN.md](PLAN.md),
   Decisions, row "M4 on release a0f7154 (2026-12-10)"). (a) and
@@ -1750,9 +1748,7 @@ decision 11.
     whose fix for the measured cause is named before the run. This names it. Merging it
     and building the release still need the user's yes (15).
     Added later: on 2026-12-10 PR #123 merged at 11:29:33Z as a0f7154, and `images` run
-    48535970988 built it (the user's words of that day:
-    [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "The user's words on 2026-12-10";
-    "Since (2026-12-10)" below).
+    48535970988 built it ("Since (2026-12-10)" below).
     - **The measured cause.** On release 24324b4 (2026-12-09) C10 missed rule (b): the
       gateway path spent 11.1-12.2 ms more than the direct path outside the pod round trip
       at the mean, in every pair (14). A CI profile of the gateway under C10's load shape

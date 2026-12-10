@@ -504,8 +504,7 @@ time are in the operator's memory note `standing-answers-2026-12-10.md` only.
   Auto-pay is off, auto-reload is off, and there has been no top-up since the $50 funding
   on 2026-12-04. Use this for the 8B's C0."
 - About 11:18:10Z, on PR #123's review loop: "Wording-only points on comments don't block
-  the merge. Record them and merge once CI is green" (memory note; the handoff quotes it
-  shortened, "Record them and merge", with no time).
+  the merge. Record them and merge once CI is green" (memory note).
 - About 16:30:40Z (`user-g13f.txt`): "yes for 2. did the key work". Question 2, asked at
   about 11:47Z and again at about 11:57Z, without naming one session: may the operator's
   read of the RunPod console's network-volumes page in the user's Chrome count for C18's
