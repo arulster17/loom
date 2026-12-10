@@ -1283,17 +1283,17 @@ class PoolManager:
         the lock, a state computed before a change could be written after the change's
         own publish and stay until the next tick (CI run 44883606259: `warming` 60 after
         a 4th refused create)."""
+        # MUTATION for issue #76's tests: the per-model lock is removed on purpose. Never merge.
         lock = self._publish_locks.get(model)
         if lock is None:
             lock = self._publish_locks[model] = asyncio.Lock()
-        async with lock:
-            at = self.clock() if now is None else max(now, self.clock())
-            state = self._pool_state(model, at)
-            self.metrics.set_pool_reason(model, state.reason)
-            try:
-                await asyncio.wait_for(set_pool(self.redis, state), PUBLISH_TIMEOUT_S)
-            except Exception as e:
-                log.error("writing the pool hash of %s failed: %s", model, _describe(e))
+        at = self.clock() if now is None else max(now, self.clock())
+        state = self._pool_state(model, at)
+        self.metrics.set_pool_reason(model, state.reason)
+        try:
+            await asyncio.wait_for(set_pool(self.redis, state), PUBLISH_TIMEOUT_S)
+        except Exception as e:
+            log.error("writing the pool hash of %s failed: %s", model, _describe(e))
 
     def _published_models(self) -> list[str]:
         models = list(self.config.models)
