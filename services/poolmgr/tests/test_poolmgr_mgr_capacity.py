@@ -9,6 +9,8 @@ every fake second, so an attempt's time is exact to the second.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import threading
 from collections.abc import Awaitable, Callable
 
@@ -269,6 +271,167 @@ async def test_publish_computes_the_pool_once_it_holds_the_models_lock(
         release.set()
         await asyncio.gather(first, *([second] if second else []))
     assert writes == [("cold", None), ("unavailable", "price_too_high")], writes
+    pool = await env.pool(model)
+    assert (pool.state, pool.reason) == ("unavailable", "price_too_high")
+
+
+# A pod that becomes ready while a tick's `warming` is being written (#76 inferred this case
+# from the code; no run has shown it). The create task sets the row `ready` and the pod
+# routable, then publishes. Its `ready` must be the last write: a stale `warming` written
+# after it would turn requests away until the next tick rewrites the hash.
+
+# Real seconds the held `warming` waits for the create task's `ready` write to start, once
+# that task has called `_publish`. With the lock the write cannot start while the hold lasts
+# (the hold owns the lock), so this wait always times out and its length only sets how long
+# the test takes; without the lock the write has already started when the hold looks.
+READY_WRITE_S = 1.0
+
+
+async def test_pool_hash_is_ready_after_a_pod_becomes_ready_during_a_ticks_write(
+    env: FakeServing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tick's `warming` (computed while the pod bootstraps) is held in `set_pool` until
+    the create task, its pod now `ready` and routable, has called `_publish`; then until
+    that publish's `ready` write starts, or `READY_WRITE_S`.
+
+    With the lock, the create task's publish waits at the model's lock, which the tick's
+    publish holds for the whole held write: the hold times out, `warming` is written, then
+    the create task computes and writes `ready`, and the hash ends `ready` with the pod.
+
+    Without it (state computed, then `set_pool` awaited, no lock), the order is fixed by
+    the code, not by timing: on CPython 3.12 `asyncio.wait_for` awaits the `set_pool`
+    coroutine in the calling task, so the create task, in the same step in which it sets
+    `create_publishing`, computes `ready` and enters `set_pool`, which marks the write
+    started before its first await. When the held tick next runs, that mark is already
+    set: the hold records "released by the ready write", waits for the `ready` write to
+    finish and then writes its stale `warming` over it. The hold, the order of the writes
+    and the final hash each fail."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    env.pods.behaviour.engine = "hang"  # serve_engine waits until `release_engine`
+    await env.wake(model)
+    await manager.reconcile_once()
+    await drive(env.clock, lambda: any(p.engine_scripts for p in env.pods.snapshot()))
+    pod = env.pods.only()
+    assert (await env.pool(model)).state == "warming"
+
+    real_set_pool: SetPool = manager_module.set_pool
+    real_publish = manager._publish
+    writes: list[tuple[str, tuple[str, ...]]] = []
+    held, create_publishing = asyncio.Event(), asyncio.Event()
+    ready_write_started, ready_written = asyncio.Event(), asyncio.Event()
+    hold: list[str] = []
+    ready_at_publish: list[bool] = []
+
+    async def publish(m: str, now: float | None = None) -> None:
+        # A publish from the create task (a task the manager spawned), once the tick's
+        # write is held: the bootstrap's publish after `ready`.
+        if m == model and held.is_set() and asyncio.current_task() in manager._tasks:
+            ready_at_publish.append(
+                any(p.state == "ready" and p.routable for p in manager._model_pods(model))
+            )
+            create_publishing.set()
+        await real_publish(m, now)
+
+    async def set_pool(redis: Redis, state: PoolState) -> None:
+        if state.model_id == model and state.state == "warming" and not held.is_set():
+            held.set()
+            try:
+                await asyncio.wait_for(create_publishing.wait(), CREATE_PUBLISH_S)
+            except TimeoutError:
+                hold.append("the create task never published")
+            else:
+                try:
+                    await asyncio.wait_for(ready_write_started.wait(), READY_WRITE_S)
+                except TimeoutError:
+                    hold.append("timed out")
+                else:
+                    hold.append("released by the ready write")
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(ready_written.wait(), CREATE_PUBLISH_S)
+        elif state.model_id == model and state.state == "ready":
+            ready_write_started.set()
+        await real_set_pool(redis, state)
+        if state.model_id == model:
+            writes.append((state.state, tuple(r.id for r in state.replicas)))
+            if state.state == "ready":
+                ready_written.set()
+
+    monkeypatch.setattr(manager_module, "set_pool", set_pool)
+    monkeypatch.setattr(manager, "_publish", publish)
+    await env.wake(model)
+    ticking = asyncio.ensure_future(manager.reconcile_once())
+    try:
+        await wait_until(held.is_set)
+        env.pods.release_engine(pod.pod_id)  # the bootstrap goes on to `ready`
+        await drive(env.clock, create_publishing.is_set)
+        await ticking
+        await settle(manager, env.clock)
+    finally:
+        if not ticking.done():
+            ticking.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ticking
+    assert ready_at_publish == [True], ready_at_publish
+    assert hold == ["timed out"], (hold, writes)
+    assert writes[-2:] == [("warming", ()), ("ready", (pod.pod_id,))], writes
+    pool = await env.pool(model)
+    assert pool.state == "ready" and pool.replicas == (pod.replica(),), pool
+
+
+# The bound on one pool-hash write (`PUBLISH_TIMEOUT_S`). A write runs while its publish
+# holds the model's lock, so a write that never returns would hold every later publish of
+# the model behind it. Real seconds: the bound patched in for this test, and the test's own
+# bound on each publish call.
+HUNG_WRITE_TIMEOUT_S = 0.2
+PUBLISH_CALL_S = 5.0
+
+
+async def test_publish_gives_up_a_hung_write_and_releases_the_models_lock(
+    env: FakeServing, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A `set_pool` that never returns (it waits on a future nothing resolves) is given up
+    after `PUBLISH_TIMEOUT_S` (patched to `HUNG_WRITE_TIMEOUT_S`; `_publish` reads the
+    module constant at each call): `_publish` returns, the write is cancelled, the failure
+    is logged, the model's lock is free, and the next publish writes the state as it is
+    then. Without the bound the first publish never returns, and this test fails on its own
+    `PUBLISH_CALL_S`, not on pytest's timeout."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model]))
+    await manager.start()
+    caplog.set_level(logging.ERROR, logger="loom_poolmgr.manager")
+    monkeypatch.setattr(manager_module, "PUBLISH_TIMEOUT_S", HUNG_WRITE_TIMEOUT_S)
+
+    real_set_pool: SetPool = manager_module.set_pool
+    hung: list[str] = []
+    writes: list[tuple[str, str | None]] = []
+
+    async def set_pool(redis: Redis, state: PoolState) -> None:
+        if state.model_id == model and not hung:
+            hung.append("started")
+            try:
+                await asyncio.get_running_loop().create_future()  # only a cancel ends it
+            except asyncio.CancelledError:
+                hung.append("cancelled")
+                raise
+        await real_set_pool(redis, state)
+        if state.model_id == model:
+            writes.append((state.state, state.reason))
+
+    monkeypatch.setattr(manager_module, "set_pool", set_pool)
+    try:
+        await asyncio.wait_for(manager._publish(model), PUBLISH_CALL_S)
+    except TimeoutError:
+        pytest.fail(f"a publish with a hung write did not return within {PUBLISH_CALL_S} s")
+    assert hung == ["started", "cancelled"], hung
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert f"writing the pool hash of {model} failed: TimeoutError" in errors, errors
+    assert not manager._publish_locks[model].locked()
+
+    manager._holds[model] = "price_too_high"  # the state changes after the hung write
+    await asyncio.wait_for(manager._publish(model), PUBLISH_CALL_S)
+    assert writes == [("unavailable", "price_too_high")], writes
     pool = await env.pool(model)
     assert (pool.state, pool.reason) == ("unavailable", "price_too_high")
 
