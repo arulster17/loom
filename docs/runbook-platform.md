@@ -1014,7 +1014,7 @@ the variables the gateway and the poolmgr run with, together
 and `loom_deploy status` prints it; an apply without `--serving`, and a rollback, keep
 the recorded one. A box deployed before M4 is in `m3`. Running real pods costs money: the
 m4 modes only within M4's approval and the driver's cap: one number, $52.50, since the
-user's answer of 2026-12-11 (spec §9 answer 21; before it $48 in all, the user's decision
+user's answer of 2026-12-11 (spec §9 answer 23; before it $48 in all, the user's decision
 of 2026-12-05, spec §9 Q11, and the driver's $35 cap; spec §6).
 
 | Mode | `/run/loom/serving/` (gateway and poolmgr, read-only) | compose.env sets | Secrets read |

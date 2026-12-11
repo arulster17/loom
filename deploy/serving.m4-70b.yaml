@@ -9,7 +9,7 @@ version: 1
 provider: runpod
 spend:
   # The M4 guard: the user's answer of 2026-12-11, "$29.50, checked by C0 (Recommended)"
-  # (spec §9 Q22; it was 32.5). Who needs it: the manager; it is the only check on the
+  # (spec §9 Q24; it was 32.5). Who needs it: the manager; it is the only check on the
   # creates the manager starts itself. Where it comes from (spec §6 "Lost manager"): at
   # least 29.06, so the 70B's wake after a passed C0 fits (50 - 23.87 + 8.78 x 1200 s /
   # 3600); at most 29.5779, so one lost-manager case stays inside the $50 balance

@@ -127,7 +127,7 @@ def c5b_problems(c5b: Any, who: str) -> list[str]:
 
 MICROS_PER_USD = 1_000_000
 # M4's cap: $52.50 since 2026-12-11. The user's answer in the question form of that day
-# (spec §9 Q21), to "M4's driver cap and your M4 total (one number for both; today $35 and
+# (spec §9 Q23), to "M4's driver cap and your M4 total (one number for both; today $35 and
 # $48). The 70B now plans $23.87 at RunPod's new price, so under $35 no 70B retry fits.
 # Which number?": "$52.50 (Recommended)". The option's own text gave the source: "the
 # most the $50 balance plus $2.50 of bench-paid smoke can back". Who needs it: the
@@ -140,7 +140,7 @@ MICROS_PER_USD = 1_000_000
 M4_CAP_USD = Decimal("52.50")
 M4_CAP_REASON = (
     'CLAUDE.md "Spending money": the user\'s answer of 2026-12-11, "$52.50 (Recommended)",'
-    " for M4's driver cap and M4 total, one number for both (spec §9 Q21; before: $35 from"
+    " for M4's driver cap and M4 total, one number for both (spec §9 Q23; before: $35 from"
     " 2026-12-01, $20 before that)"
 )
 # runpod-smoke-fp8's cap (`bench plan`, runbook-runpod.md:111): held out of the open cap
@@ -150,7 +150,7 @@ FP8_SMOKE_CAP_USD = Decimal("1.25")
 MAX_SMOKE_RUNS = 2
 # The pool manager's monthly spend guard in the M4 serving files (`spend.monthly_cap_usd`
 # in deploy/serving.m4-8b.yaml and serving.m4-70b.yaml): $29.50 since 2026-12-11. The
-# user's answer in the question form of that day (spec §9 Q22), to "The pool manager's
+# user's answer in the question form of that day (spec §9 Q24), to "The pool manager's
 # monthly spend guard (today 32.5). It is the only code that stops pods the manager
 # creates on its own. Which value?": "$29.50, checked by C0 (Recommended)".
 # Who needs it: the pool manager. Its guard is the only check on the creates the manager

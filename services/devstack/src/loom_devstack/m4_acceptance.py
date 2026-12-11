@@ -41,11 +41,11 @@ mode (the money step; refused by `loom-deploy` in mode m3), then `teardown` afte
 at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
 
 The driver's cap is $52.50 (`m4_session.M4_CAP_USD`; the user's answer of 2026-12-11, spec
-§9 Q21: one number for the driver's cap and the user's M4 total; it was $35 from 2026-12-01
+§9 Q23: one number for the driver's cap and the user's M4 total; it was $35 from 2026-12-01
 and the M4 total $48 from 2026-12-05; raising the driver's cap is a code change for the
 user to merge); M4's open cap is $52.50 − M4-to-date − $1.25 x the FP8 smoke runs still
 allowed (PR #37). The serving files' guard must be exactly `m4_session.SERVING_GUARD_USD`,
-$29.50 (spec §9 Q22). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
+$29.50 (spec §9 Q24). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
 cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h), every
 exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
@@ -570,7 +570,7 @@ def check_serving(
     for name, (got, exp) in want.items():
         if got != exp:
             out.append(f"{name} is {got}, not {exp}")
-    # §3 "Serving files", §9 Q22: the guard is exactly SERVING_GUARD_USD ($29.50), and it
+    # §3 "Serving files", §9 Q24: the guard is exactly SERVING_GUARD_USD ($29.50), and it
     # is also at most $29.50 less M4's spend in earlier UTC months, which the guard cannot
     # see. Both checks apply. In M4's first month (no earlier spend) they are the same
     # check. In a later month, after M4 spend in an earlier month, they cannot both hold,
@@ -1132,7 +1132,7 @@ def manual_confirmation(
         need.append("m4_start_balance_usd")
     prompt = (
         f"confirm {', '.join(need)}: cap_usd is the driver's ${M4_CAP_USD} cap (CLAUDE.md: the"
-        " user's answer of 2026-12-11, spec §9 Q21, one number for the driver's cap and the"
+        " user's answer of 2026-12-11, spec §9 Q23, one number for the driver's cap and the"
         f" user's M4 total: answer {M4_CAP_USD});"
         f" the RunPod serving account has auto-pay and auto-reload off and no top-up since its"
         f" ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5). The driver reads the balance"

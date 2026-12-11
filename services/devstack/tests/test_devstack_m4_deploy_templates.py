@@ -1,5 +1,5 @@
 """M4's serving files and the compose side of the serving modes (docs/phase1-m4-spec.md
-§2 P10, §3; the M4 guard $29.50, the user's answer of 2026-12-11, §6, §9 Q22).
+§2 P10, §3; the M4 guard $29.50, the user's answer of 2026-12-11, §6, §9 Q24).
 
 - `deploy/serving.m4-8b.yaml` and `deploy/serving.m4-70b.yaml` list one model each and are
   exactly §3: provider runpod, `gateway_egress_cidrs` the Elastic IP's slot (one, filled

@@ -142,7 +142,7 @@ def test_check_release() -> None:
 
 def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
     for phase in ("8b", "70b"):
-        # §9 Q22: the guard is exactly the M4 guard, $29.50 (the user's answer of 2026-12-11).
+        # §9 Q24: the guard is exactly the M4 guard, $29.50 (the user's answer of 2026-12-11).
         assert serving(phase).spend.monthly_cap_usd == float(m4.SERVING_GUARD_USD) == 29.5
         assert (
             m4.check_serving(serving(phase), phase, elastic_ip=EIP, earlier_months_micros=0) == []
@@ -154,7 +154,7 @@ def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
 
 
 def test_the_guard_must_be_exactly_29_50_and_counts_earlier_months() -> None:
-    # §9 Q22 (the user's answer of 2026-12-11): the guard is exactly $29.50. Before it, C0
+    # §9 Q24 (the user's answer of 2026-12-11): the guard is exactly $29.50. Before it, C0
     # took any guard up to the cap less two smoke caps ($32.50 at the $35 cap): a higher
     # or a lower value is now refused, so the check is stricter than before.
     def check(cap: float, earlier: int = 0) -> list[str]:
@@ -680,7 +680,7 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
     ("answer", "why"),
     [
         ({**CONFIRM, "cap_usd": 25}, "cap_usd is $25"),
-        # §9 Q21: the driver's cap and the user's M4 total are one number, $52.50; the
+        # §9 Q23: the driver's cap and the user's M4 total are one number, $52.50; the
         # old cap ($35) and the old total ($48) are refused.
         ({**CONFIRM, "cap_usd": 35}, "cap_usd is $35, not the driver's $52.50"),
         ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $52.50"),

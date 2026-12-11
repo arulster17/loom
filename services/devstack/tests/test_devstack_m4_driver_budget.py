@@ -64,7 +64,7 @@ def row(pod: str, price: int, created: dt.datetime, ended: dt.datetime | None = 
 
 
 def test_the_cap_is_52_50_with_the_users_reason() -> None:
-    # The user's answer of 2026-12-11 (spec §9 Q21): "$52.50 (Recommended)".
+    # The user's answer of 2026-12-11 (spec §9 Q23): "$52.50 (Recommended)".
     assert Decimal("52.50") == M4_CAP_USD
     assert Decimal("1.25") == FP8_SMOKE_CAP_USD
     assert MAX_SMOKE_RUNS == 2
@@ -73,14 +73,14 @@ def test_the_cap_is_52_50_with_the_users_reason() -> None:
 
 
 def test_the_guard_is_29_50_and_leaves_room_for_both_smoke_caps() -> None:
-    # The user's answer of 2026-12-11 (spec §9 Q22): "$29.50, checked by C0 (Recommended)".
+    # The user's answer of 2026-12-11 (spec §9 Q24): "$29.50, checked by C0 (Recommended)".
     assert Decimal("29.50") == SERVING_GUARD_USD
     # The serving sessions never need more of the cap than the cap less two smoke caps.
     assert SERVING_GUARD_USD <= M4_CAP_USD - MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
 
 
 def test_the_guard_lies_between_the_70bs_wake_and_the_lost_manager_bound(tmp_path: Path) -> None:
-    """§6 "Lost manager", §9 Q22. Lower bound: after a passed 70B C0 (a balance of at least
+    """§6 "Lost manager", §9 Q24. Lower bound: after a passed 70B C0 (a balance of at least
     the 70B's plan) the serving spend is at most $50 - plan, and the wake needs one
     reservation (the listed price x `lease_ttl_s`, as `loom_poolmgr.spend.guard_allows`
     counts it) on top. Upper bound: a create the manager starts at a month-to-date of at
@@ -116,7 +116,7 @@ def test_the_cap_is_the_serving_balance_plus_the_bench_paid_smoke_caps() -> None
     # The user's decision of 2026-12-04 (spec §9 Q8): the serving account holds up to $50.
     # The cap may be above it by the two FP8 smoke caps: the smoke runs count in
     # M4-to-date, but the bench account pays them, so they never lower the serving balance.
-    # So the $50 balance plus $2.50 of smoke backs the $52.50 cap (§9 Q21's own source).
+    # So the $50 balance plus $2.50 of smoke backs the $52.50 cap (§9 Q23's own source).
     # C0's balance check is unchanged: at most $50 and at least the session's plan.
     assert Decimal("50") == SERVING_BALANCE_MAX_USD
     assert M4_CAP_USD == SERVING_BALANCE_MAX_USD + MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
