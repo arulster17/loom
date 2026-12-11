@@ -588,10 +588,15 @@ the run sheet's step C5, which names `-var instance_type=c8g.large`) and at 19:4
 `infra/aws/platform/variables.tf` still has the default `t4g.medium`; by the operator's
 notes, a line in the gitignored `terraform.tfvars` on the PC keeps the box on c8g.large.
 The site's downtime in each switch by the Route 53 health check was not read. Alarms in
-ALARM state, as read in the trial's `alarms-*.txt` files: D1 (root disk, since 11:54:07Z)
-only at 18:42:04Z; D1, H3 (webhook unreachable, since 18:49:19Z) and S5 (retry job
-stopped, since 18:44:47Z) at 18:49:38Z; D1 only at 19:04:57Z, at 19:11:24Z and at
-19:53:48Z.
+ALARM state, as read in the trial's five `alarms-*.txt` files and two `h2-1.txt` files
+(an `h2-1.txt` file holds no time of its own; its time below is the file's modification
+time): D1 (root disk, since 11:54:07Z) only at 18:42:04Z (`trial-m8g-medium-0/alarms-0.txt`);
+D1 and S5 (retry job stopped, since 18:44:47Z) at 18:47:36Z by the file's modification time
+(`trial-m8g-medium-0/h2-1.txt`); D1, H3 (webhook unreachable, since 18:49:19Z) and S5
+(since 18:44:47Z) at 18:49:38Z (`trial-m8g-medium-0/alarms-1.txt`); D1 only at 19:04:57Z
+(`trial-c8g-large-0/alarms-0.txt`); D1 and S5 (since 19:06:47Z) at 19:09:11Z by the file's
+modification time (`trial-c8g-large-0/h2-1.txt`); D1 only at 19:11:24Z
+(`trial-c8g-large-0/alarms-1.txt`) and at 19:53:48Z (`trial-c8g-large-3/alarms-end.txt`).
 
 The rehearsals (mode m3, mock pod; the forms recorded, not gated; read by the operator's
 `rehearsal-forms.py`, whose exit 0 means both forms valid and at or under 10.0 ms). In
@@ -663,7 +668,14 @@ bill for it $0.3861 for 1,262.918 s, `balance-end.txt`; its GPU type and price a
 the evidence). The wake's 503
 was at 20:10:16Z (the report's `first_create_at` 20:10:16.324Z), 7 min 30 s before
 `qou60t81wen57s` was created; the report's `session.creates` reads 6. What happened in
-between is not in the report and is not known here. The report: `passed` false, `complete` false, `not_run` [],
+between is not in the report. The pool manager's log as pulled from CloudWatch,
+`8b-2/diag/cw/poolmgr_wide.json` (the file holds no capture time; its modification time is
+22:43:41Z), shows "creating loom-serve-qwen3-8b-... for qwen3-8b" at 20:10:16.332Z,
+20:10:46.352Z, 20:11:46.391Z and 20:13:46.494Z, each followed within a second by "no
+capacity for qwen3-8b: no US- datacenter lists NVIDIA L40S in stock"; then "creating
+loom-serve-qwen3-8b-1796933866-8ea039 for qwen3-8b" at 20:17:46.683Z, followed at
+20:21:10.141Z by "pod qou60t81wen57s (qwen3-8b) ready 203 s after its create"; and the C6
+replacement's create at 20:59:47.192Z: 6 creates in all. The report: `passed` false, `complete` false, `not_run` [],
 `pending` ["c18"], `missing` []. `check-report.py 8b` (rules from the release's own
 `m4_acceptance.py`) exited 1: "the session did not pass: c10 FAIL" and "the session is
 incomplete: c18 PENDING".
