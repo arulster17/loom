@@ -66,16 +66,21 @@ Money. Three bounds, all checked before the first create:
   (the price ceiling x (time box + lease_ttl_s)) must fit it, and before every step the
   pod spend since the probe started plus the step's need (live pods x (the step's planned
   seconds + lease_ttl_s), a create at the price ceiling) must fit it too.
-  The $2.50 holds only while the pool manager lives. If the manager or the box is lost,
-  nothing stops the probe's pod but the reaper, up to 2.5 h from its create
+  One window is outside the $2.50: the wake, from the create until the pod's container
+  starts (while it pulls the image). If the manager or the box is lost in that window,
+  the pod has no lease watchdog yet (M4 spec §6, "Lost manager before the container
+  starts") and nothing stops it but the reaper, up to 2.5 h from its create
   (`REAPER_TAIL_S`): about $2.90 at the price ceiling (an estimate, not measured), above
-  the owner's $2.50. M4's rule above counts that case; the probe's own cap does not. The
-  owner's answer of 2026-12-04 (an overrun accepted up to the serving account's $50
-  balance) does NOT cover it: that answer is for a pod the manager creates on its own
-  (a second create after a failed bootstrap, or a replacement), and the probe's pod is
-  the driver's own wake create. The owner decides that case before the run; no answer
-  on record covers it. (If only the driver dies and the manager lives, the manager's
-  idle stop ends the pod; not measured.)
+  the owner's $2.50. Once the container runs, `serve_start.sh`'s watchdog ends the pod
+  within `lease_ttl_s` (1200 s in m4-8b) of the last lease write, and the probe's cap
+  counts that (each step's need is its planned seconds + `lease_ttl_s`). M4's rule above
+  counts the wake's window (it prices the create at the reaper's tail); the probe's own
+  cap does not. The owner's answer of 2026-12-04 (an overrun accepted up to the serving
+  account's $50 balance) does NOT cover it: that answer is for a pod the manager creates
+  on its own (a second create after a failed bootstrap, or a replacement), and the
+  probe's pod is the driver's own wake create. The owner decides that window's case
+  before the run; no answer on record covers it. (If only the driver dies and the
+  manager lives, the manager's idle stop ends the pod; not measured.)
 - The pod's spend lands in `serving_pods`, as a session's does, so M4 to date (and every
   later C0 and C18) counts it.
 
