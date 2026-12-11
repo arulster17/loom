@@ -39,8 +39,8 @@ import secrets
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -168,6 +168,8 @@ MAX_SMOKE_RUNS = 2
 # With 29.50 such a case ends at most at 49.6733 counted (49.92 at +0.5%). C0 and the probe
 # check that both files hold exactly this value (`m4_acceptance.check_serving`).
 SERVING_GUARD_USD = Decimal("29.50")
+# A release or a commit: 40 hex digits (the `images` workflow builds a commit of main).
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 # The most the RunPod serving account may hold at C0 (P5, §9 Q8). The user, 2026-12-04:
 # "can you just allow 50 dollars because i put that much in. tell it to keep the cap at
 # 32 or 35 or whatever". A backstop, not the bound on spend: the open cap (§3), the
@@ -407,15 +409,17 @@ def m4_to_date_micros(
 
 def open_cap_micros(to_date_micros: int, *, smoke_runs_left: int) -> int:
     """§3 "M4's open cap": the cap (`M4_CAP_USD`, $52.50) − M4-to-date − $1.25 x r, r the
-    FP8 smoke runs still allowed (2 before the first, 1 after a failed first run, 0 once a
-    run passed or two have run), so the serving sessions leave room for every smoke run
-    still allowed. With the per-step rule (`step_need_micros`, which counts a new pod's
-    reaper tail) this keeps the creates the driver starts, and the smoke runs, within the
-    cap. The exceptions are the creates the manager starts on its own (§6 "Lost manager"):
-    a second create after a failed bootstrap, and a replacement after a ready pod is lost
-    mid-session. If the manager is then lost before that pod reaches `ssh_online`, its
-    reaper tail is not priced here; the serving guard (`SERVING_GUARD_USD`, $29.50) keeps
-    one such case inside the serving balance (at most $50 for all of M4, P5)."""
+    counted FP8 smoke runs not yet used (2 before the first, 1 after one counted run, passed
+    or failed, 0 after two; since §9 answer 21 a pass no longer sets r to 0, because one
+    more counted run may still start after it for a new 70B release), so the serving
+    sessions leave room for every smoke run that may still start. With the per-step rule
+    (`step_need_micros`, which counts a new pod's reaper tail) this keeps the creates the
+    driver starts, and the smoke runs, within the cap. The exceptions are the creates the
+    manager starts on its own (§6 "Lost manager"): a second create after a failed
+    bootstrap, and a replacement after a ready pod is lost mid-session. If the manager is
+    then lost before that pod reaches `ssh_online`, its reaper tail is not priced here; the
+    serving guard (`SERVING_GUARD_USD`, $29.50) keeps one such case inside the serving
+    balance (at most $50 for all of M4, P5)."""
     held = smoke_runs_left * usd_micros(FP8_SMOKE_CAP_USD)
     return usd_micros(M4_CAP_USD) - to_date_micros - held
 
@@ -474,18 +478,139 @@ class BudgetVerdict:
 
 @dataclass(frozen=True)
 class SmokeRun:
-    """One `runpod-smoke-fp8` run (§3 step 3): its run id and reported cost."""
+    """One `runpod-smoke-fp8` run (§3 step 3): its run id and reported cost.
+
+    `refused_pods` is set for a run whose pods were all refused before any engine started,
+    as the bench's own record of the run shows it (`refused-before-engine.json`,
+    `loom_bench.refused_pods`; never the operator's word). The owner's rule of 2026-12-11
+    (§9 answer 20): such a run "is not one of the two FP8 smoke runs"; its cost still
+    counts in M4-to-date.
+
+    `commit` and `passed` come only from the bench's own record of a counted run
+    (`run-record.json`, `--fp8-smoke-record`; `loom_bench.run_record`): the commit the run
+    ran on (None when the bench recorded none, or recorded a tree with changes), and
+    whether it passed §3 step 3's pass rule (`smoke_checks`). A run given by its id and
+    cost alone (`--fp8-smoke`) has both None: not recorded. `failed_checks` are the pass
+    rule's checks the record failed. §9 answer 21 (the owner, 2026-12-11) reads them: a
+    second counted run may start after a pass only for a new 70B release.
+
+    `started_at` and `ended_at` are the run's own times from the bench's record (None for
+    a run given by id and cost alone, or a record written before the bench kept them).
+    The driver matches each run to the start it answered, and orders its list of runs, by
+    them (`M4Start.start_problems`, `M4Start.order_problems`). `no_pod` marks a run whose
+    record shows that it got no pod and spent nothing (it only waited for stock, or the
+    bench's planner refused it): not one of the two runs, and its record still answers the
+    start the check allowed."""
 
     run_id: str
     usd: Decimal
+    refused_pods: tuple[dict[str, Any], ...] = ()
+    commit: str | None = None
+    passed: bool | None = None
+    failed_checks: tuple[str, ...] = ()
+    started_at: dt.datetime | None = None
+    ended_at: dt.datetime | None = None
+    no_pod: bool = False
+
+    @property
+    def counted(self) -> bool:
+        """One of the two runs `MAX_SMOKE_RUNS` allows: every run but a refused one, and
+        one that got no pod."""
+        return not self.refused_pods and not self.no_pod
+
+    @property
+    def recorded(self) -> bool:
+        """The run came from one of the bench's own records (`run-record.json`, which
+        always gives `passed`, or `refused-before-engine.json`, which names its refused
+        pods), not from the operator's typing (`--fp8-smoke <id> --fp8-smoke-usd <usd>`)."""
+        return self.passed is not None or bool(self.refused_pods) or self.no_pod
+
+
+def smoke_run_json(run: SmokeRun) -> dict[str, Any]:
+    """One smoke run as m4-start.json and the reports keep it."""
+    doc: dict[str, Any] = {"run_id": run.run_id, "usd": str(run.usd)}
+    if run.refused_pods:
+        doc["refused_before_engine"] = [dict(p) for p in run.refused_pods]
+    if run.no_pod:
+        doc["no_pod"] = True
+    if run.counted or run.passed is not None:
+        doc["commit"] = run.commit
+        doc["passed"] = run.passed
+        if run.failed_checks:
+            doc["failed_checks"] = list(run.failed_checks)
+    for key in ("started_at", "ended_at"):
+        at = getattr(run, key)
+        if at is not None:
+            doc[key] = at.isoformat()
+    return doc
+
+
+def _when(value: Any) -> dt.datetime | None:
+    """An ISO time with its zone as the records keep it; None when missing or not one."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        at = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
+def smoke_run_of(doc: Mapping[str, Any]) -> SmokeRun:
+    """A smoke run as `smoke_run_json` keeps it (an older entry without `commit` and
+    `passed` reads as not recorded)."""
+    passed = doc.get("passed")
+    commit = doc.get("commit")
+    return SmokeRun(
+        str(doc["run_id"]),
+        Decimal(str(doc["usd"])),
+        tuple(dict(p) for p in doc.get("refused_before_engine") or ()),
+        commit if isinstance(commit, str) and commit else None,
+        passed if isinstance(passed, bool) else None,
+        tuple(str(c) for c in doc.get("failed_checks") or ()),
+        _when(doc.get("started_at")),
+        _when(doc.get("ended_at")),
+        doc.get("no_pod") is True,
+    )
+
+
+@dataclass(frozen=True)
+class SmokeStart:
+    """A start of an FP8 smoke run that the check before it allowed (`plan
+    --before-fp8-smoke` exit 0): the release on the box then, and when. The driver keeps
+    every such start in m4-start.json for good (never dropped once a record answers it),
+    so that every counted run can be matched to the start it answered whatever the order
+    its record is given in (`M4Start.start_problems`, the review of d884ea4)."""
+
+    release: str | None
+    at: dt.datetime
+
+
+def _run_key(run: SmokeRun) -> tuple[bool, float, str]:
+    """Runs in the order they began (a run with no recorded start time last), then by id:
+    the problems below read the same whatever order the records were given in."""
+    at = run.started_at
+    return (at is None, 0.0 if at is None else at.timestamp(), run.run_id)
 
 
 @dataclass
 class M4Start:
     """`/var/lib/loom/acceptance/m4-start.json` (§3): when M4 started (written by the
-    first session's C0, before its first create) and, from the 70B's C0, every FP8 smoke
-    run that got a pod (the failed one too, at most two) with its reported cost, and that
-    one passed."""
+    first session's C0, before its first create) and every FP8 smoke run given to the
+    driver (the failed one too, at most two counted; a run whose pods were all refused
+    before any engine started, or that got no pod, is kept but not counted, §9 answer
+    20) with its reported cost and, from the bench's record, its commit, its times and
+    whether it passed. The driver keeps this list itself: each run is saved when it is
+    first given, by the check before an FP8 smoke run (`plan --before-fp8-smoke`) or by
+    the 70B's C0, a failed C0 too. With it, `fp8_smoke_starts`: every start a check
+    allowed (the box's release then, and when), kept for good (§9 answer 21). The list
+    holds only the runs whose records were given: a run started without the check, whose
+    record is then not given either, is not in it.
+
+    `fp8_smoke_passed` is the file's old flag (a pass with no run or commit named). Since
+    §9 answer 21 a pass is read from the runs alone (`passed_runs`); a file whose flag is
+    set while no run records a pass is read as a pass whose commit is not recorded, which
+    allows no further counted run (the stricter reading)."""
 
     started_at: dt.datetime | None = None
     fp8_smoke_runs: list[SmokeRun] = field(default_factory=list)
@@ -494,31 +619,273 @@ class M4Start:
     # teardown reconciles M4's spend since then against the balance's drop since then).
     balance_baseline_usd: Decimal | None = None
     balance_baseline_at: dt.datetime | None = None
+    # Every start a check before an FP8 smoke run allowed, in the order they were allowed
+    # (`start_problems`).
+    fp8_smoke_starts: list[SmokeStart] = field(default_factory=list)
 
     @property
     def smoke_micros(self) -> int:
-        """Every smoke run's reported cost (§3: part of M4-to-date)."""
+        """Every smoke run's reported cost, a refused run's too (§3: part of M4-to-date)."""
         return sum(usd_micros(r.usd) for r in self.fp8_smoke_runs)
 
     @property
-    def smoke_runs_left(self) -> int:
-        """r of §3's open cap: 0 once a run passed, else the runs still allowed."""
-        if self.fp8_smoke_passed:
-            return 0
-        return max(0, MAX_SMOKE_RUNS - len(self.fp8_smoke_runs))
+    def counted_smoke_runs(self) -> list[SmokeRun]:
+        """The runs that are among the two allowed: not the refused ones (§9 answer 20)."""
+        return [r for r in self.fp8_smoke_runs if r.counted]
 
-    def with_runs(self, given: Sequence[SmokeRun], *, passed: bool) -> M4Start:
-        """A copy with `given` added (a run id already recorded is replaced by the given
-        one), and `passed` (the 70B's C0: the smoke passed, §3 step 3)."""
-        ids = {r.run_id for r in given}
-        runs = [r for r in self.fp8_smoke_runs if r.run_id not in ids] + list(given)
-        return M4Start(
-            self.started_at,
-            runs,
-            self.fp8_smoke_passed or passed,
-            self.balance_baseline_usd,
-            self.balance_baseline_at,
+    @property
+    def smoke_runs_left(self) -> int:
+        """r of §3's open cap: the counted runs not yet used (2 before the first, 1 after
+        one, 0 after two). Since §9 answer 21 a counted run may start after a pass (for a
+        new 70B release), so a pass no longer sets r to 0: the open cap keeps holding out
+        $1.25 for a run that may still start."""
+        return max(0, MAX_SMOKE_RUNS - len(self.counted_smoke_runs))
+
+    @property
+    def passed_runs(self) -> list[SmokeRun]:
+        """The counted runs the bench's record shows as passed (§3 step 3's pass rule)."""
+        return [r for r in self.counted_smoke_runs if r.passed is True]
+
+    def release_pass(self, release: str | None) -> SmokeRun | None:
+        """The counted run that passed on `release` (its recorded commit), or None: the
+        70B's C0 needs one (§3 step 3: the smoke on the M4 release's commit)."""
+        if not release:
+            return None
+        return next(
+            (r for r in sorted(self.passed_runs, key=_run_key) if r.commit == release), None
         )
+
+    def next_smoke_refusal(self, release: str | None) -> str | None:
+        """Why no counted FP8 smoke run may start now, on the box's `release`; None: one
+        may. §3 step 3 and the owner's answer of 2026-12-11 (§9 answer 21, "One more after
+        a pass"): at most `MAX_SMOKE_RUNS` counted runs in all; after a pass, a counted run
+        may start only for a new release, so the release now on the box must differ from
+        the commit the passed run was made on. By recorded facts only: a counted run whose
+        result or commit the bench's record does not show cannot let a run start after it
+        (the stricter reading). The match of each run to the start it answered is
+        `start_problems`, which the check reads besides this."""
+        counted = self.counted_smoke_runs
+        if len(counted) >= MAX_SMOKE_RUNS:
+            return (
+                f"{len(counted)} counted FP8 smoke runs have run, at most {MAX_SMOKE_RUNS}"
+                " (§3): stop and go to the owner"
+            )
+        order = self.order_problems()
+        if order:
+            return "; ".join(order)
+        unknown = [r.run_id for r in sorted(counted, key=_run_key) if r.passed is None]
+        if unknown:
+            return (
+                f"FP8 smoke run(s) {', '.join(unknown)} were given without the bench's record"
+                " (--fp8-smoke), so whether each passed, and on which commit, is not recorded:"
+                " give each one's run-record.json with --fp8-smoke-record, or go to the owner"
+            )
+        if self.fp8_smoke_passed and not self.passed_runs:
+            return (
+                f"{START_FILE} records a passed FP8 smoke run but no run with its commit: a"
+                " second counted run needs the passed run's recorded commit (§9 answer 21);"
+                " go to the owner"
+            )
+        passed = sorted(self.passed_runs, key=_run_key)
+        if not passed:
+            return None
+        no_commit = [r.run_id for r in passed if r.commit is None]
+        if no_commit:
+            return (
+                f"FP8 smoke run(s) {', '.join(no_commit)} passed, but the bench recorded no"
+                " clean commit for it: a second counted run may start after a pass only for a"
+                " new 70B release, which cannot be shown (§9 answer 21); go to the owner"
+            )
+        if not release or not SHA_RE.fullmatch(release):
+            return (
+                f"the release on the box ({release!r}) is not known, so it cannot be shown to"
+                " differ from the passed run's commit (§9 answer 21)"
+            )
+        same = [r.run_id for r in passed if r.commit == release]
+        if same:
+            return (
+                f"FP8 smoke run(s) {', '.join(same)} already passed on this release"
+                f" {release[:12]}: a second counted run may start after a pass only for a new"
+                " 70B release (§9 answer 21)"
+            )
+        return None
+
+    def order_problems(self) -> list[str]:
+        """§9 answer 21 read from the runs' own times: after a pass, a counted run may
+        start only for a new release, so no counted run may have begun on the commit of
+        a passed run after that run began. A counted run on that commit whose start time,
+        or the pass's, is not recorded cannot be shown to have come first: refused too
+        (the stricter reading)."""
+        out: list[str] = []
+        counted = sorted(self.counted_smoke_runs, key=_run_key)
+        for p in sorted(self.passed_runs, key=_run_key):
+            if p.commit is None:
+                continue
+            for q in counted:
+                if q.run_id == p.run_id or q.commit != p.commit:
+                    continue
+                if p.started_at is None or q.started_at is None:
+                    out.append(
+                        f"FP8 smoke runs {p.run_id} (passed) and {q.run_id} ran on the same"
+                        f" commit {p.commit[:12]} and one of them has no recorded start time,"
+                        " so which came first is not known (§9 answer 21); go to the owner"
+                    )
+                elif q.started_at > p.started_at:
+                    out.append(
+                        f"FP8 smoke run {q.run_id} began at {q.started_at.isoformat()} on"
+                        f" commit {p.commit[:12]}, after run {p.run_id} passed on it (began"
+                        f" {p.started_at.isoformat()}): after a pass a counted run may start"
+                        " only for a new 70B release (§9 answer 21); go to the owner"
+                    )
+        return out
+
+    def start_of(self, run: SmokeRun) -> SmokeStart | None:
+        """The start `run` answered: the latest allowed start at or before the time the
+        bench recorded for the run's start. None for a run with no recorded start time,
+        or one that began before any allowed start. The two times come from two machines
+        (the box and the bench's host), both on AWS's clock service; the run begins after
+        the operator has read the check's answer."""
+        at = run.started_at
+        if at is None:
+            return None
+        before = [s for s in self.fp8_smoke_starts if s.at <= at]
+        return max(before, key=lambda s: (s.at, s.release or "")) if before else None
+
+    def start_problems(self) -> list[str]:
+        """Each FP8 smoke run matched to the start the check allowed for it (§3 step 3, §9
+        answer 21), from the whole list of starts and runs, so the result is the same
+        whatever order the records were given in and whichever command (the check, the
+        70B's C0, `verdict`) saw them first (the review of d884ea4). Empty: no problem.
+
+        - Every allowed start must be answered by a run the bench recorded (`run-record
+          .json` or `refused-before-engine.json`) that began at or after it and before the
+          next allowed start. Until then the next check, the 70B's C0 and `verdict` are
+          refused (a run given by id and cost alone has no recorded start time, so it
+          answers nothing).
+        - Every counted run must have answered an allowed start (`start_of`): one with no
+          recorded start time, or that began before any allowed start, cannot be shown to
+          have started after the check.
+        - Its recorded commit must be the release that start was allowed for (the box's
+          release then). Otherwise (the smoke ran from a checkout at another commit, or a
+          tree with changes) a pass on another commit would look like a pass on an older
+          release, and the after-a-pass rule would allow a second counted run on one
+          release (the review of 9d6cca0).
+        - At most one run per allowed start, counted or not: a second run the bench
+          recorded that began after the same start (and before the next) was started
+          without its own check. One run of any kind, not only one counted run, is the
+          operator's reading (the stricter one): a run after a refused or no-pod run also
+          needs a new check.
+        Each problem stays until the owner decides; nothing here is dropped once seen."""
+        out: list[str] = []
+        recorded = [r for r in self.fp8_smoke_runs if r.started_at is not None]
+        starts = sorted(set(self.fp8_smoke_starts), key=lambda s: (s.at, s.release or ""))
+        for start in starts:
+            if not any(self.start_of(r) == start for r in recorded):
+                out.append(
+                    f"the check before an FP8 smoke run allowed a start at"
+                    f" {start.at.isoformat()} on release {str(start.release)[:12]}, and no run"
+                    " record that began after it"
+                    " (and before the next allowed start) was given: give that run's"
+                    " run-record.json (--fp8-smoke-record) or refused-before-engine.json"
+                    " (--fp8-smoke-refused); if the bench wrote no record, go to the owner"
+                    " (§9 answer 21: the driver keeps its own list of smoke runs)"
+                )
+        on_start: dict[SmokeStart, list[str]] = {}
+        for r in sorted(recorded, key=_run_key):
+            s = self.start_of(r)
+            if s is not None:
+                on_start.setdefault(s, []).append(r.run_id)
+        for r in sorted(self.counted_smoke_runs, key=_run_key):
+            s = self.start_of(r)
+            if r.started_at is None:
+                out.append(
+                    f"FP8 smoke run {r.run_id} has no recorded start time (given by id and"
+                    " cost alone, or a record written before the bench kept times), so it"
+                    " cannot be shown to have answered a start the check allowed (§9 answer"
+                    " 21); give its run-record.json, or go to the owner"
+                )
+                continue
+            if s is None:
+                out.append(
+                    f"FP8 smoke run {r.run_id} began at {r.started_at.isoformat()}, before any"
+                    " start the check before an FP8 smoke run allowed: every counted run"
+                    " needs its own check (§9 answer 21); go to the owner"
+                )
+                continue
+            if r.commit != s.release:
+                out.append(
+                    f"FP8 smoke run {r.run_id} ran on "
+                    + (
+                        f"commit {r.commit[:12]}"
+                        if r.commit
+                        else "no recorded clean commit (the bench recorded none, or a tree"
+                        " with changes)"
+                    )
+                    + f", not on the box's release {str(s.release)[:12]} that the check"
+                    f" before it allowed at {s.at.isoformat()}: the smoke must run from a"
+                    " clean checkout of the box's release commit (§3 step 3, §9 answer 21);"
+                    " go to the owner"
+                )
+        for start in starts:
+            ids = on_start.get(start, [])
+            if len(ids) > 1:
+                out.append(
+                    f"FP8 smoke runs {', '.join(ids)} all began after the one start the check"
+                    f" allowed at {start.at.isoformat()} on release {str(start.release)[:12]}"
+                    " (and before the next): each run, counted or not, needs its own check"
+                    " (§9 answer 21); go to the owner"
+                )
+        return out
+
+    def with_start(self, start: SmokeStart) -> M4Start:
+        """A copy with one more allowed start."""
+        return replace(self, fp8_smoke_starts=[*self.fp8_smoke_starts, start])
+
+    def _merged(self, given: Sequence[SmokeRun]) -> tuple[list[SmokeRun], list[str]]:
+        """The kept runs with `given` added, and the given runs refused. A given run whose
+        id is already kept changes nothing if it is the same entry; a bench record replaces
+        a typed entry (`--fp8-smoke`) only at a cost at least as high; anything else is
+        refused and the kept run stays: a typed entry never replaces a run that came from
+        a bench record, and a lower cost never replaces a kept one (the review of d884ea4:
+        a typed `--fp8-smoke <id> --fp8-smoke-usd 0` had replaced a recorded run's cost)."""
+        runs = list(self.fp8_smoke_runs)
+        refused: list[str] = []
+        for g in given:
+            i = next((n for n, r in enumerate(runs) if r.run_id == g.run_id), None)
+            if i is None:
+                runs.append(g)
+                continue
+            kept = runs[i]
+            if kept == g:
+                continue
+            if not kept.recorded and g.recorded and g.usd >= kept.usd:
+                runs[i] = g
+                continue
+            if kept.recorded and not g.recorded:
+                why = "a typed --fp8-smoke entry never replaces a run from the bench's record"
+            elif kept.recorded:
+                why = "it differs from the bench record kept for that run"
+            elif g.recorded:
+                why = "a lower cost never replaces a kept one"
+            else:
+                why = "a typed entry never replaces a kept one"
+            was = "from the bench's record" if kept.recorded else "typed"
+            now = "from a bench record" if g.recorded else "typed"
+            refused.append(
+                f"FP8 smoke run {g.run_id} is already kept in {START_FILE} at ${kept.usd}"
+                f" ({was}); given again at ${g.usd} ({now}): refused, {why}; the kept run"
+                " stays (go to the owner)"
+            )
+        return runs, refused
+
+    def run_conflicts(self, given: Sequence[SmokeRun]) -> list[str]:
+        """Why some of `given` cannot be added (`with_runs` leaves them out)."""
+        return self._merged(given)[1]
+
+    def with_runs(self, given: Sequence[SmokeRun]) -> M4Start:
+        """A copy with `given` added, by `_merged`'s rule: a run whose id is already kept
+        is replaced only by a bench record replacing a typed entry at no lower cost."""
+        return replace(self, fp8_smoke_runs=self._merged(given)[0])
 
     @classmethod
     def load(cls, path: Path) -> M4Start:
@@ -530,20 +897,25 @@ class M4Start:
             smoke = [smoke]
         started = doc.get("started_at")
         base = doc.get("balance_baseline") or {}
+        starts = [s for s in doc.get("fp8_smoke_starts") or () if isinstance(s, dict)]
+        old = doc.get("fp8_smoke_pending")  # round 7's layout: the last start only
+        if isinstance(old, dict):
+            starts.append(old)
         return cls(
             started_at=dt.datetime.fromisoformat(started) if started else None,
-            fp8_smoke_runs=[
-                SmokeRun(str(r["run_id"]), Decimal(str(r["usd"]))) for r in smoke if "usd" in r
-            ],
+            fp8_smoke_runs=[smoke_run_of(r) for r in smoke if "usd" in r],
             fp8_smoke_passed=bool(doc.get("fp8_smoke_passed")),
             balance_baseline_usd=Decimal(str(base["usd"])) if base.get("usd") else None,
             balance_baseline_at=dt.datetime.fromisoformat(base["at"]) if base.get("at") else None,
+            fp8_smoke_starts=[
+                SmokeStart(s.get("release"), dt.datetime.fromisoformat(s["at"])) for s in starts
+            ],
         )
 
     def save(self, path: Path) -> None:
         doc: dict[str, Any] = {
             "started_at": None if self.started_at is None else self.started_at.isoformat(),
-            "fp8_smoke": [{"run_id": r.run_id, "usd": str(r.usd)} for r in self.fp8_smoke_runs],
+            "fp8_smoke": [smoke_run_json(r) for r in self.fp8_smoke_runs],
             "fp8_smoke_passed": self.fp8_smoke_passed,
         }
         if self.balance_baseline_usd is not None and self.balance_baseline_at is not None:
@@ -551,6 +923,10 @@ class M4Start:
                 "usd": str(self.balance_baseline_usd),
                 "at": self.balance_baseline_at.isoformat(),
             }
+        if self.fp8_smoke_starts:
+            doc["fp8_smoke_starts"] = [
+                {"release": s.release, "at": s.at.isoformat()} for s in self.fp8_smoke_starts
+            ]
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, indent=2) + "\n")
