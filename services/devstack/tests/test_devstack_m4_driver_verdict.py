@@ -16,7 +16,7 @@ import pytest
 
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_c18
-from loom_devstack.m4_session import START_FILE, M4Start, SmokeRun
+from loom_devstack.m4_session import START_FILE, M4Start, SmokePending, SmokeRun
 
 RELEASE = "a" * 40
 DOMAIN = "example.test"
@@ -257,6 +257,27 @@ def test_only_a_recorded_pass_on_the_release_counts(tmp_path: Path, runs: list[S
     M4Start(started_at=BASELINE_AT, fp8_smoke_runs=runs, fp8_smoke_passed=True).save(d / START_FILE)
     doc, code = verdict(d)
     assert code != 0 and any("passed on the release's commit" in p for p in doc["incomplete"])
+
+
+def test_an_unanswered_smoke_start_or_a_run_after_a_pass_is_incomplete(tmp_path: Path) -> None:
+    # The driver's own list of smoke runs (§9 answer 21): a start the check allowed with no
+    # run record after it, or a counted run on a passed run's commit after that pass.
+    d = box(tmp_path)
+    start = M4Start.load(d / START_FILE)
+    start.with_pending(SmokePending(RELEASE, NOW)).save(d / START_FILE)
+    doc, code = verdict(d)
+    assert code == 4 and any("no run record that began" in p for p in doc["incomplete"]), doc
+    passed = SmokeRun("smoke-1", Decimal("0.93"), commit=RELEASE, passed=True, started_at=NOW)
+    later = SmokeRun(
+        "smoke-2",
+        Decimal("0.93"),
+        commit=RELEASE,
+        passed=False,
+        started_at=NOW + dt.timedelta(hours=2),
+    )
+    start.with_runs([passed, later]).save(d / START_FILE)
+    doc, code = verdict(d)
+    assert code == 4 and any("after run smoke-1 passed" in p for p in doc["incomplete"]), doc
 
 
 def test_cmd_verdict_writes_its_report(tmp_path: Path) -> None:

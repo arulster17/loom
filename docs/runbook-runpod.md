@@ -897,9 +897,11 @@ was told, with `--after-refused-pod <pod id>`. The run records that flag in its 
 
 Before each FP8 smoke run in M4 (M4 spec §3, stop rules): a refused run is not one of the
 two runs, so its cost is not held out of M4's open cap ahead of time. Check first, on the
-box, with every smoke run so far (each counted run's `run-record.json`, which the bench
-writes in the run's directory at the end of every run, with `--fp8-smoke-record`; each
-refused run's record with `--fp8-smoke-refused`):
+box, with the record of every smoke run not yet given to the driver (each run's
+`run-record.json`, which the bench writes in the run's directory at the end of every run,
+a run the planner refused too, with `--fp8-smoke-record`; each refused run's
+`refused-before-engine.json` with `--fp8-smoke-refused`). The driver keeps each run given
+in `m4-start.json`, so a record is given once:
 
 ```sh
 loom-m4-acceptance plan --phase 70b --before-fp8-smoke \
@@ -915,6 +917,18 @@ too) + $1.25 x the counted runs not yet used is at most $35. Exit 3: do not star
 smoke; stop and report to the owner. $1.25 is the smoke's cap and $35 M4's cap (both M4
 spec §3); the check adds no new number. Run the FP8 smoke with a clean tree: the driver
 takes a run's commit only from a record whose `git_dirty` is false.
+
+The release on the box is read only from the acceptance directory's `release.json`; with
+that file missing or unreadable the check exits 3 (a typed `--release` never stands in
+for it). On exit 0 the driver saves a pending start (the release and the time). Start the
+run right after it, and give that run's record to the next check (or to the 70B's C0):
+until a record of a run that began after the pending start is given, the next check, the
+70B's C0 and `verdict` are refused. A run that got no pod (it only waited for stock, or
+`bench plan` refused it) also writes its record; give it too: it answers the pending
+start and is not counted. If the bench wrote no record at all, stop and go to the owner.
+Never start an FP8 smoke run without this check, and give every run's record: the
+driver's count of two runs, and the rule that a run after a pass needs a new release,
+see only the runs whose records it was given.
 
 A failed create whose pod the bench cannot find (`pod_create_unknown` in `events.jsonl`;
 the create got no usable answer and the search by the pod's name failed or found no pod):

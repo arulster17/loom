@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -118,13 +119,17 @@ def write_record(
     reason: str | None,
     spent_micros: Micros,
     refused: Sequence[Mapping[str, Any]],
+    started_at: datetime,
+    ended_at: datetime,
 ) -> Path:
     """Write `refused-before-engine.json`: the run, its whole recorded spend (the refused
     pods' estimates included), and each refused pod as its `pod_refused` event has it.
     `spent_excludes` lists what that spend is known to leave out (a persistent volume's
     charge); M4's driver refuses a record that names anything there. `unknown_creates`
     lists the pod names of creates whose pod is not known (`pod_create_unknown`): the
-    run's spend is then not known to be complete, and M4's driver refuses the record."""
+    run's spend is then not known to be complete, and M4's driver refuses the record.
+    `started_at` and `ended_at` are the run's, as in `run-record.json`: M4's driver
+    matches the start its check allowed to the run that began after it."""
     excludes = sorted({str(r["excludes"]) for r in refused if r.get("excludes")})
     doc = {
         "kind": RECORD_KIND,
@@ -133,6 +138,8 @@ def write_record(
         "git_sha": git_sha,
         "status": status,
         "reason": reason,
+        "started_at": started_at.isoformat(),
+        "ended_at": ended_at.isoformat(),
         "engine_started": False,
         "spent_micros": spent_micros,
         "spent_usd": _usd(spent_micros),

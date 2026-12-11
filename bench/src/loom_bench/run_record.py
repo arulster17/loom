@@ -10,6 +10,15 @@ file, which the bench writes from its own facts, never from the operator's typin
 - `git_sha` and `git_dirty`: the commit `bench run` ran on, and whether the tree had
   changes (the bench's `git_info`, the same values the run's provenance carries);
 - `status` and `reason`: the run's outcome as the bench recorded it;
+- `started_at` and `ended_at`: when the run began (before its first create) and ended
+  (after its teardown), by the clock of the machine `bench run` ran on. The driver keeps
+  its own list of smoke runs in order by them: it matches each start its check allowed to
+  the run that began after it, and refuses a counted run on the commit of a pass that
+  began after that pass (§9 answer 21);
+- `pods_seen`: every pod or pod name the run's events name (a create answer, a host, a
+  refused or misplaced pod, a create whose pod is not known). Empty, with no spend: the
+  run got no pod (it only waited for stock, or the planner refused it), so it is not one
+  of the smoke's two runs;
 - `spent_micros`: the run's whole recorded spend (an estimate; RunPod's billing is the
   record);
 - the facts the FP8 smoke's pass rule reads (docs/runbook-runpod.md, "Before the 70B FP8
@@ -29,6 +38,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -38,6 +48,14 @@ from loom_bench.refused_pods import REFUSED_EVENT, unknown_creates
 
 RUN_RECORD_FILE = "run-record.json"
 RUN_RECORD_KIND = "loom-bench/run-record/1"
+# The events that name a pod the run made or may have made, and the field that names it.
+POD_EVENTS = {
+    "pod_create_answer": "pod",
+    "provisioned": "host",
+    "pod_refused": "pod",
+    "pod_misplaced": "pod",
+    "pod_create_unknown": "pod",
+}
 
 
 def _cells(events: Iterable[Mapping[str, Any]], kind: str) -> list[str]:
@@ -74,7 +92,19 @@ def run_facts(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             if e.get("kind") == REFUSED_EVENT
         ],
         "unknown_creates": unknown_creates(events),
+        "pods_seen": _pods_seen(events),
     }
+
+
+def _pods_seen(events: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Every pod or pod name a `POD_EVENTS` event names, once each, in order."""
+    out: list[str] = []
+    for e in events:
+        field = POD_EVENTS.get(str(e.get("kind")))
+        name = e.get(field) if field else None
+        if name is not None and str(name) not in out:
+            out.append(str(name))
+    return out
 
 
 def write_run_record(
@@ -88,6 +118,8 @@ def write_run_record(
     reason: str | None,
     spent_micros: Micros,
     events: Iterable[Mapping[str, Any]],
+    started_at: datetime,
+    ended_at: datetime,
 ) -> Path:
     """Write `run-record.json` (see the module's docstring)."""
     doc = {
@@ -98,6 +130,8 @@ def write_run_record(
         "git_dirty": git_dirty,
         "status": status,
         "reason": reason,
+        "started_at": started_at.isoformat(),
+        "ended_at": ended_at.isoformat(),
         "spent_micros": spent_micros,
         "spent_usd": str(Decimal(spent_micros) / MICROS_PER_USD),
         "spent_is_estimate": True,

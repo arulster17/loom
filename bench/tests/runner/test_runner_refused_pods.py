@@ -14,6 +14,7 @@ import asyncio
 import dataclasses
 import json
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,14 +34,15 @@ from loom_bench.refused_pods import (
     refused_pod_refusals,
     write_record,
 )
-from loom_bench.run_record import RUN_RECORD_FILE, RUN_RECORD_KIND
-from loom_bench.runner import plan_experiment, run_experiment
+from loom_bench.run_record import RUN_RECORD_FILE, RUN_RECORD_KIND, run_facts
+from loom_bench.runner import PlanRefused, plan_experiment, run_experiment
 from loom_bench.store.db import session_scope
 from loom_bench.store.models import BenchExperiment, BenchSpend
 
 from .conftest import RUNPOD_SMOKE_FP8, mock_experiment
 from .test_budget import Clock, _experiment, _guard, _host
 
+T_START = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 RUNPOD = SimpleNamespace(provider=SimpleNamespace(kind="runpod"))
 MOCK = SimpleNamespace(provider=SimpleNamespace(kind="mock"))
 
@@ -344,6 +346,8 @@ def test_the_record_lists_what_its_spend_leaves_out(tmp_path: Path) -> None:
             reason=None,
             spent_micros=5_000,
             refused=refused,
+            started_at=T_START,
+            ended_at=T_START,
         )
         return json.loads(path.read_text())
 
@@ -430,3 +434,57 @@ def test_every_run_writes_its_record_with_its_commit(ctx) -> None:
         assert doc["git_sha"] == row.git_sha
     assert "git_dirty" in doc and doc["unknown_creates"] == []
     assert doc["engine_started_cells"]  # the mock's engines started
+    # When the run began and ended (M4's driver orders the smoke runs by them), and the
+    # pods its events name (the mock's hosts).
+    started, ended = (datetime.fromisoformat(doc[k]) for k in ("started_at", "ended_at"))
+    assert started <= ended
+    assert doc["pods_seen"]
+
+
+def test_run_facts_name_every_pod_the_events_name() -> None:
+    events = [
+        {"kind": "pod_create_answer", "pod": "p1", "answer": {}},
+        {"kind": "provisioned", "host": "p1"},
+        {"kind": "pod_refused", "pod": "p2"},
+        {"kind": "pod_misplaced", "pod": "p3"},
+        {"kind": "pod_create_unknown", "pod": "loom-bench-x"},
+        {"kind": "engine_started", "cell": "vllm"},
+    ]
+    assert run_facts(events)["pods_seen"] == ["p1", "p2", "p3", "loom-bench-x"]
+    assert run_facts([{"kind": "after_refused_pods", "pods": ["p9"]}])["pods_seen"] == []
+
+
+def test_an_unknown_creates_records_carry_the_runs_times_and_its_name(ctx) -> None:
+    exp = load_experiment(RUNPOD_SMOKE_FP8)
+    ctx.provider = UnknownCreate()
+    name = ctx.provider.pod
+    outcome = asyncio.run(run_experiment(exp, ctx))
+    run_dir = ctx.out_dir / str(outcome.experiment_id)
+    record = json.loads((run_dir / RUN_RECORD_FILE).read_text())
+    refused = json.loads((run_dir / RECORD_FILE).read_text())
+    assert record["pods_seen"] == [name]
+    assert (refused["started_at"], refused["ended_at"]) == (
+        record["started_at"],
+        record["ended_at"],
+    )
+
+
+def test_a_run_the_planner_refused_writes_its_record_with_no_pod(ctx) -> None:
+    # The run the driver's check allowed may still be refused by the bench's own plan (here
+    # the hold on an unknown create): it made no pod and spent nothing, and its record says
+    # so, so the driver can match the start it allowed to it.
+    exp = load_experiment(RUNPOD_SMOKE_FP8)
+    ctx.provider = UnknownCreate()
+    asyncio.run(run_experiment(exp, ctx))
+    ctx.provider = None
+    try:
+        asyncio.run(run_experiment(exp, ctx))
+    except PlanRefused as e:
+        refused_id = e.experiment_id
+    else:
+        raise AssertionError("the plan was not refused")
+    doc = json.loads((ctx.out_dir / str(refused_id) / RUN_RECORD_FILE).read_text())
+    assert doc["status"] == "aborted" and doc["reason"].startswith("refused by planner")
+    assert doc["pods_seen"] == [] and doc["spent_micros"] == 0
+    assert doc["started_at"] <= doc["ended_at"]
+    assert not (ctx.out_dir / str(refused_id) / RECORD_FILE).exists()

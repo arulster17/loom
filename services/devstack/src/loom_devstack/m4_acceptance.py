@@ -134,6 +134,7 @@ from loom_devstack.m4_session import (
     PodRow,
     SessionCtx,
     SessionStop,
+    SmokePending,
     SmokeRun,
     StopRequested,
     Timing,
@@ -707,13 +708,43 @@ def smoke_record_run(path: str | Path) -> SmokeRun:
     clean = doc.get("git_dirty") is False
     commit = sha if isinstance(sha, str) and SHA.fullmatch(sha) and clean else None
     failed = smoke_checks(doc)
+    # A run that got no pod and spent nothing (it only waited for stock, or the bench's
+    # planner refused it) is not one of the two (§3 step 3). Read from the record only:
+    # `pods_seen` empty (a record without the field counts as having had a pod) and no
+    # engine, refused pod or unknown create.
+    no_pod = (
+        doc.get("pods_seen") == []
+        and cost == 0
+        and not doc.get("engine_started_cells")
+        and not pods
+        and not unknown
+    )
     return SmokeRun(
         str(doc["experiment_id"]),
         cost,
         commit=commit,
         passed=not failed,
         failed_checks=tuple(failed),
+        started_at=record_time(doc, "started_at", where),
+        ended_at=record_time(doc, "ended_at", where),
+        no_pod=no_pod,
     )
+
+
+def record_time(doc: Mapping[str, Any], key: str, where: str) -> dt.datetime | None:
+    """A bench record's `started_at` or `ended_at` (ISO, with its zone); None when the
+    record has none (written before the bench kept them); UsageError when it is there
+    but not such a time."""
+    value = doc.get(key)
+    if value is None:
+        return None
+    try:
+        at = dt.datetime.fromisoformat(str(value))
+    except ValueError:
+        raise UsageError(f"{where}: {key} {value!r} is not a time") from None
+    if at.tzinfo is None:
+        raise UsageError(f"{where}: {key} {value!r} has no time zone")
+    return at
 
 
 def refused_smoke_run(path: str | Path) -> SmokeRun:
@@ -754,7 +785,13 @@ def refused_smoke_run(path: str | Path) -> SmokeRun:
         {"pod": n, "reason": UNKNOWN_CREATE_REASON} for n in doc.get("unknown_creates") or ()
     ]
     check_cost_complete(where, cost, [*pods, *unknown], doc.get("spent_excludes") or ())
-    return SmokeRun(run_id, cost, tuple(kept))
+    return SmokeRun(
+        run_id,
+        cost,
+        tuple(kept),
+        started_at=record_time(doc, "started_at", where),
+        ended_at=record_time(doc, "ended_at", where),
+    )
 
 
 REFUSED_HELP = (
@@ -771,9 +808,10 @@ RECORD_HELP = (
 def smoke_runs_of(args: Any) -> list[SmokeRun]:
     """The `--fp8-smoke <run id> --fp8-smoke-usd <usd>` pairs, one per smoke run (`plan`
     takes the costs alone; such a run's result and commit are not recorded), then each
-    `--fp8-smoke-record <path>` run (counted; its id, cost, commit and pass from the
-    bench's own record), then each `--fp8-smoke-refused <path>` run (refused before any
-    engine started: counted in M4-to-date, not one of the two). Raises UsageError on
+    `--fp8-smoke-record <path>` run (counted unless its record shows it got no pod; its
+    id, cost, commit, times and pass from the bench's own record), then each
+    `--fp8-smoke-refused <path>` run (refused before any engine started: counted in
+    M4-to-date, not one of the two). Raises UsageError on
     unpaired or more than two counted runs, a bad record, or a run id given twice."""
     ids = list(getattr(args, "fp8_smoke", None) or [])
     costs = [Decimal(str(c)) for c in (getattr(args, "fp8_smoke_usd", None) or [])]
@@ -783,14 +821,15 @@ def smoke_runs_of(args: Any) -> list[SmokeRun]:
             f" run id(s), {len(costs)} cost(s)"
         )
     records = list(getattr(args, "fp8_smoke_record", None) or [])
-    if len(costs) + len(records) > MAX_SMOKE_RUNS:
-        raise UsageError(
-            f"at most {MAX_SMOKE_RUNS} counted FP8 smoke runs (§3), got {len(costs) + len(records)}"
-        )
+    if len(costs) > MAX_SMOKE_RUNS:
+        raise UsageError(f"at most {MAX_SMOKE_RUNS} counted FP8 smoke runs (§3), got {len(costs)}")
     if not ids:
         ids = [f"run-{i + 1}" for i in range(len(costs))]
     runs = [SmokeRun(i, c) for i, c in zip(ids, costs, strict=True)]
     runs += [smoke_record_run(p) for p in records]
+    counted = sum(r.counted for r in runs)
+    if counted > MAX_SMOKE_RUNS:  # a record of a run that got no pod is not counted
+        raise UsageError(f"at most {MAX_SMOKE_RUNS} counted FP8 smoke runs (§3), got {counted}")
     runs += [refused_smoke_run(p) for p in getattr(args, "fp8_smoke_refused", None) or []]
     seen = [r.run_id for r in runs]
     twice = sorted({i for i in seen if seen.count(i) > 1})
@@ -1291,6 +1330,18 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
             )
         res.numbers["fp8_smoke_runs"] = [smoke_run_json(r) for r in smoke]
     start = ctx.start.with_runs(smoke) if smoke else ctx.start
+    if phase == "70b":
+        # §9 answer 21: the driver keeps its own list of smoke runs. The start the last
+        # check allowed must be answered by a run record, no counted run may have begun on
+        # a passed run's commit after it, and the runs given are saved now, so a C0 that
+        # fails below still keeps them.
+        start, pending_problem = start.settle_pending()
+        if pending_problem is not None:
+            problems.append(pending_problem)
+        problems += start.order_problems()
+        if start != ctx.start:
+            start.save(ctx.acceptance_dir / START_FILE)
+            ctx.start = start
     if len(start.counted_smoke_runs) > MAX_SMOKE_RUNS:
         problems.append(
             f"{len(start.counted_smoke_runs)} FP8 smoke runs recorded and given: at most"
@@ -2023,36 +2074,73 @@ def session_lock(acceptance_dir: Path) -> Iterator[None]:
 
 
 def box_release(args: argparse.Namespace, acceptance_dir: Path) -> tuple[str | None, str | None]:
-    """The release on the box for the check before an FP8 smoke run: `release.json` as
-    `loom-deploy` copies it (or `--release-json`), which must agree with `--release`
-    when that is given. Returns (the release or None, why it is refused or None)."""
-    doc = read_json(Path(args.release_json or acceptance_dir / "release.json"))
-    rel = str((doc or {}).get("release") or "") or None
-    given = getattr(args, "release", None)
-    if rel is not None and not SHA.fullmatch(rel):
+    """The release on the box for the check before an FP8 smoke run: only the acceptance
+    directory's `release.json`, as `loom-deploy` copies it (`--release-json` may name
+    only that file), which must agree with `--release` when that is given. A typed
+    release is never taken in its place: with the file missing or unreadable the check is
+    refused, as C0's `check_release` refuses it. Returns (the release or None, why it is
+    refused or None)."""
+    path = acceptance_dir / "release.json"
+    named = getattr(args, "release_json", None)
+    if named and Path(named).resolve() != path.resolve():
+        return None, (
+            f"--release-json {named}: the check reads the release only from the acceptance"
+            f" directory's release.json ({path})"
+        )
+    doc = read_json(path)
+    if doc is None:
+        return None, (
+            f"release.json is missing from the acceptance directory, or unreadable ({path};"
+            " loom-deploy, P12): the release on the box cannot be read"
+        )
+    rel = str(doc.get("release") or "")
+    if not SHA.fullmatch(rel):
         return None, f"release.json's release {rel!r} is not a 40-hex sha"
-    if rel is not None and given and rel != given:
+    given = getattr(args, "release", None)
+    if given and rel != given:
         return rel, f"release.json's release {rel[:12]} is not --release {given[:12]}"
-    return rel or given, None
+    return rel, None
+
+
+def before_smoke_check(ctx: SessionCtx, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """`plan --phase 70b --before-fp8-smoke` (§3 stop rules, §9 answers 20 and 21): may
+    one more FP8 smoke run start? The runs given are added to the driver's own list in
+    m4-start.json and saved whatever the answer (so the count and the after-a-pass rule
+    do not depend on the operator giving every run again). The start the last check
+    allowed must first be answered by a run record (`M4Start.settle_pending`). On exit 0
+    the driver records this start (the box's release, the time) as pending. Returns the
+    check's document and its exit code (0, or 3: stop and report)."""
+    now = ctx.clock.now()
+    release, problem = box_release(args, ctx.acceptance_dir)
+    start, pending_problem = ctx.start.with_runs(smoke_runs_of(args)).settle_pending()
+    room = smoke_room_verdict(ctx.rows(), start, now, release=release)
+    doc = room.to_json()
+    refused = [p for p in (problem, pending_problem, doc.get("refused")) if p]
+    ok = room.ok and problem is None and pending_problem is None
+    doc["ok"] = ok
+    doc["refused"] = "; ".join(refused) if refused else None
+    if ok:
+        start = start.with_pending(SmokePending(release, now))
+        doc["pending_start"] = {"release": release, "at": now.isoformat()}
+    if start != ctx.start:
+        start.save(ctx.acceptance_dir / START_FILE)
+        ctx.start = start
+    doc["fp8_smoke_runs"] = [smoke_run_json(r) for r in start.fp8_smoke_runs]
+    return doc, 0 if ok else 3
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    ctx = box_ctx(args, args.phase)
     if getattr(args, "before_fp8_smoke", False):
-        release, problem = box_release(args, ctx.acceptance_dir)
-        room = smoke_room_verdict(
-            ctx.rows(),
-            ctx.start,
-            ctx.clock.now(),
-            smoke_runs=smoke_runs_of(args),
-            release=release,
-        )
-        doc = room.to_json()
-        if problem is not None:
-            doc["ok"] = False
-            doc["refused"] = problem
+        # One driver at a time: the check writes m4-start.json.
+        try:
+            with session_lock(Path(args.acceptance_dir)):
+                doc, code = before_smoke_check(box_ctx(args, args.phase), args)
+        except SessionLocked as e:
+            say(f"refused: {e}")
+            return 3
         say(json.dumps(doc, indent=2))
-        return 0 if room.ok and problem is None else 3
+        return code
+    ctx = box_ctx(args, args.phase)
     selected = select_items(args.phase, args.only)
     v = plan_verdict(
         args.phase,
@@ -2309,6 +2397,10 @@ def m4_verdict(
             f"{START_FILE} records no counted FP8 smoke run that passed on the release's"
             f" commit {str(release)[:12]} (§3 step 3, §9 answer 21)"
         )
+    _, pending_problem = start.settle_pending()
+    if pending_problem is not None:
+        incomplete.append(f"{START_FILE}: {pending_problem}")
+    incomplete += [f"{START_FILE}: {p}" for p in start.order_problems()]
     code = 1 if fails else (4 if incomplete else 0)
     doc = {
         "driver": "loom-m4-acceptance",
