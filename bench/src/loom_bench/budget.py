@@ -7,7 +7,9 @@ reaches the cap the guard trips: the in-flight provider call is cancelled and
 the runner tears every host down (hard abort).
 
 Worst-case overshoot past the cap is one accrual interval of every live host's
-hourly price, plus the teardown time the guard still records afterwards.
+hourly price, plus the teardown time the guard still records afterwards. A pod the
+provider refuses before it becomes a host (`add_refused`) is accrued once, when the
+refusal is recorded, and can cross the cap the same way.
 """
 
 from __future__ import annotations
@@ -17,11 +19,11 @@ import contextlib
 import datetime as dt
 import os
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Any, Self
 
 from pydantic import Field, StringConstraints, model_validator
 from sqlalchemy import select
@@ -234,6 +236,52 @@ class BudgetGuard:
                     },
                 )
                 acc.recorded += due
+            others = billable_spend(session, exclude=self.experiment_id) if self.billable else 0
+        self._check_caps(others)
+        return self.spent_micros
+
+    def add_refused(self, refusal: Mapping[str, Any], *, at: datetime | None = None) -> Micros:
+        """Record a pod the provider created and refused before its engine started (a
+        `pod_refused` provider event), as one spend row: the owner's decision of
+        2026-12-11, "Yes, count refused pods' money in the bench's spend".
+
+        A pod refused at create never became a host, so `accrue` never saw it: the row
+        holds the provider's `accrued_micros` (the host's rate times the pod's life, an
+        estimate; RunPod's billing is the record). A pod refused at start is a host, whose
+        own rows count it until its teardown: its row holds 0 and only records the
+        refusal (`accrued_micros` None), so nothing is counted twice. A refusal for a
+        persistent volume carries `excludes`: the row's amount leaves the volume's own
+        charge out, and the basis says so. A create whose pod is not known (a
+        `pod_create_unknown` event, `accrued_micros` 0) gives a row of $0 whose basis
+        says "unknown pod: RunPod's billing is the record". Every row carries
+        the refusal under `refused_before_engine`, which `bench plan` reads before the
+        next RunPod pod is created. Caps are checked as after any accrual: a refusal can
+        take the run to or past its cap the way any pod's accrual can."""
+        now = at or self.clock()
+        accrued = refusal.get("accrued_micros")
+        amount: Micros = int(accrued) if isinstance(accrued, int) and accrued > 0 else 0
+        with session_scope(self.db_url) as session:
+            self.spent_micros = repo.add_spend(
+                session,
+                self.experiment_id,
+                amount,
+                resource_id=str(refusal.get("pod")),
+                recorded_at=now,
+                basis={
+                    "hourly_micros": refusal.get("hourly_micros"),
+                    "billed_seconds": refusal.get("lived_s"),
+                    "simulated": not self.billable,
+                    "estimate": True,
+                    "accrued_with_host": accrued is None,
+                    # What the estimate is known to leave out (a persistent volume's
+                    # charge, which bills apart); None when nothing is known to be left out.
+                    "excludes": refusal.get("excludes"),
+                    # A create whose pod is not known (`pod_create_unknown`): $0 here, and
+                    # the note says RunPod's billing is the record.
+                    "note": refusal.get("money_note"),
+                    "refused_before_engine": dict(refusal),
+                },
+            )
             others = billable_spend(session, exclude=self.experiment_id) if self.billable else 0
         self._check_caps(others)
         return self.spent_micros

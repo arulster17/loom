@@ -20,7 +20,10 @@ fills only on `GET /v2/pods/{id}` (D4).
 Terminating goes through REST `DELETE /v2/pods/{id}` and falls back to GraphQL
 `podTerminate` on 401/403, which is also the only route the pod-scoped key RunPod injects
 into a pod may use. Pods are never stopped: a stopped pod keeps billing for its disk.
-Stock (`gpu_stock`) stays on GraphQL (D13).
+`terminate_pod_answer` says what the terminate got back (the DELETE's status, whether a
+404 `pod not found` was taken as already gone, whether GraphQL was used), and every
+DELETE's answer is logged: closing the v2 migration needs the DELETE's 204 seen
+(docs/runpod-v2-migration-spec.md §9 step 7). Stock (`gpu_stock`) stays on GraphQL (D13).
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from types import TracebackType
 from typing import Any, Self
@@ -281,6 +285,25 @@ def public_ssh(pod: Mapping[str, Any]) -> tuple[str, int] | None:
     return public_port(pod, 22)
 
 
+@dataclass(frozen=True)
+class TerminateAnswer:
+    """What one terminate got back. `delete_status`: the REST `DELETE /pods/{id}`'s HTTP
+    status (204; 404 only with the endpoint's own `pod not found`, then `already_gone`;
+    401 or 403 when REST refused the key, then `graphql_fallback`: GraphQL `podTerminate`
+    answered without errors)."""
+
+    delete_status: int
+    already_gone: bool = False
+    graphql_fallback: bool = False
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "delete_status": self.delete_status,
+            "already_gone": self.already_gone,
+            "graphql_fallback": self.graphql_fallback,
+        }
+
+
 def _retry_after(response: httpx.Response) -> float | None:
     """`Retry-After` in whole seconds, capped (D11); None when missing or not an integer."""
     value = response.headers.get("retry-after", "").strip()
@@ -381,7 +404,11 @@ class RunpodApi:
                 resp = self._client.request(
                     method, url, content=content, params=params, headers=headers
                 )
-            except httpx.TransportError as e:
+            except httpx.RequestError as e:
+                # Any error once the request has started (a transport error, or one after
+                # it was sent, such as a response body that does not decode): no usable
+                # answer, so for a create a pod may exist (status None: `RunpodProvider.
+                # _create` searches by name, records and holds; the review of d884ea4).
                 if not retry_transport or attempt == attempts:
                     raise RunpodApiError(method, path, None, self._redact(repr(e))) from None
                 self._sleep(2.0**attempt)
@@ -600,10 +627,19 @@ class RunpodApi:
     def delete_pod(self, pod_id: str) -> None:
         """DELETE /pods/{id} (terminate): done on 204, or when the endpoint answers 404
         `pod not found` (already gone). Anything else raises, 2xx and 3xx included."""
+        self.delete_pod_status(pod_id)
+
+    def delete_pod_status(self, pod_id: str) -> int:
+        """`delete_pod`, returning the status it was done on: 204, or 404 when the
+        endpoint's own `pod not found` was taken as already gone. Logged either way."""
         path = f"/pods/{check_pod_id(pod_id)}"
         resp = self._rest("DELETE", path, retry=True, gone=POD_NOT_FOUND)
-        if resp is not None:
-            self._expect(resp, "DELETE", path, 204)
+        if resp is None:
+            log.info("RunPod DELETE %s answered 404 %r: taken as already gone", path, POD_NOT_FOUND)
+            return 404
+        self._expect(resp, "DELETE", path, 204)
+        log.info("RunPod DELETE %s answered %d", path, resp.status_code)
+        return resp.status_code
 
     def cancel_queued_pod(self, queued_id: str) -> None:
         """DELETE /queued-pods/{id}: done on 204 (also for an entry already resolved), or
@@ -617,11 +653,16 @@ class RunpodApi:
     def terminate_pod(self, pod_id: str) -> None:
         """Terminate via REST, falling back to GraphQL `podTerminate` when REST
         refuses the key (401/403, as it does for pod-scoped keys)."""
+        self.terminate_pod_answer(pod_id)
+
+    def terminate_pod_answer(self, pod_id: str) -> TerminateAnswer:
+        """`terminate_pod`, returning what it got back (`TerminateAnswer`)."""
         try:
-            self.delete_pod(pod_id)
-            return
+            status = self.delete_pod_status(pod_id)
         except RunpodApiError as e:
-            if e.status not in (401, 403):
+            if e.status is None or e.status not in (401, 403):
                 raise
             log.info("REST delete of %s refused (%s); using GraphQL podTerminate", pod_id, e.status)
-        self.graphql(TERMINATE_MUTATION, {"podId": check_pod_id(pod_id)})
+            self.graphql(TERMINATE_MUTATION, {"podId": check_pod_id(pod_id)})
+            return TerminateAnswer(delete_status=e.status, graphql_fallback=True)
+        return TerminateAnswer(delete_status=status, already_gone=status == 404)

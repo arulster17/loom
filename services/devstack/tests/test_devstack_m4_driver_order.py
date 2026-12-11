@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -149,6 +150,38 @@ def test_the_70b_needs_the_fp8_smoke() -> None:
     err = usage_error(*RUN_70B, *C3)
     assert "--fp8-smoke" in err
     assert "outside" in usage_error(*RUN_70B, *C3, "--fp8-smoke", "r", "--fp8-smoke-usd", "9")
+
+
+def test_the_70b_takes_the_benchs_run_record_as_its_smoke(tmp_path: Path) -> None:
+    # §9 answer 21: a counted run's commit and pass come from the bench's run-record.json.
+    missing = str(tmp_path / "run-record.json")
+    err = usage_error(*RUN_70B, *C3, "--fp8-smoke-record", missing)
+    assert "--fp8-smoke-record" in err and "cannot read it" in err
+    # Records and pairs together: still at most two counted runs.
+    import datetime as dt
+    import uuid
+
+    from loom_bench.run_record import write_run_record
+
+    began = dt.datetime(2026, 12, 11, 12, 0, tzinfo=dt.UTC)
+
+    record = write_run_record(
+        tmp_path,
+        experiment_id=uuid.uuid4(),
+        experiment="runpod-smoke-fp8",
+        git_sha="a" * 40,
+        git_dirty=False,
+        status="failed",
+        reason=None,
+        spent_micros=900_000,
+        events=[{"kind": "provisioned", "host": "p1"}],
+        started_at=began,
+        ended_at=began,
+    )
+    three = usage_error(
+        *RUN_70B, *C3, *smoke(("r1", "1.1"), ("r2", "0.9")), "--fp8-smoke-record", str(record)
+    )
+    assert "at most 2 counted" in three
 
 
 def smoke(*pairs: tuple[str, str]) -> list[str]:

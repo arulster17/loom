@@ -160,9 +160,12 @@ as-run price with basis `observed_api` and the datacenter: the pod's `dataCenter
 else the pod's own `RUNPOD_DC_ID`. RunPod v2 has no machine location, so when neither
 names a datacenter none is recorded (the old `location:<code>` fallback is gone; stored
 runs keep theirs). When the experiment sets `provider.data_center_ids`, a pod placed outside
-them is terminated and the run fails, and a running pod with no `dataCenterId` yet keeps
-the wait going until `pod_ready_timeout_s`. A pod placed outside the datacenters a stock
-wait aimed at is only logged.
+them is terminated and the run fails (no other pod is created; events `pod_misplaced` and
+`pod_terminated`). A running pod with no `dataCenterId` yet is placed by its own
+`RUNPOD_DC_ID`, read over SSH before the engine start and any weight download: inside the
+list the start goes on (`system.data_center_checked_in_pod`); outside it, unset or not
+readable, the pod is terminated and the run fails. A pod placed outside the datacenters a
+stock wait aimed at is only logged.
 
 Pod side, while it runs: with `authorize_account_key` on, the create sends `startSsh:
 true` and RunPod adds the account's registered SSH keys to the pod, so they can log in as
@@ -760,7 +763,8 @@ Checklist:
   the DB record): each create answer has an `id` the id check accepts,
   `status` `PROVISIONING`, a positive `cost`, the requested `gpu.id` and `gpu.count`,
   `cloud: SECURE`, a `dataCenterId`, and `mounts` with no `persistent` (a persistent volume
-  would bill apart from `cost`: stop and decide); the SSH address came from
+  would bill apart from `cost`: the bench terminates such a pod and fails the run, the
+  owner's decision of 2026-12-11, M4 spec §9 answer 20); the SSH address came from
   `runtime.ports`; the terminate answered 204; the engine-start `system` facts include the
   pod's `data_center` and `runpod_pod_id_set` and `runpod_api_key_set` equal to `1` (the
   TTL watchdog needs both variables); any 400 refusal's `detail` is recorded (add it to the
@@ -796,6 +800,158 @@ release can close the vLLM path only if it passes every check of the list above 
 one pod (the reaper invoke from the PC, `aws.exe` with the admin profile); the SGLang path
 stays open until a full `runpod-smoke` passes on the final code. A failure stays a failure.
 The whole rule: `docs/runpod-v2-migration-spec.md` §9 step 7.
+
+### Before the FP8 smoke: one L40S smoke that shows a real create answer
+
+The owner's decision of 2026-12-11 (M4 spec §9 answer 20), exact: "PR #145: a create
+answer with a persistent volume fails the run, but first run one cheap L40S smoke on that
+code to see what a real create answer says, before any FP8 smoke." Since PR #145 the bench
+records each create answer's `id`, `status`, `cost`, `gpu`, `cloud`, `dataCenterId` and
+`mounts` exactly as RunPod sent them, and each DELETE's status. No run has recorded them
+yet.
+
+The run: `runpod-smoke-lab-terms` (one Secure 1x L40S pod, pinned to US-TX-4). It is the
+cheapest L40S smoke: `max_spend` $1.00; `bench plan` puts it at about $0.30 and its worst
+case (the pod living to its 45 min TTL) at about $0.83, both planner estimates. It runs
+from the operator's Linux machine (the operator EC2, CLAUDE.md "No WSL or Docker"), on a
+commit that holds PR #145's code, with a clean tree, like every smoke. The owner's words
+ask for this run; the operator still confirms the go and the cap before it spends
+(CLAUDE.md, "Spending money: ask first"). This run of `runpod-smoke-lab-terms`
+(`max_spend` $1.00) is outside the $6.00 Lab-terms approval in the spec's header, so its
+$1.00 cap was asked of the owner on its own: in the question form asked at about
+2026-12-11T07:47Z and read at about 07:48Z (the PC clock), question (7), the owner chose
+"Go, cap $1.00 (Recommended)" (M4 spec §9 answer 20, "The L40S smoke first"). The run
+still waits for PR #145's merge.
+
+```sh
+git status --porcelain          # must print nothing
+git log -1 --format=%H          # a commit with PR #145's code; record it
+uv run bench plan bench/experiments/runpod-smoke-lab-terms.yaml   # exit 0; caps shown
+uv run bench run bench/experiments/runpod-smoke-lab-terms.yaml
+```
+
+If `bench plan` exits 3 naming a refused pod and `--after-refused-pod`, the last RunPod
+run had a pod refused before its engine started: tell the owner first (below).
+
+What to read afterwards, from `results/<experiment id>/events.jsonl` (the run prints
+`<status> experiment <id>: <n> runs, spent $<x>` at its end):
+
+- `pod_create_answer`: the `answer` object. Read `status`, `mounts`, `cost`, `gpu`,
+  `cloud` and `dataCenterId` as answered. The same object is in each run's provenance
+  (`price_basis.create_answer`) in the results DB.
+- `pod_terminated` with `reason` `teardown` (or `refused at create`): `delete_status`
+  (204 expected; 404 with `already_gone` means the pod was gone already), and
+  `graphql_fallback` (true: REST refused the key).
+- `pod_refused`, if there is one: the pod was refused before its engine started; its
+  `reason`, `error`, `lived_s` and `accrued_micros` (the bench's estimate of its cost).
+  `reason` `create_failed` is a pod a failed create made anyway (no answer, a 5xx, or a
+  2xx the bench cannot use): found by its name, terminated, and counted like any
+  refused pod. `excludes` names what the estimate leaves out (a persistent volume's
+  charge, below).
+- The run's spend: that line's "spent $...", and the experiment's rows in
+  `bench_spend`. Compare with RunPod's billing for the pod (`GET
+  https://api.runpod.io/v2/billing/pods`, a free read): the bench's figure is an
+  estimate, RunPod's billing is the record.
+
+What each answer means:
+
+- `mounts` is `{}`, has no `persistent`, or `persistent` is null: the persistent-volume
+  rule did not fire. The FP8 smoke may follow, once its own preconditions hold (M4
+  spec §3 step 3).
+- `mounts.persistent` names a volume, for a request that asked for none (the bench
+  sends no `mounts`): the bench terminated the pod, and the smoke FAILED by the
+  owner's rule ("a create answer with a persistent volume fails the run"). That is the
+  answer the owner asked to see. Bring it to the owner (the whole `answer`, the
+  `pod_refused` event and the cost) before any FP8 smoke: if RunPod adds such a volume
+  to every create, the FP8 smoke fails the same way. The bench refuses the next RunPod
+  run until `--after-refused-pod <pod id>` is given, which the operator gives only after
+  the owner was told. The cost the bench records for that pod is the pod's rate times its
+  life only: it leaves out the volume's own charge, which bills apart and for which the
+  bench has no price (`excludes: persistent volume charge` in the `pod_refused` event,
+  the spend row's basis and `refused-before-engine.json`'s `spent_excludes`). Before the
+  owner is told, check in RunPod that the volume is deleted (a network volume can keep
+  billing after its pod is gone), and read the volume's charge in RunPod's billing; bring
+  both with the rest. M4's driver refuses such a record as `--fp8-smoke-refused`: its
+  cost is known to be too low, so the owner decides how it counts.
+- `pod_refused` with `stage` `create` and `terminated` false: the bench's terminate of
+  the refused pod failed. That pod never became a host, so the run's teardown does not
+  know it and nothing tries again: it can keep billing until its TTL watchdog or the
+  reaper stops it, and the bench's estimate counts it only up to the failed terminate.
+  Check in RunPod that the pod is gone (terminate it by hand if not) and read its charge
+  in RunPod's billing; bring both to the owner. M4's driver refuses such a record as
+  `--fp8-smoke-refused` for the same reason as a volume's: its cost is known to be too
+  low.
+- `status`: recorded as answered. Step 7 of the migration spec lists `PROVISIONING`;
+  whether another value fails the v2 closing check is still open for the owner.
+- `cost`: positive and within `max_price_ratio` of `bench/prices.yaml`'s `l40s-x1`;
+  otherwise the price guard refused the pod (`pod_refused`, `reason`
+  `price_above_ratio` or `no_price`).
+- `dataCenterId`: `US-TX-4` (the pin). Null at create is allowed: the pod's own
+  `RUNPOD_DC_ID` is then read before any download. Another datacenter: the pod was
+  refused (`misplaced`), with no automatic retry.
+- No `pod_create_answer` at all: the run got no pod (it only waited for stock, about
+  $0), so nothing was learned; it may be run again.
+
+A pod refused before its engine started (any `pod_refused` event): the run records it
+with its cost, and in M4 such an FP8 smoke run is not one of the two runs (M4 spec §3
+step 3). Tell the owner before another RunPod pod is created: the next `bench plan` or
+`bench run` of any RunPod spec exits 3 until each refused pod is named, after the owner
+was told, with `--after-refused-pod <pod id>`. The run records that flag in its events.
+
+Before each FP8 smoke run in M4 (M4 spec §3, stop rules): a refused run is not one of the
+two runs, so its cost is not held out of M4's open cap ahead of time. Check first, on the
+box, with the record of every smoke run not yet given to the driver, one record per run,
+chosen by what the run's directory holds:
+- a `refused-before-engine.json` there (the bench writes it only for a run whose pods were
+  all refused before any engine started): give that file with `--fp8-smoke-refused`, and
+  not the same run's `run-record.json` (the driver refuses that record for such a run, so
+  the run is never counted as one of the two);
+- otherwise: give the run's `run-record.json` (the bench writes it in the run's directory
+  at the end of every run, a run the planner refused too) with `--fp8-smoke-record`.
+
+The driver keeps each run given in `m4-start.json`, so a record is given once:
+
+```sh
+loom-m4-acceptance plan --phase 70b --before-fp8-smoke \
+    [--fp8-smoke-record <run-record.json> ...] \
+    [--fp8-smoke-refused <refused-before-engine.json> ...]
+```
+
+It passes (exit 0) only when fewer than two counted runs have run; after a pass, only when
+the release on the box (`release.json`) differs from the commit the passed run was made on
+(M4 spec §9 answer 21: one more counted run after a pass, only for a new 70B release); and
+when M4-to-date (the serving pods since M4's start and every smoke run given, refused ones
+too) + $1.25 x the counted runs not yet used is at most $35. Exit 3: do not start the
+smoke; stop and report to the owner. $1.25 is the smoke's cap and $35 M4's cap (both M4
+spec §3); the check adds no new number. Run the FP8 smoke from a clean checkout of the
+box's release commit (the `release` in the box's `release.json`): the driver takes a
+run's commit only from a record whose `git_dirty` is false, and a counted run whose
+commit is not the release of the start it answered (or that has no clean commit) is
+refused, with the next check, the 70B's C0 and `verdict`, until the owner decides.
+
+The release on the box is read only from the acceptance directory's `release.json`; with
+that file missing or unreadable the check exits 3 (a typed `--release` never stands in
+for it). On exit 0 the driver adds the start it allowed (the release and the time) to its
+list in `m4-start.json`, kept for good. Start the run right after it, and give that run's
+record to the next check (or to the 70B's C0): until a record of a run that began after
+the start is given, the next check, the 70B's C0 and `verdict` are refused. A run that
+got no pod (it only waited for stock, or `bench plan` refused it) also writes its record;
+give it too: it answers the start and is not counted. One check allows one run, counted
+or not: the driver matches each run to the latest start before it, so a second run after
+one check (with no check of its own), a run after a refused or no-pod run included, is
+refused, whatever order the records are given in. Run the check again before each run. If the bench wrote no record at all, stop and go to the owner. Give each
+run once by its record: a run already kept is never replaced by `--fp8-smoke` typing,
+and a lower cost never replaces a kept one (refused, exit 3).
+Never start an FP8 smoke run without this check, and give every run's record: the
+driver's count of two runs, and the rule that a run after a pass needs a new release,
+see only the runs whose records it was given.
+
+A failed create whose pod the bench cannot find (`pod_create_unknown` in `events.jsonl`;
+the create got no usable answer and the search by the pod's name failed or found no pod):
+whether RunPod made a pod is not known, so the bench recorded $0 for it ("unknown pod:
+RunPod's billing is the record"). Before the owner is told, check RunPod's pod list for a
+pod of that name and RunPod's billing for its charge, and bring both. The next RunPod run
+is refused until `--after-refused-pod <pod name>`. M4's driver refuses that run's records.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug
