@@ -825,7 +825,8 @@ until §9 Q10; the two-path C10 puts the worst case at $28.86, "Worst case" belo
 CLAUDE.md's standing approval (`CLAUDE.md:62`) says so from the user's change of
 2026-12-01 (PR #37, on `main`); agents run M4 under that text (C0's MANUAL half confirms
 it).
-Rates from plan §11: 8B $1.10/h, 70B $8.02/h, disk included. Plan
+Rates from plan §11: 8B $1.10/h, 70B $8.02/h (the 2026-10 accrual; $8.80/h from
+2026-12-11, below), disk included. Plan
 estimate: 8B 1.5 h $1.65 + 70B 1.5 h $12.02 = **$13.67**. At the M4 files'
 `max_price_ratio` 1.05 the manager accepts up to about $1.16/h (8B) and $9.24/h (70B,
 $8.78 × 1.05 + disk, rounded up to the cent; `PRICE_CEILING_USD_PER_H`); the worst case
@@ -838,7 +839,8 @@ rate is $8.80/h (it was $8.02/h in plan §11's rates) and its ratio ceiling $9.2
 table's 70B column below and the worst case keep the earlier figures as history; at the
 new price they are: cold start $0.75-1.98; C1-C17 block $2.64; C11 $0.59; C10 both paths
 $4.62 (and $4.62 for a re-run); C19 $2.20-3.08 (15-20 min at $8.80-9.24/h); C6 $0.15; a
-session with no re-runs $10.94-13.05; the plan estimate for 1.5 h, $13.20. The driver's
+session with no re-runs $10.94-13.05; the plan estimate for 1.5 h, $13.20, so M4's plan
+estimate is 8B $1.65 + 70B $13.20 = **$14.85** (it was $13.67, above). The driver's
 `plan` for the 70B is $23.87 (9300 s at $9.24/h; it was $21.75), the reaper's tail on
 the 70B $23.10 (it was $21.05), and the guard reserves $2.93 per 70B create (it was
 $2.66). Not known: whether RunPod's `cost` for a 2-GPU pod is per pod or per GPU

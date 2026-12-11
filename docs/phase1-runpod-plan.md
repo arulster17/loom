@@ -216,7 +216,8 @@ a broken pod is replaced, not repaired.
   pod starts with a lease 60 minutes ahead (`LOOM_LEASE_EPOCH` in its env); the manager
   renews it over SSH every 5 minutes. A pod whose lease has passed terminates itself
   with the pod-scoped key RunPod injects (the bench's watchdog code). So a dead control
-  plane costs at most one hour of GPU time per pod: $1.10 for the 8B, $8.02 for the 70B.
+  plane costs at most one hour of GPU time per pod: $1.10 for the 8B, $8.02 for the 70B
+  (the 2026-10 accrual; $8.80 at the 2026-12-11 price, §11).
 - **Reaper.** The scheduled RunPod reaper Lambda gets a serving rule: terminate a pod
   named `loom-serve-<model>-<created epoch>-<6 hex>` with `LOOM_MANAGED=true` when the
   manager has not written its lease record (`s3://<bucket>/serving/leases/<pod id>`) for
@@ -362,6 +363,13 @@ real runs (1x L40S in 7a8237d0, 80 GB disk; 2x H100 SXM in 9f0853d7, 260 GB disk
 The 70B pod only needs about 120 GB of disk for the FP8 checkpoint (to $5,837 a month):
 the disk is not where the money is.
 
+The table above is the accrual measured in 2026-10 (9f0853d7, at the 2x H100 SXM's then
+list price of $7.98/h). RunPod's API gave $8.78/h for that pod on 2026-12-11
+(`bench/prices.yaml`). At that price the 70B costs $8.82/h with 260 GB of disk
+(8.78 + 0.0356; $6,435.40 a month) or $8.80/h with 120 GB (8.78 + 0.0164; $6,421.40 a
+month). The other 70B figures in this section (break-even, modes, warm-ups) are at the
+2026-10 rate and are not recomputed here; the milestone rows below give both.
+
 **When it pays for itself.** Prices are cost-plus 20% on the cost at SLO assuming the
 replica is busy every second. At those prices:
 
@@ -397,8 +405,8 @@ its GPU to someone else in the meantime.
 
 | Step | Estimate | Proposed cap |
 |---|---|---|
-| M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 | $35 (was $20; the user raised it on 2026-12-01, $5 of it for the CA rollover check C19 on both models and the rest retry headroom; worst case $23.22 with the FP8 smoke; [phase1-m4-spec.md](phase1-m4-spec.md) §6) |
-| M5 acceptance window: both models up ~3 h | $27.35 | $35 |
+| M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 (2026-10 rate); $1.65 + $13.20 = $14.85 at the 2026-12-11 price (70B 1.5 h at $8.80/h) | $35 (was $20; the user raised it on 2026-12-01, $5 of it for the CA rollover check C19 on both models and the rest retry headroom; worst case $23.22 with the FP8 smoke; [phase1-m4-spec.md](phase1-m4-spec.md) §6) |
+| M5 acceptance window: both models up ~3 h | $27.35 (2026-10 rate); about $29.69 at the 2026-12-11 price (3 h x ($1.1010 + $8.7964)/h; 8B $1.09 + 80 GB disk, 70B $8.78 + 120 GB disk), still under $35 | $35 |
 | After M5 | the chosen mode, plus ~$69 a month for AWS (M3 spec §14) | the serving cap in `config/serving.yaml` |
 
 ## 12. Reused from the bench RunPod provider
