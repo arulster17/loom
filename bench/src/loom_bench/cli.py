@@ -338,7 +338,7 @@ def render_goodput(results: list[ConfigResult]) -> None:
 
 def render_refused(outcome: Outcome) -> None:
     """Each pod refused before its engine started, with what the owner asked for."""
-    from loom_bench.refused_pods import REFUSED_EVENT
+    from loom_bench.refused_pods import REFUSED_EVENT, excluded_note
 
     lines = []
     for e in outcome.events:
@@ -351,7 +351,10 @@ def render_refused(outcome: Outcome) -> None:
             else "accrued with its host's spend"
         )
         done = "terminated" if e.get("terminated") else "terminate FAILED: check RunPod"
-        lines.append(f"pod {e.get('pod')}: {e.get('reason')} at {e.get('stage')}; {done}; {money}")
+        lines.append(
+            f"pod {e.get('pod')}: {e.get('reason')} at {e.get('stage')}; {done}; {money}"
+            f"{excluded_note(e)}"
+        )
     if lines:
         lines.append(
             "Tell the owner before another pod is created (the owner's rule of 2026-12-11); "

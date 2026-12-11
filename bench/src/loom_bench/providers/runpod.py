@@ -33,9 +33,12 @@ run on the pod); each terminate's answer (`pod_terminated`: the DELETE's status,
 whether a 404 `pod not found` was taken as already gone); each pod refused for its
 placement (`pod_misplaced`: where it was placed, how long it lived, its API price); and
 each pod refused before its engine started, for any reason (`pod_refused`: the reason,
-the stage, its life and its money). A pod refused at create never becomes a host, so the
-runner adds its `accrued_micros` to the bench's spend (the owner, 2026-12-11: "Yes, count
-refused pods' money in the bench's spend"); an estimate, RunPod's billing is the record.
+the stage, its life and its money). That includes a pod a failed create made anyway,
+found by its name and terminated (`create_failed`). A pod refused at create never
+becomes a host, so the runner adds its `accrued_micros` to the bench's spend (the owner,
+2026-12-11: "Yes, count refused pods' money in the bench's spend"); an estimate, RunPod's
+billing is the record. For a persistent volume the estimate leaves out the volume's own
+charge (`excludes`): RunPod's billing has it.
 
 Secrets: the pod env carries the HF token only as the RunPod secret reference
 `{{ RUNPOD_SECRET_<hf_secret_name> }}`, plus `LOOM_*` values and the runner's SSH
@@ -366,6 +369,18 @@ def _answer_mismatch(pod: Mapping[str, Any], body: Mapping[str, Any]) -> str | N
     return None
 
 
+def _refused_rate(cost: Any, listed: Micros, disk: Micros) -> Micros:
+    """The rate a refused pod is accrued at: the one a host on it would have had (the
+    larger of its API `cost` and prices.yaml, plus its container disk; `_provision`)."""
+    api = _positive_cost(cost)
+    return max(usd_to_micros(api) if api is not None else 0, listed) + disk
+
+
+# What a persistent-volume refusal's money estimate leaves out: the volume bills apart
+# from the pod's `cost` (D5), and the bench has no price for it.
+VOLUME_EXCLUDED = "persistent volume charge"
+
+
 def _create_answer(pod: Mapping[str, Any]) -> dict[str, Any]:
     """The create answer's `CREATE_ANSWER_KEYS`, each value a copy of what RunPod sent
     (null stays null, a key left out stays out)."""
@@ -385,9 +400,10 @@ class PodRefused(RuntimeError):
     pod is terminated, and the refusal recorded (`pod_refused`), before this is raised.
 
     `reason` is a short code the record keeps: `not_asked_for`, `persistent_volume`,
-    `no_price`, `price_above_ratio`, `per_gpu_price`, `misplaced` or
-    `placement_unknown`. `facts` are extra fields for the record (the volume, the
-    datacenter)."""
+    `no_price`, `price_above_ratio`, `per_gpu_price`, `misplaced`,
+    `placement_unknown` or `create_failed` (a pod a failed create made anyway, found by
+    its name). `facts` are extra fields for the record (the volume, the datacenter, the
+    create's HTTP status, and `excludes`: what the money estimate leaves out)."""
 
     def __init__(self, message: str, *, pod_id: str, reason: str, **facts: Any) -> None:
         super().__init__(message)
@@ -501,7 +517,9 @@ class RunpodProvider:
         disk; `hourly_micros`) times its life, from just before the create to the
         terminate's answer. That is an estimate; RunPod's billing is the record of what it
         charged. At `start` the pod is a host already, and its own spend rows count it
-        until its teardown, so `accrued_micros` is None (never a second count)."""
+        until its teardown, so `accrued_micros` is None (never a second count). When the
+        error's facts carry `excludes` (a persistent volume), the estimate is known to
+        leave that charge out, and the event says so."""
         lived_s = max((self.clock() - launched_at).total_seconds(), 0.0)
         refused = error if isinstance(error, PodRefused) else None
         at_create = stage == "create"
@@ -742,19 +760,51 @@ class RunpodProvider:
             body["dataCenterIds"] = list(self.spec.data_center_ids)
         return body
 
-    def _create(self, body: Mapping[str, Any]) -> dict[str, Any]:
+    def _create(
+        self,
+        body: Mapping[str, Any],
+        *,
+        launched_at: datetime,
+        listed: Micros,
+        disk: Micros,
+    ) -> dict[str, Any]:
         """POST /pods; when the request fails without a clear refusal, terminate any pod
         it created anyway (found by its unique name, over every page) before re-raising:
         no answer, a 5xx (never a capacity refusal in v2, D2), or any 2xx Loom cannot use
         (D2): a 202 (a queued create Loom never asks for: `create_pod` cancelled the
         entry; this catches a pod it had already become), a 201 whose body is not JSON or
-        has no pod id, or another 2xx. The pool manager's `_create` does the same."""
+        has no pod id, or another 2xx. The pool manager's `_create` does the same.
+
+        Each pod found that way was created and billed, and is refused before its engine
+        started: it is recorded as `pod_refused` (reason `create_failed`) and accrued in
+        the bench's spend, priced from `launched_at` (taken before the POST) to the
+        terminate's answer at `_refused_rate` (its listed `cost` when that is higher). The
+        owner's rule of 2026-12-11 then holds the next RunPod run as for any refused pod."""
         try:
             return self.api.create_pod(body)
         except RunpodApiError as e:
             if e.status is None or e.status >= 500 or 200 <= e.status < 300:
                 for pod in self.api.find_pods_by_name(str(body["name"])):
-                    self._terminate(str(pod["id"]), "create failed; found by name")
+                    pod_id = str(pod["id"])
+                    error = PodRefused(
+                        f"pod {pod_id} was made by a create that failed ({e}); terminated",
+                        pod_id=pod_id,
+                        reason="create_failed",
+                        create_status=e.status,
+                    )
+                    terminated = False
+                    try:
+                        self._terminate(pod_id, "create failed; found by name")
+                        terminated = True
+                    finally:
+                        self._refused(
+                            pod_id,
+                            error,
+                            stage="create",
+                            launched_at=launched_at,
+                            hourly_micros=_refused_rate(pod.get("cost"), listed, disk),
+                            terminated=terminated,
+                        )
             raise
 
     def _provision(self, req: HostRequest, data_centers: Sequence[str] | None = None) -> Host:
@@ -777,7 +827,7 @@ class RunpodProvider:
             pubkey=pubkey,
             data_centers=data_centers,
         )
-        pod = self._create(body)
+        pod = self._create(body, launched_at=now, listed=listed, disk=disk)
         pod_id = str(pod["id"])
         created_s = (self.clock() - now).total_seconds()
         answer = _create_answer(pod)
@@ -787,9 +837,8 @@ class RunpodProvider:
             observed, cost, pod = self._check_created(req, body, pod, listed, data_centers)
         except BaseException as e:
             misplaced = isinstance(e, PodMisplaced)
-            api = _positive_cost(answer.get("cost"))
             # The rate a host on this pod would have accrued at (`instance + disk` below).
-            rate = max(usd_to_micros(api) if api is not None else 0, listed) + disk
+            rate = _refused_rate(answer.get("cost"), listed, disk)
             terminated = False
             try:
                 self._terminate(
@@ -894,6 +943,9 @@ class RunpodProvider:
                 pod_id=pod_id,
                 reason="persistent_volume",
                 volume=copy.deepcopy(persistent),
+                # The pod's money estimate leaves the volume out: it bills apart, at a
+                # price the bench does not have. RunPod's billing has it.
+                excludes=VOLUME_EXCLUDED,
             )
         cost = _positive_cost(pod.get("cost"))
         if cost is None:

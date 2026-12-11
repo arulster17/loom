@@ -13,6 +13,8 @@ creating another ... Yes, count refused pods' money in the bench's spend."
 import asyncio
 import dataclasses
 import json
+import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,8 +26,10 @@ from loom_bench.providers.mock import MockProvider
 from loom_bench.refused_pods import (
     RECORD_FILE,
     RECORD_KIND,
+    excluded_note,
     refused_before_engine,
     refused_pod_refusals,
+    write_record,
 )
 from loom_bench.runner import plan_experiment, run_experiment
 from loom_bench.store.db import session_scope
@@ -134,6 +138,26 @@ class Refusing(MockProvider):
         self.pending.append({"kind": "pod_create_answer", "pod": pod, "answer": {"id": pod}})
         self.pending.append({"kind": "pod_refused", **refusal(pod, accrued=5_000)})
         raise RuntimeError(f"pod {pod}'s create answer has a persistent volume; terminated")
+
+
+class FailedCreateMadeAPod(Refusing):
+    """The mock, as the runpod provider records a create that answered 503 although
+    RunPod made the pod: found by name, terminated, refused (`create_failed`)."""
+
+    async def provision(self, req: HostRequest) -> Host:
+        pod = self.pod
+        self.pending.append(
+            {"kind": "pod_terminated", "pod": pod, "reason": "create failed; found by name"}
+        )
+        failed = {
+            **refusal(pod, accrued=3_300),
+            "reason": "create_failed",
+            "error": f"pod {pod} was made by a create that failed (503); terminated",
+            "create_status": 503,
+        }
+        del failed["volume"]
+        self.pending.append({"kind": "pod_refused", **failed})
+        raise RuntimeError("POST /pods: 503 Service Unavailable")
 
 
 def test_a_refused_pod_is_in_the_runs_spend_and_its_record(ctx) -> None:
@@ -252,3 +276,74 @@ def test_the_ack_is_recorded_in_the_run(ctx) -> None:
     # Its own pod was refused again: the next run needs the owner told once more.
     _, plan = plan_experiment(load_experiment(RUNPOD_SMOKE_FP8), told)
     assert not plan.ok and any("--after-refused-pod p2" in r for r in plan.refusals)
+
+
+def test_a_pod_a_failed_create_made_is_in_the_spend_and_holds_the_next_run(ctx) -> None:
+    # A create that answered 503 though RunPod made the pod: the pod was billed, so it
+    # is one spend row like any refused pod, and the next RunPod run waits for the owner.
+    exp = load_experiment(RUNPOD_SMOKE_FP8)
+    ctx.provider = FailedCreateMadeAPod("p3")
+    outcome = asyncio.run(run_experiment(exp, ctx))
+    assert outcome.status.value == "failed" and outcome.spent_micros == 3_300
+    (row,) = spend_rows(ctx.db_url, outcome.experiment_id)
+    assert (row.resource_id, row.amount_micros) == ("p3", 3_300)
+    assert row.basis["refused_before_engine"]["reason"] == "create_failed"
+    assert row.basis["excludes"] is None
+    run_dir = ctx.out_dir / str(outcome.experiment_id)
+    assert json.loads((run_dir / RECORD_FILE).read_text())["pods"][0]["pod"] == "p3"
+    ctx.provider = None
+    _, plan = plan_experiment(exp, ctx)
+    assert not plan.ok and any("--after-refused-pod p3" in r for r in plan.refusals)
+    told = dataclasses.replace(ctx, after_refused_pods=frozenset({"p3"}))
+    _, after = plan_experiment(exp, told)
+    assert after.ok, after.refusals
+
+
+# --- a persistent volume: the estimate leaves its charge out, and says so ------------------
+
+
+def volume_refusal(pod: str = "p1") -> dict:
+    return {**refusal(pod), "excludes": "persistent volume charge"}
+
+
+def test_a_volume_refusals_spend_row_says_what_it_leaves_out(db) -> None:
+    exp_id = _experiment(db, kind="runpod")
+    _guard(db, exp_id, Clock()).add_refused(volume_refusal())
+    (row,) = spend_rows(db, exp_id)
+    assert row.basis["excludes"] == "persistent volume charge"
+    assert row.amount_micros == 5_000  # the pod's estimate only
+
+
+def test_the_plans_refusal_says_the_volume_must_be_checked(db) -> None:
+    runpod_run(db, volume_refusal("p1"))
+    (why,) = refusals_for(db)
+    assert "leaves out the persistent volume charge" in why
+    assert "volume is deleted" in why and "RunPod's billing" in why
+    runpod_run(db, refusal("p2") | {"reason": "misplaced"})
+    (plain,) = refusals_for(db)
+    assert "leaves out" not in plain
+
+
+def test_excluded_note_is_empty_without_excludes() -> None:
+    assert excluded_note(refusal()) == ""
+    note = excluded_note(volume_refusal())
+    assert "persistent volume charge" in note and "volume is deleted" in note
+
+
+def test_the_record_lists_what_its_spend_leaves_out(tmp_path: Path) -> None:
+    def record(*refused: dict) -> dict:
+        path = write_record(
+            tmp_path,
+            experiment_id=uuid.uuid4(),
+            experiment="runpod-smoke-fp8",
+            git_sha=None,
+            status="failed",
+            reason=None,
+            spent_micros=5_000,
+            refused=refused,
+        )
+        return json.loads(path.read_text())
+
+    assert record(refusal("p1") | {"reason": "misplaced"})["spent_excludes"] == []
+    doc = record(volume_refusal("p1"), refusal("p2") | {"reason": "misplaced"})
+    assert doc["spent_excludes"] == ["persistent volume charge"]

@@ -249,7 +249,9 @@ class BudgetGuard:
         holds the provider's `accrued_micros` (the host's rate times the pod's life, an
         estimate; RunPod's billing is the record). A pod refused at start is a host, whose
         own rows count it until its teardown: its row holds 0 and only records the
-        refusal (`accrued_micros` None), so nothing is counted twice. Every row carries
+        refusal (`accrued_micros` None), so nothing is counted twice. A refusal for a
+        persistent volume carries `excludes`: the row's amount leaves the volume's own
+        charge out, and the basis says so. Every row carries
         the refusal under `refused_before_engine`, which `bench plan` reads before the
         next RunPod pod is created. Caps are checked as after any accrual: a refusal can
         take the run to or past its cap the way any pod's accrual can."""
@@ -269,6 +271,9 @@ class BudgetGuard:
                     "simulated": not self.billable,
                     "estimate": True,
                     "accrued_with_host": accrued is None,
+                    # What the estimate is known to leave out (a persistent volume's
+                    # charge, which bills apart); None when nothing is known to be left out.
+                    "excludes": refusal.get("excludes"),
                     "refused_before_engine": dict(refusal),
                 },
             )

@@ -7,7 +7,10 @@ Runs on the box in the one-shot compose service `acceptance` (`loom-deploy accep
 log follow), and on the operator's laptop for C3's other-IP probe (`--external`):
 
     loom-m4-acceptance plan --phase 8b|70b       # estimate vs M4's open cap; exit 3 = refused
-    loom-m4-acceptance rehearse                  # mode m3, mock backend, free (§3 step 1)
+    loom-m4-acceptance plan --phase 70b --before-fp8-smoke [--fp8-smoke-usd <usd> ...] \\
+        [--fp8-smoke-refused <path> ...]
+        # before each FP8 smoke run: M4-to-date + $1.25 x counted runs left <= $35
+    loom-m4-acceptance rehearse                 # mode m3, mock backend, free (§3 step 1)
     loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> \\
         [--only c1,c4] [--json <path>]
     loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \\
@@ -461,6 +464,73 @@ def plan_verdict(
     )
 
 
+@dataclass(frozen=True)
+class SmokeRoomVerdict:
+    """§3's stop rule before an FP8 smoke run (§9 answer 20): may one more start?"""
+
+    to_date_micros: int  # M4-to-date: serving pods + every smoke run so far, refused too
+    smoke_runs_left: int  # counted runs still allowed (refused runs are not counted)
+    passed: bool  # a smoke run already passed: no other is needed
+
+    @property
+    def held_micros(self) -> int:
+        return self.smoke_runs_left * usd_micros(FP8_SMOKE_CAP_USD)
+
+    @property
+    def ok(self) -> bool:
+        return (
+            not self.passed
+            and self.smoke_runs_left >= 1
+            and open_cap_micros(self.to_date_micros, smoke_runs_left=self.smoke_runs_left) >= 0
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        if self.passed:
+            why = "an FP8 smoke run already passed: no other runs (§3 step 3)"
+        elif self.smoke_runs_left < 1:
+            why = f"{MAX_SMOKE_RUNS} counted FP8 smoke runs have run: stop and go to the owner"
+        elif not self.ok:
+            total = usd(self.to_date_micros + self.held_micros)
+            why = (
+                f"M4-to-date {usd(self.to_date_micros)} + ${FP8_SMOKE_CAP_USD} x"
+                f" {self.smoke_runs_left} run(s) still allowed = {total}"
+                f" > ${M4_CAP_USD}: stop and report to the owner (§3, §9 answer 20)"
+            )
+        else:
+            why = None
+        return {
+            "check": "before-fp8-smoke",
+            "ok": self.ok,
+            "m4_to_date_usd": usd(self.to_date_micros),
+            "fp8_smoke_runs_left": self.smoke_runs_left,
+            "held_out_usd": usd(self.held_micros),
+            "cap_usd": str(M4_CAP_USD),
+            "refused": why,
+        }
+
+
+def smoke_room_verdict(
+    rows: Iterable[PodRow],
+    start: M4Start,
+    now: dt.datetime,
+    *,
+    smoke_runs: Sequence[SmokeRun] = (),
+) -> SmokeRoomVerdict:
+    """§3's stop rule before any FP8 smoke run (`plan --before-fp8-smoke`): M4-to-date
+    (the serving pods since M4's start, and every smoke run so far as given, a run refused
+    before its engine started too) + $1.25 x the counted runs still allowed must be at
+    most $35. A refused run is not one of the two (§9 answer 20), so its cost is not held
+    out ahead: without this check, refused runs could take M4 past $35 before the 70B's
+    C0. Who needs it: the owner, whose $35 cap for M4 must hold by plan. The $1.25 is the
+    smoke's cap (`FP8_SMOKE_CAP_USD`, `runbook-runpod.md`), the $35 the driver's cap
+    (`M4_CAP_USD`); both are §3's own numbers, not new ones."""
+    given = start.with_runs(smoke_runs, passed=False)
+    to_date = m4_to_date_micros(
+        list(rows), started_at=given.started_at, smoke_micros=given.smoke_micros, now=now
+    )
+    return SmokeRoomVerdict(to_date, given.smoke_runs_left, given.fp8_smoke_passed)
+
+
 # The bench's record of a run whose pods were all refused before any engine started
 # (bench/src/loom_bench/refused_pods.py, `RECORD_KIND`), and the smoke spec it must be of.
 REFUSED_RECORD_KIND = "loom-bench/refused-before-engine/1"
@@ -508,6 +578,18 @@ def refused_smoke_run(path: str | Path) -> SmokeRun:
         ):
             raise UsageError(f"{where}: a refused pod without its id, reason and stage: {pod!r}")
         kept.append({k: pod.get(k) for k in ("pod", "reason", "stage", "error", "accrued_micros")})
+    # A cost known to be incomplete (a persistent volume's charge left out) would make
+    # M4-to-date too low, so the $35 would no longer hold by plan: refused, for the owner.
+    excluded = sorted(
+        {str(x) for x in doc.get("spent_excludes") or ()}
+        | {str(p["excludes"]) for p in pods if p.get("excludes")}
+    )
+    if excluded:
+        raise UsageError(
+            f"{where}: its cost {cost} leaves out the {', '.join(excluded)}, so M4-to-date"
+            " would be too low; take the charge from RunPod's billing to the owner, who"
+            " decides how it counts (§9 answer 20)"
+        )
     return SmokeRun(run_id, cost, tuple(kept))
 
 
@@ -1753,6 +1835,12 @@ def session_lock(acceptance_dir: Path) -> Iterator[None]:
 
 def cmd_plan(args: argparse.Namespace) -> int:
     ctx = box_ctx(args, args.phase)
+    if getattr(args, "before_fp8_smoke", False):
+        room = smoke_room_verdict(
+            ctx.rows(), ctx.start, ctx.clock.now(), smoke_runs=smoke_runs_of(args)
+        )
+        say(json.dumps(room.to_json(), indent=2))
+        return 0 if room.ok else 3
     selected = select_items(args.phase, args.only)
     v = plan_verdict(
         args.phase,
@@ -2229,6 +2317,15 @@ def parser() -> argparse.ArgumentParser:
         help="70B: each FP8 smoke run's reported cost (at most two)",
     )
     plan.add_argument("--fp8-smoke-refused", action="append", help=REFUSED_HELP)
+    plan.add_argument(
+        "--before-fp8-smoke",
+        action="store_true",
+        help=(
+            "before an FP8 smoke run: M4-to-date (every smoke run so far given with"
+            " --fp8-smoke-usd and --fp8-smoke-refused) + $1.25 x the counted runs still"
+            " allowed must be at most $35 (§3, §9 answer 20); exit 3 = stop and report"
+        ),
+    )
     _box_options(plan)
     reh = sub.add_parser("rehearse", help="mode m3, mock backend, free", allow_abbrev=False)
     reh.add_argument(

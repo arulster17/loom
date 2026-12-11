@@ -23,13 +23,20 @@ from pathlib import Path
 from typing import Any
 
 import boto3
+import httpx
 import pytest
 
 from loom_bench.experiment import RunpodProviderSpec
 from loom_bench.money import cost_for_seconds
 from loom_bench.provenance import PriceBasis, Provenance, to_jsonable
 from loom_bench.providers.aws_ssm import render_script
-from loom_bench.providers.runpod import CREATE_ANSWER_KEYS, TEMPLATE_DIR, PodMisplaced
+from loom_bench.providers.runpod import (
+    CREATE_ANSWER_KEYS,
+    TEMPLATE_DIR,
+    VOLUME_EXCLUDED,
+    PodMisplaced,
+)
+from loom_bench.providers.runpod_api import RunpodApiError
 from loom_bench.records import Market
 
 from .conftest import BUCKET, REGION
@@ -491,6 +498,20 @@ async def test_a_persistent_volume_refusal_names_the_volume(fake, s3, tmp_path) 
     assert refused["volume"] == volume and refused["reason"] == "persistent_volume"
     assert "'size': 20" in refused["error"] and refused["pod"] == e.value.pod_id  # type: ignore[attr-defined]
     assert refused["accrued_micros"] > 0  # the pod's cost is recorded
+    # ... without the volume's own charge, which bills apart: the record says so.
+    assert refused["excludes"] == VOLUME_EXCLUDED == "persistent volume charge"
+
+
+async def test_only_a_volume_refusal_says_its_estimate_leaves_something_out(
+    fake, s3, tmp_path
+) -> None:
+    fake.check_responses = False
+    capture_answers(fake, {"dataCenterId": "US-TX-3"})
+    p = provider(fake, s3, tmp_path, spec=PINNED, settings=settings(capacity_wait_s=0))
+    with pytest.raises(PodMisplaced):
+        await p.provision(request())
+    (refused,) = kinds(p.take_events(), "pod_refused")
+    assert "excludes" not in refused
 
 
 async def test_a_refusal_whose_terminate_fails_is_still_recorded(fake, s3, tmp_path) -> None:
@@ -529,4 +550,65 @@ async def test_a_pod_that_is_used_records_no_refusal(fake, s3, tmp_path) -> None
     p = provider(fake, s3, tmp_path)
     host = await p.provision(request())
     await p.teardown(host)
+    assert kinds(p.take_events(), "pod_refused") == []
+
+
+def made_anyway(fake: FakeRunpod, status: int) -> list[str]:
+    """POST /pods makes the pod, then answers `status` (a 5xx, or a 2xx Loom cannot use):
+    the ids of the pods it made."""
+    made: list[str] = []
+
+    def record(answer: dict[str, Any]) -> dict[str, Any]:
+        made.append(answer["id"])
+        return answer
+
+    fake.edit_create_answer = record
+    fake.check_responses = False
+    handle = fake.handle
+
+    def answer(req: httpx.Request) -> httpx.Response:
+        resp = handle(req)
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            if status >= 500:
+                return httpx.Response(status, json={"title": "error", "status": status})
+            return httpx.Response(status, content=resp.content, headers=resp.headers)
+        return resp
+
+    fake.handle = answer  # type: ignore[method-assign]
+    return made
+
+
+@pytest.mark.parametrize("status", [503, 200])
+async def test_a_pod_a_failed_create_made_is_refused_and_accrued(
+    fake, s3, tmp_path, status
+) -> None:
+    # The create failed, but RunPod made the pod: it is found by name and terminated
+    # before any use. It was billed, so it is a refused pod like any other: one
+    # `pod_refused`, its money accrued once, and no other create.
+    made = made_anyway(fake, status)
+    t = FakeTime()
+    lives_12_s(fake, t)
+    p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
+    with pytest.raises(RunpodApiError, match=str(status)):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1 and fake.pods == {}
+    events = p.take_events()
+    (refused,) = kinds(events, "pod_refused")
+    (pod,) = made
+    rate = host_rate(p, 1.09)
+    assert (refused["pod"], refused["stage"], refused["reason"]) == (pod, "create", "create_failed")
+    assert (refused["create_status"], refused["terminated"]) == (status, True)
+    assert (refused["lived_s"], refused["hourly_micros"]) == (12.0, rate)
+    assert refused["accrued_micros"] == cost_for_seconds(rate, 12) > 0
+    assert refused["accrued_by"] == "refusal" and "excludes" not in refused
+    (terminated,) = kinds(events, "pod_terminated")
+    assert terminated["reason"] == "create failed; found by name"
+
+
+async def test_a_failed_create_that_made_no_pod_records_no_refusal(fake, s3, tmp_path) -> None:
+    fake.fail[("POST", rest_path("/pods"))] = [(503, "service unavailable")]
+    p = provider(fake, s3, tmp_path)
+    with pytest.raises(RunpodApiError, match="503"):
+        await p.provision(request())
+    assert fake.pods == {}
     assert kinds(p.take_events(), "pod_refused") == []

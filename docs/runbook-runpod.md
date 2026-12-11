@@ -839,6 +839,10 @@ What to read afterwards, from `results/<experiment id>/events.jsonl` (the run pr
   `graphql_fallback` (true: REST refused the key).
 - `pod_refused`, if there is one: the pod was refused before its engine started; its
   `reason`, `error`, `lived_s` and `accrued_micros` (the bench's estimate of its cost).
+  `reason` `create_failed` is a pod a failed create made anyway (no answer, a 5xx, or a
+  2xx the bench cannot use): found by its name, terminated, and counted like any
+  refused pod. `excludes` names what the estimate leaves out (a persistent volume's
+  charge, below).
 - The run's spend: that line's "spent $...", and the experiment's rows in
   `bench_spend`. Compare with RunPod's billing for the pod (`GET
   https://api.runpod.io/v2/billing/pods`, a free read): the bench's figure is an
@@ -856,7 +860,14 @@ What each answer means:
   `pod_refused` event and the cost) before any FP8 smoke: if RunPod adds such a volume
   to every create, the FP8 smoke fails the same way. The bench refuses the next RunPod
   run until `--after-refused-pod <pod id>` is given, which the operator gives only after
-  the owner was told.
+  the owner was told. The cost the bench records for that pod is the pod's rate times its
+  life only: it leaves out the volume's own charge, which bills apart and for which the
+  bench has no price (`excludes: persistent volume charge` in the `pod_refused` event,
+  the spend row's basis and `refused-before-engine.json`'s `spent_excludes`). Before the
+  owner is told, check in RunPod that the volume is deleted (a network volume can keep
+  billing after its pod is gone), and read the volume's charge in RunPod's billing; bring
+  both with the rest. M4's driver refuses such a record as `--fp8-smoke-refused`: its
+  cost is known to be too low, so the owner decides how it counts.
 - `status`: recorded as answered. Step 7 of the migration spec lists `PROVISIONING`;
   whether another value fails the v2 closing check is still open for the owner.
 - `cost`: positive and within `max_price_ratio` of `bench/prices.yaml`'s `l40s-x1`;
@@ -873,6 +884,21 @@ with its cost, and in M4 such an FP8 smoke run is not one of the two runs (M4 sp
 step 3). Tell the owner before another RunPod pod is created: the next `bench plan` or
 `bench run` of any RunPod spec exits 3 until each refused pod is named, after the owner
 was told, with `--after-refused-pod <pod id>`. The run records that flag in its events.
+
+Before each FP8 smoke run in M4 (M4 spec §3, stop rules): a refused run is not one of the
+two runs, so its cost is not held out of M4's open cap ahead of time. Check first, on the
+box, with every smoke run so far (each counted run's cost with `--fp8-smoke-usd`, each
+refused run's record with `--fp8-smoke-refused`):
+
+```sh
+loom-m4-acceptance plan --phase 70b --before-fp8-smoke \
+    [--fp8-smoke-usd <usd> ...] [--fp8-smoke-refused <refused-before-engine.json> ...]
+```
+
+It passes (exit 0) only when M4-to-date (the serving pods since M4's start and every smoke
+run given, refused ones too) + $1.25 x the counted runs still allowed is at most $35. Exit
+3: do not start the smoke; stop and report to the owner. $1.25 is the smoke's cap and $35
+M4's cap (both M4 spec §3); the check adds no new number.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug

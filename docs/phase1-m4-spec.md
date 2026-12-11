@@ -225,7 +225,8 @@ shows no live pod.
    about $0) is not one of the smoke's two runs: it is not given to the 70B's C0 as
    `--fp8-smoke` and adds nothing to M4-to-date. A run whose pods were all refused before
    any engine started (§9 answer 20: placed outside `data_center_ids`, a placement that
-   cannot be read, a persistent volume in the create answer, the price guard) is not one
+   cannot be read, a persistent volume in the create answer, the price guard, a pod a
+   failed create made anyway) is not one
    of the two either, but it is recorded with its cost: the bench writes its
    `refused-before-engine.json` only when the run's own events show a `pod_refused` and no
    `engine_started`, the 70B's C0 takes that file as `--fp8-smoke-refused <path>`, and its
@@ -300,8 +301,9 @@ playground.
   have run. M4-to-date is every `serving_pods` row's cost since M4's start (the first
   session's first create, recorded in `/var/lib/loom/acceptance/m4-start.json`), not
   month to date (`spend.py:33-36` resets on the 1st), plus the reported cost of every
-  FP8 smoke run that got a pod, the failed one too (recorded in the same file by the
-  70B's C0; a run that only waited for stock is not one, step 3). Holding
+  FP8 smoke run that got a pod, the failed one too, and of every run whose pods were
+  all refused before any engine started (recorded in the same file by the 70B's C0; a
+  run that only waited for stock is not one, step 3). Holding
   out the caps of the runs still to come keeps the creates the driver starts, and the
   smoke runs, within $35 (with the per-step rule below, which counts a new pod's reaper
   tail): the bench account pays the smoke, so neither the serving guard nor the serving
@@ -322,6 +324,21 @@ playground.
   pod (it only waited for stock) is not counted (step 3), nor is a run whose pods were all
   refused before any engine started (§9 answer 20), whose cost still counts in
   M4-to-date.
+- **Before each FP8 smoke run** (§9 answer 20): a refused run is not one of the two, so
+  its cost is not held out of the open cap ahead of time, and the number of refused runs
+  has no limit of its own (each needs the owner told first). One refused run can cost up
+  to the smoke's $1.25 cap (`bench plan`'s `max_spend`). So the 8B may leave M4-to-date
+  at $32.50, and one refused run then two counted runs would take M4 past $35 before the
+  70B's C0 refuses. The rule: before any FP8 smoke run,
+  M4-to-date (the serving pods since M4's start, and every smoke run so far, refused runs
+  included) + $1.25 x the counted runs still allowed must be at most $35; otherwise the
+  smoke does not start, and M4 stops and reports to the owner. The driver checks it:
+  `loom-m4-acceptance plan --phase 70b --before-fp8-smoke`, given every smoke run so
+  far (`--fp8-smoke-usd`, `--fp8-smoke-refused`); exit 3 = stop (`smoke_room_verdict`).
+  Who needs it: the owner, whose $35 for M4 must hold by plan. Its numbers are this
+  section's ($1.25, the smoke's cap; $35, M4's cap); none is new. The cost of a counted
+  run never breaks it: with M4-to-date + $1.25 x r ≤ $35 before a run of at most
+  $1.25, the same holds after it with r − 1.
 - Before each step: each live pod's `cost_per_hr_micros` × (the step's planned length,
   MANUAL waits included, + `lease_ttl_s`) must fit in M4's open cap (M4-to-date + it ≤
   $35 − $1.25 × r: ≤ $32.50 in the 8B session, ≤ $35 in the 70B session, where r is 0).
@@ -389,7 +406,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 
 | ID | Check | How | Pass | Recorded |
 |---|---|---|---|---|
-| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per smoke run that got a pod, the failed one too (refused without; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). **The balance** (§9 Q16, rule 6): the driver reads the RunPod serving balance itself, from the poolmgr container (`m4_billing_ops`: GraphQL `clientBalance` and REST `/v2/billing/pods`), and takes it only settled: its drop since M4's baseline equals RunPod's per-pod GPU + disk + CPU bill for every pod created since, within $0.0001, read every minute up to 2 h after M4's last pod was gone (a C0 long after the last session reads once); unsettled, unreadable, or a billed pod no `serving_pods` row holds: refused. Then ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, at most $50 and at least today's balance, which the settled read then checks against RunPod's bill; with no baseline at all, M4 has spent nothing and this read is the baseline, recorded as not checked against a bill (`settled: null`): the session's C18 identity checks it). RunPod's per-pod bill answers about one month back only (`metadata.query.startTime`; the driver sends no start), so once M4's baseline is older than that C0 refuses, never passes | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
+| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per counted smoke run that got a pod, the failed one too (refused without one; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. A run whose pods were all refused before any engine started is given instead as `--fp8-smoke-refused <its refused-before-engine.json>`, once per such run: recorded in `m4-start.json` with each pod's id and reason and added to M4-to-date, but not one of the two (§9 answer 20). Refused: a record that is not the bench's, not of `runpod-smoke-fp8`, does not say that no engine started, names no refused pod, or whose cost leaves something out (`spent_excludes`, a persistent volume's charge); a run given both ways. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). **The balance** (§9 Q16, rule 6): the driver reads the RunPod serving balance itself, from the poolmgr container (`m4_billing_ops`: GraphQL `clientBalance` and REST `/v2/billing/pods`), and takes it only settled: its drop since M4's baseline equals RunPod's per-pod GPU + disk + CPU bill for every pod created since, within $0.0001, read every minute up to 2 h after M4's last pod was gone (a C0 long after the last session reads once); unsettled, unreadable, or a billed pod no `serving_pods` row holds: refused. Then ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, at most $50 and at least today's balance, which the settled read then checks against RunPod's bill; with no baseline at all, M4 has spent nothing and this read is the baseline, recorded as not checked against a bill (`settled: null`): the session's C18 identity checks it). RunPod's per-pod bill answers about one month back only (`metadata.query.startTime`; the driver sends no start), so once M4's baseline is older than that C0 refuses, never passes | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
 | C1 | mTLS path through the real gateway, per model | Wake with one request (503 `model_unavailable` + `Retry-After`), wait until ready, then the SDK's four calls (chat and completions, streamed and not) through `https://api.<domain>/v1` | All 200. Pool hash URL is `https://<public_ip>:<mapped 8443>` and `server_name` = pod id, equal to the `serving_pods` row. A TLS connection from the poolmgr container with SNI = pod id sees a certificate whose SAN is the pod id; one expecting another name fails. The proxy logs no peer for accepted connections (`proxy.py:240,262,266` are its only peer lines), so the source address is proven by C2's log lines (the proxy sees the EIP), C13's `allow` file (exactly `<EIP>/32`) and these calls passing that allowlist | Pod id, data center, URL |
 | C2 | Refused without our client certificate, per model | From the poolmgr container (the EIP passes the allowlist): TLS with no client certificate; with a certificate from a throwaway CA; with a valid client certificate but no `X-Loom-Pod-Token`. The first two send an HTTP request after the handshake and read until EOF or the alert (TLS 1.3 checks the client certificate after the client's Finished) | No HTTP response in the first two, and the proxy log has `TLS handshake with <EIP> failed` (WARNING, `proxy.py:266`) for each, not the DEBUG close (`:262`); the third gets 403 (`proxy.py:374`) | Log lines (counts only) |
 | C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the operator writes its JSON report to the box (`manual/<phase>-c3.json`), which the box run requires; the box run polls the proxy log. Since 2026-12-05 the other-IP host is the operator EC2 instance `loom-m4-operator` (or a laptop); "laptop" below means that host | The whole pass row (§9 Q11): without the other-IP host's report within the wait C3 is NOT RUN, and the session does not pass. Laptop: TCP connects, zero bytes back, no ServerHello, its own `pass`, its `laptop_ip` equal to `--other-ip` (a probe that could not read its address does not pass), key and certificate deleted. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe. The proxy log neither rotated nor the proxy restarted during the probe (a lost `TLS handshake with` line would pass unseen) | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
@@ -878,8 +895,9 @@ files' `monthly_cap_usd` leaves out the caps of two runs, the smoke and at most 
 (§3), the failed one too, so it counts against the $35; a run that only waited for stock
 and never got a pod (about $0) is not counted (§3 step 3). A run whose pods were all
 refused before any engine started is not one of the two runs, but its cost (the bench's
-estimate) is part of M4-to-date like any run's (§9 answer 20). Until a run has happened, its
-$1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
+estimate) is part of M4-to-date like any run's (§9 answer 20); it is not held out ahead,
+so §3's check before each smoke run keeps the $35 (§3, stop rules). Until a run has
+happened, its $1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
 
 **Worst case**, at the ratio's prices: the 8B for its whole box ($3.04, one re-run
 included), the 70B for its whole box ($18.95, one re-run included), two failed 70B
@@ -997,6 +1015,8 @@ MANUAL steps that poll up to `--manual-timeout-s` (300 in paid sessions), a JSON
 
 ```
 loom-m4-acceptance plan --phase 8b|70b       # estimate vs M4's open cap (§3); exit 3 = refused
+loom-m4-acceptance plan --phase 70b --before-fp8-smoke [--fp8-smoke-usd <usd> ...] \
+    [--fp8-smoke-refused <path> ...]         # before each FP8 smoke run (§3); exit 3 = stop
 loom-m4-acceptance rehearse                  # mode m3, mock backend, free (§3 step 1)
 loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> [--only c1,c4] [--json <path>]
 loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \
@@ -1932,7 +1952,15 @@ answer recorded in 19 (2026-12-10: the probe pod).
       accrued: the larger of its API `cost` and `bench/prices.yaml`, plus its disk) times
       its life, from just before the create to the terminate's answer; at start (the
       placement read in the pod), the pod is a host already and its own rows count it,
-      so its refusal row holds 0. An estimate: RunPod's billing is the record.
+      so its refusal row holds 0. "At create" includes a pod a failed create made anyway
+      (no answer, a 5xx, or a 2xx the bench cannot use), which the bench finds by its
+      name and terminates (`reason` `create_failed`). An estimate: RunPod's billing is
+      the record. For a persistent volume the estimate is known to leave out the
+      volume's own charge, which bills apart and has no price in the bench: the event,
+      the spend row and the record say so (`excludes`, `spent_excludes`); before the
+      owner is told, the operator checks in RunPod that the volume is deleted and reads
+      its charge in RunPod's billing; M4's C0 refuses such a record (its cost is known to
+      be too low), so the owner decides how it counts.
     - **Not one of the two runs, decided by recorded facts.** The bench writes
       `refused-before-engine.json` only when the run's own events show a `pod_refused`
       and no `engine_started`; the 70B's C0 takes it as `--fp8-smoke-refused`, keeps it
@@ -1949,6 +1977,9 @@ answer recorded in 19 (2026-12-10: the probe pod).
       run, not only the FP8 smoke (the operator's reading; the stricter one).
     - **No automatic retry.** A misplaced pod ends the provision; no other pod is created
       (a test counts exactly one create).
+    - **The $35 still holds by plan.** Refused runs are not held out of M4's open cap, so
+      before each FP8 smoke run the driver checks M4-to-date + $1.25 x the counted runs
+      still allowed ≤ $35 (§3, stop rules, "Before each FP8 smoke run").
     - **The L40S smoke first.** `runpod-smoke-lab-terms` (one Secure 1x L40S pod,
       `max_spend` $1.00) on a commit with PR #145's code, before any FP8 smoke: the
       steps and what each answer means are in `runbook-runpod.md`, "Before the FP8

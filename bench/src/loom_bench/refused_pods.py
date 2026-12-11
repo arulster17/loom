@@ -24,7 +24,10 @@ What this module does for it:
 The money itself: each refusal is one `bench_spend` row (`BudgetGuard.add_refused`),
 whose basis holds the refusal under `refused_before_engine`; that row is what the check
 above reads. The amount is an estimate (the pod's rate times its life); RunPod's billing
-is the record.
+is the record. For a persistent volume the estimate is known to leave the volume's own
+charge out (`excludes`): the plan's refusal, the run's red panel and the record say so,
+and the volume must be checked as deleted, and its charge read in RunPod's billing,
+before the owner is told (`excluded_note`).
 """
 
 from __future__ import annotations
@@ -69,6 +72,20 @@ def _usd(micros: Micros) -> str:
     return str(Decimal(micros) / MICROS_PER_USD)
 
 
+def excluded_note(refusal: Mapping[str, Any]) -> str:
+    """What a refusal's money estimate leaves out, as a clause to add after it, or "".
+    For a persistent volume (`excludes`): its own charge is not in the estimate; before
+    the owner is told, check in RunPod that the volume is deleted and read its charge in
+    RunPod's billing (a network volume can bill after its pod is gone)."""
+    excluded = refusal.get("excludes")
+    if not excluded:
+        return ""
+    return (
+        f"; the estimate leaves out the {excluded}: before the owner is told, check in "
+        "RunPod that the volume is deleted and read its charge in RunPod's billing"
+    )
+
+
 def write_record(
     run_dir: Path,
     *,
@@ -81,7 +98,10 @@ def write_record(
     refused: Sequence[Mapping[str, Any]],
 ) -> Path:
     """Write `refused-before-engine.json`: the run, its whole recorded spend (the refused
-    pods' estimates included), and each refused pod as its `pod_refused` event has it."""
+    pods' estimates included), and each refused pod as its `pod_refused` event has it.
+    `spent_excludes` lists what that spend is known to leave out (a persistent volume's
+    charge); M4's driver refuses a record that names anything there."""
+    excludes = sorted({str(r["excludes"]) for r in refused if r.get("excludes")})
     doc = {
         "kind": RECORD_KIND,
         "experiment_id": str(experiment_id),
@@ -93,6 +113,7 @@ def write_record(
         "spent_micros": spent_micros,
         "spent_usd": _usd(spent_micros),
         "spent_is_estimate": True,
+        "spent_excludes": excludes,
         "pods": [
             {k: v for k, v in r.items() if k not in ("kind", "at", "observed_at")} for r in refused
         ],
@@ -171,9 +192,10 @@ def refused_pod_refusals(
         out.append(
             f"the last RunPod run, experiment {row.id} ({row.name}), had pod {pod} refused "
             f"before its engine started ({r.get('reason')} at {r.get('stage')}: "
-            f"{str(r.get('error'))[:300]}; {money}, an estimate{terminated}). The owner's "
-            "rule of 2026-12-11: record it with its cost and tell the owner before creating "
-            f"another pod. After the owner was told, give --after-refused-pod {pod}"
+            f"{str(r.get('error'))[:300]}; {money}, an estimate{excluded_note(r)}"
+            f"{terminated}). The owner's rule of 2026-12-11: record it with its cost and "
+            "tell the owner before creating another pod. After the owner was told, give "
+            f"--after-refused-pod {pod}"
         )
     stale = sorted(acked - set(pods))
     if stale:

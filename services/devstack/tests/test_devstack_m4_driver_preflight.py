@@ -33,7 +33,7 @@ from loom_devstack import m4_c18 as c18m
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_lab, m4_local, m4_requests
 from loom_devstack.acceptance import AcceptanceError
-from loom_devstack.m4_session import START_FILE, M4Start, SessionCtx, SmokeRun
+from loom_devstack.m4_session import START_FILE, M4Start, PodRow, SessionCtx, SmokeRun
 from loom_platform.serving import ServingConfig
 
 REPO = Path(__file__).resolve().parents[3]
@@ -1244,18 +1244,20 @@ def refused_record(tmp_path: Path, run_id: str = "smoke-run-6", **over: Any) -> 
         "experiment": "runpod-smoke-fp8",
         "git_sha": "0" * 40,
         "status": "failed",
-        "reason": "PodRefused: persistent volume",
+        "reason": "PodMisplaced: placed outside data_center_ids",
         "engine_started": False,
         "spent_micros": 4_200,
         "spent_usd": "0.0042",
         "spent_is_estimate": True,
+        "spent_excludes": [],
         "pods": [
             {
                 "pod": "fakepod000001",
                 "stage": "create",
-                "reason": "persistent_volume",
-                "error": "pod fakepod000001's create answer has a persistent volume",
+                "reason": "misplaced",
+                "error": "pod fakepod000001 is in US-TX-3, outside data_center_ids; terminated",
                 "accrued_micros": 4_200,
+                "data_center": "US-TX-3",
             }
         ],
     }
@@ -1286,7 +1288,7 @@ def test_c0_records_a_refused_smoke_run_with_its_cost_but_not_as_one_of_two(
     (refused,) = [r for r in start.fp8_smoke_runs if not r.counted]
     assert refused.usd == Decimal("0.0042")
     assert refused.refused_pods[0]["pod"] == "fakepod000001"
-    assert refused.refused_pods[0]["reason"] == "persistent_volume"
+    assert refused.refused_pods[0]["reason"] == "misplaced"
     assert res.numbers["plan"]["m4_to_date_usd"] == "2.1242"
     doc = json.loads((ctx.acceptance_dir / START_FILE).read_text())
     assert doc["fp8_smoke"][2]["refused_before_engine"][0]["pod"] == "fakepod000001"
@@ -1371,3 +1373,109 @@ def test_the_start_file_keeps_a_refused_run_apart(tmp_path: Path) -> None:
     assert got.fp8_smoke_runs == runs
     assert got.smoke_runs_left == 1  # the refused run is not one of the two
     assert got.smoke_micros == 1_194_200  # but its cost counts
+
+
+@pytest.mark.parametrize("where", ["record", "pod"])
+def test_a_refused_runs_cost_that_leaves_out_a_volume_is_refused(
+    tmp_path: Path, where: str
+) -> None:
+    # A persistent volume's charge is not in the bench's estimate: taken as it is, the
+    # run's cost would make M4-to-date too low. The owner decides how it counts.
+    pod = {
+        "pod": "fakepod000002",
+        "stage": "create",
+        "reason": "persistent_volume",
+        "error": "pod fakepod000002's create answer has a persistent volume",
+        "accrued_micros": 4_200,
+    }
+    over: dict[str, Any]
+    if where == "record":
+        over = {"spent_excludes": ["persistent volume charge"], "pods": [pod]}
+    else:
+        over = {"pods": [{**pod, "excludes": "persistent volume charge"}]}
+    with pytest.raises(m4.UsageError, match="leaves out the persistent volume charge"):
+        m4.refused_smoke_run(refused_record(tmp_path, **over))
+
+
+# --- §3's stop rule before an FP8 smoke run (§9 answer 20) --------------------------------
+
+
+def serving_row(usd: str) -> PodRow:
+    """A finished 8B pod that cost `usd` (one hour at that rate), after M4's start."""
+    return PodRow(
+        id="r8b",
+        model_id="qwen3-8b",
+        state="terminated",
+        created_at=T0,
+        pod_id="p8b",
+        cost_per_hr_micros=int(Decimal(usd) * 1_000_000),
+        terminated_at=T0 + dt.timedelta(hours=1),
+    )
+
+
+NOW = T0 + dt.timedelta(hours=5)
+
+
+def test_the_first_smoke_run_may_start_with_two_caps_held_out() -> None:
+    v = m4.smoke_room_verdict([serving_row("32.50")], M4Start(started_at=T0), NOW)
+    assert v.ok and v.smoke_runs_left == 2
+    doc = v.to_json()
+    assert (doc["m4_to_date_usd"], doc["held_out_usd"], doc["refused"]) == (
+        "32.5000",
+        "2.5000",
+        None,
+    )
+
+
+def test_a_refused_run_is_not_held_out_so_the_next_run_can_be_stopped() -> None:
+    # The 8B took M4 to $32.50 (its open cap); one refused run of $0.30 then leaves
+    # $32.80 + 2 x $1.25 = $35.30 > $35: stop and report, though no counted run has run.
+    refused = SmokeRun("smoke-run-1", Decimal("0.30"), ({"pod": "p1", "reason": "misplaced"},))
+    v = m4.smoke_room_verdict(
+        [serving_row("32.50")], M4Start(started_at=T0), NOW, smoke_runs=[refused]
+    )
+    assert not v.ok and v.smoke_runs_left == 2
+    why = v.to_json()["refused"]
+    assert "32.8" in why and "35.3" in why and "stop and report" in why
+    # Under the cap a refused run leaves both counted runs allowed.
+    ok = m4.smoke_room_verdict(
+        [serving_row("30.00")], M4Start(started_at=T0), NOW, smoke_runs=[refused]
+    )
+    assert ok.ok and ok.smoke_runs_left == 2
+
+
+def test_after_a_failed_counted_run_one_cap_is_held_out() -> None:
+    failed = SmokeRun("smoke-run-1", Decimal("1.25"))
+    v = m4.smoke_room_verdict(
+        [serving_row("32.50")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
+    )
+    assert v.ok and v.smoke_runs_left == 1  # 32.50 + 1.25 + 1.25 = 35
+    over = m4.smoke_room_verdict(
+        [serving_row("32.51")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
+    )
+    assert not over.ok
+
+
+def test_no_smoke_run_after_two_counted_runs_or_a_pass() -> None:
+    runs = [SmokeRun("smoke-run-1", Decimal("1")), SmokeRun("smoke-run-2", Decimal("1"))]
+    two = m4.smoke_room_verdict([], M4Start(started_at=T0), NOW, smoke_runs=runs)
+    assert not two.ok and "counted FP8 smoke runs have run" in two.to_json()["refused"]
+    passed = M4Start(started_at=T0, fp8_smoke_runs=runs[:1], fp8_smoke_passed=True)
+    done = m4.smoke_room_verdict([], passed, NOW)
+    assert not done.ok and "already passed" in done.to_json()["refused"]
+
+
+def test_plan_takes_the_before_fp8_smoke_flag(tmp_path: Path) -> None:
+    args = m4.parser().parse_args(
+        [
+            "plan",
+            "--phase",
+            "70b",
+            "--before-fp8-smoke",
+            "--fp8-smoke-refused",
+            str(refused_record(tmp_path)),
+        ]
+    )
+    assert args.before_fp8_smoke is True
+    (refused,) = m4.smoke_runs_of(args)
+    assert not refused.counted
