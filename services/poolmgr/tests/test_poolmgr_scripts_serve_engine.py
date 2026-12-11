@@ -56,7 +56,32 @@ REPO, REV = "Qwen/Qwen3-8B", "b" * 40
 SAMPLER_STUB = (
     'if [ "${{1:-}}" = "-I" ]; then shift 3; '
     'echo "args $* nice $(nice) uid $(id -u)" >>{logs}/sampler; exit 0; fi\n'
+    # Pod fix part 1: the engine uid's entry-point check (`python3 -s -c ...`) runs on
+    # this interpreter, so it finds the unpacked plugin through the engine's PYTHONPATH.
+    'if [ "${{1:-}}" = "-s" ]; then exec '
+    + shlex.quote(sys.executable).replace("{", "{{").replace("}", "}}")
+    + ' "$@"; fi\n'
 )
+# Pod fix part 1: what vLLM 0.30.0 with the sampler warm-up plugin writes to engine.log
+# before it is healthy (each line prefixed as vLLM prefixes an engine process's lines).
+PLUGIN_ECHO = (
+    'p="(EngineCore pid=$$) "\n'
+    'echo "${p}loom-sampler-warmup plugin loaded pid=$$ vllm=0.30.0 '
+    "cuda_initialized_before=no-torch cuda_initialized_after=0 sha256 jit_warmup.py=a "
+    'topk_topp_sampler.py=b"\n'
+    'echo "${p}loom-sampler-warmup registered pid=$$ kernels=4 keys=120 '
+    "per_kernel=_topk_topp:20,_topp_split_stats:33,_topp_split_step:60,_topp_split_mask:7 "
+    'num_sm=142 max_num_seqs=256 vllm=0.30.0 cuda_initialized=1"\n'
+    'echo "${p}loom-sampler-warmup done pid=$$ keys=120 seconds=95.25"\n'
+)
+
+
+def health_when_up(ready: Path) -> str:
+    """Pod fix part 1: the curl stub's /health, which answers once the engine stub is up
+    (`ready` exists: its plugin lines are in engine.log), within curl's own --max-time
+    (10 s), as a real engine's /health starts answering when it is up."""
+    r = shlex.quote(str(ready))
+    return f"for _ in $(seq 200); do [ -e {r} ] && exit 0; sleep 0.05; done; exit 7"
 
 
 def scripts_module() -> Any:
@@ -115,6 +140,8 @@ class World:
         }
         self.proc1.write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in proc1_env.items()))
         self.pidfile = tmp / "run" / "engine.pid"
+        self.ready = self.logs / "engine-ready"  # the engine stub is up
+        self.plugin_dir = scan / "vllm-plugin"  # serve_engine's PLUGIN_DIR
         self.pidfile.parent.mkdir()
         self._stubs()
         self.values: dict[str, Any] = {
@@ -146,12 +173,16 @@ class World:
             "ENGINE_UID": os.getuid(),
             "PROXY_DIR": str(self.proxy_dir),
             "SAMPLER_B64": scripts_module().sampler_b64(),
+            "PLUGIN_B64": scripts_module().plugin_b64(),
+            "JIT_WARMUP_RANKS": 1,
         }
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(tmp)}
 
     def _stubs(self) -> None:
         q = shlex.quote
         denied = f"{q(str(self.proc1))}|{q(str(self.proxy_dir))}|{q(str(self.proxy_dir))}/*"
+        # Pod fix part 1: the engine uid creates nothing in the plugin's directories.
+        denied += "|*/.loom-write-probe"
         stub(
             self.bin,
             "setpriv",
@@ -168,7 +199,13 @@ class World:
             'mkdir -p "$1" && chmod "$mode" "$1"\n',
         )
         self.python("")
-        stub(self.bin, "curl", "exit 0\n")
+        # /health answers once the engine stub is up (pod fix part 1: its plugin lines
+        # are then in engine.log, as a real engine's are before it is healthy).
+        stub(
+            self.bin,
+            "curl",
+            f'case "$*" in *"/health"*) {health_when_up(self.ready)} ;; esac\nexit 0\n',
+        )
         stub(
             self.bin,
             "nvidia-smi",
@@ -192,8 +229,10 @@ class World:
             guard + f'echo "$*" >>{log}\necho "Fetching 5 files for $3"\n' + body,
         )
 
-    def engine(self, body: str) -> None:
-        stub(self.bin, "fake-engine", body)
+    def engine(self, body: str, *, plugin: str = PLUGIN_ECHO) -> None:
+        """The engine stub: the plugin's lines (`plugin`), then up (`self.ready`), then
+        `body`."""
+        stub(self.bin, "fake-engine", plugin + f"touch {shlex.quote(str(self.ready))}\n" + body)
 
     def run(self, timeout: float = 60, **over: Any) -> subprocess.CompletedProcess[str]:
         try:
@@ -1020,7 +1059,9 @@ def completion_curl(w: World) -> None:
     stub(
         w.bin,
         "curl",
-        'case "$*" in *"/v1/completions"*) ;; *) exit 0 ;; esac\n'
+        # /health once the engine stub is up (its plugin lines are in engine.log).
+        'case "$*" in *"/v1/completions"*) ;; '
+        f"*) {health_when_up(w.ready)} ;; esac\n"
         "m=\n"
         'while [ $# -gt 0 ]; do [ "$1" = --max-time ] && m=$2; shift; done\n'
         f'echo "$m" >{shlex.quote(str(w.logs / "completion_max_time"))}\n'
@@ -1044,9 +1085,207 @@ def test_a_first_completion_that_does_not_answer_fails_after_the_stall_window(
 def test_the_starts_deadline_also_bounds_the_first_completion(w: World) -> None:
     completion_curl(w)
     t0 = time.monotonic()
-    proc = w.run(timeout=40, ENGINE_STALL_S=600, START_TIMEOUT_S=4)
+    # JIT_WARMUP_RANKS 0 (pod fix part 1): the plugin's steps stay out of this 4 s start,
+    # whose subject is the first completion's deadline.
+    proc = w.run(timeout=40, ENGINE_STALL_S=600, START_TIMEOUT_S=4, JIT_WARMUP_RANKS=0)
     assert proc.returncode == 1
     assert "loom-error first completion not done within the start's 4s" in proc.stderr
     assert 1 <= int((w.logs / "completion_max_time").read_text()) <= 4
     assert time.monotonic() - t0 < 20
     assert stage(proc, "engine_healthy") and not stage(proc, "first_token")
+
+
+# ---------------------------------------------------------------------------- pod fix part 1
+
+# The sampler warm-up plugin (scripts/vllm_plugin/): vLLM 0.30.0's V2 runner never
+# registers the top-k/top-p sampler warm-ups, so the 2026-12-10 8B session's engine
+# stopped five times in traffic to compile them. serve_engine unpacks the plugin
+# root-owned, puts it first on the engine's PYTHONPATH, checks as the engine uid that
+# vLLM's entry point group holds it, and, once the engine is healthy, that each of
+# JIT_WARMUP_RANKS ranks wrote its `registered` and `done` lines into engine.log.
+
+
+def lines_of(proc: subprocess.CompletedProcess[str], prefix: str) -> list[str]:
+    return [x for x in proc.stdout.splitlines() if x.startswith(prefix)]
+
+
+def test_the_plugin_is_installed_checked_and_its_stage_comes_after_health(w: World) -> None:
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    files = {p.relative_to(w.plugin_dir).as_posix(): p for p in w.plugin_dir.rglob("*")}
+    assert sorted(f for f, p in files.items() if p.is_file()) == sorted(
+        scripts_module().PLUGIN_FILES
+    )
+    for p in [w.plugin_dir, *files.values()]:
+        assert p.stat().st_mode & 0o777 == (0o755 if p.is_dir() else 0o644), p
+    assert f"loom-sys engine_pythonpath {w.plugin_dir}" in proc.stdout.splitlines()
+    assert "loom-sys vllm_plugins loom_sampler_warmup" in proc.stdout.splitlines()
+    assert lines_of(proc, "loom-sys jit_warmup ") == [
+        "loom-sys jit_warmup keys=120 seconds=95.25 num_sm=142 max_num_seqs=256 ranks=1"
+    ]
+    order = [x.split()[1] for x in lines_of(proc, "loom-stage ")]
+    at = [order.index(n) for n in ("engine_healthy", "jit_warmup_checked", "first_token")]
+    assert at == sorted(at), order
+
+
+def test_the_engine_runs_with_the_plugin_first_on_pythonpath(w: World) -> None:
+    # PID 1's own PYTHONPATH (an image may set one) follows the plugin's directory.
+    w.proc1.write_bytes(w.proc1.read_bytes() + b"PYTHONPATH=/image/lib\0")
+    w.engine(f"env >{shlex.quote(str(w.logs / 'engine_env'))}\nexec sleep 30\n")
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    env = (w.logs / "engine_env").read_text().splitlines()
+    assert [x for x in env if x.startswith("PYTHONPATH=")] == [
+        f"PYTHONPATH={w.plugin_dir}:/image/lib"
+    ]
+
+
+def test_the_real_plugin_on_a_stand_in_vllm_passes_the_check(w: World) -> None:
+    # The whole chain with a stand-in vLLM (poolmgr_vllm_standin): serve_engine unpacks
+    # the plugin, the engine finds its entry point through PYTHONPATH, the plugin wraps
+    # the registry's warm-up and writes its lines, prefixed as vLLM prefixes them, and
+    # serve_engine's check reads them.
+    from poolmgr_vllm_standin import write_standin
+
+    q = shlex.quote
+    standin = write_standin(w.tmp / "standin")
+    stub(
+        w.bin,
+        "fake-engine",
+        f'STANDIN_READY_FILE={q(str(w.ready))} PYTHONPATH="$PYTHONPATH:{q(str(standin))}" '
+        f"exec {q(sys.executable)} -s {q(str(standin / 'standin_engine.py'))} serve\n",
+    )
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr + (w.log_dir / "engine.log").read_text()
+    [line] = lines_of(proc, "loom-sys jit_warmup ")
+    assert re.fullmatch(
+        r"loom-sys jit_warmup keys=120 seconds=\d+\.\d\d num_sm=142 max_num_seqs=256 ranks=1",
+        line,
+    ), line
+    assert stage(proc, "jit_warmup_checked") and stage(proc, "first_token")
+    log = (w.log_dir / "engine.log").read_text()
+    assert re.search(r"^\(EngineCore pid=\d+\) loom-sampler-warmup registered ", log, re.M)
+
+
+def test_two_ranks_write_two_sets_of_lines(w: World) -> None:
+    # The 70B (tensor parallel 2): each worker process loads the plugin and warms up.
+    rank = PLUGIN_ECHO.replace("$$", "$1").replace("EngineCore", "Worker_TP$2")
+    two = f"two() {{\n{rank}}}\ntwo 101 0\ntwo 102 1\n"
+    w.engine("exec sleep 30\n", plugin=two)
+    proc = w.run(JIT_WARMUP_RANKS=2)
+    assert proc.returncode == 0, proc.stderr
+    assert lines_of(proc, "loom-sys jit_warmup ") == [
+        "loom-sys jit_warmup keys=120 seconds=95.25 num_sm=142 max_num_seqs=256 ranks=2"
+    ]
+
+
+def test_one_ranks_lines_are_not_two_ranks(w: World) -> None:
+    proc = w.run(JIT_WARMUP_RANKS=2)
+    assert proc.returncode == 1
+    assert (
+        "loom-error sampler warm-up plugin did not run: 1 of 2 ranks wrote a "
+        '"loom-sampler-warmup registered kernels=4" line'
+    ) in proc.stderr.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (("plugin loaded", "plugin skipped"), 'no "loom-sampler-warmup plugin loaded" line'),
+        (
+            ("kernels=4", "kernels=3"),
+            'a "loom-sampler-warmup registered" line without kernels=4 and counts over 0',
+        ),
+        (
+            ("_topp_split_mask:7", "_topp_split_mask:0"),
+            'a "loom-sampler-warmup registered" line without kernels=4 and counts over 0',
+        ),
+        (
+            ("num_sm=142", "num_sm=0"),
+            'a "loom-sampler-warmup registered" line without kernels=4 and counts over 0',
+        ),
+        (
+            ("warmup done pid=$$ keys=120", "warmup done pid=$$ keys=0"),
+            'no "loom-sampler-warmup done" line with keys over 0 from pid ',
+        ),
+        (
+            ("warmup done", "warmup undone"),
+            'no "loom-sampler-warmup done" line with keys over 0 from pid ',
+        ),
+    ],
+)
+def test_a_missing_or_bad_plugin_line_fails_the_start_with_the_engine_log(
+    w: World, change: tuple[str, str], reason: str
+) -> None:
+    w.engine('echo "engine up"\nexec sleep 30\n', plugin=PLUGIN_ECHO.replace(*change))
+    proc = w.run()
+    assert proc.returncode == 1
+    assert f"loom-error sampler warm-up plugin did not run: {reason}" in proc.stderr
+    assert "engine up" in proc.stderr  # engine.log's tail
+    assert stage(proc, "engine_healthy") and not stage(proc, "jit_warmup_checked")
+    assert not stage(proc, "first_token")
+
+
+def test_lines_from_an_earlier_start_do_not_count(w: World) -> None:
+    # engine.log is appended across starts: only this start's lines count.
+    w.log_dir.mkdir(parents=True)
+    # A valid set of lines, from an earlier engine.
+    earlier = run_bash(PLUGIN_ECHO.replace("$$", "7"), env=w.env).stdout
+    assert earlier.count("loom-sampler-warmup ") == 3
+    (w.log_dir / "engine.log").write_text(earlier)
+    w.engine("exec sleep 30\n", plugin="")
+    proc = w.run()
+    assert proc.returncode == 1
+    assert (
+        'loom-error sampler warm-up plugin did not run: no "loom-sampler-warmup plugin loaded" '
+        "line" in proc.stderr.splitlines()
+    )
+
+
+def test_an_engine_that_is_not_vllm_gets_no_plugin(w: World) -> None:
+    w.proc1.write_bytes(w.proc1.read_bytes() + b"PYTHONPATH=/image/lib\0")
+    w.engine(f"env >{shlex.quote(str(w.logs / 'engine_env'))}\nexec sleep 30\n", plugin="")
+    proc = w.run(JIT_WARMUP_RANKS=0)
+    assert proc.returncode == 0, proc.stderr
+    assert not w.plugin_dir.exists()
+    assert lines_of(proc, "loom-sys jit_warmup ") == ["loom-sys jit_warmup none: not a vLLM engine"]
+    assert not lines_of(proc, "loom-sys vllm_plugins") and not stage(proc, "jit_warmup_checked")
+    env = (w.logs / "engine_env").read_text().splitlines()
+    assert [x for x in env if x.startswith("PYTHONPATH=")] == ["PYTHONPATH=/image/lib"]
+
+
+def test_an_engine_environment_that_hides_the_plugin_fails_before_the_engine(w: World) -> None:
+    # A launch env PYTHONPATH comes last and replaces the plugin's: vLLM would not load it.
+    proc = w.run(ENGINE_ENV=["PYTHONPATH=/nowhere"])
+    assert proc.returncode == 1
+    assert "loom-error the engine cannot see the sampler warm-up plugin" in proc.stderr
+    assert "entry point loom_sampler_warmup: found []" in proc.stderr  # its log's tail
+    assert stage(proc, "weights_ready") and not w.engine_started()
+
+
+def test_a_plugin_payload_that_does_not_unpack_fails_before_the_download(w: World) -> None:
+    proc = w.run(PLUGIN_B64="not*base64")
+    assert proc.returncode == 1
+    assert "loom-error the sampler warm-up plugin (PLUGIN_B64) does not unpack" in proc.stderr
+    assert not (w.logs / "weights_args").exists()
+
+
+def test_a_plugin_directory_the_engine_uid_can_write_fails_the_start(w: World) -> None:
+    # The setpriv stub without its write-probe denial: the engine uid (this user) can
+    # create a file in the plugin's directory, as a wrong owner or mode would allow.
+    q = shlex.quote
+    denied = f"{q(str(w.proc1))}|{q(str(w.proxy_dir))}|{q(str(w.proxy_dir))}/*"
+    stub(
+        w.bin,
+        "setpriv",
+        'while [ "${1#--}" != "$1" ]; do shift; done\n'
+        f'for a in "$@"; do case "$a" in {denied}) exit 1 ;; esac; done\n'
+        'exec "$@"\n',
+    )
+    proc = w.run()
+    assert proc.returncode == 1
+    assert re.search(
+        rf"^loom-error the engine uid can write {re.escape(str(w.plugin_dir))}", proc.stderr, re.M
+    ), proc.stderr
+    assert not list(w.plugin_dir.rglob(".loom-write-probe"))
+    assert not (w.logs / "weights_args").exists()

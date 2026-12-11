@@ -556,6 +556,9 @@ class LocalPodExec:
             f"loom-stage engine_healthy {now}",
             f"loom-stage first_token {now}",
             "loom-sys engine_isolation ok",
+            # Pod fix part 1: the mock has no vLLM, so the sampler warm-up plugin's check
+            # is not made and its stage (`jit_warmup_checked`) is never claimed.
+            "loom-sys jit_warmup not measured: mock engine",
         ]
         job.stdout = "\n".join(lines) + "\n"
         job.rc = 0
