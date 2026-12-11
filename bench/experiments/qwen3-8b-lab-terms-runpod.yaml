@@ -30,14 +30,21 @@
 #   the same image (vllm/vllm-openai@sha256:8a69ffad...), engine args ({}: vLLM's
 #   defaults), model revision (b968826d...), dtype BF16, KV cache auto, TP1, and
 #   enable_thinking false. The cell's config hash is the Lab row's,
-#   7a203a3ffaccb1820fd23e6da9fab1d00c4cb51c427ce1572c56b08a8036107a (the test checks it
-#   against the leaderboard), so `bench compare` matches the two by config.
+#   7a203a3ffaccb1820fd23e6da9fab1d00c4cb51c427ce1572c56b08a8036107a, as given in
+#   reports/8b-config-sweep-v1/leaderboard.csv (the test checks it). The Lab's runs are in
+#   no results DB (the Phase 0 results DB is lost, bench/budget.yaml), so `bench compare`
+#   cannot pair them with this run: the comparison is made by hand against that CSV's
+#   figures.
 # - provider: kind runpod, Secure, l40s-x1, container_disk_gb 80, allowed CUDA 13.0 (the
 #   default floor): IDENTICAL, and all of it is in the config hash. data_center_ids:
-#   DIFFERENT. The Lab's pod was not pinned and recorded "SE (datacenter not reported)".
-#   This run is pinned to US-TX-4, the datacenter of the 2026-12-10 session's pod, so the
-#   draw is from the same place as the failed session (not the same host). The datacenter
-#   is not part of the config hash. To run in US-TX-3 (the 2026-12-09 session's
+#   DIFFERENT, and so is the country. The Lab's pod was not pinned; it ran in Sweden. The
+#   leaderboard records its place as "location SE (datacenter not reported)": at 8a4bdb15
+#   the provider wrote RunPod's machine.location there, a country code, when RunPod gave
+#   no datacenter id (docs/phase0-acceptance.md also records the 8B Lab's place as
+#   "location SE"). This run is pinned to US-TX-4, in Texas: another country and another
+#   datacenter than the Lab's. US-TX-4 is the datacenter of the 2026-12-10 session's pod,
+#   so the draw is from the same place as the failed session (not the same host), not
+#   from the Lab's. The datacenter is not part of the config hash. To run in US-TX-3 (the 2026-12-09 session's
 #   datacenter) instead, change `data_center_ids: [US-TX-4]` to `[US-TX-3]` here, in
 #   runpod-smoke-lab-terms.yaml and in the test's pinned value, in one new commit (the
 #   test requires the two specs to match), merge it, and run the smoke again on that

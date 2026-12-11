@@ -10,10 +10,11 @@
 #
 # The same as the real run: the model and its `bf16` variant with no overrides (so the
 # same image by digest, vLLM 0.30.0, engine args, model revision and BF16, and the same
-# config hash, the Lab row's 7a203a3f...); the provider block, pinned to US-TX-4 (to move
-# both to US-TX-3, see the real spec's header); the chat-sharegpt profile with no
-# overrides (the pinned ShareGPT download, its checksum, the Qwen3 tokenizer, the same
-# request bodies); open loop at the same 2.213363839400643 req/s; the SLO block; the seed.
+# config hash, the Lab row's 7a203a3f...); the provider block, pinned to US-TX-4 in Texas
+# (the Lab's pod ran in Sweden, RunPod location SE with no datacenter id: another country
+# and datacenter; to move both to US-TX-3, see the real spec's header); the chat-sharegpt
+# profile with no overrides (the pinned ShareGPT download, its checksum, the Qwen3
+# tokenizer, the same request bodies); open loop at the same 2.213363839400643 req/s; the SLO block; the seed.
 # bench/tests/runner/test_lab_terms_8b.py fails if the two drift apart.
 #
 # Smaller: 2 repetitions (the least the bench allows without allow_single_run) of a 15 s
