@@ -559,6 +559,11 @@ class LocalPodExec:
             # Pod fix part 1: the mock has no vLLM, so the sampler warm-up plugin's check
             # is not made and its stage (`jit_warmup_checked`) is never claimed.
             "loom-sys jit_warmup not measured: mock engine",
+            # Part 2 of the Cause A fix: the mock engine compiles nothing, so the pod's
+            # traffic warm-up and compile probe are not run here and never reported as
+            # passed (no `traffic_warm` or `compile_probe` stage).
+            "loom-sys traffic_warm not measured: mock engine",
+            "loom-sys compile_probe not measured: mock engine",
         ]
         job.stdout = "\n".join(lines) + "\n"
         job.rc = 0

@@ -31,7 +31,10 @@ with a stand-in pod-scoped key in its environment, then, as a pod sees them:
    rows of a long-running nvidia-smi loop (a stand-in), the engine's /metrics and its
    cgroup's cpu.stat into a loomengine directory; the pod-log fetch the manager and the
    driver run (`loom_poolmgr.podlogs.FETCH_SCRIPT`, as root) brings back the engine log,
-   the proxy log and those lines; the sampler exits when the engine dies.
+   the proxy log and those lines; the sampler exits when the engine dies;
+9. the traffic warm-up and compile probe (`pod_warmup.py`, part 2 of the Cause A fix),
+   run for real by serve_engine against the stand-in engine as loomengine, its records
+   in root's /var/log/loom/warmup.jsonl.
 
 Marker `podroot` (deselected by default; CI job `pod-scripts`, and the PR flake check
 when this file changes): needs Docker and, the first time, the image pull. About a
@@ -219,7 +222,7 @@ except OSError:
 # --host H --port P). pathlib raises PermissionError on a relative path under a cwd the
 # uid cannot search.
 ENGINE_STANDIN = """#!/usr/local/bin/python3
-import http.server, json, os, pathlib, sys
+import http.server, json, os, pathlib, sys, threading, time
 repo, host, port = sys.argv[2], sys.argv[4], int(sys.argv[6])
 os.stat(".")
 pathlib.Path(repo).exists()
@@ -244,30 +247,85 @@ print(pre + "registered pid=%d kernels=4 keys=120 per_kernel=_topk_topp:20,"
 print(pre + "done pid=%d keys=120 seconds=1.00" % os.getpid(), flush=True)
 
 
+# Part 2 of the Cause A fix: threaded, so the traffic warm-up (pod_warmup.py, run for
+# real) finds what it checks: /metrics counts the requests in flight; a greedy stream
+# (temperature 0, max_tokens 4096) sends a chunk every 10 ms until dropped; any other
+# stream holds after its first chunk until the warm-up's next /metrics read came in, so
+# W1's co-scheduling checks hold on any machine.
+cond = threading.Condition()
+state = {"running": 0, "reads": 0}
+
+
 class H(http.server.BaseHTTPRequestHandler):
-    def _ok(self, body):
+    def _ok(self, body, ctype="application/json"):
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         if self.path == "/metrics":
-            self._ok(b'vllm:num_requests_running{model_name="qwen3-8b"} 0.0\\n'
-                     b'vllm:kv_cache_usage_perc{model_name="qwen3-8b"} 0.0\\n')
+            with cond:
+                # Only the warm-up's reads release a held stream (not the sampler's).
+                if self.headers.get("User-Agent", "").startswith("loom-pod-warmup/"):
+                    state["reads"] += 1
+                running = state["running"]
+                cond.notify_all()
+            self._ok(('vllm:num_requests_running{model_name="qwen3-8b"} %d.0\\n'
+                      'vllm:num_requests_waiting{model_name="qwen3-8b"} 0.0\\n'
+                      'vllm:num_preemptions_total{model_name="qwen3-8b"} 0.0\\n'
+                      'vllm:kv_cache_usage_perc{model_name="qwen3-8b"} 0.0\\n' % running).encode())
             return
         self._ok(b"{}")
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self._ok(json.dumps({"choices": [{"text": "hi"}]}).encode())
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        with cond:
+            state["running"] += 1
+            reads = state["reads"]
+        try:
+            if data.get("stream"):
+                self._stream(data, reads)
+            else:
+                n = int(data.get("n", 1))
+                self._ok(json.dumps({"choices": [{"text": "hi"}] * n,
+                                     "usage": {"completion_tokens": n}}).encode())
+        except OSError:
+            pass
+        finally:
+            with cond:
+                state["running"] -= 1
+
+    def _stream(self, data, reads):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        event = b'data: {"choices": [{"text": "hi"}]}\\n\\n'
+        if data.get("temperature") == 0 and data.get("max_tokens") == 4096:
+            while True:
+                self.wfile.write(event)
+                self.wfile.flush()
+                time.sleep(0.01)
+        self.wfile.write(event)
+        self.wfile.flush()
+        with cond:
+            cond.wait_for(lambda: state["reads"] > reads, timeout=60)
+        for _ in range(int(data.get("max_tokens", 1)) - 1):
+            self.wfile.write(event)
+        self.wfile.write(b"data: [DONE]\\n\\n")
+        self.wfile.flush()
 
     def log_message(self, *a):
         pass
 
 
-http.server.HTTPServer((host, port), H).serve_forever()
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+
+Server((host, port), H).serve_forever()
 """
 
 # Run as root after the engine started: modes, owners, listeners, and what each uid can
@@ -306,6 +364,9 @@ awk 'NR > 1 && $4 == "0A" { print "listen", $2, $8 }' /proc/net/tcp
 sed 's/^/proxylog /' /opt/loom/proxy-venv.log
 sed 's/^/enginelog /' /var/log/loom/engine.log
 sed 's/^/weightslog /' /var/log/loom/weights.log
+# Part 2 of the Cause A fix: the warm-up's two files and its records.
+stat -c 'warmupmode %n %a %U' /var/log/loom/warmup.jsonl /var/log/loom/warmup.log
+sed 's/^/warmuprec /' /var/log/loom/warmup.jsonl
 """
 
 
@@ -396,6 +457,7 @@ def engine_script() -> bytes:
         SAMPLER_B64=scripts.sampler_b64(),
         PLUGIN_B64=scripts.plugin_b64(),
         JIT_WARMUP_RANKS=1,
+        WARMUP_B64=scripts.warmup_b64(),  # part 2 of the Cause A fix
     ).encode()
 
 
@@ -773,6 +835,33 @@ def test_the_log_fetch_brings_back_the_engine_proxy_and_sampler_files(pod: Pod) 
     assert stats and json.loads(stats[0])["kind"] == "start"
     assert kinds["podstats"].files[0][1] is None  # no rotated .1 file yet
     assert not any(k.problems for k in kinds.values())
+
+
+def test_the_warm_up_and_the_probe_run_as_loomengine_before_the_start_ends(pod: Pod) -> None:
+    """Part 2 of the Cause A fix: pod_warmup.py runs for real against the stand-in, after
+    the isolation checks, as loomengine; its records land in root's files."""
+    out = pod.engine.out
+    assert pod.engine.rc == 0, pod.engine.err
+    assert (
+        out.index("loom-sys engine_isolation ok")
+        < out.index("loom-stage traffic_warm ")
+        < out.index("loom-stage compile_probe ")
+    ), out
+    assert re.search(r"^loom-sys traffic_warm ok items=\d+ refused=0 ", out, re.M), out
+    assert re.search(r"^loom-sys compile_probe clean rounds=28 seconds=", out, re.M), out
+    modes = {v.rsplit(" ", 2)[0]: v.rsplit(" ", 2)[1:] for v in pod.check.get("warmupmode", [])}
+    assert modes == {
+        "/var/log/loom/warmup.jsonl": ["644", "root"],
+        "/var/log/loom/warmup.log": ["644", "root"],
+    }, modes
+    records = [json.loads(x) for x in pod.check.get("warmuprec", [])]
+    starts = [r for r in records if r["kind"] == "start"]
+    assert [r["phase"] for r in starts] == ["warm", "probe"], records[:3]
+    assert {r["uid"] for r in starts} == {bootstrap.ENGINE_UID}
+    results = [r for r in records if r["kind"] == "result"]
+    assert [(r["phase"], r["exit"]) for r in results] == [("warm", 0), ("probe", 0)], results
+    [files] = [r for r in records if r["kind"] == "files" and r["phase"] == "probe"]
+    assert files["offending"] == [] and files["compilers"] == [], files
 
 
 def test_the_sampler_stops_when_the_engine_dies(pod: Pod) -> None:

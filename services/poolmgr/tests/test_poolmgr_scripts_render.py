@@ -32,7 +32,8 @@ T0 = 1_790_000_000
 # JOB_HOME, plus ENGINE_UID and PROXY_DIR; START_TIMEOUT_S and SMI_TIMEOUT_S are
 # serve_engine's own (PR #62 gives the bench's start_engine the same guards), and the
 # WEIGHTS_* stall guard is in both; SAMPLER_B64 (the pod's sampler), PLUGIN_B64 and
-# JIT_WARMUP_RANKS (the vLLM sampler warm-up plugin) are serve_engine's own.
+# JIT_WARMUP_RANKS (the vLLM sampler warm-up plugin), and WARMUP_B64 (its traffic
+# warm-up and compile probe) are serve_engine's own.
 VALUES: dict[str, dict[str, Any]] = {
     "serve_start": {
         "LEASE_FILE": "/run/loom/lease",
@@ -88,6 +89,8 @@ VALUES: dict[str, dict[str, Any]] = {
         # that must report it.
         "PLUGIN_B64": "cHJpbnQoMSkK",
         "JIT_WARMUP_RANKS": 1,
+        # The traffic warm-up and compile probe's source, base64 (part 2 of the Cause A fix).
+        "WARMUP_B64": "cHJpbnQoMSkK",
     },
 }
 NAMES = sorted(VALUES)
