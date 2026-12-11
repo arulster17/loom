@@ -27,8 +27,11 @@ from typing import Any, ClassVar
 import pytest
 
 from loom_bench.engines import engine_process_argv, render_launch
+from loom_bench.metrics.gpu import parse_gpu_record
 from loom_bench.providers.aws_ssm import render_script, required_vars
 from loom_bench.registry import load_registry
+
+from .gpu_smi_stub import NVIDIA_SMI_STUB
 
 BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(BASH is None, reason="bash not installed")
@@ -1787,10 +1790,22 @@ def test_stop_engine_kills_the_process_group(tmp_path: Path) -> None:
 def fake_python_tarball(logs: Path) -> bytes:
     """A python-build-standalone-shaped tarball whose `python3 -m venv DIR` makes a
     venv with stub `pip` and `bench` that log what they see."""
+    # With GPU sampling on (run_job.sh wrote gpu-host.csv before the job), the stub job
+    # first waits, up to 60 s, for the background GPU record's last line and the
+    # sampler's first sample, as a real job outlasts both: the script then stops them.
     bench = (
         "#!/bin/bash\n"
         f"env >{shlex.quote(str(logs / 'bench_env'))}\n"
         f'echo "$*" >{shlex.quote(str(logs / "bench_args"))}\n'
+        'work=""\n'
+        'for a in "$@"; do [ "${prev-}" = --in ] && work="$(dirname "$a")"; prev="$a"; done\n'
+        'if [ -n "$work" ] && [ -f "$work/gpu-host.csv" ]; then\n'
+        "  for _ in $(seq 1200); do\n"
+        "    grep -q '^[^#]' \"$work/gpu-samples.csv\" 2>/dev/null"
+        ' && grep -q cuda_version "$work/gpu-info.csv" 2>/dev/null && break\n'
+        "    sleep 0.05\n"
+        "  done\n"
+        "fi\n"
         'while [ $# -gt 0 ]; do [ "$1" = --out ] && echo \'{"ok": true}\' >"$2"; shift; done\n'
     )
     python = (
@@ -1829,7 +1844,17 @@ def job_world(tmp_path: Path) -> dict[str, Any]:
     served.mkdir()
     uploads = tmp_path / "uploads"
     uploads.mkdir()
-    proc1 = proc1_file(tmp_path / "proc1_environ", {"HF_TOKEN": TOKEN, "RUNPOD_API_KEY": POD_KEY})
+    proc1 = proc1_file(
+        tmp_path / "proc1_environ",
+        {
+            "HF_TOKEN": TOKEN,
+            "RUNPOD_API_KEY": POD_KEY,
+            "RUNPOD_DC_ID": "EUR-IS-2",
+            "RUNPOD_POD_HOSTNAME": "fakepod000001-64410f1a",
+            "RUNPOD_PUBLIC_IP": "203.0.113.7",
+            "PUBLIC_KEY": "ssh-ed25519 AAAA account",
+        },
+    )
     setpriv_stub(bin_dir, logs / "setpriv", proc1)
     stub(bin_dir, "chown", "exit 0\n")
     # GNU `sha256sum --check --quiet` as in the pod's Ubuntu (macOS's lacks --quiet).
@@ -1857,11 +1882,7 @@ def job_world(tmp_path: Path) -> dict[str, Any]:
         f'[ -f {shlex.quote(str(served))}/"$key" ] || exit 22\n'
         f'cp {shlex.quote(str(served))}/"$key" "$out"\n',
     )
-    stub(
-        bin_dir,
-        "nvidia-smi",
-        'echo "2026/10/06 07:05:00.000, 0, 97, 40000, 46068, 300.5"\nexec sleep 30\n',
-    )
+    stub(bin_dir, "nvidia-smi", NVIDIA_SMI_STUB)
     wheel = b"fake wheel"
     reqs = b"pkg==1.0 --hash=sha256:00\n"
     tarball = fake_python_tarball(logs)
@@ -1937,7 +1958,32 @@ def test_run_job_isolates_the_job_and_round_trips_results(tmp_path: Path) -> Non
     assert f"--require-hashes --no-deps -r {values['WORK_DIR']}/requirements.txt" in pip
     assert "pip check" in pip
     assert json.loads((w["uploads"] / "result.json").read_text()) == {"ok": True}
-    assert (w["uploads"] / "gpu.csv").read_text().startswith("2026/10/06")
+    gpu_csv = (w["uploads"] / "gpu.csv").read_text()
+    record = parse_gpu_record(gpu_csv)
+    assert [s.timestamp for s in record.samples] == ["2026/10/06 07:05:00.000"]
+    sample = record.samples[0]
+    assert (sample.power_w, sample.sm_clock_mhz, sample.temperature_c) == (300.5, 2520, 61)
+    assert (sample.clock_reasons, sample.sw_power_cap) == (0x4, True)
+    info = record.info[0]
+    assert (info.name, info.power_limit_w, info.enforced_power_limit_w) == ("NVIDIA L40S", 350, 350)
+    assert info.max_sm_clock_mhz == 2520 and info.pci_bus_id == "00000000:01:00.0"
+    assert record.rejected == []
+    # The pod's allow-listed variables only: never a key, the public IP or another value.
+    assert record.host["RUNPOD_DC_ID"] == "EUR-IS-2"
+    assert record.host["RUNPOD_POD_HOSTNAME"] == "fakepod000001-64410f1a"
+    assert record.host["cuda_version"] == "13.0"
+    assert "cpu_model" in record.host
+    assert set(record.host) <= {
+        "cpu_model",
+        "cuda_version",
+        "RUNPOD_DC_ID",
+        "RUNPOD_POD_HOSTNAME",
+        "RUNPOD_POD_ID",
+        "RUNPOD_GPU_COUNT",
+        "RUNPOD_CPU_COUNT",
+    }
+    for secret in (TOKEN, POD_KEY, "203.0.113.7", "ssh-ed25519"):
+        assert secret not in gpu_csv
     # URLs went to curl on stdin only.
     curl_argv = (w["logs"] / "curl_argv").read_text()
     assert "Signature" not in curl_argv and "https://" not in curl_argv
@@ -1949,6 +1995,42 @@ def test_run_job_isolates_the_job_and_round_trips_results(tmp_path: Path) -> Non
     assert w["lingering"].wait(timeout=5) == -signal.SIGKILL
     env_dir = Path(values["ENV_ROOT"]) / f"{values['WHEEL_SHA256']}-{values['REQS_SHA256']}"
     assert not os.stat(env_dir / "bin" / "bench").st_mode & 0o022
+
+
+def test_run_job_keeps_sampling_when_the_driver_refuses_fields(tmp_path: Path) -> None:
+    # An older driver knows only the "throttle" names of the reasons, and this one also
+    # refuses temperature.gpu and power.min_limit outright: nvidia-smi fails a whole
+    # query over one such field, so each is left out alone and named, and the job, its
+    # result and the other columns go through.
+    w = job_world(tmp_path)
+    values = {
+        **w["values"],
+        "SAMPLE_GPU": 1,
+        "GPU_CSV_URL": "https://b.s3.amazonaws.com/gpu.csv?X-Amz-Signature=5",
+    }
+    refuse = (
+        "clocks_event_reasons.active clocks_event_reasons.sw_power_cap"
+        " temperature.gpu power.min_limit"
+    )
+    try:
+        proc = run_bash(
+            render_script("run_job", template_dir=DIR, **values),
+            env={**w["env"], "STUB_SMI_REFUSE": refuse},
+        )
+    finally:
+        w["lingering"].kill()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines()[-1] == "loom-job-done"
+    assert json.loads((w["uploads"] / "result.json").read_text()) == {"ok": True}
+    record = parse_gpu_record((w["uploads"] / "gpu.csv").read_text())
+    assert sorted(record.rejected) == ["power.min_limit", "temperature.gpu"]
+    assert record.sample_fields is not None
+    assert "clocks_throttle_reasons.active" in record.sample_fields
+    assert "temperature.gpu" not in record.sample_fields
+    (sample,) = record.samples
+    assert (sample.power_w, sample.sm_clock_mhz, sample.temperature_c) == (300.5, 2520, None)
+    assert (sample.clock_reasons, sample.sw_power_cap) == (0x4, True)
+    assert record.info[0].power_limit_w == 350 and record.info[0].min_power_limit_w is None
 
 
 def test_run_job_reuses_the_env_and_python(tmp_path: Path) -> None:

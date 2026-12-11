@@ -77,12 +77,97 @@ if [ ! -x "$ENV_DIR/bin/bench" ]; then
     >>"$WORK_DIR/install.log" 2>&1 || fail_log "bench wheel install failed" "$WORK_DIR/install.log"
 fi
 
-SMI_PID=""
-trap '[ -z "$SMI_PID" ] || kill "$SMI_PID" 2>/dev/null || true' EXIT
+# >>> GPU record: the same in aws_scripts/run_job.sh and runpod_scripts/run_job.sh (a
+# test compares the two). With SAMPLE_GPU=1 the job's gpu.csv is, in this order: the
+# host's facts (gpu-host.csv: CPU model; on RunPod also the pod's allow-listed
+# variables), the GPU record taken once at the job's start (gpu-info.csv: ids, power
+# limits, max SM clock, CUDA version) and the samples every 1000 ms (gpu-samples.csv);
+# loom_bench.metrics.gpu reads it. The record and the sampler run in the background, so
+# the job starts when it did before they existed. nvidia-smi refuses a whole query for
+# one field it does not know, so each column is queried under the first of its names
+# this driver accepts, or left out and named on a "# loom-gpu-rejected" line: a refused
+# field never costs the other columns.
+GPU_SAMPLE_COLUMNS=(timestamp index utilization.gpu memory.used memory.total power.draw
+  "clocks.current.sm clocks.sm" temperature.gpu
+  "clocks_event_reasons.active clocks_throttle_reasons.active"
+  "clocks_event_reasons.sw_power_cap clocks_throttle_reasons.sw_power_cap")
+GPU_INFO_COLUMNS=(index uuid pci.bus_id name driver_version power.limit enforced.power.limit
+  power.default_limit power.min_limit power.max_limit
+  "clocks.max.sm clocks.max.streaming_multiprocessor")
+
+smi_accepts() {
+  nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits >/dev/null 2>&1 </dev/null
+}
+
+# Set SMI_QUERY to the comma-joined --query-gpu list for the columns "$@" (each a
+# space-separated list of its names): every first name, when nvidia-smi accepts them in
+# one query, else each column's first accepted name. A "# loom-gpu-rejected" line on
+# stdout names each column left out.
+smi_query() {
+  local col f first=() kept=()
+  for col in "$@"; do first+=("${col%% *}"); done
+  SMI_QUERY="$(IFS=,; echo "${first[*]}")"
+  if smi_accepts "$SMI_QUERY"; then
+    return 0
+  fi
+  for col in "$@"; do
+    for f in $col; do
+      if smi_accepts "$f"; then
+        kept+=("$f")
+        continue 2
+      fi
+    done
+    echo "# loom-gpu-rejected ${col// /|}"
+  done
+  SMI_QUERY="$(IFS=,; echo "${kept[*]-}")"
+}
+
+# $1 with only plain characters kept, at most 200 of them.
+plain() {
+  printf '%s' "$1" | tr -cd 'A-Za-z0-9 ._:/()@+-' | cut -c 1-200
+}
+
+gpu_host() {
+  local cpu
+  cpu="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)" || true
+  echo "# loom-host cpu_model $(plain "$cpu")"
+}
+
+gpu_info() {
+  local cuda
+  smi_query "${GPU_INFO_COLUMNS[@]}"
+  echo "# loom-gpu-info-fields $SMI_QUERY"
+  nvidia-smi --query-gpu="$SMI_QUERY" --format=csv,noheader,nounits </dev/null 2>/dev/null \
+    | sed 's/^/# loom-gpu-info /' || true
+  cuda="$(nvidia-smi </dev/null 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)" || true
+  echo "# loom-host cuda_version $cuda"
+}
+
+gpu_sampler() {
+  smi_query "${GPU_SAMPLE_COLUMNS[@]}"
+  echo "# loom-gpu-sample-fields $SMI_QUERY"
+  exec nvidia-smi --query-gpu="$SMI_QUERY" --format=csv,noheader,nounits -lms 1000
+}
+
+# Kill the GPU record's and the sampler's background processes, if still running.
+stop_gpu_record() {
+  local pid
+  for pid in $SMI_PID $INFO_PID; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  SMI_PID="" INFO_PID=""
+}
+# <<< GPU record
+
+SMI_PID="" INFO_PID=""
+trap 'for p in $SMI_PID $INFO_PID; do kill "$p" 2>/dev/null || true; done' EXIT
 if [ "$SAMPLE_GPU" = 1 ]; then
-  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total,power.draw \
-    --format=csv,noheader,nounits -lms 1000 >"$WORK_DIR/gpu.csv" 2>>"$WORK_DIR/gpu.err" &
+  gpu_host >"$WORK_DIR/gpu-host.csv" || true
+  gpu_sampler >"$WORK_DIR/gpu-samples.csv" 2>>"$WORK_DIR/gpu.err" &
   SMI_PID=$!
+  gpu_info >"$WORK_DIR/gpu-info.csv" 2>>"$WORK_DIR/gpu.err" &
+  INFO_PID=$!
 fi
 
 rc=0
@@ -92,10 +177,10 @@ docker run --rm --network host --user "$CLIENT_UID:$CLIENT_UID" --env HOME=/tmp 
   /env/bin/bench "${BENCH_CMD[@]}" --in /work/job.json --out /work/result.json \
   >>"$WORK_DIR/client.log" 2>&1 || rc=$?
 
-if [ -n "$SMI_PID" ]; then
-  kill "$SMI_PID" 2>/dev/null || true
-  wait "$SMI_PID" 2>/dev/null || true
-  SMI_PID=""
+stop_gpu_record
+if [ "$SAMPLE_GPU" = 1 ]; then
+  cat "$WORK_DIR/gpu-host.csv" "$WORK_DIR/gpu-info.csv" "$WORK_DIR/gpu-samples.csv" \
+    >"$WORK_DIR/gpu.csv" || fail "could not join the GPU record"
 fi
 [ "$rc" -eq 0 ] || fail_log "bench ${BENCH_CMD[*]} exited $rc" "$WORK_DIR/client.log"
 
