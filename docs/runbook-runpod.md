@@ -818,7 +818,10 @@ commit that holds PR #145's code, with a clean tree, like every smoke. The owner
 ask for this run; the operator still confirms the go and the cap before it spends
 (CLAUDE.md, "Spending money: ask first"). This run of `runpod-smoke-lab-terms`
 (`max_spend` $1.00) is outside the $6.00 Lab-terms approval in the spec's header, so its
-$1.00 cap is asked of the owner on its own before the run.
+$1.00 cap was asked of the owner on its own: in the question form asked at about
+2026-12-11T07:47Z and read at about 07:48Z (the PC clock), question (7), the owner chose
+"Go, cap $1.00 (Recommended)" (M4 spec §9 answer 20, "The L40S smoke first"). The run
+still waits for PR #145's merge.
 
 ```sh
 git status --porcelain          # must print nothing
@@ -917,18 +920,23 @@ too) + $1.25 x the counted runs not yet used is at most $35. Exit 3: do not star
 smoke; stop and report to the owner. $1.25 is the smoke's cap and $35 M4's cap (both M4
 spec §3); the check adds no new number. Run the FP8 smoke from a clean checkout of the
 box's release commit (the `release` in the box's `release.json`): the driver takes a
-run's commit only from a record whose `git_dirty` is false, and a counted run that
-answers a pending start on another commit (or with no clean commit) is refused, with the
-next check, the 70B's C0 and `verdict`, until the owner decides.
+run's commit only from a record whose `git_dirty` is false, and a counted run whose
+commit is not the release of the start it answered (or that has no clean commit) is
+refused, with the next check, the 70B's C0 and `verdict`, until the owner decides.
 
 The release on the box is read only from the acceptance directory's `release.json`; with
 that file missing or unreadable the check exits 3 (a typed `--release` never stands in
-for it). On exit 0 the driver saves a pending start (the release and the time). Start the
-run right after it, and give that run's record to the next check (or to the 70B's C0):
-until a record of a run that began after the pending start is given, the next check, the
-70B's C0 and `verdict` are refused. A run that got no pod (it only waited for stock, or
-`bench plan` refused it) also writes its record; give it too: it answers the pending
-start and is not counted. If the bench wrote no record at all, stop and go to the owner.
+for it). On exit 0 the driver adds the start it allowed (the release and the time) to its
+list in `m4-start.json`, kept for good. Start the run right after it, and give that run's
+record to the next check (or to the 70B's C0): until a record of a run that began after
+the start is given, the next check, the 70B's C0 and `verdict` are refused. A run that
+got no pod (it only waited for stock, or `bench plan` refused it) also writes its record;
+give it too: it answers the start and is not counted. One check allows one run, counted
+or not: the driver matches each run to the latest start before it, so a second run after
+one check (with no check of its own), a run after a refused or no-pod run included, is
+refused, whatever order the records are given in. Run the check again before each run. If the bench wrote no record at all, stop and go to the owner. Give each
+run once by its record: a run already kept is never replaced by `--fp8-smoke` typing,
+and a lower cost never replaces a kept one (refused, exit 3).
 Never start an FP8 smoke run without this check, and give every run's record: the
 driver's count of two runs, and the rule that a run after a pass needs a new release,
 see only the runs whose records it was given.

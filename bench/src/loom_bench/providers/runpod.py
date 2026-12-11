@@ -858,10 +858,21 @@ class RunpodProvider:
         When the search by name raises, or finds no pod, whether RunPod made a pod is not
         known: a pod may exist and bill that the bench cannot see (the list can lag a
         create). That is recorded as `pod_create_unknown` (`_create_unknown`) and held
-        like a refused pod until it is named."""
+        like a refused pod until it is named.
+
+        Any other error out of the create (not a `RunpodApiError`: `RunpodApi` turns every
+        httpx request error into one, so this is a bug or an error it did not foresee)
+        is taken as no usable answer too (status None): the request may have been sent,
+        so the pod is searched for, recorded and held the same way (the review of
+        d884ea4), and the original error is raised."""
         try:
             return self.api.create_pod(body)
-        except RunpodApiError as e:
+        except Exception as raised:
+            e = (
+                raised
+                if isinstance(raised, RunpodApiError)
+                else RunpodApiError("POST", "/pods", None, _short_error(raised))
+            )
             if e.status is None or e.status >= 500 or 200 <= e.status < 300:
                 name = str(body["name"])
                 try:
@@ -873,6 +884,9 @@ class RunpodProvider:
                     raise
                 if not found:
                     self._create_unknown(name, e, launched_at=launched_at, search_error=None)
+                # Every pod found is terminated and recorded, even when an earlier one's
+                # terminate raised: the first such error is raised after the last pod.
+                failed: Exception | None = None
                 for pod in found:
                     pod_id = str(pod["id"])
                     error = PodRefused(
@@ -885,6 +899,8 @@ class RunpodProvider:
                     try:
                         self._terminate(pod_id, "create failed; found by name")
                         terminated = True
+                    except Exception as stop:
+                        failed = failed or stop
                     finally:
                         self._refused(
                             pod_id,
@@ -894,6 +910,8 @@ class RunpodProvider:
                             hourly_micros=_refused_rate(pod.get("cost"), listed, disk),
                             terminated=terminated,
                         )
+                if failed is not None:
+                    raise failed from e
             raise
 
     def _provision(self, req: HostRequest, data_centers: Sequence[str] | None = None) -> Host:

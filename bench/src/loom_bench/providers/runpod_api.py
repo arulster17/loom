@@ -404,7 +404,11 @@ class RunpodApi:
                 resp = self._client.request(
                     method, url, content=content, params=params, headers=headers
                 )
-            except httpx.TransportError as e:
+            except httpx.RequestError as e:
+                # Any error once the request has started (a transport error, or one after
+                # it was sent, such as a response body that does not decode): no usable
+                # answer, so for a create a pod may exist (status None: `RunpodProvider.
+                # _create` searches by name, records and holds; the review of d884ea4).
                 if not retry_transport or attempt == attempts:
                     raise RunpodApiError(method, path, None, self._redact(repr(e))) from None
                 self._sleep(2.0**attempt)

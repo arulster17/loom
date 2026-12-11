@@ -16,7 +16,7 @@ import pytest
 
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_c18
-from loom_devstack.m4_session import START_FILE, M4Start, SmokePending, SmokeRun
+from loom_devstack.m4_session import START_FILE, M4Start, SmokeRun, SmokeStart
 
 RELEASE = "a" * 40
 DOMAIN = "example.test"
@@ -116,8 +116,18 @@ def box(tmp_path: Path, **docs: dict[str, Any] | None) -> Path:
             (tmp_path / f"m4-{phase}.json").write_text(json.dumps(doc))
     M4Start(
         started_at=BASELINE_AT,
-        # The bench's record shows the smoke passed on the release's commit (§9 answer 21).
-        fp8_smoke_runs=[SmokeRun("smoke-1", Decimal("0.93"), commit=RELEASE, passed=True)],
+        # The bench's record shows the smoke passed on the release's commit (§9 answer 21),
+        # and it began a minute after the start the check allowed on that release.
+        fp8_smoke_runs=[
+            SmokeRun(
+                "smoke-1",
+                Decimal("0.93"),
+                commit=RELEASE,
+                passed=True,
+                started_at=BASELINE_AT + dt.timedelta(minutes=1),
+            )
+        ],
+        fp8_smoke_starts=[SmokeStart(RELEASE, BASELINE_AT)],
         balance_baseline_usd=Decimal("50.00"),
         balance_baseline_at=BASELINE_AT,
     ).save(tmp_path / START_FILE)
@@ -264,20 +274,21 @@ def test_an_unanswered_smoke_start_or_a_run_after_a_pass_is_incomplete(tmp_path:
     # run record after it, or a counted run on a passed run's commit after that pass.
     d = box(tmp_path)
     start = M4Start.load(d / START_FILE)
-    start.with_pending(SmokePending(RELEASE, NOW)).save(d / START_FILE)
+    start.with_start(SmokeStart(RELEASE, NOW)).save(d / START_FILE)
     doc, code = verdict(d)
     assert code == 4 and any("no run record that began" in p for p in doc["incomplete"]), doc
-    passed = SmokeRun("smoke-1", Decimal("0.93"), commit=RELEASE, passed=True, started_at=NOW)
+    # smoke-2 began after smoke-1 passed on the same commit, with no check of its own.
     later = SmokeRun(
         "smoke-2",
         Decimal("0.93"),
         commit=RELEASE,
         passed=False,
-        started_at=NOW + dt.timedelta(hours=2),
+        started_at=BASELINE_AT + dt.timedelta(hours=2),
     )
-    start.with_runs([passed, later]).save(d / START_FILE)
+    start.with_runs([later]).save(d / START_FILE)
     doc, code = verdict(d)
     assert code == 4 and any("after run smoke-1 passed" in p for p in doc["incomplete"]), doc
+    assert any("each run, counted or not, needs its own check" in p for p in doc["incomplete"]), doc
 
 
 def test_a_smoke_run_on_another_commit_than_its_allowed_start_is_incomplete(
@@ -288,12 +299,51 @@ def test_a_smoke_run_on_another_commit_than_its_allowed_start_is_incomplete(
     d = box(tmp_path)
     start = M4Start.load(d / START_FILE)
     other = SmokeRun("smoke-c", Decimal("0.93"), commit="c" * 40, passed=True, started_at=NOW)
-    start.with_runs([other]).with_pending(
-        SmokePending(RELEASE, NOW - dt.timedelta(minutes=1))
-    ).save(d / START_FILE)
+    start.with_runs([other]).with_start(SmokeStart(RELEASE, NOW - dt.timedelta(minutes=1))).save(
+        d / START_FILE
+    )
     doc, code = verdict(d)
     assert code == 4, doc
     assert any("smoke-c ran on commit cccccccccccc" in p for p in doc["incomplete"]), doc
+
+
+def test_two_counted_runs_on_one_allowed_start_are_incomplete_in_any_order(
+    tmp_path: Path,
+) -> None:
+    # The review of d884ea4: one start allowed on the release; run s1 from another commit
+    # passed, then run s2 on the release passed with no check of its own. Whatever order
+    # the runs are in the file, `verdict` reads the same problems.
+    s1 = SmokeRun(
+        "s1",
+        Decimal("0.93"),
+        commit="c" * 40,
+        passed=True,
+        started_at=BASELINE_AT + dt.timedelta(minutes=1),
+    )
+    s2 = SmokeRun(
+        "s2",
+        Decimal("0.93"),
+        commit=RELEASE,
+        passed=True,
+        started_at=BASELINE_AT + dt.timedelta(hours=3),
+    )
+    seen = []
+    for runs in ([s1, s2], [s2, s1]):
+        (tmp_path / runs[0].run_id).mkdir()
+        d = box(tmp_path / runs[0].run_id)
+        M4Start(
+            started_at=BASELINE_AT,
+            fp8_smoke_runs=runs,
+            balance_baseline_usd=Decimal("50.00"),
+            balance_baseline_at=BASELINE_AT,
+            fp8_smoke_starts=[SmokeStart(RELEASE, BASELINE_AT)],
+        ).save(d / START_FILE)
+        doc, code = verdict(d)
+        assert code == 4 and not doc["passed"], doc
+        assert any("s1 ran on commit cccccccccccc" in p for p in doc["incomplete"]), doc
+        assert any("s1, s2 all began after the one start" in p for p in doc["incomplete"]), doc
+        seen.append(sorted(doc["incomplete"]))
+    assert seen[0] == seen[1]
 
 
 def test_cmd_verdict_writes_its_report(tmp_path: Path) -> None:

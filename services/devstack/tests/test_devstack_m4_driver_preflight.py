@@ -32,7 +32,7 @@ from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_c18 as c18m
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_lab, m4_local, m4_requests
-from loom_devstack.acceptance import AcceptanceError
+from loom_devstack.acceptance import AcceptanceError, ItemResult
 from loom_devstack.m4_session import START_FILE, M4Start, PodRow, SessionCtx, SmokeRun
 from loom_platform.serving import ServingConfig
 
@@ -408,6 +408,10 @@ def box_ready(
     ctx.args.release = RELEASE
     ctx.args.c3_csr = csr_b64()
     ctx.args.selected = tuple(m4.select_items(phase, None))
+    if phase == "70b" and not ctx.start.fp8_smoke_starts:
+        # The start the check before an FP8 smoke run allowed on this release at T0: every
+        # counted run must answer one (§9 answer 21, `M4Start.start_problems`).
+        ctx.start = ctx.start.with_start(m4.SmokeStart(RELEASE, T0))
 
 
 CONFIRM = {
@@ -493,6 +497,15 @@ def smoke_record(
     return path
 
 
+def allowed(*hours: float, release: str = RELEASE) -> M4Start:
+    """M4 started at T0, and the check before an FP8 smoke run allowed a start on
+    `release` at each of T0 + `hours`."""
+    return M4Start(
+        started_at=T0,
+        fp8_smoke_starts=[m4.SmokeStart(release, T0 + dt.timedelta(hours=h)) for h in hours],
+    )
+
+
 def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx, k = make_ctx(tmp_path, phase="8b")
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
@@ -553,12 +566,13 @@ def test_c0_before_the_70b_records_the_smoke(
 def test_c0_before_the_70b_records_a_retried_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§3: a failed first run and a passed retry both count in M4-to-date."""
-    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    """§3: a failed first run and a passed retry both count in M4-to-date. Each answered
+    its own allowed start (T0 and T0 + 2 h)."""
+    ctx, k = make_ctx(tmp_path, phase="70b", start=allowed(0, 2))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
     ctx.args.fp8_smoke_record = [
         str(smoke_record(tmp_path, "smoke-run-7", passed=False, usd="1.19")),
-        str(smoke_record(tmp_path, "smoke-run-8")),
+        str(smoke_record(tmp_path, "smoke-run-8", started=T0 + dt.timedelta(hours=3))),
     ]
     answer_manual(
         ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
@@ -1363,12 +1377,13 @@ def test_c0_records_a_refused_smoke_run_with_its_cost_but_not_as_one_of_two(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A failed counted run, a run refused before its engine, and a passed retry: three
-    # runs given, two counted, all three in M4-to-date.
-    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    # runs given, two counted, all three in M4-to-date. Each counted run answered its own
+    # allowed start (T0 and T0 + 2 h).
+    ctx, k = make_ctx(tmp_path, phase="70b", start=allowed(0, 2))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
     ctx.args.fp8_smoke_record = [
         str(smoke_record(tmp_path, "smoke-run-5", passed=False, usd="1.19")),
-        str(smoke_record(tmp_path, "smoke-run-7")),
+        str(smoke_record(tmp_path, "smoke-run-7", started=T0 + dt.timedelta(hours=3))),
     ]
     ctx.args.fp8_smoke_refused = [str(refused_record(tmp_path))]
     answer_manual(
@@ -1930,8 +1945,8 @@ def test_the_check_keeps_the_runs_it_is_given_and_its_allowed_start(tmp_path: Pa
     ctx, k = check_ctx(tmp_path, RELEASE)
     doc, code = check(ctx)
     assert code == 0 and doc["ok"], doc
-    pending = saved(ctx).fp8_smoke_pending
-    assert pending is not None and pending.release == RELEASE and pending.at == T0
+    (allowed_start,) = saved(ctx).fp8_smoke_starts
+    assert allowed_start.release == RELEASE and allowed_start.at == T0
     # Run 1 began a minute later and failed; its record answers the allowed start, and the
     # driver keeps it: the next check needs no record again.
     k.clock.sleep(60)
@@ -1941,7 +1956,8 @@ def test_the_check_keeps_the_runs_it_is_given_and_its_allowed_start(tmp_path: Pa
     assert code == 0, doc
     kept = saved(ctx)
     assert [r.run_id for r in kept.fp8_smoke_runs] == ["s1"]
-    assert kept.fp8_smoke_pending is not None and kept.fp8_smoke_pending.at > T0
+    # The first start is kept for good, beside the new one.
+    assert [s.at for s in kept.fp8_smoke_starts] == [T0, T0 + dt.timedelta(seconds=3660)]
     assert doc["fp8_smoke_runs_left"] == 1
 
 
@@ -1958,12 +1974,15 @@ def test_s2_a_second_run_on_the_same_release_after_a_pass_is_refused(tmp_path: P
     doc, code = check(ctx, run1)
     assert code == 3 and "already passed on this release" in doc["refused"], doc
     kept = saved(ctx)
-    assert [r.run_id for r in kept.fp8_smoke_runs] == ["s1"] and kept.fp8_smoke_pending is None
+    assert [r.run_id for r in kept.fp8_smoke_runs] == ["s1"] and kept.start_problems() == []
+    assert len(kept.fp8_smoke_starts) == 1  # the refused check allowed nothing
     # Run 2 started on A anyway, without the check: the 70B's C0 on A refuses the pair by
-    # their times, though run 1 passed on A.
+    # their times, though run 1 passed on A, and because both answered one start.
     run2 = smoke_record(tmp_path, "s2", started=T0 + dt.timedelta(hours=3))
-    order = kept.with_runs([m4.smoke_record_run(run2)]).order_problems()
+    both = kept.with_runs([m4.smoke_record_run(run2)])
+    order = both.order_problems()
     assert order and "after run s1 passed on it" in order[0]
+    assert any("each run, counted or not, needs its own check" in p for p in both.start_problems())
 
 
 def test_s2_at_the_70b_c0_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1977,7 +1996,8 @@ def test_s2_at_the_70b_c0_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert res.status == "FAIL"
     assert any("after run s1 passed on it" in n for n in res.notes), res.notes
     # A failed run on A before a pass on A is a retry, not a run after a pass.
-    ctx2, k2 = make_ctx(tmp_path / "retry", phase="70b", start=M4Start(started_at=T0))
+    # Each answered its own allowed start (T0 and T0 + 2 h).
+    ctx2, k2 = make_ctx(tmp_path / "retry", phase="70b", start=allowed(0, 2))
     box_ready(tmp_path / "retry", ctx2, k2, "70b", monkeypatch)
     ctx2.args.fp8_smoke_record = [
         str(smoke_record(tmp_path, "f1", passed=False, started=T0 + dt.timedelta(minutes=1))),
@@ -2005,7 +2025,9 @@ def test_s1_a_third_counted_run_is_refused(tmp_path: Path, monkeypatch: pytest.M
     # allows run 2 on B; run 2 fails; the 70B's C0 on B fails (no pass on B) but keeps
     # run 2; the next check sees two counted runs. Without C0, it waits for run 2's record.
     run1 = m4.smoke_record_run(smoke_record(tmp_path, "s1", started=T0 + dt.timedelta(minutes=1)))
-    ctx, k = check_ctx(tmp_path, B, M4Start(started_at=T0, fp8_smoke_runs=[run1]))
+    first = allowed(0)
+    first.fp8_smoke_runs.append(run1)
+    ctx, k = check_ctx(tmp_path, B, first)
     ctx.start.save(ctx.acceptance_dir / START_FILE)
     k.clock.sleep(3 * 3600)
     doc, code = check(ctx)
@@ -2028,7 +2050,8 @@ def test_s1_a_third_counted_run_is_refused(tmp_path: Path, monkeypatch: pytest.M
     assert res.status == "FAIL"
     kept = saved(ctx)
     assert [r.run_id for r in kept.counted_smoke_runs] == ["s1", "s2"]
-    assert kept.fp8_smoke_pending is None
+    assert [s.release for s in kept.fp8_smoke_starts] == [RELEASE, B]
+    assert kept.start_problems() == []
     # The next check, given no record at all: two counted runs, refused.
     (ctx.acceptance_dir / "release.json").write_text(json.dumps({"release": "c" * 40}))
     doc, code = check(ctx)
@@ -2123,9 +2146,10 @@ def test_a_run_from_another_commit_does_not_answer_the_box_releases_start(
     assert "ran on commit cccccccccccc, not on the box's release aaaaaaaaaaaa" in doc["refused"]
     assert "go to the owner" in doc["refused"] and "pending_start" not in doc
     kept = saved(ctx)
-    # Run 1 is kept and counted; the start stays pending, so every later check refuses.
+    # Run 1 is kept and counted, and so is the start it answered, so every later check
+    # refuses.
     assert [r.run_id for r in kept.counted_smoke_runs] == ["s1"]
-    assert kept.fp8_smoke_pending is not None and kept.fp8_smoke_pending.release == RELEASE
+    assert [s.release for s in kept.fp8_smoke_starts] == [RELEASE]
     k.clock.sleep(600)
     doc, code = check(ctx)
     assert code == 3 and "not on the box's release" in doc["refused"], doc
@@ -2140,8 +2164,8 @@ def test_a_run_from_another_commit_stops_the_70b_c0_too(
 ) -> None:
     # The review's full sequence: run 1 passed on C (answering the start allowed on A),
     # run 2 passed on A. Both runs are used and A has a pass, but the 70B's C0 on A fails.
-    pend = m4.SmokePending(RELEASE, T0)
-    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0, fp8_smoke_pending=pend))
+    pend = m4.SmokeStart(RELEASE, T0)
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0, fp8_smoke_starts=[pend]))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
     ctx.args.fp8_smoke_record = [
         str(smoke_record(tmp_path, "s1", commit=C, started=T0 + dt.timedelta(minutes=1))),
@@ -2152,9 +2176,10 @@ def test_a_run_from_another_commit_stops_the_70b_c0_too(
     assert res.status == "FAIL"
     assert any("s1 ran on commit cccccccccccc" in n for n in res.notes), res.notes
     kept = M4Start.load(ctx.acceptance_dir / START_FILE)
-    assert kept.fp8_smoke_pending == pend and len(kept.counted_smoke_runs) == 2
-    _, why = kept.settle_pending()
-    assert why is not None and "not on the box's release aaaaaaaaaaaa" in why
+    assert kept.fp8_smoke_starts == [pend] and len(kept.counted_smoke_runs) == 2
+    why = "; ".join(kept.start_problems())
+    assert "not on the box's release aaaaaaaaaaaa" in why
+    assert "each run, counted or not, needs its own check" in why
 
 
 def test_a_counted_run_with_no_clean_commit_does_not_answer_the_start(tmp_path: Path) -> None:
@@ -2185,7 +2210,7 @@ def test_the_check_refuses_a_typed_release_with_no_release_json(tmp_path: Path) 
     ctx.start.save(ctx.acceptance_dir / START_FILE)
     doc, code = check(ctx)
     assert code == 3 and not doc["ok"] and "release.json is missing" in doc["refused"], doc
-    assert saved(ctx).fp8_smoke_pending is None
+    assert saved(ctx).fp8_smoke_starts == []
 
 
 def test_a_record_time_that_is_not_one_is_refused(tmp_path: Path) -> None:
@@ -2204,10 +2229,16 @@ def test_a_record_time_that_is_not_one_is_refused(tmp_path: Path) -> None:
 def test_the_start_file_keeps_the_allowed_start_and_the_times(tmp_path: Path) -> None:
     path = tmp_path / START_FILE
     run = SmokeRun("s1", Decimal("0.9"), commit=RELEASE, passed=True, started_at=T0, ended_at=T0)
-    pend = m4.SmokePending(B, T0 + dt.timedelta(hours=1))
-    M4Start(started_at=T0, fp8_smoke_runs=[run], fp8_smoke_pending=pend).save(path)
+    starts = [m4.SmokeStart(RELEASE, T0), m4.SmokeStart(B, T0 + dt.timedelta(hours=1))]
+    M4Start(started_at=T0, fp8_smoke_runs=[run], fp8_smoke_starts=starts).save(path)
     got = M4Start.load(path)
-    assert got.fp8_smoke_runs == [run] and got.fp8_smoke_pending == pend
+    assert got.fp8_smoke_runs == [run] and got.fp8_smoke_starts == starts
+    # Round 7's layout kept only the last start, as `fp8_smoke_pending`: read as a start.
+    doc = json.loads(path.read_text())
+    del doc["fp8_smoke_starts"]
+    doc["fp8_smoke_pending"] = {"release": B, "at": starts[1].at.isoformat()}
+    path.write_text(json.dumps(doc))
+    assert M4Start.load(path).fp8_smoke_starts == starts[1:]
 
 
 def test_plan_takes_the_before_fp8_smoke_flag(tmp_path: Path) -> None:
@@ -2224,3 +2255,271 @@ def test_plan_takes_the_before_fp8_smoke_flag(tmp_path: Path) -> None:
     assert args.before_fp8_smoke is True
     (refused,) = m4.smoke_runs_of(args)
     assert not refused.counted
+
+
+# --- the review of d884ea4: every start kept, every counted run matched to its own -------
+# (the result must not depend on the order the records come in, nor on the command)
+
+
+def c0_70b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start: M4Start,
+    *records: Path,
+    refused: tuple[Path, ...] = (),
+) -> tuple[ItemResult, M4Start]:
+    """One 70B C0 on release A (RELEASE), as a new process on its own box directory,
+    reading `start` as m4-start.json; returns its result and the file it left."""
+    ctx, k = make_ctx(tmp_path, phase="70b", start=start)
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.start = start  # exactly the given file (box_ready adds a start only to an empty one)
+    start.save(ctx.acceptance_dir / START_FILE)
+    ctx.args.fp8_smoke_record = [str(r) for r in records] or None
+    ctx.args.fp8_smoke_refused = [str(r) for r in refused] or None
+    answer_manual(ctx, k.clock, "c0", CONFIRM_70B, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    return res, M4Start.load(ctx.acceptance_dir / START_FILE)
+
+
+def smoke_state(start: M4Start) -> tuple[Any, ...]:
+    """What the check, the 70B's C0 and `verdict` read from m4-start.json about the smoke."""
+    passed = start.release_pass(RELEASE)
+    return (
+        sorted((r.run_id, str(r.usd), r.commit, r.passed) for r in start.fp8_smoke_runs),
+        sorted((s.release, s.at) for s in start.fp8_smoke_starts),
+        sorted(start.start_problems()),
+        sorted(start.order_problems()),
+        None if passed is None else passed.run_id,
+        start.next_smoke_refusal(RELEASE),
+    )
+
+
+def test_records_given_out_of_order_do_not_allow_two_counted_runs_on_one_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The review's first sequence: the check allows a start on A (T0). Run 1 from commit C
+    # passes (T0 + 1 min). Run 2 on A starts without a check (T0 + 3 h) and passes. The
+    # operator gives run 2's record first, then run 1's. Round 7 dropped the start once
+    # run 2 answered it, so run 1 on C was never compared with A and both runs read clean.
+    ends = []
+    for order in (("s2", "s1"), ("s1", "s2")):
+        ctx, k = check_ctx(tmp_path / "-".join(order), RELEASE)
+        assert check(ctx)[1] == 0
+        k.clock.sleep(5 * 3600)
+        recs = {
+            "s1": smoke_record(tmp_path, "s1", commit=C, started=T0 + dt.timedelta(minutes=1)),
+            "s2": smoke_record(tmp_path, "s2", started=T0 + dt.timedelta(hours=3)),
+        }
+        for run_id in order:
+            doc, code = check(ctx, recs[run_id])
+            assert code == 3, doc
+        assert "FP8 smoke run s1 ran on commit cccccccccccc" in doc["refused"], doc
+        assert "FP8 smoke runs s1, s2 all began after the one start" in doc["refused"]
+        kept = saved(ctx)
+        assert kept.fp8_smoke_starts == [m4.SmokeStart(RELEASE, T0)]  # never dropped
+        ends.append(smoke_state(kept))
+        # The 70B's C0 on A, given run 2's record again: FAIL, for the same reasons.
+        res, _ = c0_70b(tmp_path / "c0" / "-".join(order), monkeypatch, kept, recs["s2"])
+        assert res.status == "FAIL"
+        assert any("s1 ran on commit cccccccccccc" in n for n in res.notes), res.notes
+        assert any("all began after the one start" in n for n in res.notes), res.notes
+    assert ends[0] == ends[1]
+
+
+def test_a_refused_runs_record_at_a_failed_c0_does_not_clear_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The review's second sequence: the check allows a start on A (T0). Run R is refused
+    # before its engine (T0 + 2 min). Run X from commit C passes (T0 + 30 min), started
+    # without its own check. The 70B's C0 is given R alone: it fails (no counted run) and
+    # in round 7 cleared the start, so a later check given X saw a pass on C while the box
+    # was on A, and allowed a second counted run on A.
+    r = refused_record(tmp_path, "r1", started_at=(T0 + dt.timedelta(minutes=2)).isoformat())
+    x = smoke_record(tmp_path, "x1", commit=C, started=T0 + dt.timedelta(minutes=30))
+    ctx, k = check_ctx(tmp_path / "box", RELEASE)
+    assert check(ctx)[1] == 0
+    res, after_c0 = c0_70b(tmp_path / "c0", monkeypatch, saved(ctx), refused=(r,))
+    assert res.status == "FAIL"
+    assert [s.run_id for s in after_c0.fp8_smoke_runs] == ["r1"]
+    assert after_c0.fp8_smoke_starts == [m4.SmokeStart(RELEASE, T0)]  # kept
+    after_c0.save(ctx.acceptance_dir / START_FILE)
+    k.clock.sleep(4 * 3600)
+    doc, code = check(ctx, x)
+    assert code == 3 and "x1 ran on commit cccccccccccc" in doc["refused"], doc
+    assert "pending_start" not in doc
+    first = smoke_state(saved(ctx))
+    # The same records the other way round (the check sees R and X first, then the C0):
+    # the same file and the same refusals.
+    ctx2, k2 = check_ctx(tmp_path / "box2", RELEASE)
+    assert check(ctx2)[1] == 0
+    k2.clock.sleep(4 * 3600)
+    doc2, code2 = check(ctx2, x, refused=(r,))
+    assert code2 == 3 and "x1 ran on commit cccccccccccc" in doc2["refused"], doc2
+    res2, after2 = c0_70b(tmp_path / "c0b", monkeypatch, saved(ctx2), refused=(r,))
+    assert res2.status == "FAIL" and smoke_state(after2) == first
+    assert any("x1 ran on commit cccccccccccc" in n for n in res2.notes), res2.notes
+
+
+def test_the_same_records_in_every_order_give_the_same_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One start allowed on A at T0. Run R refused (T0 + 2 min), run S1 from commit C
+    # passed (T0 + 1 min), run S2 on A passed (T0 + 3 h, no check of its own). Each order
+    # of the three records, each given to its own 70B C0 in turn (C0 adds no start), leaves
+    # the same file, the same problems and the same C0 verdict at the end.
+    import itertools
+
+    recs = {
+        "r1": (
+            "refused",
+            refused_record(tmp_path, "r1", started_at=(T0 + dt.timedelta(minutes=2)).isoformat()),
+        ),
+        "s1": (
+            "record",
+            smoke_record(tmp_path, "s1", commit=C, started=T0 + dt.timedelta(minutes=1)),
+        ),
+        "s2": ("record", smoke_record(tmp_path, "s2", started=T0 + dt.timedelta(hours=3))),
+    }
+    ends = set()
+    for n, order in enumerate(itertools.permutations(recs)):
+        state = allowed(0)
+        for i, run_id in enumerate(order):
+            kind, path = recs[run_id]
+            given = (path,) if kind == "record" else ()
+            refused = (path,) if kind == "refused" else ()
+            _, state = c0_70b(
+                tmp_path / f"p{n}" / str(i), monkeypatch, state, *given, refused=refused
+            )
+        # The last C0, given every record again (each the same record: no change): FAIL.
+        res, state = c0_70b(
+            tmp_path / f"p{n}" / "last",
+            monkeypatch,
+            state,
+            recs["s1"][1],
+            recs["s2"][1],
+            refused=(recs["r1"][1],),
+        )
+        assert res.status == "FAIL", (order, res.notes)
+        end = smoke_state(state)
+        assert end[2] and end[5] is not None  # start problems, and the check refuses
+        ends.add(repr(end))
+    assert len(ends) == 1, ends
+
+
+def test_a_typed_cost_never_replaces_a_run_from_the_benchs_record(tmp_path: Path) -> None:
+    # The review of d884ea4: `--fp8-smoke f1 --fp8-smoke-usd 0` after f1's run-record.json
+    # ($1.20) was kept replaced it, cost included, and the change was saved.
+    ctx, k = check_ctx(tmp_path, RELEASE)
+    assert check(ctx)[1] == 0
+    k.clock.sleep(4000)
+    f1 = smoke_record(
+        tmp_path, "f1", passed=False, usd="1.20", started=T0 + dt.timedelta(minutes=1)
+    )
+    assert check(ctx, f1)[1] == 0
+    before = saved(ctx)
+    assert before.smoke_micros == 1_200_000
+    ctx.start = before
+    ctx.args.fp8_smoke_record = None
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["f1"], ["0"]
+    doc, code = m4.before_smoke_check(ctx, ctx.args)
+    assert code == 3 and "a typed --fp8-smoke entry never replaces" in doc["refused"], doc
+    after = saved(ctx)
+    assert after.smoke_micros == 1_200_000 and after.fp8_smoke_runs == before.fp8_smoke_runs
+    assert after.fp8_smoke_starts == before.fp8_smoke_starts  # nothing allowed
+
+
+def test_a_typed_cost_never_replaces_a_recorded_run_at_the_70b_c0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The review's C0 case: f1 (failed, $1.20, from its record) kept; C0 given
+    # `--fp8-smoke f1 --fp8-smoke-usd 0` and p2's record (passed on A). It was PASS with
+    # M4-to-date $0.93 where $2.13 was spent, and f1 was saved at $0.
+    f1 = m4.smoke_record_run(
+        smoke_record(tmp_path, "f1", passed=False, usd="1.20", started=T0 + dt.timedelta(minutes=1))
+    )
+    start = allowed(0, 2)
+    start.fp8_smoke_runs.append(f1)
+    ctx, k = make_ctx(tmp_path / "c0", phase="70b", start=start)
+    box_ready(tmp_path / "c0", ctx, k, "70b", monkeypatch)
+    start.save(ctx.acceptance_dir / START_FILE)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["f1"], ["0"]
+    p2 = smoke_record(tmp_path, "p2", started=T0 + dt.timedelta(hours=3))
+    ctx.args.fp8_smoke_record = [str(p2)]
+    answer_manual(ctx, k.clock, "c0", CONFIRM_70B, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL"
+    assert any("a typed --fp8-smoke entry never replaces" in n for n in res.notes), res.notes
+    kept = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert kept.smoke_micros == 2_130_000  # f1's $1.20 kept, p2's $0.93 added
+    assert res.numbers["plan"]["m4_to_date_usd"] == "2.1300"
+    # Without the typed entry, the same C0 passes.
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = None, None
+    ctx.start = kept
+    assert m4.run_item(ctx, "c0", m4.c0).status == "PASS"
+
+
+def test_which_given_run_may_replace_a_kept_one() -> None:
+    typed = SmokeRun("r1", Decimal("1.00"))
+    rec = SmokeRun("r1", Decimal("1.10"), commit=RELEASE, passed=False, started_at=T0)
+    low = SmokeRun("r1", Decimal("0.90"), commit=RELEASE, passed=False, started_at=T0)
+    other = SmokeRun("r1", Decimal("1.10"), commit=RELEASE, passed=True, started_at=T0)
+    start = M4Start(started_at=T0, fp8_smoke_runs=[typed])
+    # A bench record replaces a typed entry at a cost at least as high.
+    assert start.run_conflicts([rec]) == [] and start.with_runs([rec]).fp8_smoke_runs == [rec]
+    # A lower cost never replaces a kept one, and the kept run stays.
+    (why,) = start.run_conflicts([low])
+    assert "a lower cost never replaces a kept one" in why
+    assert start.with_runs([low]).fp8_smoke_runs == [typed]
+    # A typed entry never replaces a typed one either (unless it is the same).
+    assert start.run_conflicts([typed]) == []
+    assert start.run_conflicts([SmokeRun("r1", Decimal("2"))]) != []
+    kept = start.with_runs([rec])
+    # The same record again changes nothing; a different record or a typed entry: refused.
+    assert kept.run_conflicts([rec]) == [] and kept.with_runs([rec]) == kept
+    assert "differs from the bench record kept" in kept.run_conflicts([other])[0]
+    assert "never replaces a run from the bench" in kept.run_conflicts([typed])[0]
+    assert kept.with_runs([other, typed]) == kept
+
+
+def test_a_run_record_kept_round_trips_equal(tmp_path: Path) -> None:
+    # A record given again after m4-start.json was read back is the same entry, a run
+    # that got no pod too (its commit and result are kept now).
+    stock = m4.smoke_record_run(
+        smoke_record(tmp_path, "w1", passed=False, usd="0", events=[], started=T0)
+    )
+    assert stock.no_pod and stock.recorded
+    # A counted run and a run refused before its engine, from their records, too.
+    counted = m4.smoke_record_run(smoke_record(tmp_path, "c1", passed=False, started=T0))
+    refused = m4.refused_smoke_run(
+        refused_record(tmp_path, "r1", started_at=(T0 + dt.timedelta(minutes=2)).isoformat())
+    )
+    assert counted.recorded and refused.recorded
+    path = tmp_path / START_FILE
+    runs = [stock, counted, refused]
+    M4Start(started_at=T0, fp8_smoke_runs=runs).save(path)
+    back = M4Start.load(path)
+    assert back.run_conflicts(runs) == [] and back.with_runs(runs) == back
+
+
+def test_a_run_after_a_refused_run_needs_its_own_check(tmp_path: Path) -> None:
+    # One check, one run, counted or not (the operator's reading, stricter than one
+    # counted run per start). The check allows a start on A (T0); run R is refused before
+    # its engine (T0 + 2 min); run X on A passes (T0 + 30 min) with no check of its own.
+    r = refused_record(tmp_path, "r1", started_at=(T0 + dt.timedelta(minutes=2)).isoformat())
+    x = smoke_record(tmp_path, "x1", started=T0 + dt.timedelta(minutes=30))
+    ctx, k = check_ctx(tmp_path / "no-check", RELEASE)
+    assert check(ctx)[1] == 0
+    k.clock.sleep(3600)
+    doc, code = check(ctx, x, refused=(r,))
+    assert code == 3 and "FP8 smoke runs r1, x1 all began after the one start" in doc["refused"]
+    assert "each run, counted or not, needs its own check" in doc["refused"]
+    # With a check of its own between them (T0 + 10 min), the same two runs are clean.
+    ctx2, k2 = check_ctx(tmp_path / "own-check", RELEASE)
+    assert check(ctx2)[1] == 0
+    k2.clock.sleep(600)
+    doc2, code2 = check(ctx2, refused=(r,))
+    assert code2 == 0, doc2
+    k2.clock.sleep(3600)
+    kept = saved(ctx2).with_runs([m4.smoke_record_run(x)])
+    assert kept.start_problems() == [] and kept.order_problems() == []
+    assert kept.release_pass(RELEASE) is not None

@@ -134,8 +134,8 @@ from loom_devstack.m4_session import (
     PodRow,
     SessionCtx,
     SessionStop,
-    SmokePending,
     SmokeRun,
+    SmokeStart,
     StopRequested,
     Timing,
     billed_micros,
@@ -1329,15 +1329,20 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
                 " <usd>) is required before the 70B, once per counted smoke run"
             )
         res.numbers["fp8_smoke_runs"] = [smoke_run_json(r) for r in smoke]
-    start = ctx.start.with_runs(smoke) if smoke else ctx.start
+    start = ctx.start
+    if smoke:
+        # A run whose id is already kept is not replaced by a typed entry, a different
+        # record or a lower cost (`M4Start.with_runs`): refused, the kept run stays.
+        problems += ctx.start.run_conflicts(smoke)
+        start = start.with_runs(smoke)
     if phase == "70b":
-        # §9 answer 21: the driver keeps its own list of smoke runs. The start the last
-        # check allowed must be answered by a run record, no counted run may have begun on
-        # a passed run's commit after it, and the runs given are saved now, so a C0 that
-        # fails below still keeps them.
-        start, pending_problem = start.settle_pending()
-        if pending_problem is not None:
-            problems.append(pending_problem)
+        # §9 answer 21: the driver keeps its own list of smoke runs and of the starts the
+        # check allowed. Every start must be answered by a run record, every counted run
+        # must match its own start and that start's release, no counted run may have
+        # begun on a passed run's commit after it (`start_problems`, `order_problems`:
+        # the same whatever order the records come in), and the runs given are saved now,
+        # so a C0 that fails below still keeps them.
+        problems += start.start_problems()
         problems += start.order_problems()
         if start != ctx.start:
             start.save(ctx.acceptance_dir / START_FILE)
@@ -2106,21 +2111,27 @@ def before_smoke_check(ctx: SessionCtx, args: argparse.Namespace) -> tuple[dict[
     """`plan --phase 70b --before-fp8-smoke` (§3 stop rules, §9 answers 20 and 21): may
     one more FP8 smoke run start? The runs given are added to the driver's own list in
     m4-start.json and saved whatever the answer (so the count and the after-a-pass rule
-    do not depend on the operator giving every run again). The start the last check
-    allowed must first be answered by a run record (`M4Start.settle_pending`). On exit 0
-    the driver records this start (the box's release, the time) as pending. Returns the
-    check's document and its exit code (0, or 3: stop and report)."""
+    do not depend on the operator giving every run again); a run whose id is already kept
+    is not replaced by a typed entry, a different record or a lower cost (refused, exit 3).
+    Every start an earlier check allowed must be answered by a run record, and every
+    counted run must match its own start and that start's release
+    (`M4Start.start_problems`). On exit 0 the driver adds this start (the box's release,
+    the time) to its list, for good. Returns the check's document and its exit code (0,
+    or 3: stop and report)."""
     now = ctx.clock.now()
     release, problem = box_release(args, ctx.acceptance_dir)
-    start, pending_problem = ctx.start.with_runs(smoke_runs_of(args)).settle_pending()
+    given = smoke_runs_of(args)
+    conflicts = ctx.start.run_conflicts(given)
+    start = ctx.start.with_runs(given)
+    rule = start.start_problems()
     room = smoke_room_verdict(ctx.rows(), start, now, release=release)
     doc = room.to_json()
-    refused = [p for p in (problem, pending_problem, doc.get("refused")) if p]
-    ok = room.ok and problem is None and pending_problem is None
+    refused = [p for p in (problem, *conflicts, *rule, doc.get("refused")) if p]
+    ok = room.ok and problem is None and not conflicts and not rule
     doc["ok"] = ok
     doc["refused"] = "; ".join(refused) if refused else None
     if ok:
-        start = start.with_pending(SmokePending(release, now))
+        start = start.with_start(SmokeStart(release, now))
         doc["pending_start"] = {"release": release, "at": now.isoformat()}
     if start != ctx.start:
         start.save(ctx.acceptance_dir / START_FILE)
@@ -2142,6 +2153,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         return code
     ctx = box_ctx(args, args.phase)
     selected = select_items(args.phase, args.only)
+    smoke = smoke_runs_of(args)
     v = plan_verdict(
         args.phase,
         selected,
@@ -2149,10 +2161,15 @@ def cmd_plan(args: argparse.Namespace) -> int:
         ctx.start,
         ctx.clock.now(),
         lease_ttl_s=ctx.timing.lease_ttl_s,
-        smoke_runs=smoke_runs_of(args),
+        smoke_runs=smoke,
     )
-    say(json.dumps(v.to_json(), indent=2))
-    return 0 if v.ok else 3
+    doc = v.to_json()
+    conflicts = ctx.start.run_conflicts(smoke)
+    if conflicts:  # the kept runs stay in the plan; the given ones are refused
+        doc["ok"] = False
+        doc["refused"] = "; ".join(conflicts)
+    say(json.dumps(doc, indent=2))
+    return 0 if v.ok and not conflicts else 3
 
 
 def cmd_session(args: argparse.Namespace, phase: str, table: ItemTable | None = None) -> int:
@@ -2397,9 +2414,7 @@ def m4_verdict(
             f"{START_FILE} records no counted FP8 smoke run that passed on the release's"
             f" commit {str(release)[:12]} (§3 step 3, §9 answer 21)"
         )
-    _, pending_problem = start.settle_pending()
-    if pending_problem is not None:
-        incomplete.append(f"{START_FILE}: {pending_problem}")
+    incomplete += [f"{START_FILE}: {p}" for p in start.start_problems()]
     incomplete += [f"{START_FILE}: {p}" for p in start.order_problems()]
     code = 1 if fails else (4 if incomplete else 0)
     doc = {

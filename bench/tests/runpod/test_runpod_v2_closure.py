@@ -771,6 +771,108 @@ async def test_a_failed_create_whose_search_fails_is_an_unknown_create(fake, s3,
     assert "search by name failed" in unknown["error"]
 
 
+async def test_an_answer_that_does_not_decode_is_searched_for_like_no_answer(
+    fake, s3, tmp_path
+) -> None:
+    # The review of d884ea4: an httpx error after the create was sent that is not a
+    # transport error (here the answer's body does not decode) skipped the search, the
+    # record and the hold. It is now no usable answer, like a lost one.
+    made: list[str] = []
+    fake.edit_create_answer = lambda answer: made.append(answer["id"]) or answer
+    handle = fake.handle
+
+    def undecodable(req: httpx.Request) -> httpx.Response:
+        resp = handle(req)
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            raise httpx.DecodingError("broken content encoding", request=req)
+        return resp
+
+    fake.handle = undecodable  # type: ignore[method-assign]
+    p = provider(fake, s3, tmp_path)
+    with pytest.raises(RunpodApiError):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1 and fake.pods == {}
+    (refused,) = kinds(p.take_events(), "pod_refused")
+    assert (refused["pod"], refused["reason"], refused["terminated"]) == (
+        made[0],
+        "create_failed",
+        True,
+    )
+    assert refused["create_status"] is None
+
+
+async def test_any_other_error_after_the_create_is_searched_for_like_no_answer(
+    fake, s3, tmp_path
+) -> None:
+    # Any error out of the create that is not a RunpodApiError (here one the client did
+    # not foresee, raised after RunPod made the pod) is taken as no usable answer: the pod
+    # is found by name, terminated and recorded, and the original error is raised.
+    made: list[str] = []
+    fake.edit_create_answer = lambda answer: made.append(answer["id"]) or answer
+    handle = fake.handle
+
+    def broken(req: httpx.Request) -> httpx.Response:
+        resp = handle(req)
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            raise RuntimeError("not foreseen")
+        return resp
+
+    fake.handle = broken  # type: ignore[method-assign]
+    p = provider(fake, s3, tmp_path)
+    with pytest.raises(RuntimeError, match="not foreseen"):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1 and fake.pods == {}
+    (refused,) = kinds(p.take_events(), "pod_refused")
+    assert (refused["pod"], refused["reason"], refused["terminated"]) == (
+        made[0],
+        "create_failed",
+        True,
+    )
+    assert refused["create_status"] is None
+
+
+async def test_every_pod_a_failed_create_made_is_recorded_when_a_terminate_fails(
+    fake, s3, tmp_path
+) -> None:
+    # The review of d884ea4: two pods carry the create's name and the first terminate
+    # raises. The second is still terminated, and both are recorded (the first as not
+    # terminated, which the driver refuses for the owner).
+    made: list[str] = []
+    refused_delete: list[str] = []  # the first pod the bench tries to terminate
+
+    def two(answer: dict[str, Any]) -> dict[str, Any]:
+        made.append(answer["id"])
+        made.append(fake.add_pod(name=answer["name"])["id"])
+        return answer
+
+    fake.edit_create_answer = two
+    fake.check_responses = False
+    handle = fake.handle
+
+    def answer(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            pod_id = req.url.path.rsplit("/", 1)[-1]
+            if not refused_delete or refused_delete == [pod_id]:
+                refused_delete[:] = [pod_id]
+                return httpx.Response(400, json={"title": "bad request", "status": 400})
+        resp = handle(req)
+        if req.method == "POST" and req.url.path == rest_path("/pods"):
+            return httpx.Response(503, json={"title": "error", "status": 503})
+        return resp
+
+    fake.handle = answer  # type: ignore[method-assign]
+    t = FakeTime()
+    p = provider(fake, s3, tmp_path, clock=t.clock, sleep=t.sleep)
+    with pytest.raises(RunpodApiError, match="400"):
+        await p.provision(request())
+    (first,) = refused_delete
+    (second,) = set(made) - {first}
+    assert set(fake.pods) == {first}  # the second pod is gone
+    events = p.take_events()
+    refused = {r["pod"]: r["terminated"] for r in kinds(events, "pod_refused")}
+    assert refused == {first: False, second: True}
+
+
 async def test_a_create_refused_with_a_4xx_is_not_an_unknown_create(fake, s3, tmp_path) -> None:
     # A clear refusal (4xx) made no pod: nothing to search for, nothing held.
     fake.fail[("POST", rest_path("/pods"))] = [(400, "bad request")]
