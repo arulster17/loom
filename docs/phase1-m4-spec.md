@@ -998,7 +998,8 @@ started) is outside that answer: stop and report to the user.
 `poolmgr-runpod-key` (P6), `poolmgr-ssh` (P7) and `poolmgr-lease-writer` (P9, the lease
 writer's key): $1.20 a month; the lease writer IAM user (free); the site keys and the
 reaper's Lambda runs (free tier). The reaper and P1 alarms stay live after M4 (Q1). This
-is AWS spend under Q1's yes and the $75 monthly budget alarm, not under M4's $35, which
+is AWS spend under Q1's yes and the monthly budget alarm ($75; $108 with the c8g.large
+box, M3 spec §14), not under M4's $35, which
 covers RunPod. Per use, up to 2026-12-10: the t4g.medium runs in unlimited mode
 (no `credit_specification`, `ec2.tf`), so C10's sustained CPU may bill surplus credits at
 $0.04 per vCPU-hour, under $0.10 for M4. Since 2026-12-10 the box is a c8g.large (§9

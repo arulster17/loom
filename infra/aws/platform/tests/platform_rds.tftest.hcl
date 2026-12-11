@@ -21,7 +21,7 @@ variables {
   domain          = "example.test"
   brand_name      = "Example Brand"
   ops_email       = "ops@example.test"
-  budget_usd      = 75
+  budget_usd      = 108
   releases_bucket = "loom-test-releases"
 }
 

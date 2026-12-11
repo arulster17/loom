@@ -4,7 +4,7 @@ domain          = "example.com"
 brand_name      = "Example"
 ops_email       = "ops@example.com"
 # site_email    = "you@example.com" # TLS contact and acceptance admin; default ops_email
-budget_usd      = 75
+budget_usd      = 108
 releases_bucket = "REPLACE-with-a-globally-unique-bucket-name"
 
 # route53_zone_id = "Z0123456789ABCDEFGHIJ"

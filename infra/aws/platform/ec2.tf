@@ -1,6 +1,7 @@
-# The platform box: t4g.medium on Amazon Linux 2023 arm64, SSM only (no key pair, no
-# port 22), IMDSv2 with hop limit 1 so containers get no instance credentials
-# (docs/phase1-m3-spec.md §4, §5.2).
+# The platform box: c8g.large (var.instance_type; t4g.medium until 2026-12-10) on Amazon
+# Linux 2023 arm64, SSM only (no key pair, no port 22), IMDSv2 with hop limit 1 so
+# containers get no instance credentials (docs/phase1-m3-spec.md §4, §5.2, §15 D3).
+# No credit_specification: c8g is not a burstable type, so CPU credits do not apply.
 
 data "aws_ssm_parameter" "al2023_arm64" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
