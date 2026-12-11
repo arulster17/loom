@@ -793,13 +793,10 @@ PINNED = RunpodProviderSpec(kind="runpod", data_center_ids=["EUR-IS-2", "EU-NL-1
 
 
 async def test_a_pod_placed_outside_the_specs_data_centers_is_refused(fake, s3, tmp_path) -> None:
-    """D9: v2's dataCenterIds may be only a preference; the spec's own list restricts.
-    With no stock wait left (`capacity_wait_s` 0), the refusal ends the provision; with
-    one, another pod is tried (test_runpod_v2_closure.py)."""
+    """D9: v2's dataCenterIds may be only a preference; the spec's own list restricts."""
     edit_answer(fake, dataCenterId="US-TX-3")
-    p = provider(fake, s3, tmp_path, spec=PINNED, settings=settings(capacity_wait_s=0))
     with pytest.raises(RuntimeError, match="US-TX-3"):
-        await p.provision(request())
+        await provider(fake, s3, tmp_path, spec=PINNED).provision(request())
     assert fake.pods == {}
 
 

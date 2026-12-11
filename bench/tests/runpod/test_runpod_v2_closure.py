@@ -8,8 +8,8 @@ provenance carries, and a `pod_create_answer` event), and every terminate's answ
 DELETE's status, a 404 `pod not found` taken as already gone, a GraphQL fallback).
 F2: a pinned pod whose API `dataCenterId` is null at RUNNING is placed by its own
 `RUNPOD_DC_ID`, read before any weight download; outside the list or unknown, it is
-terminated. F3: a pod placed outside the list is terminated and replaced like a stock
-refusal, within `capacity_wait_s`, and each one is an event with its life and price."""
+terminated. F3: a pod placed outside the list is terminated and the provision fails (no
+other pod is created), recorded as an event with its life and price."""
 
 import copy
 import json
@@ -225,12 +225,13 @@ def test_a_record_with_the_answer_round_trips() -> None:
     assert "create_answer" not in to_jsonable(PriceBasis(market=Market.LOCAL, source="experiment"))
 
 
-# --- F3: a pod placed outside the list is replaced like a stock refusal --------------------
+# --- F3: a pod placed outside the list is terminated and fails the provision --------------
 
 
-async def test_a_misplaced_pod_is_terminated_and_replaced_in_an_allowed_datacenter(
-    fake, s3, tmp_path
-) -> None:
+async def test_a_misplaced_pod_is_terminated_and_fails_the_provision(fake, s3, tmp_path) -> None:
+    # D9: no second pod, even with stock moving between allowed datacenters and the whole
+    # `capacity_wait_s` left. A misplaced pod is billed and the budget guard never sees it,
+    # so another create would be a money decision (the owner's), not the bench's.
     t = FakeTime()
     delete = fake._delete_pod
 
@@ -239,18 +240,19 @@ async def test_a_misplaced_pod_is_terminated_and_replaced_in_an_allowed_datacent
         return delete(pod_id)
 
     fake._delete_pod = delete_after_12_s  # type: ignore[method-assign]
-    fake.stock = [["EU-NL-1"]]
-    sent = capture_answers(fake, {"dataCenterId": "US-TX-3"}, {"dataCenterId": "EU-NL-1"})
+    fake.stock = [["EU-NL-1"], ["EUR-IS-2"], ["EU-NL-1"], ["EUR-IS-2"]]
+    sent = capture_answers(fake, {"dataCenterId": "US-TX-3"})  # every pod, every time
     p = provider(fake, s3, tmp_path, spec=PINNED, clock=t.clock, sleep=t.sleep)
-    host = await p.provision(request())
+    assert p.settings.capacity_wait_s > 0
+    with pytest.raises(PodMisplaced, match="US-TX-3"):
+        await p.provision(request())
 
-    bodies = fake.bodies("POST", rest_path("/pods"))
-    assert [b["dataCenterIds"] for b in bodies] == [["EUR-IS-2", "EU-NL-1"], ["EU-NL-1"]]
-    assert t.slept == [30.0]  # the first backoff, with stock listed in EU-NL-1
-    assert host.host_id == sent[1]["id"] and host.info["data_center"] == "EU-NL-1"
-    assert sent[0]["id"] not in fake.pods and set(fake.pods) == {host.host_id}
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1 == len(sent)
+    assert t.slept == []  # no wait for stock
+    assert fake.pods == {}
     events = p.take_events()
-    assert [e["pod"] for e in kinds(events, "pod_create_answer")] == [s["id"] for s in sent]
+    (created,) = kinds(events, "pod_create_answer")
+    assert created["pod"] == sent[0]["id"]
     (terminated,) = kinds(events, "pod_terminated")
     assert (terminated["pod"], terminated["reason"]) == (
         sent[0]["id"],
@@ -270,40 +272,22 @@ async def test_a_misplaced_pod_is_terminated_and_replaced_in_an_allowed_datacent
     }
 
 
-async def test_misplaced_pods_stop_at_capacity_wait_s(fake, s3, tmp_path) -> None:
-    t = FakeTime()
-    fake.stock = [["EUR-IS-2"]]
-    capture_answers(fake, {"dataCenterId": "US-TX-3"})  # every pod, every time
-    p = provider(
-        fake,
-        s3,
-        tmp_path,
-        spec=PINNED,
-        clock=t.clock,
-        sleep=t.sleep,
-        settings=settings(capacity_wait_s=100),
-    )
-    with pytest.raises(PodMisplaced, match="US-TX-3"):
-        await p.provision(request())
-    assert sum(t.slept) == 100.0  # the existing wait, no longer
-    creates = len(fake.bodies("POST", rest_path("/pods")))
-    events = p.take_events()
-    assert (
-        creates == 4 == len(kinds(events, "pod_misplaced")) == len(kinds(events, "pod_terminated"))
-    )
-    assert fake.pods == {}  # every one terminated: none ran a job
-
-
-async def test_a_stock_refusal_and_a_misplacement_share_one_wait(fake, s3, tmp_path) -> None:
+async def test_a_misplacement_after_a_stock_refusal_also_fails_the_provision(
+    fake, s3, tmp_path
+) -> None:
+    # The stock wait still retries a refused create; the pod it then gets, placed outside
+    # the list, ends the provision like any other.
     t = FakeTime()
     fake.fail[("POST", rest_path("/pods"))] = [(400, "There are no instances currently available")]
-    fake.stock = [["EUR-IS-2"]]
-    capture_answers(fake, {"dataCenterId": "US-TX-3"}, {"dataCenterId": "EUR-IS-2"})
+    fake.stock = [["EUR-IS-2"], ["EU-NL-1"], ["EUR-IS-2"]]
+    capture_answers(fake, {"dataCenterId": "US-TX-3"})
     p = provider(fake, s3, tmp_path, spec=PINNED, clock=t.clock, sleep=t.sleep)
-    host = await p.provision(request())
-    assert host.info["data_center"] == "EUR-IS-2"
-    assert len(fake.bodies("POST", rest_path("/pods"))) == 3
-    assert len(kinds(p.take_events(), "pod_misplaced")) == 1
+    with pytest.raises(PodMisplaced, match="US-TX-3"):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 2  # the refused one, then one pod
+    events = p.take_events()
+    assert len(kinds(events, "pod_create_answer")) == 1 == len(kinds(events, "pod_misplaced"))
+    assert fake.pods == {}
 
 
 # --- F2: a null dataCenterId at RUNNING ----------------------------------------------------

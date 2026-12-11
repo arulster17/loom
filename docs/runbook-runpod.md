@@ -160,9 +160,12 @@ as-run price with basis `observed_api` and the datacenter: the pod's `dataCenter
 else the pod's own `RUNPOD_DC_ID`. RunPod v2 has no machine location, so when neither
 names a datacenter none is recorded (the old `location:<code>` fallback is gone; stored
 runs keep theirs). When the experiment sets `provider.data_center_ids`, a pod placed outside
-them is terminated and the run fails, and a running pod with no `dataCenterId` yet keeps
-the wait going until `pod_ready_timeout_s`. A pod placed outside the datacenters a stock
-wait aimed at is only logged.
+them is terminated and the run fails (no other pod is created; events `pod_misplaced` and
+`pod_terminated`). A running pod with no `dataCenterId` yet is placed by its own
+`RUNPOD_DC_ID`, read over SSH before the engine start and any weight download: inside the
+list the start goes on (`system.data_center_checked_in_pod`); outside it, unset or not
+readable, the pod is terminated and the run fails. A pod placed outside the datacenters a
+stock wait aimed at is only logged.
 
 Pod side, while it runs: with `authorize_account_key` on, the create sends `startSsh:
 true` and RunPod adds the account's registered SSH keys to the pod, so they can log in as

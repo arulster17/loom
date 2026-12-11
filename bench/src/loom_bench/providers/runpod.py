@@ -12,8 +12,8 @@ Safety rails, in the order they act:
    x `max_price_ratio`, or looks per GPU on a multi-GPU pod; when the create answer's
    GPU type, GPU count or cloud is not what was asked for; when it carries a persistent
    volume (`mounts.persistent`, billed apart from `cost`); or when it was placed outside
-   the spec's `data_center_ids` (then, like a stock refusal, another pod is created when
-   an allowed datacenter shows stock, within `capacity_wait_s`). A pinned pod whose API
+   the spec's `data_center_ids` (the provision then fails; no other pod is created, D9).
+   A pinned pod whose API
    `dataCenterId` is still null when it runs is placed by the datacenter RunPod injects
    into it (`RUNPOD_DC_ID`, read over SSH before any weight download): outside the list,
    or not readable, it is terminated;
@@ -796,8 +796,8 @@ class RunpodProvider:
         - a multi-GPU pod whose cost x GPUs is under 1.5 x the listed per-pod price: it
           looks priced per GPU (D10);
         - a datacenter outside the spec's `data_center_ids` (D9): `PodMisplaced`, which
-          `provision` handles like a stock refusal. Outside a stock-steered list only
-          warns: steering aims, the spec restricts."""
+          fails the provision. Outside a stock-steered list only warns: steering aims,
+          the spec restricts."""
         pod_id = str(pod["id"])
         mismatch = _answer_mismatch(pod, body)
         if mismatch is not None:
@@ -871,10 +871,10 @@ class RunpodProvider:
         blind creates on the backoff schedule: a broken signal never blocks a run.
 
         A pod RunPod places outside the spec's `data_center_ids` (v2 calls the create's
-        list "preferred") is handled the same way: it is terminated at once (`_provision`,
-        recorded as `pod_misplaced`), and the next create waits for stock in an allowed
-        datacenter, aimed there, on the same backoff and the same `capacity_wait_s`.
-        Each such pod is billed for its seconds of life; the run's events count them.
+        list "preferred") is not retried: it is terminated at once (`_provision`,
+        recorded as `pod_misplaced`) and the provision fails (D9). Such a pod is created
+        and billed, and the budget guard never accrues it, so creating another one is a
+        money decision for the owner, not made here.
         """
         start = self.clock()
         deadline = start + timedelta(seconds=self.settings.capacity_wait_s)
@@ -896,24 +896,6 @@ class RunpodProvider:
                     "RunPod refused a %s create for lack of stock%s (waited %.0f s, %.0f s left)",
                     req.instance_type,
                     f" in {', '.join(refused)}" if refused else "",
-                    (self.clock() - start).total_seconds(),
-                    left,
-                )
-            except PodMisplaced as e:
-                left = (deadline - self.clock()).total_seconds()
-                if left <= 0:
-                    raise
-                # Aimed at these and placed elsewhere: none of them is retried before the
-                # backoff, a datacenter newly showing stock is.
-                refused = list(target or self.spec.data_center_ids or [])
-                retry_at = self.clock() + timedelta(seconds=min(next(backoff), left))
-                log.warning(
-                    "RunPod placed %s create %s in %s, outside the spec's data_center_ids; "
-                    "terminated, waiting for stock in an allowed datacenter (waited %.0f s, "
-                    "%.0f s left)",
-                    req.instance_type,
-                    e.pod_id,
-                    e.data_center,
                     (self.clock() - start).total_seconds(),
                     left,
                 )
