@@ -1622,6 +1622,11 @@ class PoolManager:
         served_model = bootstrap.engine_launch(dep).served_model
         await health.probe(self.http, replica, served_model, timeout_s=PROBE_TIMEOUT_S)
         await check()
+        # A full lease at ready. The one renewal above (at ssh_online) may be more than
+        # lease_ttl_s - 2 x lease_renew_every_s old by now (a long engine start), and a
+        # ready pod whose lease ends that soon fails on its first failed renewal. Strict,
+        # as at ssh_online: a pod that refuses it fails its bootstrap.
+        await self._renew_lease(pod, self.clock(), strict=True)
         now = self.clock()
         stages = dict(sorted(stages.items(), key=lambda kv: kv[1]))
         await self._update(pod, state="ready", ready_at=_dt(now), stages=stages)
