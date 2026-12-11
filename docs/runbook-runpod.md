@@ -868,6 +868,14 @@ What each answer means:
   billing after its pod is gone), and read the volume's charge in RunPod's billing; bring
   both with the rest. M4's driver refuses such a record as `--fp8-smoke-refused`: its
   cost is known to be too low, so the owner decides how it counts.
+- `pod_refused` with `stage` `create` and `terminated` false: the bench's terminate of
+  the refused pod failed. That pod never became a host, so the run's teardown does not
+  know it and nothing tries again: it can keep billing until its TTL watchdog or the
+  reaper stops it, and the bench's estimate counts it only up to the failed terminate.
+  Check in RunPod that the pod is gone (terminate it by hand if not) and read its charge
+  in RunPod's billing; bring both to the owner. M4's driver refuses such a record as
+  `--fp8-smoke-refused` for the same reason as a volume's: its cost is known to be too
+  low.
 - `status`: recorded as answered. Step 7 of the migration spec lists `PROVISIONING`;
   whether another value fails the v2 closing check is still open for the owner.
 - `cost`: positive and within `max_price_ratio` of `bench/prices.yaml`'s `l40s-x1`;

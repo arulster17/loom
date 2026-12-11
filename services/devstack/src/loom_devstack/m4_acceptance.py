@@ -577,7 +577,12 @@ def refused_smoke_run(path: str | Path) -> SmokeRun:
             and pod.get("stage") in ("create", "start")
         ):
             raise UsageError(f"{where}: a refused pod without its id, reason and stage: {pod!r}")
-        kept.append({k: pod.get(k) for k in ("pod", "reason", "stage", "error", "accrued_micros")})
+        kept.append(
+            {
+                k: pod.get(k)
+                for k in ("pod", "reason", "stage", "error", "accrued_micros", "terminated")
+            }
+        )
     # A cost known to be incomplete (a persistent volume's charge left out) would make
     # M4-to-date too low, so the $35 would no longer hold by plan: refused, for the owner.
     excluded = sorted(
@@ -589,6 +594,24 @@ def refused_smoke_run(path: str | Path) -> SmokeRun:
             f"{where}: its cost {cost} leaves out the {', '.join(excluded)}, so M4-to-date"
             " would be too low; take the charge from RunPod's billing to the owner, who"
             " decides how it counts (§9 answer 20)"
+        )
+    # A pod refused at create whose terminate did not go through (`terminated` not True;
+    # a record without the field counts as not terminated): it never became a host, so
+    # the run's teardown does not know it and nothing tries again. It can keep billing
+    # until its TTL watchdog or the reaper stops it, and the bench accrued it only up to
+    # the failed terminate. Its cost is then known to be too low, the same as a volume's
+    # left-out charge above: refused, for the owner. (A pod refused at `start` is a host:
+    # the runner's teardown terminates it, and its own spend rows count it until then.)
+    loose = sorted(
+        p["pod"] for p in pods if p["stage"] == "create" and p.get("terminated") is not True
+    )
+    if loose:
+        raise UsageError(
+            f"{where}: pod(s) {', '.join(loose)} refused at create were not terminated (the"
+            " terminate failed), so its cost counts only up to that failed terminate and"
+            " M4-to-date would be too low; check in RunPod that each is gone, read its charge"
+            " in RunPod's billing, and take it to the owner, who decides how it counts"
+            " (§9 answer 20)"
         )
     return SmokeRun(run_id, cost, tuple(kept))
 

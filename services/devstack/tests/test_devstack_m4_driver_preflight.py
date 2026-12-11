@@ -1257,6 +1257,7 @@ def refused_record(tmp_path: Path, run_id: str = "smoke-run-6", **over: Any) -> 
                 "reason": "misplaced",
                 "error": "pod fakepod000001 is in US-TX-3, outside data_center_ids; terminated",
                 "accrued_micros": 4_200,
+                "terminated": True,
                 "data_center": "US-TX-3",
             }
         ],
@@ -1289,6 +1290,7 @@ def test_c0_records_a_refused_smoke_run_with_its_cost_but_not_as_one_of_two(
     assert refused.usd == Decimal("0.0042")
     assert refused.refused_pods[0]["pod"] == "fakepod000001"
     assert refused.refused_pods[0]["reason"] == "misplaced"
+    assert refused.refused_pods[0]["terminated"] is True
     assert res.numbers["plan"]["m4_to_date_usd"] == "2.1242"
     doc = json.loads((ctx.acceptance_dir / START_FILE).read_text())
     assert doc["fp8_smoke"][2]["refused_before_engine"][0]["pod"] == "fakepod000001"
@@ -1387,6 +1389,7 @@ def test_a_refused_runs_cost_that_leaves_out_a_volume_is_refused(
         "reason": "persistent_volume",
         "error": "pod fakepod000002's create answer has a persistent volume",
         "accrued_micros": 4_200,
+        "terminated": True,
     }
     over: dict[str, Any]
     if where == "record":
@@ -1395,6 +1398,52 @@ def test_a_refused_runs_cost_that_leaves_out_a_volume_is_refused(
         over = {"pods": [{**pod, "excludes": "persistent volume charge"}]}
     with pytest.raises(m4.UsageError, match="leaves out the persistent volume charge"):
         m4.refused_smoke_run(refused_record(tmp_path, **over))
+
+
+@pytest.mark.parametrize("terminated", [False, None, "missing"])
+def test_a_refused_runs_pod_left_running_at_create_is_refused(
+    tmp_path: Path, terminated: Any
+) -> None:
+    # A pod refused at create whose terminate failed: no teardown knows it, it can bill
+    # until its TTL or the reaper, and the bench accrued it only up to the failed
+    # terminate. Its cost is known to be too low, so the record is refused, for the owner,
+    # in C0 and in the before-fp8-smoke check alike (both read it through here).
+    pod: dict[str, Any] = {
+        "pod": "fakepod000003",
+        "stage": "create",
+        "reason": "misplaced",
+        "error": "pod fakepod000003 is in US-TX-3, outside data_center_ids; terminated",
+        "accrued_micros": 4_200,
+    }
+    if terminated != "missing":
+        pod["terminated"] = terminated
+    path = refused_record(tmp_path, pods=[pod])
+    with pytest.raises(m4.UsageError, match="fakepod000003 refused at create were not terminated"):
+        m4.refused_smoke_run(path)
+    args = m4.parser().parse_args(["plan", "--phase", "70b", "--fp8-smoke-refused", str(path)])
+    with pytest.raises(m4.UsageError, match="not terminated"):
+        m4.smoke_runs_of(args)
+
+
+def test_a_refused_runs_host_pod_whose_terminate_failed_is_kept_with_that_fact(
+    tmp_path: Path,
+) -> None:
+    # At `start` the pod is a host: the runner's teardown terminates it and its own spend
+    # rows count it until then, so the record is taken; the failed terminate is kept.
+    pod = {
+        "pod": "fakepod000004",
+        "stage": "start",
+        "reason": "misplaced",
+        "error": "fakepod000004 placed outside data_center_ids; terminated",
+        "accrued_micros": None,
+        "terminated": False,
+    }
+    run = m4.refused_smoke_run(refused_record(tmp_path, pods=[pod]))
+    assert run.refused_pods[0]["terminated"] is False
+    path = tmp_path / START_FILE
+    M4Start(started_at=T0, fp8_smoke_runs=[run]).save(path)
+    doc = json.loads(path.read_text())
+    assert doc["fp8_smoke"][0]["refused_before_engine"][0]["terminated"] is False
 
 
 # --- §3's stop rule before an FP8 smoke run (§9 answer 20) --------------------------------
