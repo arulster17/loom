@@ -6,7 +6,9 @@
 # only `enabled` models must carry a price. Prices set 2026-10-11 (user decision): cost-plus
 # 20% per side on the 95% CI high bound of the measured RunPod cost at SLO, assuming 100%
 # utilization, each side rounded up to the next $0.001 per 1M (1,000 micros), so the
-# markup is never under 20%. Cached input is not discounted (no workload isolates its cost
+# markup is never under 20%. Since 2026-12-11 one row is under it: at that day's 2x H100
+# SXM price the 70B FP8 row is about cost plus 9%, and the user decides its price after M4
+# (see the row). Cached input is not discounted (no workload isolates its cost
 # yet). Only shipped winners are priced: the BF16 70B reference row and the unshipped
 # Qwen3 8B FP8 row stay null. A cell's config hash treats the price as null, so pricing a
 # row never moves it (loom_bench.experiment.build_cell).
@@ -156,6 +158,13 @@ models:
     # [0.4350, 0.4755], output $0.6381 [0.6133, 0.6636]. No chat workload ran on the 70B,
     # and shared-prefix's split is unresolved (output CI [0, 0.895]).
     # 475,489 x 1.2 = 570,586.8 -> 571,000; 663,624 x 1.2 = 796,348.8 -> 797,000.
+    # Under the 20% rule since 2026-12-11 (a fact, prices unchanged): that cost was
+    # measured at $8.0156/h (h100-sxm-x2 at $7.98/h + 260 GB container disk). RunPod's API
+    # gave $8.78/h on 2026-12-11 (bench/prices.yaml), so $8.8156/h: x 8.8156 / 8.0156 the
+    # cost is about 522,945 / 729,857 ($0.5230 / $0.7299 per 1M), and 571,000 / 797,000 is
+    # about cost plus 9.2% on each side. The user (typed, read at about
+    # 2026-12-11T07:56:21Z, item 4, exact): "The 70B's customer price: I decide after M4.
+    # Record that the row is under my 20% rule until then; change nothing now."
     pricing: {input_per_mtok: 571_000, output_per_mtok: 797_000, cached_input_per_mtok: 571_000}
     scaling: {min_replicas: 0, max_replicas: 1}
     clouds: [runpod]

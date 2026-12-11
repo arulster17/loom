@@ -236,7 +236,9 @@ shows no live pod.
    cells' `engine_started`, `quality` events for both, a `gate` event for `vllm-fp8` with
    a measured divergence, no `quality_failed` or `divergence_failed`). A failed smoke
    stops M4 before the 70B for a re-plan, after which one retry may run (two runs at
-   most; §3, stop rules). Each run's cost counts in M4-to-date (§6) though the bench
+   most; §3, stop rules). A smoke failure that leaves no run for a release that needs
+   one stops M4, and the operator asks the user (the user's words of 2026-12-11, §9
+   answer 24; §3, stop rules). Each run's cost counts in M4-to-date (§6) though the bench
    account pays it; the 70B's C0 takes the id and cost of every run that got a pod.
    Still not smoked through the manager before the 70B: TP=2 and NCCL (`NCCL_P2P_LEVEL`),
    sm_90 FP8 GEMMs, about
@@ -320,6 +322,11 @@ playground.
   $52.50. A third run is not allowed:
   two failed smoke runs stop M4 before the 70B and go to the user. A run that never got a
   pod (it only waited for stock) is not counted (step 3).
+- **A smoke failure that leaves no run for a release that needs one** (the user, typed,
+  read at about 2026-12-11T07:56:21Z, item 2, exact: "A smoke failure that leaves no run
+  for a release that needs one: stop and ask me."): when a release that needs an FP8 smoke
+  run (the 70B's release, a retry's new release included) has none left after a failed
+  run, M4 stops and the operator asks the user (§9 answer 24).
 - Before each step: each live pod's `cost_per_hr_micros` × (the step's planned length,
   MANUAL waits included, + `lease_ttl_s`) must fit in M4's open cap (M4-to-date + it ≤
   $52.50 − $1.25 × r: ≤ $50.00 in the 8B session, ≤ $52.50 in the 70B session, where r
@@ -386,6 +393,18 @@ playground.
   min for C19 and C5b, and both grew for §9 Q10's two-path C10: each holds the session's
   steps and one C10 re-run with the slack each box had before, 8B 7140 + 2160 + 120 s,
   70B 5760 + 1890 + 450 s). At the box the driver stops the model, whatever is left.
+- **The calendar** (the user, typed, read at about 2026-12-11T07:56:21Z, item 1, exact:
+  "The calendar: yes. Plan for the last 70B (a retry included) to be done with every M4
+  pod gone before 2027-01-01 00:00Z, and the teardown by 2027-01-03."): M4 is planned so
+  that the last 70B session, a retry included, ends with every M4 pod gone before
+  2027-01-01 00:00Z, and the final teardown (step 5) is done by 2027-01-03 (§9 answer 24).
+  Why the dates (the operator's reasons, given with the proposal): the guard counts only
+  the current UTC month (`spend.py:33-36`), so its $49.67 lost-manager bound (§6) holds
+  only while all of M4's serving spend is in December; from 2027-01-01 C0 subtracts
+  December's M4 serving spend from the guard's ceiling (§6, "Bounds"), so January C0s
+  refuse until a code change sets a new guard; and RunPod's per-pod bill reaches about one month back
+  only, so C0 and `teardown-money` refuse once M4's baseline (2026-12-05) is out of its
+  reach (C0, §4).
 
 ## 4. Acceptance items
 
@@ -934,7 +953,19 @@ caps of two runs, the smoke and at most one retry). Each run that got a pod is p
 M4's reported spend and of M4-to-date (§3), the failed one too, so it counts against the
 cap ($52.50; $35 before 2026-12-11); a run that only waited for stock
 and never got a pod (about $0) is not counted (§3 step 3). Until a run has happened, its
-$1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
+$1.25 cap is held out of M4's open cap (§3: $2.50 before the first run). Refused or
+misplaced FP8 smoke pods (the user, typed, read at about 2026-12-11T07:56:21Z, item 3,
+exact: "Refused or misplaced FP8 smoke pods: count them in the bench's spend and in my
+M4 total, by hand, as you recommended."): each such pod's cost counts in the bench's
+spend and in M4's total ($52.50). On 2026-12-11 neither counts a pod refused at create
+by itself: the bench terminates such a pod before it becomes a host, so it accrues
+nothing (`providers/runpod.py`, `_provision` and `_check_created`), and the driver has
+no input for it, so its cap does not see it. Until code counts it (PR #145, not merged
+on 2026-12-11, would add both: the bench's refused-pod spend rows and the driver's
+`--fp8-smoke-refused`), the operator adds each such pod's cost to both by hand (§9
+answer 24). The recommendation the user's words point to (the operator's, before the
+answer): with PR #145 the driver counts them in M4-to-date, and if PR #145 does not
+merge, the operator adds them to M4's total by hand.
 
 **Worst case**, at the ratio's prices: the 8B for its whole box ($3.04, one re-run
 included), the 70B for its whole box ($18.95, one re-run included), two failed 70B
@@ -1043,7 +1074,9 @@ account (at most $2.50), M4 ends at most at $52.17, inside the $52.50. In Decemb
 month-to-date count is M4's serving spend: the serving account billed no pod from
 2026-11-10 until M4's start on 2026-12-05. This bound holds only while all of M4's serving
 spend is in one UTC month (the guard counts only this month, `spend.py:33-36`; a create
-after midnight UTC sees the new month's count only). (Before 2026-12-11, under the 32.5
+after midnight UTC sees the new month's count only); the user's calendar of 2026-12-11
+(§3, "The calendar"; every M4 pod gone before 2027-01-01 00:00Z) plans M4 inside December.
+(Before 2026-12-11, under the 32.5
 guard, the $35 cap, the $7.98 row and an $8.42/h ceiling: on the 70B a wake at the
 highest M4-to-date the driver allowed, $13.95, one failed bootstrap, $2.81, and the
 second pod's tail, $21.05, gave **$37.81**, $2.81 over $35; a lost replacement could add
@@ -1352,12 +1385,14 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 ## 9. Open questions for the user
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
-2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06 and
-decisions (13 to 17) of 2026-12-09 and records (18, 19) of 2026-12-10 added, and applied
+2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06,
+decisions (13 to 17) of 2026-12-09, records (18, 19) of 2026-12-10 and decisions (20 to
+24) of 2026-12-11 added, and applied
 to §1-§8 above. The answers are the record; the questions as first asked follow them (8,
 10 and 11 were the user's own decisions, not questions; 12 was asked in
 [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 to 17 in the question form,
-so they are not in that list; 18 and 19 are records, not questions). Answer 3 was changed
+so they are not in that list; 18 and 19 are records, not questions; 20 to 24 are the
+user's typed decisions and question-form answers, each quoted with its question there). Answer 3 was changed
 by decision 11. Answer 13's "no separate diagnostic pod run" was changed by the user's
 answer recorded in 19 (2026-12-10: the probe pod).
 
@@ -2067,6 +2102,25 @@ answer recorded in 19 (2026-12-10: the probe pod).
     release whose earlier session failed (C0 refuses a live row, a hold, a pod RunPod
     still lists, and the money and report checks of §4), so the rule is the operator's to
     follow.
+24. **Decided 2026-12-11: the calendar, a smoke failure that leaves no run, refused or
+    misplaced smoke pods, and the 70B's customer price.** The user's typed message, read
+    at about 2026-12-11T07:56:21Z, items 1 to 4, exact:
+    - 1: "The calendar: yes. Plan for the last 70B (a retry included) to be done with
+      every M4 pod gone before 2027-01-01 00:00Z, and the teardown by 2027-01-03." So §3,
+      "The calendar".
+    - 2: "A smoke failure that leaves no run for a release that needs one: stop and ask
+      me." So §3, stop rules, and §3 step 3.
+    - 3: "Refused or misplaced FP8 smoke pods: count them in the bench's spend and in my
+      M4 total, by hand, as you recommended." So §6, "FP8 smoke".
+    - 4: "The 70B's customer price: I decide after M4. Record that the row is under my
+      20% rule until then; change nothing now." So `config/models.yaml` records it
+      beside the 70B FP8 row and in its header, with the arithmetic: the row's cost at
+      the SLO, measured at $8.0156/h, is about $0.5230 / $0.7299 per 1M input / output at
+      $8.8156/h ($8.78 + the 260 GB disk), so its prices ($0.571 / $0.797) are about cost
+      plus 9.2% on each side. No price changed.
+    Items 5 and 6 of the same message are operator actions, not rules for M4 (recorded in
+    `docs/PLAN.md`, Decisions, "Money and rules after the price change (2026-12-11)").
+    Nothing in this answer changes a limit, a price or the driver's code.
 
 The questions as first asked:
 
