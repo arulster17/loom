@@ -1,4 +1,4 @@
-# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON SCAN_DIRS ENGINE_UID PROXY_DIR SAMPLER_B64
+# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON SCAN_DIRS ENGINE_UID PROXY_DIR SAMPLER_B64 WARMUP_B64
 # The bench's start_engine for a serving pod: download the weights at their pinned
 # revisions, start the engine bound to loopback as the unprivileged ENGINE_UID (made by
 # serve_bootstrap), wait until it serves one token, and prove that uid can read neither
@@ -8,6 +8,9 @@
 # FETCH_WEIGHTS / CACHED_WEIGHTS: flat repo revision pairs, as in the bench.
 # SAMPLER_B64: pod_sampler.py's source in base64, the pod's 1 s sampler (GPU, the engine's
 # metrics, its cgroup), started next to the engine (start_sampler); it never fails the start.
+# WARMUP_B64 (part 2 of the Cause A fix): pod_warmup.py's source in base64, the traffic
+# warm-up and compile probe run after the isolation checks (stages traffic_warm and
+# compile_probe); a probe that sees a compile fails the start.
 # Nothing before the first token may wait forever (bench smoke bb8c6d53; PR #62 gives the
 # bench's start_engine the same guards): a weights step that stays stalled (under
 # WEIGHTS_MIN_PROGRESS_BYTES in WEIGHTS_STALL_S) through WEIGHTS_RESTARTS restarts, an
@@ -598,3 +601,69 @@ if [ -n "$sampler_pid" ]; then
     sysinfo sampler_alive "no: exited (see $LOG_DIR/sampler.log)"
   fi
 fi
+
+# ---- part 2 of the Cause A fix (C10 FAIL of 2026-12-10): traffic warm-up, compile probe.
+# pod_warmup.py (WARMUP_B64), as the engine uid, `python3 -I`, straight to the engine on
+# loopback, after the isolation checks (a pod that fails them never spends the warm-up):
+#   1. `warm`: the Gumbel mix beside a greedy stream (W1, each item's co-scheduling shown
+#      or the start fails), the logprobs classes (W2), the other sampling fields the
+#      gateway lets through (W3); it may compile; then stage traffic_warm;
+#   2. `probe`: rounds of customer-like requests that must compile nothing (no new file
+#      under ENGINE_HOME or /tmp but usage_stats.json, no compiler process in the
+#      engine's session, no "during inference" JIT monitor line); then stage
+#      compile_probe. Never retried: a compile in it fills the pod's cache, so a second
+#      probe would pass by construction and hide the missed key.
+# Its JSON records go to $LOG_DIR/warmup.jsonl (root's file: root appends the warm-up's
+# stdout), its progress and errors to $LOG_DIR/warmup.log. Only its `loom-sys
+# traffic_warm|compile_probe` lines reach this script's stdout. Both runs end by the
+# start's deadline: the warm-up bounds itself by it, and `timeout` stops it there (TERM,
+# then KILL 5 s later, inside the 15 s bootstrap.ENGINE_SCRIPT_OVERRUN_S allows).
+# Exit codes: 2 a compile in the probe, 3 co-scheduling not shown, 4 an engine error,
+# 5 the deadline, 6 the probe could not check, 124/137 stopped by `timeout`.
+warmup_src="$(printf '%s' "$WARMUP_B64" | base64 -d 2>/dev/null)" || warmup_src=""
+[ -n "$warmup_src" ] || fail "WARMUP_B64 does not decode"
+: >>"$LOG_DIR/warmup.jsonl"
+: >>"$LOG_DIR/warmup.log"
+warmup_rc=0
+warmup_reason=""
+warmup_out="$LOG_DIR/warmup.err"
+# Run pod_warmup.py's phase $1 (warm or probe); sets warmup_rc and warmup_reason.
+run_warmup() {
+  local left
+  left=$((start_deadline - $(date +%s)))
+  [ "$left" -ge 1 ] || engine_fail "traffic warm-up not done within the start's ${START_TIMEOUT_S}s"
+  warmup_rc=0
+  timeout -k 5 "$left" setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups \
+    --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$warmup_src" "$1" \
+    --port "$PORT" --model "$SERVED_MODEL" --engine-pid "$engine_pid" \
+    --engine-log "$LOG_DIR/engine.log" --watch "$ENGINE_HOME,/tmp" \
+    --deadline "$start_deadline" --stall-s "$ENGINE_STALL_S" \
+    >>"$LOG_DIR/warmup.jsonl" 2>"$warmup_out" </dev/null || warmup_rc=$?
+  cat "$warmup_out" >>"$LOG_DIR/warmup.log" 2>/dev/null || true
+  grep -E "^loom-sys (traffic_warm|compile_probe) " "$warmup_out" || true
+  warmup_reason="$(sed -n 's/^loom-warmup-error //p' "$warmup_out" | tail -n 1)"
+  [ -n "$warmup_reason" ] || warmup_reason="no reason given (see $LOG_DIR/warmup.log)"
+}
+# Fail the start for phase $1's non-zero exit, with warmup.log's tail and engine.log's.
+warmup_fail() {
+  local what="traffic warm-up"
+  [ "$1" = warm ] || what="compile probe"
+  tail -n 20 "$LOG_DIR/warmup.log" >&2 || true
+  case "$warmup_rc" in
+    2) engine_fail "compile after warm-up: $warmup_reason" ;;
+    3) engine_fail "$what could not show co-scheduling: $warmup_reason" ;;
+    4) engine_fail "$what engine error: $warmup_reason" ;;
+    5 | 124 | 137) engine_fail "$what not done within the start's ${START_TIMEOUT_S}s" ;;
+    6) engine_fail "compile probe could not check: $warmup_reason" ;;
+    *) engine_fail "$what failed (exit $warmup_rc): $warmup_reason" ;;
+  esac
+}
+run_warmup warm
+[ "$warmup_rc" -eq 0 ] || warmup_fail warm
+stage traffic_warm
+run_warmup probe
+[ "$warmup_rc" -eq 0 ] || warmup_fail probe
+grep -q '^loom-sys compile_probe clean ' "$warmup_out" \
+  || engine_fail "compile probe exited 0 without a clean result"
+stage compile_probe
+# ---- end of part 2.

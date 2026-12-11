@@ -43,7 +43,12 @@ The kinds of call (a fake must answer each; the order is at the end):
    (`weights_ready`, `engine_started`, `engine_healthy`, `first_token`, plus
    serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`
    (and `loom-sys sampler started <pid>` or `loom-sys sampler none: <why>`, then
-   `loom-sys sampler_alive yes` or `no: <why>`: information).
+   `loom-sys sampler_alive yes` or `no: <why>`: information), then, after the isolation
+   checks, the traffic warm-up's stage `traffic_warm` (with `loom-sys traffic_warm ok
+   ...`) and the compile probe's stage `compile_probe` (with `loom-sys compile_probe
+   clean rounds=<n> seconds=<s>`; `scripts/pod_warmup.py`); the local backend prints
+   `loom-sys traffic_warm not measured: mock engine` and `loom-sys compile_probe not
+   measured: mock engine` instead, and no such stage.
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.
@@ -369,8 +374,9 @@ def engine_script(
     model: Deployment, *, stall_s: int, ready_timeout_s: int, start_timeout_s: int
 ) -> str:
     """The rendered serve_engine for `model` (no secrets): the bench's launch, bound to
-    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), and the pod's 1 s
-    sampler (`scripts/pod_sampler.py`). The script ends by `start_timeout_s` (the manager
+    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), the pod's 1 s
+    sampler (`scripts/pod_sampler.py`), and the traffic warm-up and compile probe before
+    ready (`scripts/pod_warmup.py`). The script ends by `start_timeout_s` (the manager
     sets it before its own bootstrap deadline)."""
     launch = engine_launch(model)
     argv = engine_process_argv(launch, host="127.0.0.1")
@@ -407,6 +413,8 @@ def engine_script(
         ENGINE_UID=ENGINE_UID,
         PROXY_DIR=PROXY_DIR,
         SAMPLER_B64=scripts.sampler_b64(),
+        # Part 2 of the Cause A fix: the traffic warm-up and compile probe before ready.
+        WARMUP_B64=scripts.warmup_b64(),
     )
 
 

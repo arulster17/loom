@@ -57,6 +57,18 @@ SAMPLER_STUB = (
     'if [ "${{1:-}}" = "-I" ]; then shift 3; '
     'echo "args $* nice $(nice) uid $(id -u)" >>{logs}/sampler; exit 0; fi\n'
 )
+# Part 2 of the Cause A fix: they answer the traffic warm-up and compile probe too
+# (`python3 -I -c <source> warm|probe ...`): they record the phase, its arguments and uid
+# in logs/warmup, run logs/warmup-<phase>.sh when a test wrote one (to print lines and
+# exit as it wants), else print the phase's success line and exit 0
+# (test_poolmgr_pod_warmup.py runs the real one).
+WARMUP_STUB = (
+    'if [ "${{1:-}}" = "-I" ] && {{ [ "${{4:-}}" = warm ] || [ "${{4:-}}" = probe ]; }}; then '
+    'phase=$4; shift 4; echo "$phase $* uid $(id -u)" >>{logs}/warmup; '
+    "if [ -f {logs}/warmup-$phase.sh ]; then . {logs}/warmup-$phase.sh; fi; "
+    'if [ "$phase" = probe ]; then echo "loom-sys compile_probe clean rounds=0 seconds=0" >&2; '
+    'else echo "loom-sys traffic_warm ok items=0" >&2; fi; exit 0; fi\n'
+)
 
 
 def scripts_module() -> Any:
@@ -146,6 +158,7 @@ class World:
             "ENGINE_UID": os.getuid(),
             "PROXY_DIR": str(self.proxy_dir),
             "SAMPLER_B64": scripts_module().sampler_b64(),
+            "WARMUP_B64": scripts_module().warmup_b64(),  # part 2 of the Cause A fix
         }
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(tmp)}
 
@@ -185,7 +198,8 @@ class World:
         """The image's python3 as the weights step (`python3 -c DOWNLOAD_PY repo rev`):
         logs a line to weights.log (its stdout), then runs `body` with $HF_HOME set."""
         log = shlex.quote(str(self.logs / "weights_args"))
-        guard = SAMPLER_STUB.format(logs=shlex.quote(str(self.logs)))
+        logs = shlex.quote(str(self.logs))
+        guard = WARMUP_STUB.format(logs=logs) + SAMPLER_STUB.format(logs=logs)  # part 2
         stub(
             self.bin,
             "python3",
@@ -285,6 +299,156 @@ def test_a_sampler_source_that_does_not_decode_never_fails_the_start(w: World) -
     assert stage(proc, "first_token")
 
 
+# ---------------------------------------------------------------------------- part 2: warm-up
+# Part 2 of the Cause A fix (C10 FAIL of 2026-12-10): after the isolation checks,
+# pod_warmup.py's `warm` (stage traffic_warm) then `probe` (stage compile_probe), each as
+# the engine uid with the image's `python3 -I`; a failed phase fails the start naming why;
+# the probe runs once.
+
+
+def warmup_calls(w: World) -> list[str]:
+    path = w.logs / "warmup"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def phase_script(w: World, phase: str, body: str) -> None:
+    """What the python3 stub runs for `phase` (sourced: it may print and `exit`)."""
+    (w.logs / f"warmup-{phase}.sh").write_text(body)
+
+
+def test_the_warm_up_then_the_probe_run_after_the_isolation_checks(w: World) -> None:
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    assert (
+        out.index("loom-sys engine_isolation ok")
+        < out.index("loom-stage traffic_warm ")
+        < out.index("loom-stage compile_probe ")
+    ), out
+    lines = out.splitlines()
+    assert "loom-sys traffic_warm ok items=0" in lines
+    assert "loom-sys compile_probe clean rounds=0 seconds=0" in lines
+    engine_pid = w.pidfile.read_text().strip()
+    home = w.pidfile.parent / "engine-home"  # serve_engine's ENGINE_HOME
+    calls = warmup_calls(w)
+    assert [c.split()[0] for c in calls] == ["warm", "probe"]
+    for phase, call in zip(("warm", "probe"), calls, strict=True):
+        assert re.fullmatch(
+            rf"{phase} --port 8000 --model qwen3-8b --engine-pid {engine_pid}"
+            rf" --engine-log {re.escape(str(w.log_dir))}/engine.log"
+            rf" --watch {re.escape(str(home))},/tmp --deadline \d+ --stall-s 600"
+            rf" uid {os.getuid()}",
+            call,
+        ), call
+    for name in ("warmup.jsonl", "warmup.log"):
+        assert (w.log_dir / name).stat().st_mode & 0o777 == 0o644, name
+
+
+def test_the_warm_ups_records_go_to_warmup_jsonl_and_only_its_result_lines_out(
+    w: World,
+) -> None:
+    phase_script(
+        w,
+        "warm",
+        'echo \'{"kind":"start","phase":"warm"}\'\n'
+        'echo "loom-stage forged 1.0" >&2\n'
+        'echo "loom-sys engine_isolation forged" >&2\n',
+    )
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    assert (w.log_dir / "warmup.jsonl").read_text().splitlines() == [
+        '{"kind":"start","phase":"warm"}'
+    ]
+    assert "forged" not in proc.stdout
+    log = (w.log_dir / "warmup.log").read_text()
+    assert "loom-stage forged 1.0" in log and "loom-sys traffic_warm ok" in log
+
+
+@pytest.mark.parametrize(
+    ("phase", "rc", "reason", "error"),
+    [
+        (
+            "probe",
+            2,
+            "kernels _topk_topp_kernel; 1 files, first /h/_topk_topp_kernel.cubin",
+            "compile after warm-up: kernels _topk_topp_kernel; 1 files, first"
+            " /h/_topk_topp_kernel.cubin",
+        ),
+        (
+            "warm",
+            3,
+            "w1_default: G ended or sent no chunk after its reply",
+            "traffic warm-up could not show co-scheduling: w1_default: G ended or sent no"
+            " chunk after its reply",
+        ),
+        ("warm", 4, "w3_min_p: HTTP 400", "traffic warm-up engine error: w3_min_p: HTTP 400"),
+        (
+            "probe",
+            4,
+            "probe round mix b=80: 1 of 80 failed: HTTP 500",
+            "compile probe engine error: probe round mix b=80: 1 of 80 failed: HTTP 500",
+        ),
+        (
+            "probe",
+            6,
+            "the file walk passed 50000 entries: not shown clean",
+            "compile probe could not check: the file walk passed 50000 entries: not shown clean",
+        ),
+        (
+            "warm",
+            5,
+            "the start's deadline was reached",
+            "traffic warm-up not done within the start's 1100s",
+        ),
+        (
+            "warm",
+            1,
+            "",
+            "traffic warm-up failed (exit 1): no reason given (see {log}/warmup.log)",
+        ),
+    ],
+)
+def test_a_failed_phase_fails_the_start_naming_why_and_the_probe_runs_once(
+    w: World, phase: str, rc: int, reason: str, error: str
+) -> None:
+    body = (f'echo "loom-warmup-error {reason}" >&2\n' if reason else "") + f"exit {rc}\n"
+    phase_script(w, phase, body)
+    proc = w.run()
+    assert proc.returncode == 1, proc.stdout
+    assert proc.stderr.splitlines()[-1] == "loom-error " + error.format(log=w.log_dir)
+    assert not stage(proc, "compile_probe")
+    assert stage(proc, "traffic_warm") == (phase == "probe")
+    phases = [c.split()[0] for c in warmup_calls(w)]
+    assert phases == (["warm"] if phase == "warm" else ["warm", "probe"])
+
+
+def test_a_probe_with_no_clean_result_fails_the_start(w: World) -> None:
+    phase_script(w, "probe", "exit 0\n")
+    proc = w.run()
+    assert proc.returncode == 1
+    assert proc.stderr.splitlines()[-1] == (
+        "loom-error compile probe exited 0 without a clean result"
+    )
+    assert not stage(proc, "compile_probe")
+
+
+def test_a_warm_up_past_the_starts_deadline_is_stopped(w: World) -> None:
+    phase_script(w, "warm", "exec sleep 600\n")
+    proc = w.run(START_TIMEOUT_S=10)
+    assert proc.returncode == 1
+    assert proc.stderr.splitlines()[-1] == (
+        "loom-error traffic warm-up not done within the start's 10s"
+    )
+    assert [c.split()[0] for c in warmup_calls(w)] == ["warm"]
+
+
+def test_a_warm_up_source_that_does_not_decode_fails_the_start(w: World) -> None:
+    proc = w.run(WARMUP_B64="not*base64")
+    assert proc.returncode == 1
+    assert proc.stderr.splitlines()[-1] == "loom-error WARMUP_B64 does not decode"
+    assert warmup_calls(w) == []
+
+
 # ---------------------------------------------------------------------------- weights
 
 
@@ -332,7 +496,8 @@ def attempts_python(w: World, bodies: dict[int, str], default: str) -> None:
     stub(
         w.bin,
         "python3",
-        SAMPLER_STUB.format(logs=logs)
+        WARMUP_STUB.format(logs=logs)  # part 2
+        + SAMPLER_STUB.format(logs=logs)
         + f'n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo "$n" >{count}\n'
         f'echo "attempt $n HF_HUB_DISABLE_XET=${{HF_HUB_DISABLE_XET:-unset}}" >>{logs}/attempts\n'
         f'env >{logs}/env."$n"\n'

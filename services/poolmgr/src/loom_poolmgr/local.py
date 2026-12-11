@@ -556,6 +556,11 @@ class LocalPodExec:
             f"loom-stage engine_healthy {now}",
             f"loom-stage first_token {now}",
             "loom-sys engine_isolation ok",
+            # Part 2 of the Cause A fix: the mock engine compiles nothing, so the pod's
+            # traffic warm-up and compile probe are not run here and never reported as
+            # passed (no `traffic_warm` or `compile_probe` stage).
+            "loom-sys traffic_warm not measured: mock engine",
+            "loom-sys compile_probe not measured: mock engine",
         ]
         job.stdout = "\n".join(lines) + "\n"
         job.rc = 0
