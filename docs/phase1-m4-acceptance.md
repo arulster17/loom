@@ -797,8 +797,15 @@ after step 3 was at about 22:26Z.
 
 All in `times.txt` and the files it names:
 
-- 22:21Z to 22:24Z: the report, the run log and C10's records file copied to the PC with
-  their sha256 checked, `loom_sk_` count 0 in each; `check-report.py 8b` exit 1.
+- From 22:10:28Z, while the driver was still settling C18's money, the operator made
+  read-only box calls (peek, a copy of C10's records file, session-logs reads): a
+  departure from the run sheet's "no box call while a driver runs", made after the last
+  MANUAL prompt was answered; none of them signalled the driver, switched modes or
+  applied anything (`times.txt`).
+- 22:12:35Z: C10's records file copied to the PC with its sha256 checked (the report's
+  `records_file.sha256`), `loom_sk_` count 0 (decompressed).
+- 22:24Z (22:24:03Z and 22:24:22Z): the report and the run log copied to the PC with their
+  sha256 checked, `loom_sk_` count 0 in each; `check-report.py 8b` exit 1.
 - 22:24:58Z: the pod logs copied into a kept folder on the box,
   `/var/lib/loom/evidence-8b-a0f7154-1`, 6 of 6 files, each sha256 OK (`keep-podlogs.txt`).
   The archive holds no file of `c58cewx6pkmyxh` and no manager copy at termination for
@@ -1025,20 +1032,20 @@ merged as a0f7154; up to about 17:35Z that day it was measured on the box only b
 release's free rehearsal (over 10 ms, above). Open drafts at about 17:35Z, measurement
 only: #108 (the harness), #118, #119 and #120 (candidates) and #124 (the A/B of #123).
 
-Under "Re-runs after a FAIL" (CLAUDE.md) the next 8B session needs: a new release that
+Under "Re-runs after a FAIL" (CLAUDE.md) the 8B session after 24324b4 needed: a new release that
 changes the product for the measured cause, named before the run (each merge and the
-`images` build need the user's own yes; merges: "Merging into `main`" in CLAUDE.md, since
+`images` build needed the user's own yes; merges: "Merging into `main`" in CLAUDE.md, since
 2026-12-09), with the pod-side logging the user chose; its own rehearsal (#113 merged on
-2026-12-09; the user's stop above is about that rehearsal's (b) and c2 numbers); new
+2026-12-09; the user's stop above was about that rehearsal's (b) and c2 numbers); new
 operator files for that release (on 2026-12-09 the run sheet and helpers were pinned to 24324b4); a
 new pod CA made no earlier than 2026-12-10 UTC (the CA in use at about 17:35Z on 2026-12-10 was `Loom pod CA 2026-12-09`,
 and C19 fails when the issuer names before and after the switch are equal); the user's go
 for the paid session;
 M4 still within $48 and the driver's $35. No FP8 smoke and no 70B until an 8B session
 passes every item, and M4 passes only with one full passing session per model on the
-release that ships, then a final teardown after both sessions' C18. Also owed, not made:
+release that ships, then a final teardown after both sessions' C18. Also owed then, not made:
 the Global Volumes re-read on the RunPod billing page (fact 3 above). None of these had
-happened on 2026-12-09. As of about 17:35Z on 2026-12-10 (this record's cut-off): release
+happened on 2026-12-09. As of about 17:35Z on 2026-12-10: release
 a0f7154 was the new release, with PR #123 named before the run (spec §9 answer 18); its
 rehearsal had run, its (b) and c2 forms were over 10 ms, and no paid 8B had started on it
 (NO-GO at 17:27:07Z); its operator files existed (`m4ops/m4-a0f7154/`). Not done by then:
@@ -1056,9 +1063,10 @@ needs the user's own yes); its own rehearsal; new operator files for that releas
 pod CA made later than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-10`); the
 user's go for the paid session; M4 within $48 and the driver's $35; no FP8 smoke and no
 70B until an 8B session passes every item. Named on 2026-12-10 for the next run, for
-the engine stops of the diagnosis: the work on branch `pod-freeze-fix`, planned as a pull
-request titled "pod: compile the sampler kernels before ready" (when this was written no
-pull request had been opened for it; not merged, not in a release, not measured;
+the engine stops of the diagnosis: the work on branch `pod-freeze-fix`, PR #141 ("pod:
+compile the sampler kernels before ready (vLLM plugin, warm-up and probe, compile
+guard)", opened on 2026-12-11 at 00:18:35Z; when this was written it was open, not merged,
+not in a release, not measured;
 [phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 19).
 For rule (a)'s miss without a stop, no product fix is known. The user approved two paid
 measurements before another full 8B session (answer 2 above: a bench Lab-terms run, cap

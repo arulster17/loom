@@ -2,7 +2,7 @@
 
 Results (2026-12-09, and release a0f7154 on 2026-12-10): M4 had not
 passed; record of
-release 24324b4 in [phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run:
+releases 24324b4 and a0f7154 in [phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run:
 076e3db (2026-12-05: the first 8B session stopped at C7 with $0 on a 401 from GraphQL; a
 later pod failed its
 bootstrap on directory permissions, fixed by PR #71), 9cf1e8d (2026-12-05: the 8B session
@@ -12,7 +12,7 @@ FAIL, C19 PASS by the driver and partly in the record; the teardown's C18 PASS b
 driver and partly in the record (the lease prefix not read at the teardown), and NOT RUN
 under C18's rule merged since with PR #109 (§9 Q17);
 `loom-m4-acceptance verdict` exited 1, "M4 FAILED"). No FP8 smoke and no 70B session has
-run. M4 to date $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the driver's cap
+run. M4 to date after the 24324b4 session $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the driver's cap
 $35). The FAIL stands for 24324b4; the 8B session after it needed a new release that changes the
 product for the measured cause, named before the run (the user's decisions of 2026-12-09:
 [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)"), and a new
@@ -1885,10 +1885,10 @@ answer recorded in 19 (2026-12-10: the probe pod).
       now (Recommended)" (the box is in mode m3 since its poolmgr start at
       23:34:46.029Z); (4) "Write now, merge when green (Recommended)", for this record.
     - **The fix named before the next run.** For the engine stops: the work on branch
-      `pod-freeze-fix`, planned as a pull request titled "pod: compile the sampler kernels
-      before ready". When this was written no pull request had been opened for it, and it
-      was not merged, not in a release and not measured. For rule (a)'s miss without a
-      stop, no fix is named.
+      `pod-freeze-fix`, PR #141 ("pod: compile the sampler kernels before ready (vLLM
+      plugin, warm-up and probe, compile guard)"), opened on 2026-12-11 at 00:18:35Z. When
+      this was written it was open, not merged, not in a release and not measured. For
+      rule (a)'s miss without a stop, no fix is named.
     - **The box.** The decision the box's move changes: M3 spec §15 D3, "Instance
       architecture": "Keep `t4g.medium` (arm64), as plan §3." §5's and §6's statements
       about the t4g.medium hold up to 2026-12-10, as marked there.
