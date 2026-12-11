@@ -19,10 +19,15 @@
 # a bench Lab-terms run with a cap of 3 USD for the smoke and the run together, from the
 # bench budget (not M4's 48 USD), plus a probe pod. This spec has max_spend 2.00 USD and
 # its smoke twin, runpod-smoke-lab-terms.yaml, has 1.00 USD: 3.00 USD together, the
-# owner's cap. Each run still needs the owner's go (CLAUDE.md, "Spending money: ask
-# first"); the smoke runs first, on the same commit with a clean tree.
+# owner's cap of 2026-12-10. Each run still needs the owner's go (CLAUDE.md, "Spending
+# money: ask first"); the smoke runs first, on the same commit with a clean tree.
 # bench/tests/runner/test_lab_terms_8b.py fails if this spec stops matching the Lab
 # row or its smoke, or if the two caps stop summing to 3.00 USD.
+# Since the owner's message of about 2026-12-11 00:01 UTC, three more draws on the same
+# terms run at the same time as this one (qwen3-8b-lab-terms-runpod-d2.yaml in US-TX-4,
+# -d3 and -d4 in US-TX-3, 1.00 USD each), and the owner's cap is 6.00 USD for all of
+# them: 2.00 + 1.00 + 3 x 1.00 = 6.00. Their headers quote the message;
+# bench/tests/runner/test_lab_terms_draws.py checks them against this spec.
 #
 # Field by field, against bench/experiments/qwen3-8b-config-sweep-runpod.yaml (the Lab
 # spec, run as 7a8237d0 at commit 8a4bdb15):
