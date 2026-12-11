@@ -91,8 +91,8 @@ fi
 # test compares the two). With SAMPLE_GPU=1 the job's gpu.csv is, in this order: the
 # host's facts (gpu-host.csv: CPU model; on RunPod also the pod's allow-listed
 # variables), the GPU record taken once at the job's start (gpu-info.csv: ids, power
-# limits, max SM and memory clocks, application clocks, ECC mode, CUDA version) and the samples every 1000 ms (gpu-samples.csv);
-# loom_bench.metrics.gpu reads it. The record and the sampler run in the background, so
+# limits, max SM and memory clocks, application clocks, ECC mode, CUDA version) and the
+# samples every 1000 ms (gpu-samples.csv); loom_bench.metrics.gpu reads it. The record and the sampler run in the background, so
 # the job starts when it did before they existed. nvidia-smi refuses a whole query for
 # one field it does not know, so each column is queried under the first of its names
 # this driver accepts, or left out and named on a "# loom-gpu-rejected" line: a refused
