@@ -25,7 +25,7 @@ variables {
   domain          = "example.test"
   brand_name      = "Example Brand"
   ops_email       = "ops@example.test"
-  budget_usd      = 75
+  budget_usd      = 108
   releases_bucket = "loom-test-releases"
 }
 
@@ -66,8 +66,8 @@ run "instance_metadata_volumes_and_access" {
   }
 
   assert {
-    condition     = aws_instance.platform.instance_type == "t4g.medium"
-    error_message = "With the default variables the instance is a t4g.medium (§15 D3)."
+    condition     = aws_instance.platform.instance_type == "c8g.large"
+    error_message = "With the default variables the instance is a c8g.large (§15 D3 as changed on 2026-12-10, §14)."
   }
 
   assert {

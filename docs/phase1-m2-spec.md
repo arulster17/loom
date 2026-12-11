@@ -283,6 +283,18 @@ parallel across models.
    manager's (a failure carries its log tail; `services/poolmgr/README.md`, "A bootstrap
    that hangs"). Stage markers are recorded as the bench records them. It also
    checks that `loomengine` cannot read `/etc/loom/proxy/*` or `/proc/1/environ`.
+   For vLLM (pod fix part 1, after the 2026-12-10 8B session's in-traffic compiles) it
+   unpacks the sampler warm-up plugin (`scripts/vllm_plugin/`, a vLLM general plugin
+   that registers vLLM 0.30.0's top-k/top-p JIT warm-ups, as upstream PR #54630 does)
+   into `/opt/loom/vllm-plugin`, root-owned and not writable by `loomengine`, puts it
+   first on the engine's `PYTHONPATH`, checks as `loomengine` that vLLM's entry point
+   group holds it, adds `--jit-monitor-verbose`, and, once the engine is healthy, fails
+   the start unless `engine.log` shows the plugin's `registered` and `done` lines from
+   every rank (stage `jit_warmup_checked`). After the isolation checks (pod fix part 2)
+   it runs the traffic warm-up (`scripts/pod_warmup.py`, stage `traffic_warm`) and a
+   compile probe that must compile nothing (stage `compile_probe`; a compile fails the
+   start), then (part 3) starts the compile guard (`scripts/pod_compile_guard.py`,
+   measurement only, never failing the start) from the probe's end.
 4. From the manager: proxy `GET /health` with its client certificate, then a one-token
    `POST /v1/completions`, both through `https://<ip>:<mapped 8443>` with `server_name` =
    pod id.
@@ -615,7 +627,7 @@ prepended. `required_vars(name)` lists them. Required variables:
 | `serve_start` (the start command) | `LEASE_FILE` (`/run/loom/lease`), `LEASE_POLL_S` (30), `STAGE_FILE`, `LOOM_ROOT`, `SSH_DIR`, `SSHD_CONFIG`, `GRAPHQL_URL` | `LOOM_LEASE_EPOCH`, `LOOM_SSH_PUBKEY`, and for the terminate call `RUNPOD_API_KEY`, `RUNPOD_POD_ID` |
 | `serve_lease` | `LEASE_FILE`, `LEASE_EPOCH` | |
 | `serve_bootstrap` | `PROXY_DIR` (`/etc/loom/proxy`), `PROXY_VENV` (`/opt/loom/proxy-venv`), `PROXY_PORT`, `UPSTREAM`, `BUNDLE_SHA256`, `PROXY_UID`, `ENGINE_UID` | secrets arrive on stdin after the script, never as variables |
-| `serve_engine` | as the bench's `start_engine` minus `JOB_UID`/`JOB_HOME`, plus `ENGINE_UID`, `PROXY_DIR`; `START_TIMEOUT_S` and `SMI_TIMEOUT_S` (120) are serve_engine's own (PR #62 gives the bench's `start_engine` the same guards); `WEIGHTS_STALL_S` (120), `WEIGHTS_MIN_PROGRESS_BYTES` (64 MiB) and `WEIGHTS_RESTARTS` (3) as the bench's; the too-slow check's `WEIGHTS_EXPECTED_BYTES` (the registry row's `hf.size_bytes`, 0 when unknown) and `WEIGHTS_ENGINE_ALLOWANCE_S` (60) as the bench's, and `WEIGHTS_MIN_BYTES_PER_S` 0 (no floor: the start's deadline is the bootstrap's); `SAMPLER_B64`, the pod's 1 s sampler (`scripts/pod_sampler.py`, base64; M4 decision D2 of 2026-12-09), serve_engine's own | |
+| `serve_engine` | as the bench's `start_engine` minus `JOB_UID`/`JOB_HOME`, plus `ENGINE_UID`, `PROXY_DIR`; `START_TIMEOUT_S` and `SMI_TIMEOUT_S` (120) are serve_engine's own (PR #62 gives the bench's `start_engine` the same guards); `WEIGHTS_STALL_S` (120), `WEIGHTS_MIN_PROGRESS_BYTES` (64 MiB) and `WEIGHTS_RESTARTS` (3) as the bench's; the too-slow check's `WEIGHTS_EXPECTED_BYTES` (the registry row's `hf.size_bytes`, 0 when unknown) and `WEIGHTS_ENGINE_ALLOWANCE_S` (60) as the bench's, and `WEIGHTS_MIN_BYTES_PER_S` 0 (no floor: the start's deadline is the bootstrap's); `SAMPLER_B64`, the pod's 1 s sampler (`scripts/pod_sampler.py`, base64; M4 decision D2 of 2026-12-09), serve_engine's own; `PLUGIN_B64` (the vLLM sampler warm-up plugin, `scripts/vllm_plugin/` as a gzip'd tar, base64) and `JIT_WARMUP_RANKS` (the ranks that must report it: tensor x pipeline parallel size, 0 when the engine is not vLLM), serve_engine's own (pod fix part 1); `WARMUP_B64`, the traffic warm-up and compile probe run after the isolation checks (`scripts/pod_warmup.py`, base64; stages `traffic_warm` and `compile_probe`, part 2 of the fix for the C10 FAIL of 2026-12-10), serve_engine's own; `GUARD_B64`, the compile guard after ready (`scripts/pod_compile_guard.py`, base64; part 3 of the fix for the C10 FAIL of 2026-12-10), serve_engine's own | |
 
 The watchdog terminates the pod as the bench's does: `python3 -c <terminate code>
 "$GRAPHQL_URL"` with the pod-scoped key from the environment, retried every 30 s. The

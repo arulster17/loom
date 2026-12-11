@@ -219,6 +219,7 @@ def box_args(tmp_path: Path, **over: Any) -> argparse.Namespace:
         "c3_csr": None,
         "fp8_smoke": None,
         "fp8_smoke_usd": None,
+        "fp8_smoke_record": None,
         "selected": (),
     }
     values.update(over)

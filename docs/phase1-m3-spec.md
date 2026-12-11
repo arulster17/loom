@@ -78,7 +78,7 @@ No accounts are created for the user. Each item says which step it blocks.
 | Item | What exactly | Blocks | Lead time |
 |---|---|---|---|
 | **Domain** (+ registrar or DNS access) | A registered domain; Route 53 as registrar or DNS host is simplest (Terraform then writes the records). Otherwise the user creates the records `terraform output` lists at their DNS host | Nothing in Stage A (the domain is a Terraform variable, §6.11). Stage B: DNS, TLS, the Stripe endpoint URL, the Google redirect URI, the SES identity. The user registers it before Stage B | Registration minutes to a day (TLD dependent); a transfer days; DNS propagation minutes to 48 h |
-| **AWS access** | The existing account, region `us-east-1`. (1) A **read-only** role or profile for `terraform plan` (AWS `ReadOnlyAccess`, minus `secretsmanager:GetSecretValue`). (2) For apply: the user runs `terraform apply` themselves, or grants a deployer role for that run. (3) An ops email for alarms (SNS subscription to confirm). (4) The monthly budget: $75 (§15 D12) | (1) the Stage A `terraform plan` item (A28). (2)-(4) Stage B | Minutes |
+| **AWS access** | The existing account, region `us-east-1`. (1) A **read-only** role or profile for `terraform plan` (AWS `ReadOnlyAccess`, minus `secretsmanager:GetSecretValue`). (2) For apply: the user runs `terraform apply` themselves, or grants a deployer role for that run. (3) An ops email for alarms (SNS subscription to confirm). (4) The monthly budget: $75 (§15 D12); $108 with the c8g.large box (§14, "Since 2026-12-10") | (1) the Stage A `terraform plan` item (A28). (2)-(4) Stage B | Minutes |
 | **SES production access** and domain verification | Verify the domain identity (Easy DKIM: 3 CNAMEs Terraform writes or lists), then request production access in the SES console (use case: transactional sign-in mail) | Sign-in mail to **unverified** addresses, i.e. real users. **Not** the M3 acceptance: in the SES sandbox the acceptance's own addresses are verified identities (§10) | DKIM: minutes to 72 h. Production access: AWS reviews it, typically about a day, can be longer; ask as soon as the domain exists |
 | **Google OAuth client** | A Google Cloud project, OAuth consent screen (External, "Testing", the acceptance tester listed as test user), a Web client with redirect URI `https://<domain>/api/auth/callback/google`; client id and secret go into Secrets Manager | Only the Google sign-in step of the acceptance (manual, B24). The web app runs without it (Google sign-in is off when unset) | Minutes |
 | **Product name** | The name users see (web app, sign-in mail sender, Checkout product, the Stripe sandbox's public business name); not decided yet | Nothing in Stage A (a Terraform variable, §6.11). Stage B: the first deploy | None |
@@ -93,7 +93,7 @@ Not needed for M3: the RunPod serving account and key (M4), live Stripe keys.
 browser / SDK / Stripe
    | HTTPS :443 (Caddy, Let's Encrypt; :80 only redirects and answers ACME)
    v
-EC2 t4g.medium (arm64), public subnet, Elastic IP, IMDSv2 hop limit 1, no SSH (SSM only)
+EC2 c8g.large (arm64; t4g.medium until 2026-12-10), public subnet, Elastic IP, IMDSv2 hop limit 1, no SSH (SSM only)
    Caddy -> <domain>        -> web:3000
             api.<domain>    -> gateway:8080      (/v1/* only)
             hooks.<domain>  -> billing:8090      (POST /stripe/webhook, GET /stripe/health only)
@@ -146,7 +146,7 @@ assert their exact content (a mocked data source returns random strings).
 | File | What | Notes |
 |---|---|---|
 | network | VPC `10.42.0.0/16`; one public subnet (AZ a) for the instance; two private subnets (AZ a, b) for the RDS subnet group; internet gateway; route tables | No NAT gateway ($32/month): RDS needs no egress |
-| ec2 | `t4g.medium` (§15 D3), Amazon Linux 2023 arm64 AMI from the SSM public parameter, 30 GB gp3 root (encrypted), a separate 20 GB gp3 **data volume** (encrypted, `prevent_destroy`) mounted at `/var/lib/loom`, Elastic IP, `metadata_options {http_tokens = "required", http_put_response_hop_limit = 1}`, `disable_api_termination`, user data installing Docker + compose plugin, the CloudWatch agent, Python 3.12, and `chrony` on Amazon Time Sync | Security group: 80 and 443 from anywhere, nothing else in. No key pair, no port 22 |
+| ec2 | `c8g.large` (`var.instance_type`; `t4g.medium` until 2026-12-10, §15 D3 and the note below it), Amazon Linux 2023 arm64 AMI from the SSM public parameter, 30 GB gp3 root (encrypted), a separate 20 GB gp3 **data volume** (encrypted, `prevent_destroy`) mounted at `/var/lib/loom`, Elastic IP, `metadata_options {http_tokens = "required", http_put_response_hop_limit = 1}`, `disable_api_termination`, user data installing Docker + compose plugin, the CloudWatch agent, Python 3.12, and `chrony` on Amazon Time Sync | Security group: 80 and 443 from anywhere, nothing else in. No key pair, no port 22 |
 | rds | PostgreSQL 16 (compose runs 16), `db.t4g.micro`, 20 GB gp3, `storage_encrypted`, `publicly_accessible = false`, single AZ, backups 7 days, `deletion_protection = var.db_deletion_protection` (true), final snapshot on destroy, parameter group with `rds.force_ssl = 1` and server TCP keepalives (`tcp_keepalives_idle` 60, `tcp_keepalives_interval` 10, `tcp_keepalives_count` 3, §8.3), master user `loom_owner` with `manage_master_user_password = true` (the password lives in an RDS-managed secret, never in Terraform state; that secret gets the same kind of resource policy as the `secrets` row's, so only the instance role reads it, added 2026-12-06 for B4), auto minor upgrades | Security group: 5432 from the instance's security group only |
 | secrets | Secret **containers** only, no values (values never enter Terraform state): `loom/platform/stripe` (`secret_key`, `webhook_secret`), `auth` (`auth_secret`, `google_id`, `google_secret`), `internal-token`, `app-db-password`, `redis` (`password`, `ca_crt`, `server_crt`, `server_key`), `pod-ca` (`crt`, `key`), `poolmgr-client` (`crt`, `key`), `pod-ca-next` (`crt`: the CA certificate(s) trusted beside `pod-ca`'s during a rollover, empty otherwise; *M4-1*, not generated by `secrets init`), `ses-smtp` (`username`, `password`), `grafana` (`admin_password`, §6.12), `serving-runpod-key` (empty until M4). Each has a resource policy allowing `GetSecretValue` only to the instance role (the serving key: only the serving reaper's role), as `infra/aws/bench` does for the reaper key. The RDS-managed master secret (rds row) has one too (2026-12-06): `GetSecretValue` denied to every principal but the instance role, and no other action governed, so RDS keeps managing and rotating it (its service-linked role never calls `GetSecretValue`) | Values come from `loom-deploy secrets init` (generated ones) and the user (Stripe, Google), §6.3 |
 | iam | Instance role: `AmazonSSMManagedInstanceCore`; `cloudwatch:PutMetricData` only with `cloudwatch:namespace = Loom/Platform`; logs to `/loom/platform*`; `secretsmanager:GetSecretValue` on `loom/platform/*` and the RDS master secret; ECR pull on the Loom repositories; no right on the lease bucket (it had S3 read/write on `serving/leases/*` for M4 until the user moved the grant to M4's lease writer, the IAM user `loom-poolmgr-lease-writer`, 2026-12-01: `iam.tf:279-325`, `phase1-m4-spec.md` §2 P9); `ssm:GetParameter` on `/loom/platform/site` only (§6.11). SES SMTP user `loom-ses-smtp` with `ses:SendRawEmail` on the domain identity only (its access key is created by the runbook, not Terraform, so the secret stays out of state). GitHub OIDC role for the image workflow: ECR push only, only from this repository's `main` branch and `workflow_dispatch` (§15 D1), through a GitHub environment (§5.6). The grants added in wave 1, each with its reason: §5.6 | |
@@ -1849,6 +1849,56 @@ every month; the 100% ones (actual and forecast) are not. Stage B checked the co
 `/loom/platform/prometheus` and the number of `Loom/Platform` metrics, which this section
 now uses (`docs/phase1-m3-acceptance.md`, "Stage B", the cost row).
 
+**Since 2026-12-10 (the c8g.large box).** The box moved from t4g.medium to m8g.medium and then
+to c8g.large in a free trial on 2026-12-10 (18:42Z-19:52Z), each time by `terraform apply`
+with `-var instance_type=...` (the c8g.large apply ended 19:06:21Z; evidence
+`m4ops/m4-a0f7154/evidence/trial-*`), and stays on it (§15, the
+note below the table). Both types have 2 vCPUs and 4 GiB (`ec2 describe-instance-types`,
+read in the trial, `trial-m8g-medium-0/types-0.txt`). The count above, with only the box's
+line changed, at 730 hours a month:
+
+| Line | t4g.medium box | c8g.large box |
+|---|---|---|
+| EC2 box | $24.53 ($0.0336/h, as counted above; the trial run sheet uses the same price) | **$58.22** ($0.07975/h, the trial run sheet's price; a public price page, instances.vantage.sh, read 2026-12-11 shows $0.07976/h, also $58.22) |
+| 30 + 20 GB gp3 | $4.00 | $4.00 |
+| Public IPv4 | $3.65 | $3.65 |
+| RDS db.t4g.micro + 20 GB | $11.68 + $2.30 | $11.68 + $2.30 |
+| Secrets Manager, 15 secrets | $6.00 | $6.00 |
+| CloudWatch, 29 metrics | $8.70 | $8.70 |
+| CloudWatch, 25 alarms | $2.50 | $2.50 |
+| Logs | $0.78 | $0.78 |
+| `hooks.` health check | $2.50 | $2.50 |
+| ECR ~4 GB | $0.40 | $0.40 |
+| S3 / DLM snapshots | ~$1.00 | ~$1.00 |
+| **Total** | **$68.04** | **$101.73** (+$33.69) |
+| With all 39 metrics (+$3.00) | $71.04 | $104.73 |
+
+So about $102 a month, ~$0.139 an hour, ~$3.34 a day. These are list prices, an
+estimate, not a bill. c8g is not a burstable type: it has no CPU credits, so the
+t4g.medium's surplus-credit charge (M4 spec §6) no longer applies. No alarm in
+`alarms.tf` reads the box's CPU, CPU credits or memory; the disk alarms read percentages of
+the two volumes, which do not change with the type, so no threshold moves with it. H2's
+EC2 recover action supports C8g (AWS EC2 User Guide, "Configure CloudWatch action based
+recovery", read 2026-12-11).
+
+**The budget with the c8g.large box: $108 a month** (`budget_usd`; it was $75). Who needs
+the number: the owner, to get mail when the monthly bill leaves its expected range. Where
+it comes from: no written rule turned the expected cost into $75. D12 set $75 when the
+count was about $63; on 2026-12-03 the count became $68.04 and the $75 stayed, and this
+section said then that the 50% and 80% actual-spend mails are expected every month and the
+100% mails (actual and forecast) are not. This figure keeps that property and the same
+dollar gap above the top of the expected range that $75 had on 2026-12-03: $75 - $71.04 =
+$3.96; $104.73 + $3.96 = $108.69; rounded down to whole dollars, $108 (rounding down
+makes the alarm stricter, not looser). Other ways to carry $75 over give a higher figure,
+so a looser alarm, and are not used: the same ratio as on 2026-12-03 (75 / 68.04 x 101.73
+= $112.14), or as when D12 was set (75 / 63 x 101.73 = $121.11). The mails at $108: 50%
+at $54.00 and 80% at $86.40 (both expected every month, as before), 100% of actual spend
+and 100% of the forecast at $108.00 (not expected). The budget has no cost filter, so it
+counts the whole account: anything else that runs in the account (for example the M4
+operator EC2 instance, a t4g.small, about $12.26 a month at $0.0168/h by a public price
+page, plus its disk, if it is in this account) adds to the bill, and the 100% mails can
+then fire; that is what they are for.
+
 The first count, which the user approved (D16, 2026-11-18), was about $63 (~15 metrics,
 ~20 alarms, 13 secrets, a zone). The A28 review found that the agent's dimension sets
 would publish 61 metrics at start (about $78 a month in all, over the budget); on
@@ -1884,6 +1934,16 @@ are the plan; Stage B still needs the user's separate yes.
 | D14 | Separate data volume | Yes (Redis AOF, settle spool and Caddy certificates survive an instance replacement) |
 | D15 | Stripe sync automated | **No**, for Phase 1 (changed from the recommendation): alarms and a runbook resend (§8.5; comparison §8.12). An Events-API sync (or an equivalent) is required before live mode (§8.10) |
 | D16 | Open questions 4-6 of plan §15 | 4: approve the AWS control plane as in §14 at Stage B (with the Stage B yes); 5: **replaced**: the product name and the domain are not decided; each is one setting (§6.11); the user registers the domain before Stage B, and nothing in Stage A needs it; 6: SES in the same account, production access requested as soon as the domain is verified |
+
+Changed after these decisions (2026-12-10 and 2026-12-11), by the user's words, exact:
+about 2026-12-10T19:44:46Z, typed, "yes on keeping c8g large for now" (the first words of that message; `docs/PLAN.md`,
+Decisions, "The box type and the 8B on a0f7154 (2026-12-10)"); and in a message read at
+about 2026-12-11T06:04:19Z (the PC clock), item 5, "c8g.large default and the budget alarm:
+yes, bring both as one infra PR with the numbers." The box is a c8g.large since
+2026-12-10T19:06:07Z and Terraform's default `instance_type` is `c8g.large` from that infra
+PR on (this changes D3). The budget figure that PR brings for the c8g.large box is $108
+(§14, "Since 2026-12-10"); D12's $75 is the figure until that PR is merged with the owner's
+yes and applied.
 
 ## 16. Plan (agents)
 

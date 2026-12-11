@@ -10,7 +10,17 @@ It writes one JSON object per line to `<out>/podstats.jsonl`:
 
 - a `start` line: the engine pid, the port, the clock tick, the uid and nice value, the
   cgroup files it found, the CPU quota and CPU set (`cpu.max` or v1's quota and period,
-  `cpuset.cpus.effective`, the CPUs it may run on);
+  `cpuset.cpus.effective`, the CPUs it may run on); and, for telling hosts apart (part 3
+  of the pod fix for the C10 FAIL of 2026-12-10; the diagnosis's fix 8): `gpu_facts`, per
+  GPU its `uuid`, `pci.bus_id`, `power.limit`, `enforced.power.limit` and `clocks.max.sm`
+  as nvidia-smi names them (one query; when the driver refuses it, one query per field,
+  and a field it does not know is null; `gpu_facts_err` says why there are none), `cpu`
+  (the host's CPU model and MHz from /proc/cpuinfo: the first model name, how many
+  differ, the MHz's lowest, highest and mean over the CPUs listed), and `pod_env`: the
+  RunPod variables of `POD_ENV_ALLOW` that serve_engine passed from PID 1's environment
+  (the data center, the pod, the host name and the GPU and CPU counts; never a secret).
+  The GPU facts wait at most `SMI_PROBE_TIMEOUT_S` for nvidia-smi; facts that come later
+  go in the first `s` line after them;
 - then a `s` line a second, on the wall clock (`t`, epoch seconds, the pod's clock):
   - `gpu`: every line one long-running `nvidia-smi --query-gpu=... -lms 1000` printed
     since the last `s` line (one process, never a new one a second): per GPU utilisation,
@@ -48,6 +58,17 @@ It writes one JSON object per line to `<out>/podstats.jsonl`:
     gather);
 - a `stop` line when the engine is gone (the sampler then exits) or on SIGTERM.
 
+Pausable without a restart, for an on/off comparison of its cost (part 3 of the pod fix):
+SIGUSR1 stops all sampling work (its nvidia-smi loop is terminated, not only no longer
+read; no scrape, no `/proc` read, no file walk) and writes `{"kind": "pause", "paused":
+true, "t": ...}`; SIGUSR2 starts it again (a new nvidia-smi loop) and writes `"paused":
+false`. A signal that does not change the state writes nothing. While paused it only
+checks, once a `EVERY_S`, that the engine still runs (it exits with a `stop` line when it
+does not). The first file walk after a pause names the files written during it. The
+signal handlers only set flags: the loop acts on them within `EVERY_S`. serve_engine
+writes the sampler's pid to `$LOG_DIR/sampler.pid` (root's); SIGUSR1 kills a process that
+has no handler for it, so check `/proc/<pid>/cmdline` before signalling that pid.
+
 Bounded: past `max_bytes` the file becomes `podstats.jsonl.1` (the one before is
 dropped) and a new file starts, so the directory never holds more than about 2 x
 `max_bytes`. Lines are written whole, one write each, never fsynced. Errors go to
@@ -65,11 +86,11 @@ import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-VERSION = 1
+VERSION = 2  # 2: the start line's host facts, the pause and resume lines
 FILE_NAME = "podstats.jsonl"
 MAX_BYTES = 32 * 1024 * 1024
 EVERY_S = 1.0
@@ -147,6 +168,18 @@ VLLM_KEEP = frozenset(
         )
         for part in ("sum", "count")
     }
+)
+# The GPU facts for the start line (part 3 of the pod fix, the diagnosis's fix 8).
+SMI_FACTS = ("uuid", "pci.bus_id", "power.limit", "enforced.power.limit", "clocks.max.sm")
+# RunPod's pod variables (docs.runpod.io, "Environment variables") that name the data
+# center, the pod and its host, and carry no secret. serve_engine passes these, and only
+# these, from PID 1's environment; never RUNPOD_API_KEY, PUBLIC_KEY or the public IP.
+POD_ENV_ALLOW = (
+    "RUNPOD_DC_ID",
+    "RUNPOD_POD_ID",
+    "RUNPOD_POD_HOSTNAME",
+    "RUNPOD_GPU_COUNT",
+    "RUNPOD_CPU_COUNT",
 )
 _SAMPLE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)")
 _UNAVAILABLE = {"[N/A]", "N/A", "[Not Supported]", "[Unknown Error]", ""}
@@ -276,6 +309,67 @@ def parse_schedstat(text: str) -> tuple[int, int] | None:
         return None
 
 
+def cpu_facts(text: str) -> dict[str, Any] | None:
+    """The host's CPU model and MHz from `/proc/cpuinfo`: the first `model name`, how many
+    distinct ones, and `cpu MHz`'s lowest, highest and mean over the CPUs that list one
+    (an arm64 host may list neither: None for each); None when the text has no CPU."""
+    models: list[str] = []
+    mhz: list[float] = []
+    cpus = 0
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key, value = key.strip(), value.strip()
+        if key == "processor":
+            cpus += 1
+        elif key == "model name":
+            models.append(value)
+        elif key == "cpu MHz":
+            try:
+                mhz.append(float(value))
+            except ValueError:
+                continue
+    if not cpus and not models:
+        return None
+    return {
+        "model": models[0] if models else None,
+        "models": len(set(models)),
+        "cpus": cpus,
+        "mhz_min": min(mhz) if mhz else None,
+        "mhz_max": max(mhz) if mhz else None,
+        "mhz_mean": round(sum(mhz) / len(mhz), 1) if mhz else None,
+    }
+
+
+def pod_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The allowed RunPod variables (`POD_ENV_ALLOW`) that are set."""
+    return {k: environ[k] for k in POD_ENV_ALLOW if environ.get(k)}
+
+
+def gpu_facts_rows(
+    answers: Mapping[str, str | None], gpus: int | None = None
+) -> list[dict[str, Any]] | None:
+    """Per GPU {index, field: value} from one nvidia-smi answer per field (`index,<field>`
+    lines; None when nvidia-smi refused the field): a field it refused is null. None when
+    no answer names a GPU."""
+    rows: dict[int, dict[str, Any]] = {}
+    for field in SMI_FACTS:
+        text = answers.get(field)
+        for line in (text or "").splitlines():
+            parts = [p.strip() for p in line.split(",", 1)]
+            if len(parts) != 2:
+                continue
+            i = number(parts[0])
+            if isinstance(i, int):
+                rows.setdefault(i, {"index": i})[field] = number(parts[1])
+    if not rows and not gpus:
+        return None
+    for i in range(gpus or 0):
+        rows.setdefault(i, {"index": i})
+    return [{"index": i, **{f: rows[i].get(f) for f in SMI_FACTS}} for i in sorted(rows)]
+
+
 def cgroup_dirs(proc_cgroup: str, root: str = "/sys/fs/cgroup") -> list[str]:
     """Where a process's cgroup files may be, best first, from `/proc/<pid>/cgroup`:
     v2's `0::<path>` under `root`, then v1's cpu and memory controllers' paths, then
@@ -358,7 +452,10 @@ class GpuReader(threading.Thread):
     """One long-running `nvidia-smi --query-gpu=... -lms 1000` (line-buffered by
     `stdbuf -oL` where there is one); the lines since the last `take()`. The field sets
     are tried in order once at start (`SMI_FIELD_SETS`); a loop that dies is started
-    again after `SMI_RESTART_S`. A hung nvidia-smi holds only this thread."""
+    again after `SMI_RESTART_S`. A hung nvidia-smi holds only this thread. First, once,
+    the start line's GPU facts (`facts`, `facts_err`; `facts_ready` is set when known).
+    `pause()` terminates the running nvidia-smi (the loop or a query) and starts none
+    until `resume()`; a probe or the facts cut by a pause are asked again on resume."""
 
     def __init__(self, complain: Complaints, smi: str = "nvidia-smi") -> None:
         super().__init__(name="gpu", daemon=True)
@@ -370,21 +467,47 @@ class GpuReader(threading.Thread):
         self.last = 0.0  # time.monotonic() of the newest line
         self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.running = threading.Event()  # cleared while paused
+        self.running.set()
+        self.proc_lock = threading.Lock()  # a child starts only while not paused
         self.proc: subprocess.Popen[str] | None = None
+        self.child: subprocess.Popen[str] | None = None  # a one-off query's nvidia-smi
+        self.facts: list[dict[str, Any]] | None = None
+        self.facts_err: str | None = None
+        self.facts_ready = threading.Event()
 
     def _query(self, fields: Sequence[str]) -> subprocess.CompletedProcess[str] | None:
+        """One nvidia-smi answer, or None when it could not run, did not answer or was cut
+        by a pause (then it says nothing: the question is asked again on resume)."""
         argv = [self.smi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
+        with self.proc_lock:
+            if not self.running.is_set() or self.stopping.is_set():
+                return None
+            try:
+                p = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except OSError as e:
+                self.complain("nvidia-smi", e)
+                return None
+            self.child = p
         try:
-            return subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=SMI_PROBE_TIMEOUT_S,
-                stdin=subprocess.DEVNULL,
-            )
-        except (OSError, subprocess.TimeoutExpired) as e:
+            out, err = p.communicate(timeout=SMI_PROBE_TIMEOUT_S)
+        except subprocess.TimeoutExpired as e:
+            p.kill()
+            p.communicate()
             self.complain("nvidia-smi", e)
             return None
+        finally:
+            with self.proc_lock:
+                self.child = None
+        if not self.running.is_set():
+            return None
+        return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
     def _probe(self) -> tuple[str, ...] | None:
         for fields in SMI_FIELD_SETS:
@@ -397,33 +520,75 @@ class GpuReader(threading.Thread):
             self.complain(f"nvidia-smi fields {fields[-1]}", (r.stdout + r.stderr).strip()[:200])
         return None
 
+    def _facts(self) -> tuple[list[dict[str, Any]] | None, str | None, bool]:
+        """(the GPU facts, why none, whether a pause cut them)."""
+        fields = ("index", *SMI_FACTS)
+        r = self._query(fields)
+        if r is None:
+            return None, "nvidia-smi did not answer", not self.running.is_set()
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        if r.returncode == 0 and lines and all(len(ln.split(",")) == len(fields) for ln in lines):
+            answers: dict[str, str | None] = {
+                f: "\n".join(f"{ln.split(',')[0]},{ln.split(',')[k + 1]}" for ln in lines)
+                for k, f in enumerate(SMI_FACTS)
+            }
+            return gpu_facts_rows(answers), None, False
+        # A field this driver does not know fails the whole query: one field at a time.
+        answers = {}
+        for f in SMI_FACTS:
+            one = self._query(("index", f))
+            if one is None and not self.running.is_set():
+                return None, None, True
+            answers[f] = one.stdout if one is not None and one.returncode == 0 else None
+        rows = gpu_facts_rows(answers)
+        return rows, None if rows is not None else "no field answered", False
+
     def run(self) -> None:
-        self.fields = self._probe()
-        if self.fields is None:
-            return
-        r = self._query(("index", "persistence_mode"))
-        if r is not None and r.returncode == 0:
-            self.persistence = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-        fields = self.fields
-        argv = [self.smi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
-        argv += ["-lms", str(int(EVERY_S * 1000))]
-        stdbuf = "/usr/bin/stdbuf"
-        if os.path.exists(stdbuf):
-            argv = [stdbuf, "-oL", *argv]
         while not self.stopping.is_set():
-            try:
-                self.proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except OSError as e:
-                self.complain("nvidia-smi loop", e)
+            self.running.wait()
+            if self.stopping.is_set():
                 return
-            assert self.proc.stdout is not None
-            for line in self.proc.stdout:
+            if not self.facts_ready.is_set():
+                facts, err, cut = self._facts()
+                if cut:
+                    continue  # paused: asked again on resume
+                self.facts, self.facts_err = facts, err
+                self.facts_ready.set()
+            if self.fields is None:
+                fields = self._probe()
+                if self.stopping.is_set():
+                    return
+                if not self.running.is_set():
+                    continue  # paused during the probe: probed again on resume
+                if fields is None:
+                    return
+                r = self._query(("index", "persistence_mode"))
+                if r is not None and r.returncode == 0:
+                    self.persistence = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                self.fields = fields
+            fields = self.fields
+            argv = [self.smi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
+            argv += ["-lms", str(int(EVERY_S * 1000))]
+            stdbuf = "/usr/bin/stdbuf"
+            if os.path.exists(stdbuf):
+                argv = [stdbuf, "-oL", *argv]
+            with self.proc_lock:
+                if not self.running.is_set() or self.stopping.is_set():
+                    continue
+                try:
+                    proc = subprocess.Popen(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except OSError as e:
+                    self.complain("nvidia-smi loop", e)
+                    return
+                self.proc = proc
+            assert proc.stdout is not None
+            for line in proc.stdout:
                 row = parse_smi_line(line, fields)
                 if row is None:
                     continue
@@ -431,10 +596,18 @@ class GpuReader(threading.Thread):
                     self.rows.append(row)
                     del self.rows[:-64]  # never more than a few seconds' worth
                     self.last = time.monotonic()
-            self.proc.wait()
+            try:
+                proc.wait(timeout=SMI_RESTART_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()  # closed its output but did not exit
+                proc.wait()
+            if self.stopping.is_set():
+                return
+            if not self.running.is_set():
+                continue  # terminated by a pause: started again on resume
             if self.stopping.wait(SMI_RESTART_S):
                 return
-            self.complain("nvidia-smi loop ended", f"exit {self.proc.returncode}")
+            self.complain("nvidia-smi loop ended", f"exit {proc.returncode}")
 
     def take(self) -> tuple[list[dict[str, Any]], float | None]:
         """The lines since the last call, and how old the newest line is."""
@@ -443,17 +616,35 @@ class GpuReader(threading.Thread):
             age = round(time.monotonic() - self.last, 3) if self.last else None
         return rows, age
 
+    def _terminate(self) -> None:
+        for p in (self.proc, self.child):
+            if p is not None and p.poll() is None:
+                p.terminate()
+
+    def pause(self) -> None:
+        """Stop sampling: terminate the running nvidia-smi and start none until resumed."""
+        with self.proc_lock:
+            self.running.clear()
+            self._terminate()
+        with self.lock:
+            self.rows = []
+
+    def resume(self) -> None:
+        self.running.set()
+
     def stop(self) -> None:
-        self.stopping.set()
-        proc = self.proc
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
+        with self.proc_lock:
+            self.stopping.set()
+            self.running.set()  # wakes a paused loop, which then returns
+            self._terminate()
 
 
 class MetricsReader(threading.Thread):
     """`GET http://127.0.0.1:<port>/metrics` once a second (the next starts a second after
     the last one started, or when it ends if it took longer); the latest values, when
-    that scrape started, how long it took, and its error."""
+    that scrape started, how long it took, and its error. Paused (`pause()`), it scrapes
+    nothing and its values are cleared, so a line after the pause never repeats a reading
+    from before it."""
 
     def __init__(self, port: int, complain: Complaints) -> None:
         super().__init__(name="metrics", daemon=True)
@@ -461,6 +652,8 @@ class MetricsReader(threading.Thread):
         self.complain = complain
         self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.running = threading.Event()  # cleared while paused
+        self.running.set()
         self.latest: dict[str, Any] = {"vllm": None, "vllm_t": None, "vllm_ms": None}
         self.in_flight_since: float | None = None
         self.names: list[str] | None = None  # every vllm: name, from the first scrape
@@ -468,6 +661,9 @@ class MetricsReader(threading.Thread):
     def run(self) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while not self.stopping.is_set():
+            self.running.wait()
+            if self.stopping.is_set():
+                return
             started, mono = time.time(), time.monotonic()
             with self.lock:
                 self.in_flight_since = started
@@ -485,6 +681,8 @@ class MetricsReader(threading.Thread):
             took = time.monotonic() - mono
             with self.lock:
                 self.in_flight_since = None
+                if not self.running.is_set():
+                    continue  # paused while it ran: not kept
                 self.latest = {
                     "vllm": values,
                     "vllm_t": round(started, 3),
@@ -495,6 +693,18 @@ class MetricsReader(threading.Thread):
                 if names:
                     self.names = names
             self.stopping.wait(max(0.0, EVERY_S - took))
+
+    def pause(self) -> None:
+        with self.lock:
+            self.running.clear()
+            self.latest = {"vllm": None, "vllm_t": None, "vllm_ms": None}
+
+    def resume(self) -> None:
+        self.running.set()
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.running.set()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -507,7 +717,8 @@ class MetricsReader(threading.Thread):
 
 class FileWatch(threading.Thread):
     """Every `WATCH_EVERY_S`, the files under `dirs` written since the last walk (the
-    first walk only sets the mark): count, bytes, the newest `WATCH_LIST`."""
+    first walk only sets the mark): count, bytes, the newest `WATCH_LIST`. Paused, it walks
+    nothing; its mark stays, so the first walk after names what was written meanwhile."""
 
     def __init__(self, dirs: Sequence[str], complain: Complaints) -> None:
         super().__init__(name="watch", daemon=True)
@@ -515,6 +726,8 @@ class FileWatch(threading.Thread):
         self.complain = complain
         self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.running = threading.Event()  # cleared while paused
+        self.running.set()
         self.pending: dict[str, Any] | None = None
 
     def walk(self, since: float) -> dict[str, Any]:
@@ -553,7 +766,12 @@ class FileWatch(threading.Thread):
 
     def run(self) -> None:
         mark = time.time()
-        while not self.stopping.wait(WATCH_EVERY_S):
+        while True:
+            self.running.wait()
+            if self.stopping.wait(WATCH_EVERY_S):
+                return
+            if not self.running.is_set():
+                continue
             now = time.time()
             try:
                 got = self.walk(mark)
@@ -570,6 +788,16 @@ class FileWatch(threading.Thread):
         with self.lock:
             out, self.pending = self.pending, None
         return out
+
+    def pause(self) -> None:
+        self.running.clear()
+
+    def resume(self) -> None:
+        self.running.set()
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.running.set()
 
 
 def read(path: str) -> str | None:
@@ -758,7 +986,14 @@ def next_slot(slot: float, now: float, every: float = EVERY_S) -> float:
     return nxt if nxt > now else now + every
 
 
-def start_line(engine_pid: int, port: int, cg: dict[str, str], max_bytes: int) -> dict[str, Any]:
+def start_line(
+    engine_pid: int,
+    port: int,
+    cg: dict[str, str],
+    max_bytes: int,
+    gpu: GpuReader | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     try:
         nice: int | None = os.nice(0)
     except OSError:
@@ -782,7 +1017,20 @@ def start_line(engine_pid: int, port: int, cg: dict[str, str], max_bytes: int) -
         "cpu_quota": {k: (read(cg[k]) or "").strip() for k in ONCE if k in cg},
         "every_s": EVERY_S,
         "max_bytes": max_bytes,
+        # Part 3 of the pod fix (the diagnosis's fix 8): which GPU, host CPU and RunPod host.
+        "gpu_facts": None if gpu is None else gpu.facts,
+        "gpu_facts_err": gpu_facts_err(gpu),
+        "cpu": cpu_facts(read("/proc/cpuinfo") or ""),
+        "pod_env": pod_env(os.environ if environ is None else environ),
     }
+
+
+def gpu_facts_err(gpu: GpuReader | None) -> str | None:
+    if gpu is None:
+        return "no GPU reader"
+    if not gpu.facts_ready.is_set():
+        return f"nvidia-smi did not answer within {SMI_PROBE_TIMEOUT_S:g}s"
+    return gpu.facts_err
 
 
 def run(
@@ -796,12 +1044,22 @@ def run(
 ) -> int:
     complain = Complaints()
     out = Output(out_dir, max_bytes)
-    stop = threading.Event()
+    # The handlers only set flags (an Event set from a handler can deadlock with the main
+    # thread's own wait on it); the loop reads them at least once an EVERY_S.
+    flags = {"stop": False, "paused": False}
 
     def on_term(*_: Any) -> None:
-        stop.set()
+        flags["stop"] = True
+
+    def on_pause(*_: Any) -> None:
+        flags["paused"] = True
+
+    def on_resume(*_: Any) -> None:
+        flags["paused"] = False
 
     signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGUSR1, on_pause)
+    signal.signal(signal.SIGUSR2, on_resume)
     gpu = GpuReader(complain, smi)
     metrics = MetricsReader(port, complain)
     watch = FileWatch(watch_dirs, complain)
@@ -809,15 +1067,32 @@ def run(
         t.start()
     cg = find_cgroup(engine_pid)
     procs = Procs(engine_pid)  # the engine leads its session (setsid)
-    out.write(start_line(engine_pid, port, cg, max_bytes))
+    gpu.facts_ready.wait(SMI_PROBE_TIMEOUT_S)
+    out.write(start_line(engine_pid, port, cg, max_bytes, gpu))
+    facts_said = gpu.facts_ready.is_set()
     why = "stopped"
     slot = time.monotonic()
-    fields_said = names_said = False
+    fields_said = names_said = paused = False
     try:
-        while not stop.is_set():
+        while not flags["stop"]:
             if not alive(engine_pid):
                 why = "the engine is gone"
                 break
+            if flags["paused"] != paused:
+                paused = flags["paused"]
+                for part in (gpu, metrics, watch):
+                    if paused:
+                        part.pause()
+                    else:
+                        part.resume()
+                try:
+                    out.write({"kind": "pause", "paused": paused, "t": round(time.time(), 3)})
+                except OSError as e:
+                    complain("write", e)
+                slot = time.monotonic()
+            if paused:
+                time.sleep(EVERY_S)
+                continue
             woke = time.monotonic()
             try:
                 line = sample(cg, gpu, metrics, procs, watch)
@@ -833,16 +1108,20 @@ def run(
                 if not names_said and metrics.names is not None:
                     line["vllm_names"] = metrics.names
                     names_said = True
+                if not facts_said and gpu.facts_ready.is_set():
+                    line["gpu_facts"] = gpu.facts  # late for the start line
+                    line["gpu_facts_err"] = gpu.facts_err
+                    facts_said = True
                 out.write(line)
             except OSError as e:
                 complain("write", e)
             now = time.monotonic()
             slot = next_slot(slot, now)
-            stop.wait(slot - now)
+            time.sleep(max(0.0, slot - now))
     finally:
         gpu.stop()
-        metrics.stopping.set()
-        watch.stopping.set()
+        metrics.stop()
+        watch.stop()
         try:
             out.write({"kind": "stop", "t": round(time.time(), 3), "why": why})
         except OSError as e:

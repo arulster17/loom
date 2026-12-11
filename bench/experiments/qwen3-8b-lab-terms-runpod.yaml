@@ -24,10 +24,16 @@
 # bench/tests/runner/test_lab_terms_8b.py fails if this spec stops matching the Lab
 # row or its smoke, or if the two caps stop summing to 3.00 USD.
 # Since the owner's message of about 2026-12-11 00:01 UTC, three more draws on the same
-# terms run at the same time as this one (qwen3-8b-lab-terms-runpod-d2.yaml in US-TX-4,
-# -d3 and -d4 in US-TX-3, 1.00 USD each), and the owner's cap is 6.00 USD for all of
-# them: 2.00 + 1.00 + 3 x 1.00 = 6.00. Their headers quote the message;
-# bench/tests/runner/test_lab_terms_draws.py checks them against this spec.
+# terms were planned at the same time as this one (qwen3-8b-lab-terms-runpod-d2.yaml in
+# US-TX-4, -d3 and -d4 then in US-TX-3, 1.00 USD each), and the owner's cap is 6.00 USD
+# for all of them: 2.00 + 1.00 + 3 x 1.00 = 6.00. Their headers quote the message;
+# bench/tests/runner/test_lab_terms_draws.py checks them against this spec. What happened
+# on 2026-12-11: draw 2 ran at the same time as this one, on the same machine in US-TX-4;
+# draws 3 and 4 did not run in US-TX-3 (RunPod refused every create for lack of stock; no
+# pod, 0 USD). Draws 3 and 4 now name US-NC-1, on the owner's answer "A" to the
+# operator's question of about 03:52 UTC (answer read at about 04:07:55Z); their headers
+# quote the question and the answer, give the stock reads, and say how the second smoke
+# that move needs stays within the 6.00 USD.
 #
 # Field by field, against bench/experiments/qwen3-8b-config-sweep-runpod.yaml (the Lab
 # spec, run as 7a8237d0 at commit 8a4bdb15):

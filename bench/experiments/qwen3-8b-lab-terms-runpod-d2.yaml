@@ -7,7 +7,8 @@
 # TTL. bench/tests/runner/test_lab_terms_draws.py fails if anything else drifts.
 #
 # Datacenter: US-TX-4, the datacenter of the 2026-12-10 session's pod, as draw 1.
-# Draws 1 and 2 run in US-TX-4, draws 3 and 4 in US-TX-3.
+# Draws 1 and 2 run in US-TX-4, draws 3 and 4 in US-NC-1 (moved from US-TX-3, which
+# listed no L40S on 2026-12-11; their headers give the stock reads and the owner's words).
 #
 # Approval and money. The owner's typed message, read at about 2026-12-11 00:01 UTC, which
 # changes their item 2 of 2026-12-10: "Change to item 2: don't wait for the first result.
@@ -27,8 +28,9 @@
 # to 1.25 x prices.yaml (`max_price_ratio`) and accrues the higher of the two. At that
 # most (1.373459 USD/h with the disk), 54 min is 1.2361 USD, over this cap if the runner
 # dies and the pod lives to its TTL (a live runner's guard still stops at max_spend). So
-# the operator reads RunPod's price before the pods start and keeps the five pods' worst
-# case at their TTLs within the owner's 6.00 USD. The plan puts the pod
+# the operator reads RunPod's price before the pods start and keeps the pods' worst
+# case at their TTLs within the owner's 6.00 USD (with a second smoke since draws 3 and 4
+# moved: their header's "Money for the move"). The plan puts the pod
 # at 30.8 min (about 0.57 USD), so the TTL leaves 23 min beyond the plan. Draw 1's 90 min
 # leaves more: a host slow enough (a slow weight download) can run out of this TTL where
 # draw 1's would not. Such a draw has no result: "not measured", never a band. All of
