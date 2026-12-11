@@ -2,7 +2,8 @@
 # llama-3.3-70b-h100-tp2-runpod.yaml ($45 cap).
 #
 # The H100 run's paths at smoke scale on one RunPod Secure 2x H100 SXM pod ($7.98/h on
-# 2026-10-08): Qwen3-8B BF16 (baseline, captures the divergence reference) and RedHatAI's
+# 2026-10-08; $8.78/h on 2026-12-11, bench/prices.yaml): Qwen3-8B BF16 (baseline,
+# captures the divergence reference) and RedHatAI's
 # FP8-dynamic Qwen3-8B (made like the 70B FP8 checkpoint) at TP=2. What it runs that
 # runpod-smoke-fp8 (1x L40S) does not: the H100 SXM GPU type id and price entry, sm_90
 # FP8 GEMMs, TP=2 with NCCL peer-to-peer over NVLink (NCCL_P2P_LEVEL=NVL; the L40S runs
@@ -62,8 +63,12 @@ quality:
   subset: phase0-strict
   baseline_variant: vllm-tp2
   limit: 4
+# TTL 65 -> 61 min on 2026-12-11, cap unchanged: the user's answer of that day, "Shorter
+# time limits (Recommended)". At the listed $8.78/h the worst case to a 65 min TTL was
+# $9.52, over the $9 cap; to 61 min it is $8.94 (`bench plan`). The planned pod time,
+# 50.6 min, is 0.830 of the TTL (it was 0.779).
 budget:
   max_spend: "$9"
-  ttl_minutes: 65
+  ttl_minutes: 61
   accrual_interval_s: 15
 seed: 0

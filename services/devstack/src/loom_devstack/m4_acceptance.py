@@ -10,7 +10,7 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
     loom-m4-acceptance plan --phase 70b --before-fp8-smoke [--fp8-smoke-record <path> ...] \\
         [--fp8-smoke-refused <path> ...]
         # before each FP8 smoke run: at most 2 counted runs, after a pass only for a new
-        # release (§9 answer 21); M4-to-date + $1.25 x counted runs left <= $35
+        # release (§9 answer 21); M4-to-date + $1.25 x counted runs left <= the cap ($52.50)
     loom-m4-acceptance rehearse                 # mode m3, mock backend, free (§3 step 1)
     loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> \\
         [--only c1,c4] [--json <path>]
@@ -51,11 +51,12 @@ mode (the money step; refused by `loom-deploy` in mode m3), then `teardown` afte
 `run` also needs `--elastic-ip` (`loom-deploy acceptance --driver m4` passes it) and waits
 at most 300 s for a MANUAL step. One driver at a time (`<acceptance dir>/m4.lock`).
 
-The driver's cap is $35 (`m4_session.M4_CAP_USD`, CLAUDE.md's standing approval of 2026-12-01;
-the plan stays about $25), within the user's $48 approval for all of M4 (2026-12-05, spec
-§9 Q11; the $48 covers what the driver cannot gate too, and raising the driver's cap is a
-code change for the user to merge); M4's open cap is $35 − M4-to-date − $1.25 x the FP8
-smoke runs still allowed (PR #37). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
+The driver's cap is $52.50 (`m4_session.M4_CAP_USD`; the user's answer of 2026-12-11, spec
+§9 Q23: one number for the driver's cap and the user's M4 total; it was $35 from 2026-12-01
+and the M4 total $48 from 2026-12-05; raising the driver's cap is a code change for the
+user to merge); M4's open cap is $52.50 − M4-to-date − $1.25 x the FP8 smoke runs still
+allowed (PR #37). The serving files' guard must be exactly `m4_session.SERVING_GUARD_USD`,
+$29.50 (spec §9 Q24). Stop rules (§3), all enforced here or in `m4_session.SessionCtx`:
 the budget before each step (live pods x (planned length + `lease_ttl_s`) within M4's open
 cap, a step that creates a pod counting it for at least `REAPER_TAIL_S`, 2.5 h), every
 exit path (an error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod
@@ -112,7 +113,6 @@ from loom_devstack.m4_session import (
     MANUAL_TIMEOUT_S,
     MAX_SMOKE_RUNS,
     MODEL_OF,
-    MONTHLY_CAP_CEILING_USD,
     PAID_ITEMS,
     PENDING,
     PLANNED_NA,
@@ -122,6 +122,7 @@ from loom_devstack.m4_session import (
     REHEARSE_ITEMS,
     RENEWAL,
     SERVING_BALANCE_MAX_USD,
+    SERVING_GUARD_USD,
     SERVING_MODE,
     SIGNAL_SETTLE_S,
     START_FILE,
@@ -436,7 +437,7 @@ def plan_verdict(
     """§3, §6: the session's planned length (its steps, C10's re-runs, at most the time
     box) plus `lease_ttl_s`, but at least the reaper's tail (`REAPER_TAIL_S`, 2.5 h: a
     wake whose manager is lost before the container starts, §6 "Lost manager"), at the
-    phase's price ceiling, must fit in M4's open cap ($35 − M4-to-date − $1.25 x the FP8
+    phase's price ceiling, must fit in M4's open cap ($52.50 − M4-to-date − $1.25 x the FP8
     smoke runs still allowed). `smoke_runs` are the
     runs given on the command line (the 70B's): added to the ones `start` records. A
     counted run not yet used is still held out after a pass, since §9 answer 21 lets one
@@ -536,11 +537,12 @@ def smoke_room_verdict(
     records only. Then the money: M4-to-date
     (the serving pods since M4's start, and every smoke run so far as given, a run refused
     before its engine started too) + $1.25 x the counted runs still allowed must be at
-    most $35. A refused run is not one of the two (§9 answer 20), so its cost is not held
-    out ahead: without this check, refused runs could take M4 past $35 before the 70B's
-    C0. Who needs it: the owner, whose $35 cap for M4 must hold by plan. The $1.25 is the
-    smoke's cap (`FP8_SMOKE_CAP_USD`, `runbook-runpod.md`), the $35 the driver's cap
-    (`M4_CAP_USD`); both are §3's own numbers, not new ones. After a pass on an older
+    most the cap (`M4_CAP_USD`, $52.50 since 2026-12-11; $35 before). A refused run is
+    not one of the two (§9 answer 20), so its cost is not held out ahead: without this
+    check, refused runs could take M4 past the cap before the 70B's C0. Who needs it: the
+    owner, whose cap for M4 must hold by plan. The $1.25 is the smoke's cap
+    (`FP8_SMOKE_CAP_USD`, `runbook-runpod.md`), the cap the driver's (`M4_CAP_USD`); both
+    are §3's own numbers, not new ones. After a pass on an older
     release one counted run may still start, so its $1.25 is still held out (r = 1)."""
     given = start.with_runs(smoke_runs)
     to_date = m4_to_date_micros(
@@ -599,7 +601,7 @@ def check_cost_complete(
 ) -> None:
     """Refuse (UsageError, for the owner) a smoke run whose recorded cost is known to be
     too low, or not known to be complete, so that M4-to-date would be too low and the
-    $35 would no longer hold by plan:
+    cap (`M4_CAP_USD`) would no longer hold by plan:
     - a cost that leaves something out (`excludes`: a persistent volume's charge);
     - a pod refused at create whose terminate did not go through (`terminated` not True;
       a missing field counts as not terminated): it never became a host, so the run's
@@ -796,7 +798,7 @@ def refused_smoke_run(path: str | Path) -> SmokeRun:
             }
         )
     # A cost known to be too low, or not known to be complete, would make M4-to-date too
-    # low, so the $35 would no longer hold by plan: refused, for the owner.
+    # low, so the cap (`M4_CAP_USD`) would no longer hold by plan: refused, for the owner.
     unknown = [
         {"pod": n, "reason": UNKNOWN_CREATE_REASON} for n in doc.get("unknown_creates") or ()
     ]
@@ -952,12 +954,24 @@ def check_serving(
     for name, (got, exp) in want.items():
         if got != exp:
             out.append(f"{name} is {got}, not {exp}")
-    ceiling = usd_micros(MONTHLY_CAP_CEILING_USD) - earlier_months_micros
-    if usd_micros(cfg.spend.monthly_cap_usd) > ceiling:
+    # §3 "Serving files", §9 Q24: the guard is exactly SERVING_GUARD_USD ($29.50), and it
+    # is also at most $29.50 less M4's spend in earlier UTC months, which the guard cannot
+    # see. Both checks apply. In M4's first month (no earlier spend) they are the same
+    # check. In a later month, after M4 spend in an earlier month, they cannot both hold,
+    # so C0 and the probe refuse until a code change (the owner's yes) sets a new guard.
+    guard = usd_micros(cfg.spend.monthly_cap_usd)
+    if guard != usd_micros(SERVING_GUARD_USD):
         out.append(
-            f"spend.monthly_cap_usd {cfg.spend.monthly_cap_usd} > ${usd(ceiling)} (the cap"
-            f" ${M4_CAP_USD} less {MAX_SMOKE_RUNS} FP8 smoke caps of ${FP8_SMOKE_CAP_USD} and"
-            " M4's spend in earlier UTC months, which the guard cannot see)"
+            f"spend.monthly_cap_usd {cfg.spend.monthly_cap_usd} is not the M4 guard"
+            f" ${SERVING_GUARD_USD} (m4_session.SERVING_GUARD_USD, the user's answer of"
+            " 2026-12-11)"
+        )
+    ceiling = usd_micros(SERVING_GUARD_USD) - earlier_months_micros
+    if guard > ceiling:
+        out.append(
+            f"spend.monthly_cap_usd {cfg.spend.monthly_cap_usd} > ${usd(ceiling)} (the guard"
+            f" ${SERVING_GUARD_USD} less M4's spend in earlier UTC months, which the guard"
+            " cannot see)"
         )
     return out
 
@@ -1535,8 +1549,9 @@ def manual_confirmation(
     if ask_start_balance:
         need.append("m4_start_balance_usd")
     prompt = (
-        f"confirm {', '.join(need)}: cap_usd is the driver's ${M4_CAP_USD} cap (CLAUDE.md, within"
-        " the user's $48 approval for all of M4, 2026-12-05, spec §9 Q11: answer 35, not 48);"
+        f"confirm {', '.join(need)}: cap_usd is the driver's ${M4_CAP_USD} cap (CLAUDE.md: the"
+        " user's answer of 2026-12-11, spec §9 Q23, one number for the driver's cap and the"
+        f" user's M4 total: answer {M4_CAP_USD});"
         f" the RunPod serving account has auto-pay and auto-reload off and no top-up since its"
         f" ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5). The driver reads the balance"
         f" itself after this answer (it must settle, be at most ${SERVING_BALANCE_MAX_USD} and"
@@ -1560,8 +1575,8 @@ def manual_confirmation(
         raise AcceptanceError("preflight refused: cap_usd must be a number") from None
     if cap != M4_CAP_USD:
         raise AcceptanceError(
-            f"preflight refused: cap_usd is ${cap}, not the driver's ${M4_CAP_USD} (the $48 M4"
-            " approval covers what the driver cannot gate; raising the driver's cap is a code"
+            f"preflight refused: cap_usd is ${cap}, not the driver's ${M4_CAP_USD} (since"
+            " 2026-12-11 the user's M4 total is the same number; raising the driver's cap is a code"
             " change for the user)"
         )
     if ask_start_balance:
@@ -2666,8 +2681,8 @@ def parser() -> argparse.ArgumentParser:
             " new release (the box's release differs from the passed run's recorded commit,"
             " §9 answer 21); and M4-to-date (every smoke run so far given with"
             " --fp8-smoke-record, --fp8-smoke-usd and --fp8-smoke-refused) + $1.25 x the"
-            " counted runs not yet used must be at most $35 (§3, §9 answer 20); exit 3 ="
-            " stop and report"
+            f" counted runs not yet used must be at most ${M4_CAP_USD} (§3, §9 answer 20);"
+            " exit 3 = stop and report"
         ),
     )
     _box_options(plan)

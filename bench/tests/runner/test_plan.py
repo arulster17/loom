@@ -44,6 +44,7 @@ from loom_bench.store.models import BenchExperiment
 
 from .conftest import (
     LLAMA,
+    LLAMA_H100_FP8_CAPACITY_RUNPOD,
     LLAMA_H100_RUNPOD,
     LLAMA_RUNPOD,
     QWEN,
@@ -336,6 +337,17 @@ def test_bench_plan_cli_accepts_shipped_experiments(path, db):
     result = CliRunner().invoke(app, ["plan", str(path), "--db", db])
     assert result.exit_code == 0, result.output
     assert "estimated spend" in result.output
+
+
+def test_bench_plan_cli_refuses_the_fp8_capacity_search_at_the_2026_12_11_price(db):
+    # An approved spec that `bench plan` refuses, on purpose: at the listed $8.78/h of
+    # 2026-12-11 its worst case to TTL is $16.16, over its unchanged $14.70 cap. The
+    # user's answer of 2026-12-11 ("Shorter time limits (Recommended)") keeps its TTL and
+    # cap; it must be re-planned, with the owner's yes, before any run. When it is
+    # re-planned, move it to the list of accepted specs above.
+    result = CliRunner().invoke(app, ["plan", str(LLAMA_H100_FP8_CAPACITY_RUNPOD), "--db", db])
+    assert result.exit_code == EXIT_REFUSED, result.output
+    assert "$16.16" in result.output and "$14.70" in result.output
 
 
 def test_qwen_plan_warm_starts_sglang_without_redownloading():

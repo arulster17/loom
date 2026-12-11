@@ -921,9 +921,10 @@ It passes (exit 0) only when fewer than two counted runs have run; after a pass,
 the release on the box (`release.json`) differs from the commit the passed run was made on
 (M4 spec §9 answer 21: one more counted run after a pass, only for a new 70B release); and
 when M4-to-date (the serving pods since M4's start and every smoke run given, refused ones
-too) + $1.25 x the counted runs not yet used is at most $35. Exit 3: do not start the
-smoke; stop and report to the owner. $1.25 is the smoke's cap and $35 M4's cap (both M4
-spec §3); the check adds no new number. Run the FP8 smoke from a clean checkout of the
+too) + $1.25 x the counted runs not yet used is at most M4's cap ($52.50 since
+2026-12-11, M4 spec §9 answer 23; $35 before). Exit 3: do not start the smoke; stop and
+report to the owner. $1.25 is the smoke's cap and the cap is M4's (both M4 spec §3; the
+driver reads it from `M4_CAP_USD`); the check adds no new number. Run the FP8 smoke from a clean checkout of the
 box's release commit (the `release` in the box's `release.json`): the driver takes a
 run's commit only from a record whose `git_dirty` is false, and a counted run whose
 commit is not the release of the start it answered (or that has no clean commit) is

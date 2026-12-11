@@ -53,6 +53,11 @@ def items_of(phase: str, **status: str) -> list[dict[str, Any]]:
     ]
 
 
+# The serving account's balance the billing fake answers in these C0 tests: above the
+# 70B's plan ($23.87 at $9.24/h since 2026-12-11; C0 refuses a balance under the plan)
+# and at most $50 (P5). It was 23.5 while the 70B's plan was $21.75.
+BALANCE = "24.5"
+
 GOOD_CUT = {"cut_fired": True, "bytes_at_cut": 2_000_000, "bytes_source": "gateway_log"}
 
 
@@ -63,7 +68,7 @@ def report_doc(phase: str, cut: dict[str, Any] | None = None, **status: str) -> 
     for i in items:  # the session that started M4 at T0 recorded its balance there (the
         # billing fake's balance: nothing billed since, so a C0 baselined on it settles)
         if i["item"] == "c0" and phase in ("8b", "70b"):
-            i["numbers"] = {"m4_started_at": T0.isoformat(), "balance_usd": "23.5"}
+            i["numbers"] = {"m4_started_at": T0.isoformat(), "balance_usd": BALANCE}
     return {
         "driver": "loom-m4-acceptance",
         "phase": phase,
@@ -137,8 +142,8 @@ def test_check_release() -> None:
 
 def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
     for phase in ("8b", "70b"):
-        # #37: the guard's cap is M4's $35 less two FP8 smoke caps, exactly C0's ceiling.
-        assert serving(phase).spend.monthly_cap_usd == float(m4.MONTHLY_CAP_CEILING_USD) == 32.5
+        # §9 Q24: the guard is exactly the M4 guard, $29.50 (the user's answer of 2026-12-11).
+        assert serving(phase).spend.monthly_cap_usd == float(m4.SERVING_GUARD_USD) == 29.5
         assert (
             m4.check_serving(serving(phase), phase, elastic_ip=EIP, earlier_months_micros=0) == []
         )
@@ -148,25 +153,29 @@ def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
     assert any("gateway_egress_cidrs" in p for p in other_ip)
 
 
-def test_monthly_cap_leaves_room_for_two_smoke_runs_and_earlier_months() -> None:
-    # $35 − 2 x $1.25 = $32.50 is the most the guard may allow in M4's first month
-    # (the smoke and one retry run in the bench account, where it cannot see them).
-    assert (
-        m4.check_serving(
-            serving("8b", monthly_cap_usd=32.5), "8b", elastic_ip=EIP, earlier_months_micros=0
+def test_the_guard_must_be_exactly_29_50_and_counts_earlier_months() -> None:
+    # §9 Q24 (the user's answer of 2026-12-11): the guard is exactly $29.50. Before it, C0
+    # took any guard up to the cap less two smoke caps ($32.50 at the $35 cap): a higher
+    # or a lower value is now refused, so the check is stricter than before.
+    def check(cap: float, earlier: int = 0) -> list[str]:
+        return m4.check_serving(
+            serving("8b", monthly_cap_usd=cap), "8b", elastic_ip=EIP, earlier_months_micros=earlier
         )
-        == []
-    )
-    for over_cap in (32.51, 33.75):
-        over = m4.check_serving(
-            serving("8b", monthly_cap_usd=over_cap), "8b", elastic_ip=EIP, earlier_months_micros=0
+
+    assert check(29.5) == []
+    for other in (29.49, 29.51, 32.5, 50, 1):
+        problems = check(other)
+        assert any("monthly_cap_usd" in p and "not the M4 guard $29.50" in p for p in problems), (
+            other,
+            problems,
         )
-        assert any("monthly_cap_usd" in p and "2 FP8 smoke caps" in p for p in over), over
-    # $10 spent in an earlier UTC month: the guard cannot see it, so at most $22.50.
-    later = m4.check_serving(
-        serving("8b", monthly_cap_usd=25), "8b", elastic_ip=EIP, earlier_months_micros=10_000_000
-    )
-    assert any("earlier UTC months" in p for p in later)
+    # $10 spent in an earlier UTC month: the guard cannot see it, so it may be at most
+    # $19.50; and it must be $29.50. Both checks apply, so no file passes in such a month.
+    later = check(29.5, earlier=10_000_000)
+    assert any("earlier UTC months" in p for p in later), later
+    lowered = check(19.5, earlier=10_000_000)
+    assert any("not the M4 guard" in p for p in lowered), lowered
+    assert not any("earlier UTC months" in p for p in lowered), lowered
 
 
 GOOD_FLAGS = {
@@ -402,7 +411,7 @@ def box_ready(
     k.runner.scripts["preflight"] = lambda args, stdin: json.dumps(GOOD_FLAGS)
     k.runner.scripts["list-pods"] = lambda args, stdin: "[]"
     k.runner.scripts["lease-check"] = lambda args, stdin: json.dumps(LEASE_OK)
-    FakeBilling(k, balance="23.5")  # §9 Q16: C0 reads the balance itself
+    FakeBilling(k, balance=BALANCE)  # §9 Q16: C0 reads the balance itself
     k.platform.orgs = [("org-old", "m4 acceptance 1a2b")]  # the driver's own tenant
     monkeypatch.setattr(m4, "fetch_text", lambda url: "\n".join(m4.GATEWAY_METRICS))
     ctx.args.release = RELEASE
@@ -415,7 +424,7 @@ def box_ready(
 
 
 CONFIRM = {
-    "cap_usd": 35,
+    "cap_usd": 52.50,
     "auto_pay_off": True,
     "auto_reload_off": True,
     "no_top_up": True,
@@ -513,7 +522,7 @@ def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.Mon
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     assert ctx.c5b_enabled and ctx.report.session["c5b_gate"]["enabled"]
-    assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == "23.5"
+    assert res.numbers["release"] == RELEASE and res.numbers["balance_usd"] == BALANCE
     # No baseline yet: this read becomes it, recorded as not checked (C18's identity is).
     assert res.numbers["balance_read"]["settled"] is None
     assert res.numbers["balance_read"]["basis"] == c18m.NO_BASELINE
@@ -524,7 +533,7 @@ def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.Mon
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
     assert start.started_at == T0  # before the first create
     # §4 C18: the first paid C0's balance is the teardown's baseline (kept once set).
-    assert start.balance_baseline_usd == Decimal("23.5") and start.balance_baseline_at == T0
+    assert start.balance_baseline_usd == Decimal(BALANCE) and start.balance_baseline_at == T0
     # Nothing secret went into an argv: every exec is the script name or a CLI word.
     for call in k.runner.calls:
         assert "sk-" not in " ".join(call)
@@ -557,9 +566,9 @@ def test_c0_before_the_70b_records_the_smoke(
     assert res.numbers["fp8_smoke_passed_on_release"] == "smoke-run-7"
     assert res.numbers["plan"]["m4_to_date_usd"] == "0.9300"
     # One counted run may still start, for a new 70B release (§9 answer 21): its $1.25
-    # stays held out of the 70B's open cap, $35 - $0.93 - $1.25 = $32.82.
+    # stays held out of the 70B's open cap, $52.50 - $0.93 - $1.25 = $50.32.
     assert res.numbers["plan"]["fp8_smoke_held_out"] is True
-    assert res.numbers["plan"]["open_cap_usd"] == "32.8200"
+    assert res.numbers["plan"]["open_cap_usd"] == "50.3200"
     assert ctx.start.smoke_runs_left == 1
 
 
@@ -582,7 +591,7 @@ def test_c0_before_the_70b_records_a_retried_smoke(
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
     assert [r.run_id for r in start.fp8_smoke_runs] == ["smoke-run-7", "smoke-run-8"]
     assert res.numbers["plan"]["m4_to_date_usd"] == "2.1200"
-    assert res.numbers["plan"]["open_cap_usd"] == "32.8800"
+    assert res.numbers["plan"]["open_cap_usd"] == "50.3800"  # 52.50 - 2.12
 
 
 def test_c0_refuses_a_third_smoke_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -770,12 +779,14 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
     ("answer", "why"),
     [
         ({**CONFIRM, "cap_usd": 25}, "cap_usd is $25"),
-        # §9 Q11: the user's $48 covers all of M4; the driver's own cap stays $35.
-        ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $35"),
+        # §9 Q23: the driver's cap and the user's M4 total are one number, $52.50; the
+        # old cap ($35) and the old total ($48) are refused.
+        ({**CONFIRM, "cap_usd": 35}, "cap_usd is $35, not the driver's $52.50"),
+        ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $52.50"),
         ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
         # P5: a top-up would make the $50 bound per session, not for M4.
         ({**CONFIRM, "no_top_up": False}, "not confirmed"),
-        ({"cap_usd": 35}, "lacks"),
+        ({"cap_usd": 52.50}, "lacks"),
         (None, "no answer within 300 s"),
     ],
 )
@@ -792,12 +803,12 @@ def test_c0_refuses_on_the_operators_answer(
     assert not (ctx.acceptance_dir / START_FILE).exists()
 
 
-@pytest.mark.parametrize("balance", ["50", "40", "32.50"])
+@pytest.mark.parametrize("balance", ["50", "40", "29.50"])
 def test_c0_takes_a_serving_balance_up_to_50(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: str
 ) -> None:
     # The user's decision of 2026-12-04 (spec §9 Q8, P5): the balance may be up to $50, above
-    # M4's open cap ($32.50 before the first session); it is a backstop, not the bound. The
+    # what the guard lets the manager spend ($29.50); it is a backstop, not the bound. The
     # driver reads it (§9 Q16), the operator no longer types it.
     ctx, k = make_ctx(tmp_path, phase="8b")
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
@@ -806,17 +817,18 @@ def test_c0_takes_a_serving_balance_up_to_50(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     assert res.numbers["balance_usd"] == balance
-    assert res.numbers["plan"]["open_cap_usd"] == "32.5000"
+    # The open cap before the first session: $52.50 less two smoke caps held out.
+    assert res.numbers["plan"]["open_cap_usd"] == "50.0000"
     assert (ctx.acceptance_dir / START_FILE).exists()
 
 
-@pytest.mark.parametrize(("balance", "ok"), [("21.7517", True), ("21.7516", False)])
+@pytest.mark.parametrize(("balance", "ok"), [("23.8700", True), ("23.8699", False)])
 def test_the_70b_c0_needs_a_balance_of_at_least_the_sessions_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: str, ok: bool
 ) -> None:
     # P5: RunPod stops the pods when the balance runs out, so C0 takes no less than the
-    # session's own plan: on the 70B its box and a lease, 9300 s x $8.42/h = $21.7517
-    # (§6; above the reaper's tail, $21.05).
+    # session's own plan: on the 70B its box and a lease, 9300 s x $9.24/h = $23.87
+    # (§6; above the reaper's tail, $23.10).
     start = M4Start(started_at=T0, balance_baseline_usd=Decimal(balance), balance_baseline_at=T0)
     ctx, k = make_ctx(tmp_path, phase="70b", start=start)
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
@@ -825,12 +837,12 @@ def test_the_70b_c0_needs_a_balance_of_at_least_the_sessions_plan(
     confirm = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
     answer_manual(ctx, k.clock, "c0", confirm, at=5)
     res = m4.run_item(ctx, "c0", m4.c0)
-    assert res.numbers["plan"]["estimate_usd"] == "21.7517"
+    assert res.numbers["plan"]["estimate_usd"] == "23.8700"
     if ok:
         assert res.status == "PASS", res.notes
     else:
         assert res.status == "FAIL"
-        assert any("< the session's plan $21.7517" in n for n in res.notes), res.notes
+        assert any("< the session's plan $23.8700" in n for n in res.notes), res.notes
         # §9 answer 21: the driver keeps the smoke runs it was given, a failed C0 too.
         kept = M4Start.load(ctx.acceptance_dir / START_FILE)
         assert [r.run_id for r in kept.fp8_smoke_runs] == ["smoke-run-7"]
@@ -1268,7 +1280,7 @@ def test_c0_takes_the_baseline_from_the_session_that_started_m4(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
-    assert start.balance_baseline_usd == Decimal("23.5") and start.balance_baseline_at == T0
+    assert start.balance_baseline_usd == Decimal(BALANCE) and start.balance_baseline_at == T0
     assert res.numbers["balance_baseline"]["from"] == "m4-8b.json"
     assert not any(m.get("prompt", "").count("m4_start_balance_usd") for m in ctx.report.manual)
 
@@ -1285,7 +1297,7 @@ def test_c0_reads_a_moved_aside_report_for_the_baseline(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
-    assert start.balance_baseline_usd == Decimal("23.5") and start.balance_baseline_at == T0
+    assert start.balance_baseline_usd == Decimal(BALANCE) and start.balance_baseline_at == T0
 
 
 def test_c0_never_takes_a_later_sessions_balance_as_m4s_start(
@@ -1308,7 +1320,7 @@ def test_c0_never_takes_a_later_sessions_balance_as_m4s_start(
     ("given", "why"),
     [
         (None, "lacks ['m4_start_balance_usd']"),
-        ("23.5", None),  # nothing billed since M4's start: it settles
+        (BALANCE, None),  # nothing billed since M4's start: it settles
         # §9 Q16: the operator's start balance must settle against RunPod's bill too.
         ("40.00", "not settled"),
         ("10.00", "not settled"),
@@ -1320,7 +1332,7 @@ def test_c0_asks_the_operator_for_m4s_start_balance_when_no_report_holds_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str | None, why: str | None
 ) -> None:
     """From RunPod's billing history, at most $50; the driver's settled read then checks
-    it: its drop to today's balance (23.5) must equal RunPod's per-pod bill since then."""
+    it: its drop to today's balance (`BALANCE`) must equal RunPod's per-pod bill since then."""
     ctx, k = make_ctx(tmp_path, phase="8b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
     (ctx.acceptance_dir / "m4-8b.json").unlink()
@@ -1574,26 +1586,28 @@ NOW = T0 + dt.timedelta(hours=5)
 
 
 def test_the_first_smoke_run_may_start_with_two_caps_held_out() -> None:
-    v = m4.smoke_room_verdict([serving_row("32.50")], M4Start(started_at=T0), NOW)
+    # The 8B's open cap: $52.50 - 2 x $1.25 = $50.00; at it, the first run may start.
+    v = m4.smoke_room_verdict([serving_row("50.00")], M4Start(started_at=T0), NOW)
     assert v.ok and v.smoke_runs_left == 2
     doc = v.to_json()
     assert (doc["m4_to_date_usd"], doc["held_out_usd"], doc["refused"]) == (
-        "32.5000",
+        "50.0000",
         "2.5000",
         None,
     )
 
 
 def test_a_refused_run_is_not_held_out_so_the_next_run_can_be_stopped() -> None:
-    # The 8B took M4 to $32.50 (its open cap); one refused run of $0.30 then leaves
-    # $32.80 + 2 x $1.25 = $35.30 > $35: stop and report, though no counted run has run.
+    # The 8B took M4 to $50.00 (its open cap, $52.50 - 2 x $1.25); one refused run of
+    # $0.30 then leaves $50.30 + 2 x $1.25 = $52.80 > $52.50: stop and report, though no
+    # counted run has run.
     refused = SmokeRun("smoke-run-1", Decimal("0.30"), ({"pod": "p1", "reason": "misplaced"},))
     v = m4.smoke_room_verdict(
-        [serving_row("32.50")], M4Start(started_at=T0), NOW, smoke_runs=[refused]
+        [serving_row("50.00")], M4Start(started_at=T0), NOW, smoke_runs=[refused]
     )
     assert not v.ok and v.smoke_runs_left == 2
     why = v.to_json()["refused"]
-    assert "32.8" in why and "35.3" in why and "stop and report" in why
+    assert "50.3" in why and "52.8" in why and "stop and report" in why
     # Under the cap a refused run leaves both counted runs allowed.
     ok = m4.smoke_room_verdict(
         [serving_row("30.00")], M4Start(started_at=T0), NOW, smoke_runs=[refused]
@@ -1604,11 +1618,11 @@ def test_a_refused_run_is_not_held_out_so_the_next_run_can_be_stopped() -> None:
 def test_after_a_failed_counted_run_one_cap_is_held_out() -> None:
     failed = SmokeRun("smoke-run-1", Decimal("1.25"), commit=RELEASE, passed=False)
     v = m4.smoke_room_verdict(
-        [serving_row("32.50")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
+        [serving_row("50.00")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
     )
-    assert v.ok and v.smoke_runs_left == 1  # 32.50 + 1.25 + 1.25 = 35
+    assert v.ok and v.smoke_runs_left == 1  # 50.00 + 1.25 + 1.25 = 52.50
     over = m4.smoke_room_verdict(
-        [serving_row("32.51")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
+        [serving_row("50.01")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
     )
     assert not over.ok
 
@@ -1696,17 +1710,18 @@ def test_a_pass_needs_the_box_release_to_be_known() -> None:
 
 def test_after_a_pass_on_an_old_release_the_open_cap_still_holds_one_smoke_cap() -> None:
     # Run 1 passed on A at $0.93; one counted run may still start for B, so $1.25 stays
-    # held out: M4-to-date + $1.25 x 1 must be at most $35.
-    # $32.82 of serving + $0.93 = $33.75; + $1.25 = $35.00: the run on B may start.
-    edge = room(run_on("s1", RELEASE, True), release=B, spent="32.82")
-    assert edge.ok and edge.to_date_micros == 33_750_000 and edge.held_micros == 1_250_000
-    # One cent more: $33.76 + $1.25 = $35.01 > $35: stop and report.
-    over = room(run_on("s1", RELEASE, True), release=B, spent="32.83")
-    assert not over.ok and "35.01" in over.to_json()["refused"]
-    # The same $1.25 is held out of the 70B's own open cap on A: $35 - $33.75 - $1.25 = $0.
+    # held out: M4-to-date + $1.25 x 1 must be at most the cap, $52.50.
+    # $50.32 of serving + $0.93 = $51.25; + $1.25 = $52.50: the run on B may start.
+    edge = room(run_on("s1", RELEASE, True), release=B, spent="50.32")
+    assert edge.ok and edge.to_date_micros == 51_250_000 and edge.held_micros == 1_250_000
+    # One cent more: $51.26 + $1.25 = $52.51 > $52.50: stop and report.
+    over = room(run_on("s1", RELEASE, True), release=B, spent="50.33")
+    assert not over.ok and "52.51" in over.to_json()["refused"]
+    # The same $1.25 is held out of the 70B's own open cap on A:
+    # $52.50 - $51.25 - $1.25 = $0.
     start = M4Start(started_at=T0, fp8_smoke_runs=[run_on("s1", RELEASE, True)])
     assert start.smoke_runs_left == 1
-    assert m4.open_cap_micros(33_750_000, smoke_runs_left=start.smoke_runs_left) == 0
+    assert m4.open_cap_micros(51_250_000, smoke_runs_left=start.smoke_runs_left) == 0
 
 
 def test_the_70b_c0_on_release_b_refuses_a_pass_made_on_release_a(

@@ -252,9 +252,10 @@ def test_a_refused_preflight_creates_nothing(tmp_path: Path) -> None:
 
 def test_the_budget_refuses_before_the_wake(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, start=M4Start(started_at=T0))
-    # $33 spent by a pod an hour ago, and the live pod's hour: the open cap (35 − 34.16 −
-    # the smoke's 1.25) is below zero, so the wake's step is refused.
-    k.platform.add_row("old", price=33_000_000, created_at=T0)
+    # $50.50 spent by a pod an hour ago, and the live pod's hour: the open cap (52.50 −
+    # 51.66 − 2 x 1.25 for the smoke runs still allowed) is below zero, so the wake's step
+    # is refused.
+    k.platform.add_row("old", price=50_500_000, created_at=T0)
     k.platform.update("old", state="terminated", terminated_at=T0.replace(hour=13))
     k.clock.t = 3600
     ready_box(ctx, k)
@@ -457,7 +458,7 @@ def test_the_report_is_json_without_the_tenants_key(tmp_path: Path) -> None:
     assert "sk-loom-tenant-secret" not in text
     doc = json.loads(text)
     assert doc["driver"] == "loom-m4-acceptance" and doc["phase"] == "8b"
-    assert doc["cap_usd"] == "35" and "CLAUDE.md" in doc["cap_reason"]
+    assert doc["cap_usd"] == "52.50" and "CLAUDE.md" in doc["cap_reason"]
     assert doc["stop"]["reason"] == "budget" and doc["passed"] is False
     assert [i["item"] for i in doc["items"]] == ["c0", "c7", "c2", "c18"]
     assert doc["budget"] and doc["stopping"]["reason"] == "budget"

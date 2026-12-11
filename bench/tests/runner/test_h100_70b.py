@@ -4,6 +4,7 @@ variants that serve another registry entry (`Variant.model`); and the phase0-str
 subset the FP8 runs use."""
 
 import asyncio
+import math
 
 import pytest
 
@@ -76,8 +77,9 @@ def test_the_l40s_fp8_spec_is_on_hold():
 def test_the_h100_price_is_recorded_with_its_source_and_date():
     it = PRICES.instance("runpod", "secure", "h100-sxm-x2")
     assert (it.gpu, it.gpu_count, it.gpu_memory_gb) == ("H100", 2, 80)
-    assert it.on_demand_per_hour == parse_usd("$7.98")
-    assert it.sources and str(it.last_checked) == "2026-10-08"
+    # The API read of 2026-12-11 (it was $7.98, read 2026-10-08).
+    assert it.on_demand_per_hour == parse_usd("$8.78")
+    assert it.sources and str(it.last_checked) == "2026-12-11"
 
 
 def test_the_h100_run_serves_bf16_and_its_fp8_row_on_one_pod():
@@ -129,6 +131,10 @@ def test_the_h100_quote_fits_its_cap_to_ttl():
     kinds = [s.kind for s in host.steps]
     assert kinds.count("cold_start") == 1 and kinds.count("warm_start") == 1
     assert kinds.count("eval") == 2
+    # TTL 306 min since 2026-12-11 (the user's "Shorter time limits"): the planned pod
+    # time (268.3 min, 0.877 of it) still ends inside 0.9 of the TTL.
+    assert exp.budget.ttl_minutes == 306
+    assert host.seconds < 0.9 * host.ttl_s
     # The disk holds both checkpoints.
     assert exp.provider.container_disk_gb * 1e9 > BF16.hf.size_bytes + FP8.hf.size_bytes
 
@@ -169,6 +175,8 @@ def test_the_quality_rerun_fits_its_cap_to_ttl_and_runs_no_load():
     assert kinds.count("cold_start") == 1 and kinds.count("warm_start") == 1
     assert kinds.count("eval") == 2 and "workload" not in kinds
     assert host.seconds < 0.8 * host.ttl_s
+    # TTL 149 min since 2026-12-11 (the user's "Shorter time limits").
+    assert host.ttl_s == 149 * 60
 
 
 # --- the FP8 capacity search (approved 2026-10-31: fixed-1k-1k only, $14.70 cap) -----
@@ -266,13 +274,34 @@ def test_the_capacity_search_resolves_goodput_within_10_percent_inside_the_old_b
         assert max(load for load, _ in _search(s, passed * 1.3)) < failed
 
 
-def test_the_capacity_search_fits_its_cap_to_ttl():
-    plan = _plan(load_experiment(LLAMA_H100_FP8_CAPACITY_RUNPOD))
-    assert plan.ok, plan.refusals
-    assert plan.caps.effective == parse_usd("$14.70")
-    assert plan.total_micros < plan.ttl_worst_micros <= plan.caps.effective
-    # The smallest cap the planner accepts: a cent less is under the TTL worst case.
-    assert plan.ttl_worst_micros > parse_usd("$14.69")
+def test_the_capacity_search_is_refused_until_it_is_re_planned():
+    # Approved 2026-10-31 at $14.70, where the worst case to TTL was the cap at the
+    # then listed $7.98/h. At the listed $8.78/h of 2026-12-11 the planner refuses it:
+    # the worst case to its 110 min TTL is $16.16. The user's answer of 2026-12-11
+    # ("Shorter time limits (Recommended)") changes neither its TTL nor its cap: no TTL
+    # fits both the cap and the 0.9 rule below. It must be re-planned, with the owner's
+    # yes, before any run; this test then changes with it.
+    exp = load_experiment(LLAMA_H100_FP8_CAPACITY_RUNPOD)
+    plan = _plan(exp)
+    assert not plan.ok
+    (refusal,) = plan.refusals
+    assert "lives to its TTL) is $16.16, above the effective cap $14.70" in refusal
+    assert exp.budget.max_spend == plan.caps.effective == parse_usd("$14.70")
+    assert exp.budget.ttl_minutes == 110
+    assert plan.total_micros < plan.caps.effective < plan.ttl_worst_micros
+    # A shorter TTL that fits the cap breaks the 0.9 rule: at 100 min the worst case is
+    # under the cap, but the planned pod time is over 0.9 of the TTL.
+    short = exp.model_copy(update={"budget": exp.budget.model_copy(update={"ttl_minutes": 100})})
+    short_plan = _plan(short)
+    assert short_plan.ttl_worst_micros <= short_plan.caps.effective
+    assert short_plan.hosts[0].seconds > 0.9 * short_plan.hosts[0].ttl_s
+    # And the TTL at which the 0.9 rule holds is over the cap.
+    assert all(
+        not _plan(
+            exp.model_copy(update={"budget": exp.budget.model_copy(update={"ttl_minutes": m})})
+        ).ok
+        for m in range(math.ceil(plan.hosts[0].seconds / 0.9 / 60), 111)
+    )
     assert plan.n_runs_max == 1 * 5 * 3
     (host,) = plan.hosts
     kinds = [s.kind for s in host.steps]
@@ -317,6 +346,11 @@ def test_the_h100_smoke_runs_the_h100_paths():
     plan = _plan(smoke)
     assert plan.ok, plan.refusals
     assert plan.ttl_worst_micros <= plan.caps.effective == parse_usd("$9")
+    # TTL 61 min since 2026-12-11 (the user's "Shorter time limits"): the planned pod
+    # time (50.6 min, 0.830 of it) still ends inside 0.9 of the TTL.
+    assert smoke.budget.ttl_minutes == 61
+    (host,) = plan.hosts
+    assert host.seconds < 0.9 * host.ttl_s
 
 
 def test_the_fp8_smoke_and_runs_include_strict_tool_calling():

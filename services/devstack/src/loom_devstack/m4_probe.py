@@ -70,12 +70,14 @@ default all run. A step that raises is recorded (its `error`) and the probe goes
 stop (`SessionStop`) ends it.
 
 Money. Three bounds, all checked before the first create:
-- M4's own rule, unchanged: the driver's $35 cap (`M4_CAP_USD`) and M4's open cap
-  ($35 - M4 to date - $1.25 x the FP8 smoke runs still allowed). The probe's plan is
+- M4's own rule: the driver's cap (`M4_CAP_USD`, $52.50 since the user's answer of
+  2026-12-11; $35 when the probe was approved) and M4's open cap (the cap - M4 to date -
+  $1.25 x the FP8 smoke runs still allowed). The probe's plan is
   priced as `plan` prices a session: the 8B's price ceiling ($1.16/h) x max(time box +
   lease_ttl_s, the reaper's tail of 2.5 h). `ctx.require_budget` runs before every step,
-  as in a session. The serving guard (`monthly_cap_usd` 32.5) is the manager's and is
-  untouched.
+  as in a session. The serving guard (`monthly_cap_usd`, exactly `SERVING_GUARD_USD`,
+  $29.50 since 2026-12-11; it was 32.5) is the manager's, and the preflight checks it as
+  C0 does.
 - The probe's own cap (`--cap-usd`, default and highest $2.50: `PROBE_CAP_USD`). Who needs
   it: the owner, who approved the probe at that cap. Where it comes from: the owner's
   answer above ("cap $2.50, inside M4's $48"). It is never above M4's open cap. The plan

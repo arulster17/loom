@@ -1,6 +1,7 @@
 """`loom-m4-acceptance`'s money rules (docs/phase1-m4-spec.md §3 "Stop rules", §6, as
-PR #37 has them): M4's cap ($35, CLAUDE.md 2026-12-01), M4-to-date since
-`m4-start.json` with every FP8 smoke run, the open cap $35 − M4-to-date − $1.25 x r (r the
+PR #37 has them): M4's cap ($52.50, the user's answer of 2026-12-11; $35 before), the
+serving guard ($29.50, the same day), M4-to-date since `m4-start.json` with every FP8 smoke
+run, the open cap $52.50 − M4-to-date − $1.25 x r (r the
 smoke runs still allowed: 2 before the first, the smoke and one retry), the
 before-each-step rule (live pods x (planned length + lease_ttl_s)), and `plan`'s exit 3.
 Offline, integer micro-dollars, a fake clock.
@@ -10,12 +11,15 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from devstack_m4_driver_kit import PRICE_8B, PRICE_70B, T0, make_ctx
 
+from loom_bench.prices import load_prices
+from loom_bench.registry import load_registry
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_items_load as load
 from loom_devstack.m4_session import (
@@ -23,11 +27,12 @@ from loom_devstack.m4_session import (
     M4_CAP_REASON,
     M4_CAP_USD,
     MAX_SMOKE_RUNS,
-    MONTHLY_CAP_CEILING_USD,
+    PRICE_CEILING_USD_PER_H,
     REAPER_FAILED_RUNS_COVERED,
     REAPER_SCHEDULE_S,
     REAPER_TAIL_S,
     SERVING_BALANCE_MAX_USD,
+    SERVING_GUARD_USD,
     TIME_BOX_S,
     M4Start,
     PodRow,
@@ -39,6 +44,8 @@ from loom_devstack.m4_session import (
     step_need_micros,
     usd_micros,
 )
+from loom_platform.serving import load_serving
+from loom_poolmgr.manager import build_deployments
 
 HOUR = dt.timedelta(hours=1)
 REPO = Path(__file__).resolve().parents[3]
@@ -56,18 +63,64 @@ def row(pod: str, price: int, created: dt.datetime, ended: dt.datetime | None = 
     )
 
 
-def test_the_cap_is_35_with_the_users_reason() -> None:
-    assert Decimal("35") == M4_CAP_USD
+def test_the_cap_is_52_50_with_the_users_reason() -> None:
+    # The user's answer of 2026-12-11 (spec §9 Q23): "$52.50 (Recommended)".
+    assert Decimal("52.50") == M4_CAP_USD
     assert Decimal("1.25") == FP8_SMOKE_CAP_USD
-    assert MAX_SMOKE_RUNS == 2 and Decimal("32.5") == MONTHLY_CAP_CEILING_USD
-    assert "CLAUDE.md" in M4_CAP_REASON and "2026-12-01" in M4_CAP_REASON
+    assert MAX_SMOKE_RUNS == 2
+    assert "CLAUDE.md" in M4_CAP_REASON and "2026-12-11" in M4_CAP_REASON
+    assert "$52.50 (Recommended)" in M4_CAP_REASON
 
 
-def test_the_serving_balance_is_a_50_dollar_backstop_not_the_cap() -> None:
-    # The user's decision of 2026-12-04 (spec §9 Q8): the serving account holds up to $50;
-    # the $35 cap and the guard's 32.5 stay the bounds on spend.
+def test_the_guard_is_29_50_and_leaves_room_for_both_smoke_caps() -> None:
+    # The user's answer of 2026-12-11 (spec §9 Q24): "$29.50, checked by C0 (Recommended)".
+    assert Decimal("29.50") == SERVING_GUARD_USD
+    # The serving sessions never need more of the cap than the cap less two smoke caps.
+    assert SERVING_GUARD_USD <= M4_CAP_USD - MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
+
+
+def test_the_guard_lies_between_the_70bs_wake_and_the_lost_manager_bound(tmp_path: Path) -> None:
+    """§6 "Lost manager", §9 Q24. Lower bound: after a passed 70B C0 (a balance of at least
+    the 70B's plan) the serving spend is at most $50 - plan, and the wake needs one
+    reservation (the listed price x `lease_ttl_s`, as `loom_poolmgr.spend.guard_allows`
+    counts it) on top. Upper bound: a create the manager starts at a month-to-date of at
+    most guard - reservation, then the reaper's tail at the price ceiling, billed by RunPod
+    0.5% above the count (C18's limit), stays within the $50 balance."""
+    path = tmp_path / "serving.yaml"
+    text = (REPO / "deploy" / "serving.m4-70b.yaml").read_text(encoding="utf-8")
+    path.write_text(text.replace("__LOOM_ELASTIC_IP__", "1.1.1.1"), encoding="utf-8")
+    registry = load_registry()
+    config = load_serving(path, registry=registry)
+    dep = build_deployments(config, registry, load_prices())["llama-3.3-70b-instruct-fp8"]
+    assert dep.listed_price_per_hr_micros == 8_780_000
+    lease = config.lifecycle.lease_ttl_s
+    reserve = Decimal(dep.listed_price_per_hr_micros) * lease / 3600  # $2.9267
+    plan_70b = m4.plan_verdict(
+        "70b", m4.run_order("70b"), [], M4Start(), T0, lease_ttl_s=lease
+    ).estimate_micros
+    assert plan_70b == usd_micros("23.87")
+    balance = usd_micros(SERVING_BALANCE_MAX_USD)
+    guard = usd_micros(SERVING_GUARD_USD)
+    lower = balance - plan_70b + reserve  # 26.13 + 2.9267 = 29.0567
+    assert lower <= guard
+    tail = step_need_micros(
+        [], 0, 0, create_per_hr_micros=usd_micros(PRICE_CEILING_USD_PER_H["70b"])
+    )
+    assert tail == usd_micros("23.10")
+    worst = guard - reserve + tail  # 29.50 + 20.1733 = 49.6733
+    assert worst * Decimal("1.005") <= balance
+    assert usd_micros("49.67") < worst < usd_micros("49.68")
+
+
+def test_the_cap_is_the_serving_balance_plus_the_bench_paid_smoke_caps() -> None:
+    # The user's decision of 2026-12-04 (spec §9 Q8): the serving account holds up to $50.
+    # The cap may be above it by the two FP8 smoke caps: the smoke runs count in
+    # M4-to-date, but the bench account pays them, so they never lower the serving balance.
+    # So the $50 balance plus $2.50 of smoke backs the $52.50 cap (§9 Q23's own source).
+    # C0's balance check is unchanged: at most $50 and at least the session's plan.
     assert Decimal("50") == SERVING_BALANCE_MAX_USD
-    assert SERVING_BALANCE_MAX_USD > M4_CAP_USD > MONTHLY_CAP_CEILING_USD
+    assert M4_CAP_USD == SERVING_BALANCE_MAX_USD + MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
+    assert SERVING_GUARD_USD < SERVING_BALANCE_MAX_USD
 
 
 def test_billed_micros_matches_the_managers_spend() -> None:
@@ -93,18 +146,18 @@ def test_m4_to_date_counts_rows_since_m4_start_plus_the_smoke() -> None:
 
 
 def test_open_cap_holds_out_a_smoke_cap_per_run_still_allowed() -> None:
-    assert open_cap_micros(0, smoke_runs_left=2) == 32_500_000  # before the first run
-    assert open_cap_micros(0, smoke_runs_left=1) == 33_750_000  # after a failed first run
-    assert open_cap_micros(0, smoke_runs_left=0) == 35_000_000
+    assert open_cap_micros(0, smoke_runs_left=2) == 50_000_000  # before the first run
+    assert open_cap_micros(0, smoke_runs_left=1) == 51_250_000  # after a failed first run
+    assert open_cap_micros(0, smoke_runs_left=0) == 52_500_000
     # §3's example: the 8B spent s8, the smoke passed at $0.93.
     s8 = 1_800_000
-    assert open_cap_micros(s8 + 930_000, smoke_runs_left=0) == 35_000_000 - s8 - 930_000
+    assert open_cap_micros(s8 + 930_000, smoke_runs_left=0) == 52_500_000 - s8 - 930_000
     # A retry: runs of $1.19 (failed) and $0.93. The 8B session ran under an open cap of
-    # $32.50, so both runs still fit in the $35 cap and the 70B keeps at least
-    # $32.50 − s8; with a single held-out cap the 8B could have spent up to $33.75 and the
-    # two runs would have crossed $35.
+    # $50.00, so both runs still fit in the $52.50 cap and the 70B keeps at least
+    # $50.00 − s8; with a single held-out cap the 8B could have spent up to $51.25 and the
+    # two runs would have crossed $52.50.
     to_date = s8 + 1_190_000 + 930_000
-    assert open_cap_micros(to_date, smoke_runs_left=0) >= 32_500_000 - s8
+    assert open_cap_micros(to_date, smoke_runs_left=0) >= 50_000_000 - s8
     two_runs = MAX_SMOKE_RUNS * usd_micros(FP8_SMOKE_CAP_USD)
     cap = usd_micros(M4_CAP_USD)
     assert open_cap_micros(0, smoke_runs_left=2) + two_runs == cap
@@ -130,8 +183,8 @@ def test_smoke_runs_left(runs: list[SmokeRun], passed: bool, left: int) -> None:
 
 def test_step_need_is_live_pods_for_the_step_plus_a_lease() -> None:
     live = [row("p", PRICE_70B, T0)]
-    # 600 s + 1200 s at $8.42/h = $4.21.
-    assert step_need_micros(live, 600, 1200) == 4_210_000
+    # 600 s + 1200 s at $9.24/h = $4.62.
+    assert step_need_micros(live, 600, 1200) == 4_620_000
     # A step that creates a pod adds it at the price ceiling, for at least the reaper's
     # tail (§6 "Lost manager": 2 h + two 15-minute runs, one of them failed): $1.16/h x
     # 2.5 h = $2.90.
@@ -145,27 +198,29 @@ def test_the_reaper_tail_matches_the_serving_reaper() -> None:
     """§6 "Lost manager": the reaper takes a pod with no lease once it is SERVING_MIN_AGE
     old, on a 15-minute schedule (reaper_serving.tf), and never retries a failed run (the
     next run is the retry). So the first run past 2 h, up to 2.25 h, and one failed run
-    more: 2.5 h. At the 70B's ceiling that is $21.05, which crosses $35 after more than
-    $13.95 of earlier spend."""
+    more: 2.5 h. At the 70B's ceiling ($9.24/h) that is $23.10, which crosses the $52.50
+    cap after more than $29.40 of earlier spend (before 2026-12-11, at $8.42/h and the $35
+    cap: $21.05 and $13.95)."""
     tf = (REPO / "infra" / "aws" / "platform" / "reaper_serving.tf").read_text()
     assert 'schedule_expression = "rate(15 minutes)"' in tf
     assert "maximum_retry_attempts = 0" in tf
     assert REAPER_SCHEDULE_S == 900
     assert REAPER_FAILED_RUNS_COVERED == 1
     assert REAPER_TAIL_S == 2.5 * 3600
-    assert step_need_micros([], 0, 0, create_per_hr_micros=PRICE_70B) == 21_050_000
-    assert usd_micros(M4_CAP_USD) - 21_050_000 == usd_micros("13.95")
+    assert step_need_micros([], 0, 0, create_per_hr_micros=PRICE_70B) == 23_100_000
+    assert usd_micros(M4_CAP_USD) - 23_100_000 == usd_micros("29.40")
 
 
 def test_require_budget_refuses_and_records(tmp_path: Path) -> None:
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0 - 10 * HOUR))
-    k.platform.rows.append(row("old", 20_000_000, T0 - 10 * HOUR, T0 - 9 * HOUR))
+    k.platform.rows.append(row("old", 37_500_000, T0 - 10 * HOUR, T0 - 9 * HOUR))
     k.platform.add_row("pod70", model="llama-3.3-70b-instruct-fp8", price=PRICE_70B, ready=True)
-    # Open cap 35 - 20 - 2 x 1.25 = $12.50; C10 (900 s) + 1200 s at $8.42/h = $4.91: fits.
+    # Open cap 52.50 - 37.50 - 2 x 1.25 = $12.50; C10 (900 s) + 1200 s at $9.24/h = $5.39:
+    # fits.
     ctx.require_budget("c10", 900)
     assert ctx.report.budget[-1]["ok"] is True
-    assert ctx.report.budget[-1]["need_usd"] == "4.9117"
-    # 5400 s + 1200 s = $15.44 > $12.50: refused before the step.
+    assert ctx.report.budget[-1]["need_usd"] == "5.3900"
+    # 5400 s + 1200 s = $16.94 > $12.50: refused before the step.
     with pytest.raises(SessionStop) as e:
         ctx.require_budget("long", 5400)
     assert e.value.reason == "budget"
@@ -175,9 +230,9 @@ def test_require_budget_refuses_and_records(tmp_path: Path) -> None:
 
 
 def test_the_ratio_price_70b_stops_near_the_spec_point(tmp_path: Path) -> None:
-    """§3: with the 70B up at $8.42/h the rule stops the run at cap − 1200 s x $8.42/h
-    less the step: at $35, the smoke recorded and one counted run still held out ($1.25,
-    §9 answer 21), about $30.94 M4-to-date for a 0 s step."""
+    """§3: with the 70B up at $9.24/h the rule stops the run at cap − 1200 s x $9.24/h
+    less the step: at $52.50, the smoke recorded and one counted run still held out ($1.25,
+    §9 answer 21), $52.50 - $1.25 - $3.08 = $48.17 M4-to-date for a 0 s step."""
     start = M4Start(
         started_at=T0 - 10 * HOUR,
         fp8_smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
@@ -185,7 +240,7 @@ def test_the_ratio_price_70b_stops_near_the_spec_point(tmp_path: Path) -> None:
     )
     ctx, k = make_ctx(tmp_path, phase="70b", start=start)
     k.platform.add_row("pod70", model="llama-3.3-70b-instruct-fp8", price=PRICE_70B, ready=True)
-    ok_spend = 35_000_000 - 930_000 - 1_250_000 - 2_806_667  # exactly fits
+    ok_spend = 52_500_000 - 930_000 - 1_250_000 - 3_080_000  # exactly fits
     k.platform.rows.append(row("old", ok_spend, T0 - 10 * HOUR, T0 - 9 * HOUR))
     ctx.require_budget("edge", 0)
     k.platform.rows[-1] = row("old", ok_spend + 1, T0 - 10 * HOUR, T0 - 9 * HOUR)
@@ -200,7 +255,7 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
     assert v8.session_s == 9420
     # Its box and a lease (10620 s) are longer than the reaper's tail (9000 s): $3.422.
     assert v8.estimate_micros == usd_micros("3.422")
-    assert v8.open_cap_micros == 32_500_000 and v8.smoke_runs_left == 2
+    assert v8.open_cap_micros == 50_000_000 and v8.smoke_runs_left == 2
     v70 = m4.plan_verdict(
         "70b",
         m4.run_order("70b"),
@@ -212,12 +267,12 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
     )
     assert v70.ok and v70.session_s == 8100
     # The 70B's box and a lease (9300 s) are above the reaper's tail (9000 s): 9300 s at
-    # $8.42/h, $21.7517.
-    assert v70.estimate_micros == usd_micros("21.751666666666")
+    # $9.24/h, $23.87.
+    assert v70.estimate_micros == usd_micros("23.87")
     # One counted run is still allowed (for a new 70B release, §9 answer 21): its $1.25
-    # stays held out, so the open cap is $35 - $0.93 - $1.25 = $32.82.
+    # stays held out, so the open cap is $52.50 - $0.93 - $1.25 = $50.32.
     assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 1
-    assert v70.open_cap_micros == 32_820_000
+    assert v70.open_cap_micros == 50_320_000
     # A retried smoke: both runs count in M4-to-date.
     retried = m4.plan_verdict(
         "70b",
@@ -228,7 +283,7 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
         lease_ttl_s=1200,
         smoke_runs=[SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.93"))],
     )
-    assert retried.to_date_micros == 2_120_000 and retried.open_cap_micros == 32_880_000
+    assert retried.to_date_micros == 2_120_000 and retried.open_cap_micros == 50_380_000
 
 
 def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
@@ -237,13 +292,14 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
         fp8_smoke_runs=[SmokeRun("r1", Decimal("1.19"))],
         fp8_smoke_passed=True,
     )
-    spent = [row("p", 20_000_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
+    spent = [row("p", 30_000_000, T0 - 5 * HOUR, T0 - 4 * HOUR)]
     v = m4.plan_verdict("70b", m4.run_order("70b"), spent, start, T0, lease_ttl_s=1200)
-    assert not v.ok  # 20 + 1.19 + 21.05 > 35
+    assert not v.ok  # 30 + 1.19 + 1.25 (one counted run still held out) + 23.87 > 52.50
     doc = v.to_json()
-    assert doc["ok"] is False and doc["cap_usd"] == "35"
+    assert doc["ok"] is False and doc["cap_usd"] == "52.50"
     # On the 70B the reaper's tail sets the floor: fewer steps still wake a pod, which a
-    # lost manager could take past $35 (§6 "Lost manager"), so they are refused too.
+    # lost manager could take past the cap (§6 "Lost manager"), so they are refused too
+    # (30 + 1.19 + 1.25 + 23.10 > 52.50).
     short = m4.select_items("70b", "c13,c14")
     assert not m4.plan_verdict("70b", short, spent, start, T0, lease_ttl_s=1200).ok
 
@@ -251,8 +307,8 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
 @pytest.mark.parametrize(
     ("phase", "full", "short", "edge_full", "edge_short"),
     [
-        ("8b", "3.422", "2.90", "29.078", "29.60"),
-        ("70b", "21.751666666666", "21.05", "11.068333", "11.77"),
+        ("8b", "3.422", "2.90", "46.578", "47.10"),
+        ("70b", "23.87", "23.10", "26.45", "27.22"),
     ],
 )
 def test_the_plan_is_the_box_or_the_reaper_tail(
@@ -261,10 +317,10 @@ def test_the_plan_is_the_box_or_the_reaper_tail(
     # §6 "Bounds": every session wakes a pod and counts at least the reaper's tail. Both
     # boxes and a lease (8B 10620 s, 70B 9300 s; §9 Q10's longer C10) are above the tail
     # (9000 s), so a full session costs more than a short one, which counts the tail. The
-    # open cap at the edge: the 8B's $32.50 less the estimate; before the 70B the smoke
+    # open cap at the edge: the 8B's $50.00 less the estimate; before the 70B the smoke
     # passed at $0.93 and one counted run is still allowed for a new release (§9 answer
-    # 21), so r is 1 and the pods' edge is $35 - $0.93 - $1.25 - the estimate ($11.0683
-    # for the full session, $11.77 for a short one).
+    # 21), so r is 1 and the pods' edge is $52.50 - $0.93 - $1.25 - the estimate ($26.45
+    # for the full session, $27.22 for a short one).
     smoke = [SmokeRun("r1", Decimal("0.93"))] if phase == "70b" else []
     start = M4Start(started_at=T0 - 5 * HOUR)
     for items, tail, edge in (
@@ -349,3 +405,29 @@ def test_with_runs_replaces_a_run_given_again() -> None:
     again = start.with_runs([SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.9"))])
     assert [r.run_id for r in again.fp8_smoke_runs] == ["r1", "r2"] and again.smoke_runs_left == 0
     assert start.fp8_smoke_runs == [SmokeRun("r1", Decimal("1.19"))]  # a copy
+
+
+@pytest.mark.parametrize(
+    ("phase", "model"), [("8b", "qwen3-8b"), ("70b", "llama-3.3-70b-instruct-fp8")]
+)
+def test_the_price_ceiling_is_the_listed_price_x_the_ratio_plus_disk(
+    phase: str, model: str, tmp_path: Path
+) -> None:
+    """§6: each ceiling is what the manager admits for that model's pod, rounded up to the
+    cent: bench/prices.yaml's listed price x the serving file's max_price_ratio, plus the
+    container disk's hourly price, both as the manager computes them (`build_deployments`).
+    A price row that moves alone fails here, so the driver never prices a pod below what
+    the guard lets through."""
+    path = tmp_path / "serving.yaml"
+    text = (REPO / "deploy" / f"serving.m4-{phase}.yaml").read_text(encoding="utf-8")
+    path.write_text(text.replace("__LOOM_ELASTIC_IP__", "1.1.1.1"), encoding="utf-8")
+    registry = load_registry()
+    config = load_serving(path, registry=registry)
+    dep = build_deployments(config, registry, load_prices())[model]
+    assert dep.listed_price_per_hr_micros is not None
+    ratio = Decimal(str(config.spend.max_price_ratio))
+    exact = Decimal(dep.listed_price_per_hr_micros) * ratio + dep.disk_per_hr_micros
+    rounded_up = math.ceil(exact / 10_000) * 10_000  # up to the cent
+    assert usd_micros(PRICE_CEILING_USD_PER_H[phase]) == rounded_up
+    # The probe is one pod of the 8B's serving file: the 8B's ceiling.
+    assert PRICE_CEILING_USD_PER_H["probe"] == PRICE_CEILING_USD_PER_H["8b"]
