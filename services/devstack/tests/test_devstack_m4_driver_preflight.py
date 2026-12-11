@@ -2135,7 +2135,7 @@ def test_a_run_from_another_commit_does_not_answer_the_box_releases_start(
     assert code == 3 and "FP8 smoke run s1 ran on commit cccccccccccc" in doc["refused"], doc
 
 
-def test_a_run_from_another_commit_stops_the_70b_c0_and_the_verdict_too(
+def test_a_run_from_another_commit_stops_the_70b_c0_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The review's full sequence: run 1 passed on C (answering the start allowed on A),

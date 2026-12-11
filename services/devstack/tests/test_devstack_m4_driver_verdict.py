@@ -280,6 +280,22 @@ def test_an_unanswered_smoke_start_or_a_run_after_a_pass_is_incomplete(tmp_path:
     assert code == 4 and any("after run smoke-1 passed" in p for p in doc["incomplete"]), doc
 
 
+def test_a_smoke_run_on_another_commit_than_its_allowed_start_is_incomplete(
+    tmp_path: Path,
+) -> None:
+    # The review of 9d6cca0: the check allowed a start on the box's release, and the run
+    # that answered it ran on another commit. A later pass on the release does not help.
+    d = box(tmp_path)
+    start = M4Start.load(d / START_FILE)
+    other = SmokeRun("smoke-c", Decimal("0.93"), commit="c" * 40, passed=True, started_at=NOW)
+    start.with_runs([other]).with_pending(
+        SmokePending(RELEASE, NOW - dt.timedelta(minutes=1))
+    ).save(d / START_FILE)
+    doc, code = verdict(d)
+    assert code == 4, doc
+    assert any("smoke-c ran on commit cccccccccccc" in p for p in doc["incomplete"]), doc
+
+
 def test_cmd_verdict_writes_its_report(tmp_path: Path) -> None:
     d = box(tmp_path)
     args = m4.parser().parse_args(
