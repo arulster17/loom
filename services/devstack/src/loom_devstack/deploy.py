@@ -157,8 +157,13 @@ S3_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 AWS_KEY_ID = re.compile(r"^[A-Z0-9]{16,128}$")
 # M4's driver (docs/phase1-m4-spec.md §7): its subcommands and phases, as `--driver m4` reads
 # the words after `--`.
-M4_COMMANDS = ("plan", "rehearse", "run", "teardown-money", "teardown", "verdict", "c18-look")
+M4_COMMANDS = (
+    "plan", "rehearse", "run", "teardown-money", "teardown", "verdict", "c18-look", "probe",
+)  # fmt: skip
 M4_PHASES = ("8b", "70b")
+# `probe` (loom_devstack.m4_probe): one 8B pod, a diagnostic run with no verdict, in serving
+# mode m4-8b only; its report is `m4-probe-<UTC>.json`, never a session's.
+M4_PROBE_MODE = "m4-8b"
 # `c18-look --phase P` (C18's later console look, spec §4 C18, §9 Q16 and Q17): the report
 # it completes, the teardown's too; `--kind late` (M4's late re-read) the teardown's only.
 M4_LOOK_PHASES = ("8b", "70b", "teardown")
@@ -2718,14 +2723,18 @@ class M4Args:
         self.only = only
         self.kind = kind
 
-    def report(self) -> str:
+    def report(self, now: dt.datetime | None = None) -> str:
         """The report's file name (docs/phase1-m4-spec.md §7): `run --phase P` writes
         `m4-P.json`, `plan --phase P` `m4-plan-P.json`, `rehearse`, `teardown` and
         `verdict` `m4-<command>.json`; an `--only` run adds `-only-<items>`, so a partial
         rerun never lands on the full session's report. `c18-look --phase P` writes the
         record of one look, `m4-c18-look-P.json` (`m4-c18-look-teardown-late.json` for
         `--kind late`; it rewrites `m4-P.json` itself, which is therefore never moved
-        aside). `teardown-money` writes `m4-teardown-money.json`."""
+        aside). `teardown-money` writes `m4-teardown-money.json`. `probe` writes
+        `m4-probe-<UTC>.json` (`now`, default the current time), a new name each run."""
+        if self.command == "probe":
+            when = now or dt.datetime.now(dt.timezone.utc)  # noqa: UP017 (the box's 3.9)
+            return f"m4-probe-{when.strftime('%Y%m%dT%H%M%SZ')}.json"
         if self.command == "run":
             stem = f"m4-{self.phase}"
         elif self.command == "plan":
@@ -2800,6 +2809,14 @@ def m4_args(extra: Sequence[str]) -> M4Args:
         bad = [s for s in items if not M4_ITEM.match(s)]
         if bad or not items:
             raise Refused(f"--only takes item names such as c1,c19 after --, not {only!r}")
+    if command == "probe":
+        # The 8B only (its serving mode decides): no --phase, no --only, no --kind.
+        if phase is not None or items is not None or kind is not None:
+            raise Refused(
+                "probe takes no --phase, --only or --kind after -- (it runs the 8B, in serving"
+                " mode m4-8b; skip its steps with --skip-*)"
+            )
+        return M4Args(command, None, None)
     if command in ("run", "plan"):
         if phase not in M4_PHASES:
             raise Refused(f"{command} needs --phase {'|'.join(M4_PHASES)} after --")
@@ -2824,8 +2841,16 @@ def m4_mode_refusal(command: str, phase: str | None, mode: str | None) -> str | 
     """Why `loom-deploy acceptance --driver m4` refuses `command` in serving mode `mode`
     (None: it runs). `rehearse` only in m3 (the mock backend, free), `run --phase P` only in
     m4-P, `teardown-money` only in an M4 mode (C18's money step reads the balance with the
-    manager's RunPod key, which only the M4 modes hold; spec §9 Q17); `plan`, `teardown`,
-    `verdict` and `c18-look` in any mode (the teardown checks the mode m3 itself)."""
+    manager's RunPod key, which only the M4 modes hold; spec §9 Q17); `probe` only in
+    m4-8b (`M4_PROBE_MODE`: one 8B pod); `plan`, `teardown`, `verdict` and `c18-look` in
+    any mode (the teardown checks the mode m3 itself)."""
+    if command == "probe":
+        if mode == M4_PROBE_MODE:
+            return None
+        return (
+            f"loom-m4-acceptance probe runs in the serving mode {M4_PROBE_MODE}, the box runs"
+            f" {mode}: apply --serving {M4_PROBE_MODE} first"
+        )
     if command == "teardown-money":
         modes = tuple(f"m4-{p}" for p in M4_PHASES)
         if mode in modes:
@@ -2911,7 +2936,8 @@ def cmd_acceptance_m4(extra: list[str]) -> int:
     name is moved aside first (`move_aside`). Refused (exit 2) while another driver's
     container runs, and for a phase the serving mode does not serve (`m4_mode_refusal`:
     `rehearse` only in mode m3, `run --phase P` only in mode m4-P, `teardown-money` only in
-    an M4 mode; `plan`, `teardown`, `verdict` and `c18-look` in any mode). Exits with the
+    an M4 mode, `probe` only in mode m4-8b; `plan`, `teardown`, `verdict` and `c18-look` in
+    any mode). Exits with the
     driver's exit code (1: an item failed or a stop; 3: its plan refused; 4: incomplete, an
     item NOT RUN, PENDING or missing, which never passes; `teardown` in mode m4 exits 1 by
     design), 1 when it did not start or its code cannot be read."""

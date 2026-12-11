@@ -789,7 +789,8 @@ print(json.dumps({"ms": ms, "errors": errors}))
 """
 
 # The pod's /metrics through its proxy (§4 C4's path) with the manager's client
-# certificate; only the engine's TTFT and end-to-end histograms are printed.
+# certificate; only the engine's TTFT and end-to-end histograms are printed (C10), or the
+# histograms the data's `keep` names (`loom-m4-acceptance probe` only: `ENGINE_KEEP_KEY`).
 ENGINE_METRICS_SRC = """\
 from __future__ import annotations
 
@@ -811,9 +812,17 @@ with httpx.Client(verify=ctx, timeout=20, trust_env=False) as http:
     )
 if r.status_code != 200:
     raise SystemExit(f"metrics: HTTP {r.status_code}")
-keep = ("vllm:time_to_first_token_seconds", "vllm:e2e_request_latency_seconds")
+keep = tuple(
+    d.get("keep") or ("vllm:time_to_first_token_seconds", "vllm:e2e_request_latency_seconds")
+)
 print("\\n".join(line for line in r.text.splitlines() if line.startswith(keep)))
 """
+# `loom-m4-acceptance probe` (m4_probe) only, never C10: `ctx.shared[ENGINE_KEEP_KEY]` (a
+# list of metric names) widens the engine page each window reads, and
+# `ctx.shared[ENGINE_PAGES_KEY]` (a list) receives each repetition's two pages. C10 sets
+# neither, so its pages, records and rules are as before.
+ENGINE_KEEP_KEY = "probe_engine_keep"
+ENGINE_PAGES_KEY = "probe_engine_pages"
 
 # C19: the pod's server certificate (issuer, serial, notBefore) next to the CA the manager
 # signs with and the CAs it trusts, over mTLS with the manager's client certificate.
@@ -894,12 +903,26 @@ def _last_json(out: str) -> dict[str, Any]:
 
 
 def engine_metrics(ctx: SessionCtx, rep: dict[str, Any]) -> str:
-    return ctx.poolmgr.script(
-        ENGINE_METRICS_SRC,
-        "engine-metrics",
-        data={"url": rep["url"], "server_name": rep["server_name"], "token": rep["token"]},
-        timeout=60,
-    )
+    data = {"url": rep["url"], "server_name": rep["server_name"], "token": rep["token"]}
+    keep = ctx.shared.get(ENGINE_KEEP_KEY)
+    if keep:  # the probe only (C10 never sets it)
+        data["keep"] = list(keep)
+    return ctx.poolmgr.script(ENGINE_METRICS_SRC, "engine-metrics", data=data, timeout=60)
+
+
+def keep_engine_pages(ctx: SessionCtx, path: str, rp: RepPlan, obs: Observation) -> None:
+    """The probe only: a repetition's engine pages at its window's start and end, into
+    `ctx.shared[ENGINE_PAGES_KEY]` when the probe set it to a list (C10 never does)."""
+    sink = ctx.shared.get(ENGINE_PAGES_KEY)
+    if isinstance(sink, list):
+        sink.append(
+            {
+                "path": path,
+                "rep": rp.rep,
+                "start": obs.start.get("engine"),
+                "end": obs.end.get("engine"),
+            }
+        )
 
 
 def pod_cert(ctx: SessionCtx, pod: PodRow) -> dict[str, Any]:
@@ -1750,6 +1773,7 @@ def gateway_rep(
     run_id = new_run_id()
     data = {"base_url": load_url(ctx), "api_key": key, **plan_data(ctx, rp, gpus, start_at)}
     status, payload, obs = run_generator(ctx, rp, rep, data, run_id, "gateway")
+    keep_engine_pages(ctx, "gateway", rp, obs)
     parsed, why = _parsed(status, payload)
     if parsed is None or parsed.get("stopped") or "summary" not in parsed:
         why = why if parsed is None else "the repetition was stopped or incomplete"
@@ -1855,6 +1879,7 @@ def direct_rep(
         **plan_data(ctx, rp, gpus, start_at),
     }
     status, payload, obs = run_direct(ctx, rp, rep, data, run_id)
+    keep_engine_pages(ctx, "direct", rp, obs)
     parsed, why = _parsed(status, payload)
     if parsed is None or parsed.get("stopped") or "summary" not in parsed:
         why = why if parsed is None else "the direct repetition was stopped or incomplete"
