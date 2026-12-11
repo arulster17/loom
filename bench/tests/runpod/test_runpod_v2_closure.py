@@ -25,19 +25,26 @@ from typing import Any
 import boto3
 import httpx
 import pytest
+from sqlalchemy import select
 
+from loom_bench.budget import BudgetGuard
 from loom_bench.experiment import RunpodProviderSpec
 from loom_bench.money import cost_for_seconds
-from loom_bench.provenance import PriceBasis, Provenance, to_jsonable
+from loom_bench.prices import PriceBook
+from loom_bench.provenance import GitInfo, PriceBasis, Provenance, to_jsonable
 from loom_bench.providers.aws_ssm import render_script
 from loom_bench.providers.runpod import (
     CREATE_ANSWER_KEYS,
     TEMPLATE_DIR,
     VOLUME_EXCLUDED,
     PodMisplaced,
+    PodRefused,
 )
 from loom_bench.providers.runpod_api import RunpodApiError
 from loom_bench.records import Market
+from loom_bench.store import repo
+from loom_bench.store.db import session_scope, upgrade
+from loom_bench.store.models import BenchSpend
 
 from .conftest import BUCKET, REGION
 from .fakes import FakePodExec, FakeRunpod, ok, placement_stdout, rest_path
@@ -343,6 +350,23 @@ async def test_a_placement_that_cannot_be_read_is_never_inside_the_list(
     assert misplaced["data_center"] is None and misplaced["source"] == "pod_side"
 
 
+async def test_a_misplacement_whose_terminate_fails_is_still_recorded(fake, s3, tmp_path) -> None:
+    ssh = FakePodExec({"read_placement": lambda t, s: ok(placement_stdout("US-TX-3"))})
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    fake.rest_delete_status = 500
+    p.take_events()
+    with pytest.raises(Exception, match="500"):
+        await p.start_engine(host, vllm_launch(), warm=False)
+    events = p.take_events()
+    assert len(kinds(events, "pod_terminate_failed")) == 1
+    (refused,) = kinds(events, "pod_refused")
+    assert (refused["terminated"], refused["reason"]) == (False, "misplaced")
+    (misplaced,) = kinds(events, "pod_misplaced")
+    assert (misplaced["pod"], misplaced["data_center"]) == (host.host_id, "US-TX-3")
+
+
 @pytest.mark.parametrize(
     ("spec", "dc"),
     [(RunpodProviderSpec(kind="runpod"), None), (PINNED, "EUR-IS-2")],
@@ -484,6 +508,105 @@ async def test_each_refusal_at_create_records_its_money_once(
     assert (refused["lived_s"], refused["hourly_micros"]) == (12.0, rate)
     assert refused["accrued_micros"] == cost_for_seconds(rate, 12) > 0
     assert refused["accrued_by"] == "refusal"
+
+
+def priced_only_by_the_get(fake: FakeRunpod, usd: float) -> None:
+    """The create answer has no `cost`; the follow-up GET of the pod reads `usd`."""
+
+    def edit(answer: dict[str, Any]) -> dict[str, Any]:
+        fake.pods[answer["id"]]["cost"] = usd
+        answer.pop("cost", None)
+        return answer
+
+    fake.edit_create_answer = edit
+
+
+def one_refusal_spent(tmp_path: Path, refused: dict[str, Any], clock: Any) -> list[BenchSpend]:
+    """The bench_spend rows a `pod_refused` event makes, as the runner adds it."""
+    db = f"sqlite:///{tmp_path / 'loom.db'}"
+    upgrade(db)
+    with session_scope(db) as s:
+        exp_id = repo.create_experiment(
+            s,
+            name="runpod",
+            spec={"provider": {"kind": "runpod"}},
+            git=GitInfo(),
+            budget_micros=None,
+        ).id
+    guard = BudgetGuard(
+        db_url=db,
+        experiment_id=exp_id,
+        cap_micros=100_000_000,
+        overall_cap_micros=150_000_000,
+        carried_over_micros=0,
+        billable=True,
+        interval_s=1.0,
+        clock=clock,
+    )
+    guard.add_refused({k: v for k, v in refused.items() if k != "kind"})
+    with session_scope(db) as s:
+        rows = list(s.scalars(select(BenchSpend).where(BenchSpend.experiment_id == exp_id)))
+        s.expunge_all()
+        return rows
+
+
+async def test_a_price_read_by_the_get_is_the_price_the_refusal_accrues(fake, s3, tmp_path) -> None:
+    # The create answer has no cost; the follow-up GET reads 9.99 $/h, above the price
+    # guard. The pod is accrued at the price that was judged (9.99), not at prices.yaml's.
+    fake.check_responses = False
+    t = FakeTime()
+    lives_12_s(fake, t)
+    priced_only_by_the_get(fake, 9.99)
+    p = provider(
+        fake, s3, tmp_path, clock=t.clock, sleep=t.sleep, settings=settings(capacity_wait_s=0)
+    )
+    with pytest.raises(PodRefused, match=r"above prices\.yaml"):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1  # exactly one create
+    assert fake.pods == {}
+    events = p.take_events()
+    (created,) = kinds(events, "pod_create_answer")
+    assert "cost" not in created["answer"]  # F1: the answer stays as RunPod sent it
+    (refused,) = kinds(events, "pod_refused")
+    rate = host_rate(p, 9.99)
+    assert rate > host_rate(p, 0)  # 9.99 $/h is above the listed price
+    assert (refused["stage"], refused["reason"], refused["read_cost"]) == (
+        "create",
+        "price_above_ratio",
+        9.99,
+    )
+    assert (refused["lived_s"], refused["hourly_micros"]) == (12.0, rate)
+    assert refused["accrued_micros"] == cost_for_seconds(rate, 12) > 0
+    (row,) = one_refusal_spent(tmp_path, refused, t.clock)
+    assert (row.resource_id, row.amount_micros) == (refused["pod"], refused["accrued_micros"])
+    assert row.basis["hourly_micros"] == rate
+
+
+async def test_a_pod_whose_host_cannot_be_built_is_terminated_and_accrued(
+    fake, s3, tmp_path, monkeypatch
+) -> None:
+    # The pod passed every check, then building its host failed: it exists and bills,
+    # so it is terminated and accrued like a refused pod, never left running.
+    def no_storage_price(*args: Any, **kwargs: Any) -> Any:
+        raise KeyError("no storage price")
+
+    monkeypatch.setattr(PriceBook, "with_storage", no_storage_price)
+    t = FakeTime()
+    lives_12_s(fake, t)
+    p = provider(
+        fake, s3, tmp_path, clock=t.clock, sleep=t.sleep, settings=settings(capacity_wait_s=0)
+    )
+    with pytest.raises(KeyError, match="no storage price"):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1 and fake.pods == {}
+    events = p.take_events()
+    (terminated,) = kinds(events, "pod_terminated")
+    assert terminated["reason"] == "refused at create"
+    (refused,) = kinds(events, "pod_refused")
+    rate = host_rate(p, 1.09)
+    assert (refused["stage"], refused["reason"], refused["terminated"]) == ("create", "error", True)
+    assert (refused["lived_s"], refused["hourly_micros"]) == (12.0, rate)
+    assert refused["accrued_micros"] == cost_for_seconds(rate, 12) > 0
 
 
 async def test_a_persistent_volume_refusal_names_the_volume(fake, s3, tmp_path) -> None:

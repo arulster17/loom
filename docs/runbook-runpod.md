@@ -816,7 +816,9 @@ case (the pod living to its 45 min TTL) at about $0.83, both planner estimates. 
 from the operator's Linux machine (the operator EC2, CLAUDE.md "No WSL or Docker"), on a
 commit that holds PR #145's code, with a clean tree, like every smoke. The owner's words
 ask for this run; the operator still confirms the go and the cap before it spends
-(CLAUDE.md, "Spending money: ask first").
+(CLAUDE.md, "Spending money: ask first"). This run of `runpod-smoke-lab-terms`
+(`max_spend` $1.00) is outside the $6.00 Lab-terms approval in the spec's header, so its
+$1.00 cap is asked of the owner on its own before the run.
 
 ```sh
 git status --porcelain          # must print nothing

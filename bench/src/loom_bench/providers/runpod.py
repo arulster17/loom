@@ -371,7 +371,9 @@ def _answer_mismatch(pod: Mapping[str, Any], body: Mapping[str, Any]) -> str | N
 
 def _refused_rate(cost: Any, listed: Micros, disk: Micros) -> Micros:
     """The rate a refused pod is accrued at: the one a host on it would have had (the
-    larger of its API `cost` and prices.yaml, plus its container disk; `_provision`)."""
+    larger of its API `cost` and prices.yaml, plus its container disk; `_provision`).
+    `cost` is the price that was judged: the create answer's, or, when the answer had
+    no positive one, the follow-up GET's (`read_cost`)."""
     api = _positive_cost(cost)
     return max(usd_to_micros(api) if api is not None else 0, listed) + disk
 
@@ -403,7 +405,8 @@ class PodRefused(RuntimeError):
     `no_price`, `price_above_ratio`, `per_gpu_price`, `misplaced`,
     `placement_unknown` or `create_failed` (a pod a failed create made anyway, found by
     its name). `facts` are extra fields for the record (the volume, the datacenter, the
-    create's HTTP status, and `excludes`: what the money estimate leaves out)."""
+    create's HTTP status, `read_cost`: the price the follow-up GET read when the create
+    answer had none, and `excludes`: what the money estimate leaves out)."""
 
     def __init__(self, message: str, *, pod_id: str, reason: str, **facts: Any) -> None:
         super().__init__(message)
@@ -833,12 +836,35 @@ class RunpodProvider:
         answer = _create_answer(pod)
         log.info("RunPod create answer for %s: %s", pod_id, answer)
         self._event("pod_create_answer", pod=pod_id, answer=answer)
+        # The API price judged for this pod: the create answer's, else the follow-up GET's.
+        judged: Any = answer.get("cost")
         try:
             observed, cost, pod = self._check_created(req, body, pod, listed, data_centers)
+            judged = cost
+            # Building the host below can still fail (a bug, a price missing for the
+            # disk): the pod exists and bills, so it is terminated and accrued as well.
+            return self._host(
+                req,
+                body,
+                pod,
+                pod_id=pod_id,
+                name=name,
+                answer=answer,
+                launched_at=now,
+                ttl_at=ttl_at,
+                created_s=created_s,
+                observed=observed,
+                cost=cost,
+                listed=listed,
+                disk=disk,
+            )
         except BaseException as e:
             misplaced = isinstance(e, PodMisplaced)
-            # The rate a host on this pod would have accrued at (`instance + disk` below).
-            rate = _refused_rate(answer.get("cost"), listed, disk)
+            if isinstance(e, PodRefused) and _positive_cost(judged) is None:
+                judged = e.facts.get("read_cost")
+            # The rate a host on this pod would have accrued at (`_host`'s `instance +
+            # disk`): the larger of the price judged and prices.yaml, plus the disk.
+            rate = _refused_rate(judged, listed, disk)
             terminated = False
             try:
                 self._terminate(
@@ -863,6 +889,27 @@ class RunpodProvider:
                     terminated=terminated,
                 )
             raise
+
+    def _host(
+        self,
+        req: HostRequest,
+        body: Mapping[str, Any],
+        pod: Mapping[str, Any],
+        *,
+        pod_id: str,
+        name: str,
+        answer: dict[str, Any],
+        launched_at: datetime,
+        ttl_at: datetime,
+        created_s: float,
+        observed: Micros,
+        cost: Any,
+        listed: Micros,
+        disk: Micros,
+    ) -> Host:
+        """The host on a created pod that passed `_check_created`."""
+        region = self.spec.cloud_type
+        now = launched_at
         data_center = _data_center(pod)
         as_run = self.prices.with_storage(
             "runpod", region, Fraction(observed), req.disk_gb, allow_unverified=True
@@ -917,7 +964,8 @@ class RunpodProvider:
         it, and records and accrues it, `_refused`):
         - the answer's gpu.id, gpu.count or cloud differ from the request (D5);
         - no positive `cost` in the answer nor in one follow-up GET, or that GET fails
-          (D10: the price guard would be off);
+          (D10: the price guard would be off); a later refusal of a pod priced by that GET
+          carries the GET's cost in its facts (`read_cost`);
         - the price is above prices.yaml x `max_price_ratio`;
         - the answer's `mounts.persistent` names a volume: Loom asks for none, and it would
           bill apart from `cost` (D5; docs/runpod-v2-migration-spec.md §9 step 7, "stop
@@ -968,6 +1016,29 @@ class RunpodProvider:
                     pod_id=pod_id,
                     reason="no_price",
                 )
+            try:
+                return self._check_priced(req, body, pod, listed, data_centers, cost)
+            except PodRefused as e:
+                # The price judged came from the GET, not the create answer (which stays
+                # as RunPod sent it, F1): the refusal carries it, so the pod is accrued
+                # at the price that was judged (`_provision`, `_refused_rate`).
+                e.facts["read_cost"] = cost
+                raise
+        return self._check_priced(req, body, pod, listed, data_centers, cost)
+
+    def _check_priced(
+        self,
+        req: HostRequest,
+        body: Mapping[str, Any],
+        pod: dict[str, Any],
+        listed: Micros,
+        data_centers: Sequence[str] | None,
+        cost: Any,
+    ) -> tuple[Micros, Any, dict[str, Any]]:
+        """`_check_created`'s checks once the pod has a positive `cost` (from the create
+        answer, or from the follow-up GET): the price guard, the per-GPU price, and the
+        placement."""
+        pod_id = str(pod["id"])
         observed = usd_to_micros(cost)
         if Fraction(observed) > Fraction(listed) * Fraction(self.settings.max_price_ratio):
             raise PodRefused(
@@ -1170,10 +1241,12 @@ class RunpodProvider:
             f"{host.host_id} {why}; terminated", pod_id=host.host_id, data_center=data_center
         )
         terminated = False
+        answer = host.info.get("create_answer")
         try:
             await asyncio.to_thread(self._terminate, host.host_id, reason)
             terminated = True
         finally:
+            # Both records, even when the terminate raised.
             # A host already: its own spend rows count it until its teardown.
             self._refused(
                 host.host_id,
@@ -1183,14 +1256,13 @@ class RunpodProvider:
                 hourly_micros=host.hourly_micros,
                 terminated=terminated,
             )
-        answer = host.info.get("create_answer")
-        self._misplaced(
-            host.host_id,
-            data_center=data_center,
-            source=source,
-            launched_at=host.launched_at,
-            cost=answer.get("cost") if isinstance(answer, Mapping) else None,
-        )
+            self._misplaced(
+                host.host_id,
+                data_center=data_center,
+                source=source,
+                launched_at=host.launched_at,
+                cost=answer.get("cost") if isinstance(answer, Mapping) else None,
+            )
         raise error
 
     async def _check_placement_in_pod(self, host: Host) -> str:
