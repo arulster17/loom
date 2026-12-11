@@ -82,9 +82,10 @@
 # - budget: max_spend 2.00 USD; TTL 90 min. `bench plan` (prices.yaml 1.09 USD/h plus the
 #   80 GB disk) puts the pod at about 31 min, an estimate of about 0.57 USD; the worst
 #   case, the pod living to its TTL, is about 1.65 USD, under the cap. Both are estimates
-#   from the planner's step times, not measurements; the test checks them against the
-#   planner. The pod deletes itself at its TTL if the runner dies (its watchdog), and the
-#   bench reaper and `bench reap` back that up.
+#   from the planner's step times, not measurements. The test checks that the plan is
+#   accepted, that its worst case stays under the cap and that the planned pod time is
+#   under half the TTL. The pod deletes itself at its TTL if the runner dies (its
+#   watchdog), and the bench reaper and `bench reap` back that up.
 name: qwen3-8b-lab-terms-runpod
 description: The Lab's 8B row (7a8237d0 bf16, chat-sharegpt at 2.213 req/s, 3 reps) again on one fresh RunPod 1x L40S in US-TX-4, on the Lab's terms.
 model: qwen3-8b
