@@ -27,6 +27,10 @@ locals {
   s3_versioning_blocks = regexall(format(local.block_re, "resource", "\"aws_s3_bucket_versioning\"\\s+\"[^\"]+\""), local.all)
 
   healthcheck_tf = lookup(local.files, "healthcheck.tf", "")
+
+  # terraform.tfvars.example: the documented plan figures (the live terraform.tfvars is
+  # gitignored).
+  tfvars_example = file("${local.stack_dir}/terraform.tfvars.example")
 }
 
 output "tf_files" {
@@ -70,4 +74,9 @@ output "s3_versioning_enabled_buckets" {
 
 output "healthcheck_tf_declares_health_check" {
   value = length(regexall("(?m)^resource\\s+\"aws_route53_health_check\"\\s+\"", local.healthcheck_tf)) > 0
+}
+
+# The number of every `budget_usd = <number>` line in terraform.tfvars.example, as a string.
+output "tfvars_example_budget_usd" {
+  value = flatten(regexall("(?m)^budget_usd\\s*=\\s*([0-9.]+)\\s*$", local.tfvars_example))
 }

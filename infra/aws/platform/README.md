@@ -12,7 +12,7 @@ its local state.
 | File | Resources |
 |---|---|
 | `network.tf` | VPC `10.42.0.0/16`, one public subnet (the box), two private subnets (RDS), internet gateway, route tables, security groups (box: 80/443 in; RDS: 5432 from the box only). No NAT gateway |
-| `ec2.tf`, `user_data.sh.tftpl`, `dlm.tf` | `t4g.medium` Amazon Linux 2023 arm64 box (IMDSv2, hop limit 1, no key pair, SSM only), 30 GB root and a separate 20 GB data volume at `/var/lib/loom` (`prevent_destroy`), Elastic IP, log groups `/loom/platform` and `/loom/platform/prometheus`, daily snapshots of the data volume (7 kept) |
+| `ec2.tf`, `user_data.sh.tftpl`, `dlm.tf` | `c8g.large` Amazon Linux 2023 arm64 box (`t4g.medium` until 2026-12-10) (IMDSv2, hop limit 1, no key pair, SSM only), 30 GB root and a separate 20 GB data volume at `/var/lib/loom` (`prevent_destroy`), Elastic IP, log groups `/loom/platform` and `/loom/platform/prometheus`, daily snapshots of the data volume (7 kept) |
 | `rds.tf` | PostgreSQL 16 `db.t4g.micro`, 20 GB gp3, encrypted, single AZ, 7-day backups, `rds.force_ssl = 1`, TCP keepalives, master user `loom_owner` with an RDS-managed secret (its resource policy is in `secrets.tf`) |
 | `secrets.tf` | Fourteen secret containers under `loom/platform/` (no values, ever; M4 added `poolmgr-runpod-key`, `poolmgr-ssh`, `poolmgr-lease-writer`) with resource policies that deny `secretsmanager:GetSecretValue` to every principal except the secret's one reader role (the instance role, or the serving reaper role for `serving-runpod-key`) and allow that role; the same kind of policy on the RDS-managed master secret (`rds_master`, reader: the instance role), which governs `GetSecretValue` only, so RDS's own management and rotation (its service-linked role, which has no `GetSecretValue`) are unchanged |
 | `iam.tf` | Instance role, GitHub OIDC role for `images.yml`, serving reaper role, SES SMTP user `loom-ses-smtp` (spec §5.6 lists every grant), and (M4) the lease writer `loom-poolmgr-lease-writer` |
@@ -21,7 +21,7 @@ its local state.
 | `dns.tf`, `ses.tf` | A records (apex, `api`, `hooks`), CAA, SES Easy DKIM, custom MAIL FROM (MX and SPF), DMARC; SES identity and configuration set |
 | `reaper_serving.tf` | `loom-serving-runpod-reaper` Lambda (by default dry run and schedule **disabled**; M4 turns both live, see "M4") |
 | `alarms.tf`, `healthcheck.tf` | SNS topic `loom-platform-alerts` and every §5.3 alarm; the Route 53 health check on `hooks.<domain>` and alarm H3 (created through the `aws.us_east_1` provider) |
-| `budget.tf` | Monthly AWS budget, mail at 50%, 80%, 100% actual and 100% forecast |
+| `budget.tf` | Monthly AWS budget for the whole account (no cost filter), mail at 50%, 80%, 100% actual and 100% forecast |
 | `site.tf` | SSM parameter `/loom/platform/site` (domain, product name and the keys `loom-deploy` reads; M4 added `elastic_ip` and `lease_bucket`) |
 
 ## Variables
@@ -33,11 +33,11 @@ its local state.
 | `releases_bucket` | none | Name of the releases bucket (S3 names are global) |
 | `ops_email` | none | Alarm and budget mail; confirm the SNS subscription |
 | `site_email` | `null` (= `ops_email`) | The site parameter's `ops_email` key: Caddy's TLS contact and the acceptance run's admin sign-in address (SES sandbox: must be a verified recipient). Set it to keep those on one address while alarm and budget mail moves to another `ops_email` |
-| `budget_usd` | none | Monthly budget in USD (the plan: 75) |
+| `budget_usd` | none | Monthly budget in USD (the plan: 108 with the `c8g.large` box, 75 before; how it is worked out: `docs/phase1-m3-spec.md` §14) |
 | `route53_zone_id` | `null` | When set, Terraform writes the DNS records; when `null`, they are the `dns_records` output |
 | `serving_reaper_enabled` | `false` | Turns on the reaper's schedule and the P1 alarms' actions (M4) |
 | `serving_reaper_dry_run` | `true` | The reaper's `LOOM_RUNPOD_REAPER_DRY_RUN`; `false` lets it terminate pods (M4) |
-| `instance_type` | `t4g.medium` | Graviton only: the images are arm64 |
+| `instance_type` | `c8g.large` | Graviton only: the images are arm64. `t4g.medium` until 2026-12-10 (`docs/phase1-m3-spec.md` §14, §15 D3) |
 | `db_deletion_protection` | `true` | Set `false` and apply before `terraform destroy` |
 | `create_github_oidc_provider` | `true` | Set `false` when the account already has the GitHub OIDC provider |
 | `region` | `us-east-1` | Must be `us-east-1` (a precondition on the health check fails the plan otherwise) |
