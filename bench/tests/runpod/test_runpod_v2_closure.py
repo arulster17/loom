@@ -409,3 +409,124 @@ def test_read_placement_fails_when_the_environ_cannot_be_read(tmp_path) -> None:
     )
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert out.returncode != 0 and "loom-placement-done" not in out.stdout
+
+
+# --- refused pods: recorded with their money (the owner, 2026-12-11) -----------------------
+#
+# "Yes, count refused pods' money in the bench's spend." A pod refused at create never
+# becomes a host, so its `pod_refused` event carries `accrued_micros`, which the runner
+# adds to the bench's spend. It is priced as a host on that pod would be accrued: the
+# larger of the API cost and prices.yaml, plus the container disk, times its life.
+
+
+def host_rate(p: Any, api_usd_per_h: float) -> int:
+    listed = p.prices.instance_price(
+        "runpod", "secure", "l40s-x1", Market.ON_DEMAND, allow_unverified=True
+    ).per_hour
+    return max(round(api_usd_per_h * 1_000_000), listed) + p._disk_micros(80)
+
+
+def lives_12_s(fake: FakeRunpod, t: FakeTime) -> None:
+    delete = fake._delete_pod
+
+    def delete_after_12_s(pod_id: str) -> Any:
+        t.now += timedelta(seconds=12)
+        return delete(pod_id)
+
+    fake._delete_pod = delete_after_12_s  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    ("edit", "spec", "reason", "api"),
+    [
+        (
+            {"mounts": {"persistent": {"size": 20, "mountPath": "/workspace"}}},
+            None,
+            "persistent_volume",
+            1.09,
+        ),
+        ({"dataCenterId": "US-TX-3"}, PINNED, "misplaced", 1.09),
+        ({"cost": 9.99}, None, "price_above_ratio", 9.99),
+        ({"cloud": "COMMUNITY"}, None, "not_asked_for", 1.09),
+    ],
+    ids=["persistent-volume", "misplaced", "price-guard", "not-asked-for"],
+)
+async def test_each_refusal_at_create_records_its_money_once(
+    fake, s3, tmp_path, edit, spec, reason, api
+) -> None:
+    fake.check_responses = False
+    t = FakeTime()
+    lives_12_s(fake, t)
+    capture_answers(fake, edit)
+    p = provider(
+        fake,
+        s3,
+        tmp_path,
+        spec=spec,
+        clock=t.clock,
+        sleep=t.sleep,
+        settings=settings(capacity_wait_s=0),
+    )
+    with pytest.raises(RuntimeError):
+        await p.provision(request())
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1  # no automatic retry
+    assert fake.pods == {}
+    (refused,) = kinds(p.take_events(), "pod_refused")
+    rate = host_rate(p, api)
+    assert (refused["stage"], refused["reason"], refused["terminated"]) == ("create", reason, True)
+    assert (refused["lived_s"], refused["hourly_micros"]) == (12.0, rate)
+    assert refused["accrued_micros"] == cost_for_seconds(rate, 12) > 0
+    assert refused["accrued_by"] == "refusal"
+
+
+async def test_a_persistent_volume_refusal_names_the_volume(fake, s3, tmp_path) -> None:
+    fake.check_responses = False
+    volume = {"size": 20, "mountPath": "/workspace"}
+    capture_answers(fake, {"mounts": {"persistent": volume}})
+    p = provider(fake, s3, tmp_path, settings=settings(capacity_wait_s=0))
+    with pytest.raises(RuntimeError, match=r"persistent volume .*'size': 20") as e:
+        await p.provision(request())
+    events = p.take_events()
+    (refused,) = kinds(events, "pod_refused")
+    assert refused["volume"] == volume and refused["reason"] == "persistent_volume"
+    assert "'size': 20" in refused["error"] and refused["pod"] == e.value.pod_id  # type: ignore[attr-defined]
+    assert refused["accrued_micros"] > 0  # the pod's cost is recorded
+
+
+async def test_a_refusal_whose_terminate_fails_is_still_recorded(fake, s3, tmp_path) -> None:
+    fake.check_responses = False
+    capture_answers(fake, {"mounts": {"persistent": "fakevol000001"}})
+    fake.rest_delete_status = 500
+    p = provider(fake, s3, tmp_path, settings=settings(capacity_wait_s=0))
+    with pytest.raises(Exception, match="500"):
+        await p.provision(request())
+    events = p.take_events()
+    (refused,) = kinds(events, "pod_refused")
+    assert refused["terminated"] is False and refused["reason"] == "persistent_volume"
+    assert len(kinds(events, "pod_terminate_failed")) == 1
+
+
+async def test_a_refusal_at_start_is_left_to_the_hosts_own_accrual(fake, s3, tmp_path) -> None:
+    # Never a second count: the host's spend rows already run until its teardown.
+    ssh = FakePodExec({"read_placement": lambda t, s: ok(placement_stdout("US-TX-3"))})
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    p.take_events()
+    with pytest.raises(PodMisplaced):
+        await p.start_engine(host, vllm_launch(), warm=False)
+    (refused,) = kinds(p.take_events(), "pod_refused")
+    assert (refused["stage"], refused["reason"], refused["data_center"]) == (
+        "start",
+        "misplaced",
+        "US-TX-3",
+    )
+    assert refused["accrued_micros"] is None and refused["accrued_by"] == "host"
+    assert refused["hourly_micros"] == host.hourly_micros
+
+
+async def test_a_pod_that_is_used_records_no_refusal(fake, s3, tmp_path) -> None:
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    await p.teardown(host)
+    assert kinds(p.take_events(), "pod_refused") == []

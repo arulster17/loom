@@ -118,6 +118,13 @@ from loom_bench.quality.suite import Suite, SuiteTask
 from loom_bench.quality.tasks import build_task
 from loom_bench.quality.tasks.base import ItemResult
 from loom_bench.records import LoadMode, Market
+from loom_bench.refused_pods import (
+    ACK_EVENT,
+    REFUSED_EVENT,
+    refused_before_engine,
+    refused_pod_refusals,
+    write_record,
+)
 from loom_bench.registry import REPO_ROOT, ModelSpec, Registry, read_yaml
 from loom_bench.report.analyze import costs_at, default_price_resolver
 from loom_bench.report.compare import Comparison, compare
@@ -164,6 +171,9 @@ class RunnerContext:
     budget: BudgetConfig
     repo_dir: Path = REPO_ROOT
     provider: Provider | None = None  # default: make_provider(experiment.provider)
+    # Pods refused before their engine started in the last RunPod run, named by the
+    # operator after the owner was told (`--after-refused-pod`; `refused_pod_refusals`).
+    after_refused_pods: frozenset[str] = frozenset()
 
 
 class PlanRefused(Exception):
@@ -242,8 +252,10 @@ def plan_experiment(
     cells = expand(exp, ctx.registry)
     with session_scope(ctx.db_url) as s:
         prior = billable_spend(s, exclude=exclude)
+        refused = refused_pod_refusals(s, exp, ctx.after_refused_pods, exclude=exclude)
     caps = caps_for(exp.budget.max_spend, ctx.budget, prior)
     plan = build_plan(exp, cells, prices=ctx.prices, caps=caps)
+    plan.refusals.extend(refused)
     quality = exp.quality
     if quality is not None and quality.baseline is not None:
         suite = quality.load()
@@ -435,13 +447,19 @@ class _Executor:
 
     def _provider_events(self) -> None:
         """Write the events a provider recorded about its hosts (`take_events`, optional:
-        the runpod provider's create and terminate answers and refused placements)."""
+        the runpod provider's create and terminate answers and refused placements). A
+        pod refused before its engine started (`pod_refused`) also goes into the bench's
+        spend (`BudgetGuard.add_refused`), where max_spend, the overall cap and the next
+        `bench plan` read it."""
         take = getattr(self.provider, "take_events", None)
         if take is None:
             return
         for entry in take():
             data = dict(entry)
-            self.event(str(data.pop("kind")), **data)
+            kind = str(data.pop("kind"))
+            self.event(kind, **data)
+            if kind == REFUSED_EVENT:
+                self.guard.add_refused(data, at=_now())
 
     # --- hosts -----------------------------------------------------------------
 
@@ -1312,6 +1330,8 @@ async def _execute(
     )
     status, reason, code = ExperimentStatus.COMPLETED, None, EXIT_OK
     interrupted: BaseException | None = None
+    if ctx.after_refused_pods:  # the operator's word that the owner was told (refused_pods)
+        ex.event(ACK_EVENT, pods=sorted(ctx.after_refused_pods))
     guard.start()
     try:
         await ex.run(cells)
@@ -1337,6 +1357,18 @@ async def _execute(
     if status is ExperimentStatus.COMPLETED:
         status, reason, code = judge_runs(ex.run_statuses, ex.eval_statuses, ex.divergence_failures)
     spent = _finish(ctx, experiment_id, status, reason)
+    refused = refused_before_engine(ex.events)
+    if refused is not None:  # M4's driver reads it: not one of the FP8 smoke's two runs
+        write_record(
+            run_dir,
+            experiment_id=experiment_id,
+            experiment=exp.name,
+            git_sha=git.sha,
+            status=status.value,
+            reason=reason,
+            spent_micros=spent,
+            refused=refused,
+        )
     if interrupted is not None:
         raise interrupted
     (run_dir / "goodput.json").write_text(
@@ -1758,8 +1790,10 @@ async def reproduce(
     exp_one = exp.model_copy(update={"workloads": [entry_one], "repetitions": 1, "quality": None})
     with session_scope(ctx.db_url) as s:
         prior = billable_spend(s)
+        refused = refused_pod_refusals(s, exp, ctx.after_refused_pods)
     caps = caps_for(exp.budget.max_spend, ctx.budget, prior)
     plan = build_plan(exp_one, [cell], prices=ctx.prices, caps=caps)
+    plan.refusals.extend(refused)
     if not plan.ok:
         raise PlanRefused(plan)
     with session_scope(ctx.db_url) as s:

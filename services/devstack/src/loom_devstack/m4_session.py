@@ -437,18 +437,39 @@ class BudgetVerdict:
 
 @dataclass(frozen=True)
 class SmokeRun:
-    """One `runpod-smoke-fp8` run (§3 step 3): its run id and reported cost."""
+    """One `runpod-smoke-fp8` run (§3 step 3): its run id and reported cost.
+
+    `refused_pods` is set for a run whose pods were all refused before any engine started,
+    as the bench's own record of the run shows it (`refused-before-engine.json`,
+    `loom_bench.refused_pods`; never the operator's word). The owner's rule of 2026-12-11
+    (§9 answer 20): such a run "is not one of the two FP8 smoke runs"; its cost still
+    counts in M4-to-date."""
 
     run_id: str
     usd: Decimal
+    refused_pods: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def counted(self) -> bool:
+        """One of the two runs `MAX_SMOKE_RUNS` allows: every run but a refused one."""
+        return not self.refused_pods
+
+
+def smoke_run_json(run: SmokeRun) -> dict[str, Any]:
+    """One smoke run as m4-start.json and the reports keep it."""
+    doc: dict[str, Any] = {"run_id": run.run_id, "usd": str(run.usd)}
+    if run.refused_pods:
+        doc["refused_before_engine"] = [dict(p) for p in run.refused_pods]
+    return doc
 
 
 @dataclass
 class M4Start:
     """`/var/lib/loom/acceptance/m4-start.json` (§3): when M4 started (written by the
     first session's C0, before its first create) and, from the 70B's C0, every FP8 smoke
-    run that got a pod (the failed one too, at most two) with its reported cost, and that
-    one passed."""
+    run that got a pod (the failed one too, at most two counted; a run whose pods were
+    all refused before any engine started is kept but not counted, §9 answer 20) with
+    its reported cost, and that one passed."""
 
     started_at: dt.datetime | None = None
     fp8_smoke_runs: list[SmokeRun] = field(default_factory=list)
@@ -460,15 +481,20 @@ class M4Start:
 
     @property
     def smoke_micros(self) -> int:
-        """Every smoke run's reported cost (§3: part of M4-to-date)."""
+        """Every smoke run's reported cost, a refused run's too (§3: part of M4-to-date)."""
         return sum(usd_micros(r.usd) for r in self.fp8_smoke_runs)
+
+    @property
+    def counted_smoke_runs(self) -> list[SmokeRun]:
+        """The runs that are among the two allowed: not the refused ones (§9 answer 20)."""
+        return [r for r in self.fp8_smoke_runs if r.counted]
 
     @property
     def smoke_runs_left(self) -> int:
         """r of §3's open cap: 0 once a run passed, else the runs still allowed."""
         if self.fp8_smoke_passed:
             return 0
-        return max(0, MAX_SMOKE_RUNS - len(self.fp8_smoke_runs))
+        return max(0, MAX_SMOKE_RUNS - len(self.counted_smoke_runs))
 
     def with_runs(self, given: Sequence[SmokeRun], *, passed: bool) -> M4Start:
         """A copy with `given` added (a run id already recorded is replaced by the given
@@ -496,7 +522,13 @@ class M4Start:
         return cls(
             started_at=dt.datetime.fromisoformat(started) if started else None,
             fp8_smoke_runs=[
-                SmokeRun(str(r["run_id"]), Decimal(str(r["usd"]))) for r in smoke if "usd" in r
+                SmokeRun(
+                    str(r["run_id"]),
+                    Decimal(str(r["usd"])),
+                    tuple(dict(p) for p in r.get("refused_before_engine") or ()),
+                )
+                for r in smoke
+                if "usd" in r
             ],
             fp8_smoke_passed=bool(doc.get("fp8_smoke_passed")),
             balance_baseline_usd=Decimal(str(base["usd"])) if base.get("usd") else None,
@@ -506,7 +538,7 @@ class M4Start:
     def save(self, path: Path) -> None:
         doc: dict[str, Any] = {
             "started_at": None if self.started_at is None else self.started_at.isoformat(),
-            "fp8_smoke": [{"run_id": r.run_id, "usd": str(r.usd)} for r in self.fp8_smoke_runs],
+            "fp8_smoke": [smoke_run_json(r) for r in self.fp8_smoke_runs],
             "fp8_smoke_passed": self.fp8_smoke_passed,
         }
         if self.balance_baseline_usd is not None and self.balance_baseline_at is not None:

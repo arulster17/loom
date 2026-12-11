@@ -1231,3 +1231,143 @@ def test_c0_asks_the_operator_for_m4s_start_balance_when_no_report_holds_it(
     else:
         assert res.status == "FAIL" and why in " ".join(res.notes), res.notes
         assert start.balance_baseline_usd is None
+
+
+# --- an FP8 smoke run refused before any engine started (§9 answer 20, 2026-12-11) --------
+
+
+def refused_record(tmp_path: Path, run_id: str = "smoke-run-6", **over: Any) -> Path:
+    """The bench's refused-before-engine.json (loom_bench.refused_pods.write_record)."""
+    doc: dict[str, Any] = {
+        "kind": m4.REFUSED_RECORD_KIND,
+        "experiment_id": run_id,
+        "experiment": "runpod-smoke-fp8",
+        "git_sha": "0" * 40,
+        "status": "failed",
+        "reason": "PodRefused: persistent volume",
+        "engine_started": False,
+        "spent_micros": 4_200,
+        "spent_usd": "0.0042",
+        "spent_is_estimate": True,
+        "pods": [
+            {
+                "pod": "fakepod000001",
+                "stage": "create",
+                "reason": "persistent_volume",
+                "error": "pod fakepod000001's create answer has a persistent volume",
+                "accrued_micros": 4_200,
+            }
+        ],
+    }
+    doc.update(over)
+    path = tmp_path / f"{run_id}-refused.json"
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def test_c0_records_a_refused_smoke_run_with_its_cost_but_not_as_one_of_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A failed counted run, a run refused before its engine, and a passed retry: three
+    # runs given, two counted, all three in M4-to-date.
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke = ["smoke-run-5", "smoke-run-7"]
+    ctx.args.fp8_smoke_usd = [Decimal("1.19"), Decimal("0.93")]
+    ctx.args.fp8_smoke_refused = [str(refused_record(tmp_path))]
+    answer_manual(
+        ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
+    )
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "PASS", res.notes
+    start = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert [r.run_id for r in start.fp8_smoke_runs] == ["smoke-run-5", "smoke-run-7", "smoke-run-6"]
+    assert [r.run_id for r in start.counted_smoke_runs] == ["smoke-run-5", "smoke-run-7"]
+    (refused,) = [r for r in start.fp8_smoke_runs if not r.counted]
+    assert refused.usd == Decimal("0.0042")
+    assert refused.refused_pods[0]["pod"] == "fakepod000001"
+    assert refused.refused_pods[0]["reason"] == "persistent_volume"
+    assert res.numbers["plan"]["m4_to_date_usd"] == "2.1242"
+    doc = json.loads((ctx.acceptance_dir / START_FILE).read_text())
+    assert doc["fp8_smoke"][2]["refused_before_engine"][0]["pod"] == "fakepod000001"
+
+
+def test_c0_needs_a_counted_smoke_run_besides_refused_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = [], []
+    ctx.args.fp8_smoke_refused = [str(refused_record(tmp_path))]
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("--fp8-smoke <run id>" in n for n in res.notes)
+
+
+def test_a_refused_run_does_not_open_a_third_counted_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = [SmokeRun("smoke-run-1", Decimal("1.2")), SmokeRun("smoke-run-2", Decimal("1.1"))]
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0, fp8_smoke_runs=runs))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-3"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_refused = [str(refused_record(tmp_path))]
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL" and any("at most 2" in n for n in res.notes), res.notes
+
+
+@pytest.mark.parametrize(
+    ("over", "why"),
+    [
+        ({"kind": "something-else"}, "not a bench"),
+        ({"experiment": "runpod-smoke-lab-terms"}, "not runpod-smoke-fp8"),
+        ({"engine_started": True}, "no engine started"),
+        ({"engine_started": None}, "no engine started"),
+        ({"pods": []}, "names no refused pod"),
+        ({"pods": [{"pod": "p1", "reason": "persistent_volume"}]}, "id, reason and stage"),
+        ({"spent_usd": "n/a"}, "not a number"),
+        ({"spent_usd": "-1"}, "not a cost"),
+        ({"experiment_id": ""}, "no experiment_id"),
+    ],
+)
+def test_a_record_that_does_not_show_the_refusal_is_refused(
+    tmp_path: Path, over: dict[str, Any], why: str
+) -> None:
+    # Only the bench's own record of the run decides: anything else is given as
+    # --fp8-smoke and counts (the stricter reading).
+    with pytest.raises(m4.UsageError, match=why):
+        m4.refused_smoke_run(refused_record(tmp_path, **over))
+
+
+def test_an_unreadable_record_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(m4.UsageError, match="cannot read it"):
+        m4.refused_smoke_run(tmp_path / "missing.json")
+
+
+def test_a_run_given_both_ways_is_refused(tmp_path: Path) -> None:
+    args = m4.parser().parse_args(
+        [
+            "plan",
+            "--phase",
+            "70b",
+            "--fp8-smoke-usd",
+            "0.93",
+            "--fp8-smoke-refused",
+            str(refused_record(tmp_path)),
+        ]
+    )
+    (counted, refused) = m4.smoke_runs_of(args)
+    assert counted.counted and not refused.counted
+    args.fp8_smoke = ["smoke-run-6"]
+    with pytest.raises(m4.UsageError, match="given twice"):
+        m4.smoke_runs_of(args)
+
+
+def test_the_start_file_keeps_a_refused_run_apart(tmp_path: Path) -> None:
+    path = tmp_path / START_FILE
+    refused = m4.refused_smoke_run(refused_record(tmp_path))
+    runs = [SmokeRun("smoke-run-5", Decimal("1.19")), refused]
+    M4Start(started_at=T0, fp8_smoke_runs=runs).save(path)
+    got = M4Start.load(path)
+    assert got.fp8_smoke_runs == runs
+    assert got.smoke_runs_left == 1  # the refused run is not one of the two
+    assert got.smoke_micros == 1_194_200  # but its cost counts

@@ -763,7 +763,8 @@ Checklist:
   the DB record): each create answer has an `id` the id check accepts,
   `status` `PROVISIONING`, a positive `cost`, the requested `gpu.id` and `gpu.count`,
   `cloud: SECURE`, a `dataCenterId`, and `mounts` with no `persistent` (a persistent volume
-  would bill apart from `cost`: stop and decide); the SSH address came from
+  would bill apart from `cost`: the bench terminates such a pod and fails the run, the
+  owner's decision of 2026-12-11, M4 spec §9 answer 20); the SSH address came from
   `runtime.ports`; the terminate answered 204; the engine-start `system` facts include the
   pod's `data_center` and `runpod_pod_id_set` and `runpod_api_key_set` equal to `1` (the
   TTL watchdog needs both variables); any 400 refusal's `detail` is recorded (add it to the
@@ -799,6 +800,79 @@ release can close the vLLM path only if it passes every check of the list above 
 one pod (the reaper invoke from the PC, `aws.exe` with the admin profile); the SGLang path
 stays open until a full `runpod-smoke` passes on the final code. A failure stays a failure.
 The whole rule: `docs/runpod-v2-migration-spec.md` §9 step 7.
+
+### Before the FP8 smoke: one L40S smoke that shows a real create answer
+
+The owner's decision of 2026-12-11 (M4 spec §9 answer 20), exact: "PR #145: a create
+answer with a persistent volume fails the run, but first run one cheap L40S smoke on that
+code to see what a real create answer says, before any FP8 smoke." Since PR #145 the bench
+records each create answer's `id`, `status`, `cost`, `gpu`, `cloud`, `dataCenterId` and
+`mounts` exactly as RunPod sent them, and each DELETE's status. No run has recorded them
+yet.
+
+The run: `runpod-smoke-lab-terms` (one Secure 1x L40S pod, pinned to US-TX-4). It is the
+cheapest L40S smoke: `max_spend` $1.00; `bench plan` puts it at about $0.30 and its worst
+case (the pod living to its 45 min TTL) at about $0.83, both planner estimates. It runs
+from the operator's Linux machine (the operator EC2, CLAUDE.md "No WSL or Docker"), on a
+commit that holds PR #145's code, with a clean tree, like every smoke. The owner's words
+ask for this run; the operator still confirms the go and the cap before it spends
+(CLAUDE.md, "Spending money: ask first").
+
+```sh
+git status --porcelain          # must print nothing
+git log -1 --format=%H          # a commit with PR #145's code; record it
+uv run bench plan bench/experiments/runpod-smoke-lab-terms.yaml   # exit 0; caps shown
+uv run bench run bench/experiments/runpod-smoke-lab-terms.yaml
+```
+
+If `bench plan` exits 3 naming a refused pod and `--after-refused-pod`, the last RunPod
+run had a pod refused before its engine started: tell the owner first (below).
+
+What to read afterwards, from `results/<experiment id>/events.jsonl` (the run prints
+`<status> experiment <id>: <n> runs, spent $<x>` at its end):
+
+- `pod_create_answer`: the `answer` object. Read `status`, `mounts`, `cost`, `gpu`,
+  `cloud` and `dataCenterId` as answered. The same object is in each run's provenance
+  (`price_basis.create_answer`) in the results DB.
+- `pod_terminated` with `reason` `teardown` (or `refused at create`): `delete_status`
+  (204 expected; 404 with `already_gone` means the pod was gone already), and
+  `graphql_fallback` (true: REST refused the key).
+- `pod_refused`, if there is one: the pod was refused before its engine started; its
+  `reason`, `error`, `lived_s` and `accrued_micros` (the bench's estimate of its cost).
+- The run's spend: that line's "spent $...", and the experiment's rows in
+  `bench_spend`. Compare with RunPod's billing for the pod (`GET
+  https://api.runpod.io/v2/billing/pods`, a free read): the bench's figure is an
+  estimate, RunPod's billing is the record.
+
+What each answer means:
+
+- `mounts` is `{}`, has no `persistent`, or `persistent` is null: the persistent-volume
+  rule did not fire. The FP8 smoke may follow, once its own preconditions hold (M4
+  spec §3 step 3).
+- `mounts.persistent` names a volume, for a request that asked for none (the bench
+  sends no `mounts`): the bench terminated the pod, and the smoke FAILED by the
+  owner's rule ("a create answer with a persistent volume fails the run"). That is the
+  answer the owner asked to see. Bring it to the owner (the whole `answer`, the
+  `pod_refused` event and the cost) before any FP8 smoke: if RunPod adds such a volume
+  to every create, the FP8 smoke fails the same way. The bench refuses the next RunPod
+  run until `--after-refused-pod <pod id>` is given, which the operator gives only after
+  the owner was told.
+- `status`: recorded as answered. Step 7 of the migration spec lists `PROVISIONING`;
+  whether another value fails the v2 closing check is still open for the owner.
+- `cost`: positive and within `max_price_ratio` of `bench/prices.yaml`'s `l40s-x1`;
+  otherwise the price guard refused the pod (`pod_refused`, `reason`
+  `price_above_ratio` or `no_price`).
+- `dataCenterId`: `US-TX-4` (the pin). Null at create is allowed: the pod's own
+  `RUNPOD_DC_ID` is then read before any download. Another datacenter: the pod was
+  refused (`misplaced`), with no automatic retry.
+- No `pod_create_answer` at all: the run got no pod (it only waited for stock, about
+  $0), so nothing was learned; it may be run again.
+
+A pod refused before its engine started (any `pod_refused` event): the run records it
+with its cost, and in M4 such an FP8 smoke run is not one of the two runs (M4 spec §3
+step 3). Tell the owner before another RunPod pod is created: the next `bench plan` or
+`bench run` of any RunPod spec exits 3 until each refused pod is named, after the owner
+was told, with `--after-refused-pod <pod id>`. The run records that flag in its events.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug

@@ -223,7 +223,18 @@ shows no live pod.
    fails about 8 min into its download instead of at its TTL, and that run is one of the
    two. A run that never got a pod (it only waited for L40S stock, `capacity_wait_s`,
    about $0) is not one of the smoke's two runs: it is not given to the 70B's C0 as
-   `--fp8-smoke` and adds nothing to M4-to-date. It runs the FP8 path the
+   `--fp8-smoke` and adds nothing to M4-to-date. A run whose pods were all refused before
+   any engine started (§9 answer 20: placed outside `data_center_ids`, a placement that
+   cannot be read, a persistent volume in the create answer, the price guard) is not one
+   of the two either, but it is recorded with its cost: the bench writes its
+   `refused-before-engine.json` only when the run's own events show a `pod_refused` and no
+   `engine_started`, the 70B's C0 takes that file as `--fp8-smoke-refused <path>`, and its
+   cost counts in M4-to-date. A run without that file is given as `--fp8-smoke` and
+   counts. After such a run the bench starts no other RunPod pod until the operator, once
+   the owner was told, names each refused pod (`bench run ... --after-refused-pod <pod
+   id>`). Before any FP8 smoke, one L40S smoke runs on the code of PR #145 (§9 answer 20;
+   `runbook-runpod.md`, "Before the FP8 smoke: one L40S smoke that shows a real create
+   answer"). It runs the FP8 path the
    70B serves: RedHatAI's FP8-dynamic compressed-tensors checkpoint (made like the 70B's)
    loaded by vLLM v0.30.0 with no `--quantization` flag, and a warm restart onto it
    (`bench/experiments/runpod-smoke-fp8.yaml:1-22`). Pass: the runbook's checks (both
@@ -308,7 +319,9 @@ playground.
   $35 − s8 − c1 − c2 ≥ $32.50 − s8. Had only one cap been held out ($33.75), the 8B could
   have spent up to $33.75, and a failed run and its retry would then take M4 past $35. A third run is not allowed:
   two failed smoke runs stop M4 before the 70B and go to the user. A run that never got a
-  pod (it only waited for stock) is not counted (step 3).
+  pod (it only waited for stock) is not counted (step 3), nor is a run whose pods were all
+  refused before any engine started (§9 answer 20), whose cost still counts in
+  M4-to-date.
 - Before each step: each live pod's `cost_per_hr_micros` × (the step's planned length,
   MANUAL waits included, + `lease_ttl_s`) must fit in M4's open cap (M4-to-date + it ≤
   $35 − $1.25 × r: ≤ $32.50 in the 8B session, ≤ $35 in the 70B session, where r is 0).
@@ -863,7 +876,9 @@ It runs in the bench account, outside the serving account and its guard, so the 
 files' `monthly_cap_usd` leaves out the caps of two runs, the smoke and at most one retry
 (32.5, §3). Each run that got a pod is part of M4's reported spend and of M4-to-date
 (§3), the failed one too, so it counts against the $35; a run that only waited for stock
-and never got a pod (about $0) is not counted (§3 step 3). Until a run has happened, its
+and never got a pod (about $0) is not counted (§3 step 3). A run whose pods were all
+refused before any engine started is not one of the two runs, but its cost (the bench's
+estimate) is part of M4-to-date like any run's (§9 answer 20). Until a run has happened, its
 $1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
 
 **Worst case**, at the ratio's prices: the 8B for its whole box ($3.04, one re-run
@@ -985,7 +1000,8 @@ loom-m4-acceptance plan --phase 8b|70b       # estimate vs M4's open cap (§3); 
 loom-m4-acceptance rehearse                  # mode m3, mock backend, free (§3 step 1)
 loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> [--only c1,c4] [--json <path>]
 loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \
-    --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
+    --fp8-smoke <run id> --fp8-smoke-usd <usd> [--fp8-smoke-refused <path>] \
+    [--only ...] [--json <path>]
 loom-m4-acceptance teardown-money            # C18's money step, in the M4 mode (§9 Q17)
 loom-m4-acceptance teardown                  # C18 in mode m3, after the switch
 loom-m4-acceptance c18-look --phase 8b|70b|teardown [--kind look|late]
@@ -1001,7 +1017,11 @@ loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <po
 Each session needs its own `--c3-prepare` (a fresh key and CSR): the laptop deletes the key
 after the probe. `--fp8-smoke` and `--fp8-smoke-usd` come in pairs, one pair per FP8
 smoke run that got a pod, the failed one too (at most two; a run that only waited for
-stock is not given, §3 step 3).
+stock is not given, §3 step 3). `--fp8-smoke-refused` takes the bench's
+`refused-before-engine.json` of a run whose pods were all refused before any engine
+started, once per such run: its cost counts in M4-to-date, and it is not one of the two
+(§9 answer 20). A record that is not the bench's, not of `runpod-smoke-fp8`, or does not
+say that no engine started is a usage error.
 
 **Exit codes** (§9 Q11). 0: every item of the phase PASS (C15 on the 70B is the one
 planned `N/A`) and no stop rule fired; 1: an item failed or a stop rule fired (a signal
@@ -1893,6 +1913,48 @@ answer recorded in 19 (2026-12-10: the probe pod).
     - **The box.** The decision the box's move changes: M3 spec §15 D3, "Instance
       architecture": "Keep `t4g.medium` (arm64), as plan §3." §5's and §6's statements
       about the t4g.medium hold up to 2026-12-10, as marked there.
+20. **Decided 2026-12-11: a pod refused before its engine starts (PR #145).** The owner's
+    message, read at about 2026-12-11T06:04:19Z (the PC clock), one pasted block of six
+    numbered decisions with no other words; its item 4, exact: "PR #145: a create answer
+    with a persistent volume fails the run, but first run one cheap L40S smoke on that
+    code to see what a real create answer says, before any FP8 smoke. A pod refused before
+    the engine starts is not one of the two FP8 smoke runs; record it with its cost and
+    tell me before creating another. No automatic retry of a misplaced pod. Yes, count
+    refused pods' money in the bench's spend." This changes §3 step 3 and answer 9(c),
+    which kept out of the two runs only "a run that never got a pod". How PR #145 builds
+    it (the operator's reading, not the owner's words):
+    - **A persistent volume fails the run.** A create answer whose `mounts.persistent`
+      names a volume: the pod is terminated, the run fails, and its `pod_refused` event
+      names the volume (`reason` `persistent_volume`).
+    - **The money.** Every pod the bench creates and refuses before its engine starts is
+      in the bench's spend (`bench_spend`, which `max_spend`, the overall cap and the
+      next `bench plan` read): at create, one row of the pod's rate (as any pod is
+      accrued: the larger of its API `cost` and `bench/prices.yaml`, plus its disk) times
+      its life, from just before the create to the terminate's answer; at start (the
+      placement read in the pod), the pod is a host already and its own rows count it,
+      so its refusal row holds 0. An estimate: RunPod's billing is the record.
+    - **Not one of the two runs, decided by recorded facts.** The bench writes
+      `refused-before-engine.json` only when the run's own events show a `pod_refused`
+      and no `engine_started`; the 70B's C0 takes it as `--fp8-smoke-refused`, keeps it
+      in `m4-start.json` with each pod's id and reason, adds its cost to M4-to-date and
+      does not count it in `MAX_SMOKE_RUNS`. Without that file the run is given as
+      `--fp8-smoke` and counts. `MAX_SMOKE_RUNS` (2), the $1.25 smoke cap, the $35 and
+      the $48 are unchanged.
+    - **Tell the owner before another.** After a RunPod run with a refused pod, `bench
+      plan` (so `bench run` and `bench reproduce` too) refuses the next RunPod run, exit
+      3, until each refused pod is named with `--after-refused-pod <pod id>`. Who needs
+      it: the owner, who asked to be told before money goes to another pod. The flag is
+      the operator's statement that the owner was told; the bench cannot check that,
+      and records it in the run's events (`after_refused_pods`). It holds every RunPod
+      run, not only the FP8 smoke (the operator's reading; the stricter one).
+    - **No automatic retry.** A misplaced pod ends the provision; no other pod is created
+      (a test counts exactly one create).
+    - **The L40S smoke first.** `runpod-smoke-lab-terms` (one Secure 1x L40S pod,
+      `max_spend` $1.00) on a commit with PR #145's code, before any FP8 smoke: the
+      steps and what each answer means are in `runbook-runpod.md`, "Before the FP8
+      smoke: one L40S smoke that shows a real create answer". If its create answer names
+      a persistent volume, that smoke fails by the rule above, and that answer goes to
+      the owner before any FP8 smoke.
 
 The questions as first asked:
 

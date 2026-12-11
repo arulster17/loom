@@ -11,9 +11,13 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
     loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> \\
         [--only c1,c4] [--json <path>]
     loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \\
-        --fp8-smoke <run id> --fp8-smoke-usd <usd> [--only ...] [--json <path>]
+        --fp8-smoke <run id> --fp8-smoke-usd <usd> [--fp8-smoke-refused <path>] \\
+        [--only ...] [--json <path>]
         # one --fp8-smoke/--fp8-smoke-usd pair per smoke run that got a pod, the failed
-        # one too (at most 2); a run that only waited for stock is not given
+        # one too (at most 2); a run that only waited for stock is not given; a run whose
+        # pods were all refused before any engine started is given as
+        # --fp8-smoke-refused <its refused-before-engine.json> (counted in M4-to-date,
+        # not one of the 2; §9 answer 20)
     loom-m4-acceptance teardown-money            # C18's money step, in the M4 mode (§9 Q17)
     loom-m4-acceptance teardown                  # C18 in mode m3, after the switch
     loom-m4-acceptance c18-look --phase 8b|70b|teardown [--kind look|late]
@@ -133,6 +137,7 @@ from loom_devstack.m4_session import (
     m4_to_date_micros,
     open_cap_micros,
     redact,
+    smoke_run_json,
     usd,
     usd_micros,
 )
@@ -456,9 +461,68 @@ def plan_verdict(
     )
 
 
+# The bench's record of a run whose pods were all refused before any engine started
+# (bench/src/loom_bench/refused_pods.py, `RECORD_KIND`), and the smoke spec it must be of.
+REFUSED_RECORD_KIND = "loom-bench/refused-before-engine/1"
+FP8_SMOKE_EXPERIMENT = "runpod-smoke-fp8"
+
+
+def refused_smoke_run(path: str | Path) -> SmokeRun:
+    """The FP8 smoke run a bench `refused-before-engine.json` records: §9 answer 20 (the
+    owner, 2026-12-11), "A pod refused before the engine starts is not one of the two
+    FP8 smoke runs; record it with its cost". The bench writes that file only when the
+    run's own events show a `pod_refused` and no `engine_started`; a run without it is
+    given as `--fp8-smoke` and counts (the stricter reading). Raises UsageError when the
+    file is not such a record of `runpod-smoke-fp8`: it never turns into a pass."""
+    where = f"--fp8-smoke-refused {path}"
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise UsageError(f"{where}: cannot read it ({e})") from None
+    if not isinstance(doc, dict) or doc.get("kind") != REFUSED_RECORD_KIND:
+        raise UsageError(f"{where}: not a bench {REFUSED_RECORD_KIND} record")
+    if doc.get("experiment") != FP8_SMOKE_EXPERIMENT:
+        raise UsageError(f"{where}: a run of {doc.get('experiment')!r}, not {FP8_SMOKE_EXPERIMENT}")
+    if doc.get("engine_started") is not False:
+        raise UsageError(f"{where}: does not say that no engine started")
+    run_id = doc.get("experiment_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise UsageError(f"{where}: no experiment_id")
+    try:
+        cost = Decimal(str(doc.get("spent_usd")))
+    except InvalidOperation:
+        raise UsageError(f"{where}: spent_usd {doc.get('spent_usd')!r} is not a number") from None
+    if not cost.is_finite() or cost < 0:
+        raise UsageError(f"{where}: spent_usd {cost} is not a cost")
+    pods = doc.get("pods")
+    if not isinstance(pods, list) or not pods:
+        raise UsageError(f"{where}: names no refused pod")
+    kept: list[dict[str, Any]] = []
+    for pod in pods:
+        if not (
+            isinstance(pod, dict)
+            and isinstance(pod.get("pod"), str)
+            and pod["pod"]
+            and isinstance(pod.get("reason"), str)
+            and pod.get("stage") in ("create", "start")
+        ):
+            raise UsageError(f"{where}: a refused pod without its id, reason and stage: {pod!r}")
+        kept.append({k: pod.get(k) for k in ("pod", "reason", "stage", "error", "accrued_micros")})
+    return SmokeRun(run_id, cost, tuple(kept))
+
+
+REFUSED_HELP = (
+    "70B: the bench's refused-before-engine.json of an FP8 smoke run whose pods were all"
+    " refused before any engine started (its cost counts in M4-to-date; it is not one of"
+    " the two runs, §9 answer 20); once per such run"
+)
+
+
 def smoke_runs_of(args: Any) -> list[SmokeRun]:
     """The `--fp8-smoke <run id> --fp8-smoke-usd <usd>` pairs, one per smoke run (`plan`
-    takes the costs alone). Raises UsageError on unpaired or more than two runs."""
+    takes the costs alone), then each `--fp8-smoke-refused <path>` run (refused before
+    any engine started: counted in M4-to-date, not one of the two). Raises UsageError on
+    unpaired or more than two counted runs, a bad record, or a run id given twice."""
     ids = list(getattr(args, "fp8_smoke", None) or [])
     costs = [Decimal(str(c)) for c in (getattr(args, "fp8_smoke_usd", None) or [])]
     if ids and len(ids) != len(costs):
@@ -470,7 +534,13 @@ def smoke_runs_of(args: Any) -> list[SmokeRun]:
         raise UsageError(f"at most {MAX_SMOKE_RUNS} FP8 smoke runs (§3), got {len(costs)}")
     if not ids:
         ids = [f"run-{i + 1}" for i in range(len(costs))]
-    return [SmokeRun(i, c) for i, c in zip(ids, costs, strict=True)]
+    runs = [SmokeRun(i, c) for i, c in zip(ids, costs, strict=True)]
+    runs += [refused_smoke_run(p) for p in getattr(args, "fp8_smoke_refused", None) or []]
+    seen = [r.run_id for r in runs]
+    twice = sorted({i for i in seen if seen.count(i) > 1})
+    if twice:
+        raise UsageError(f"FP8 smoke run(s) given twice: {', '.join(twice)}")
+    return runs
 
 
 # ---------------------------------------------------------------------------- C0's checks
@@ -949,23 +1019,25 @@ def c0(ctx: SessionCtx, res: ItemResult) -> None:
 
     # The FP8 smoke runs (70B): one pair per run that got a pod, the failed one too, at
     # most two (a run that only waited for stock is not one, M4 spec §3 step 3);
-    # recorded in m4-start.json and added to M4-to-date.
+    # recorded in m4-start.json and added to M4-to-date. A run whose pods were all
+    # refused before any engine started (its bench record, --fp8-smoke-refused) is
+    # recorded and added to M4-to-date too, but is not one of the two (§9 answer 20).
     smoke: list[SmokeRun] = []
     if phase == "70b":
         try:
             smoke = smoke_runs_of(args)
         except UsageError as e:
             problems.append(str(e))
-        if not smoke:
+        if not any(r.counted for r in smoke):
             problems.append(
                 "--fp8-smoke <run id> --fp8-smoke-usd <usd> are required before the 70B,"
                 " one pair per smoke run"
             )
-        res.numbers["fp8_smoke_runs"] = [{"run_id": r.run_id, "usd": str(r.usd)} for r in smoke]
+        res.numbers["fp8_smoke_runs"] = [smoke_run_json(r) for r in smoke]
     start = ctx.start.with_runs(smoke, passed=True) if smoke else ctx.start
-    if len(start.fp8_smoke_runs) > MAX_SMOKE_RUNS:
+    if len(start.counted_smoke_runs) > MAX_SMOKE_RUNS:
         problems.append(
-            f"{len(start.fp8_smoke_runs)} FP8 smoke runs recorded and given: at most"
+            f"{len(start.counted_smoke_runs)} FP8 smoke runs recorded and given: at most"
             f" {MAX_SMOKE_RUNS} (§3)"
         )
 
@@ -1932,7 +2004,7 @@ def m4_verdict(
             incomplete += m4_c18.late_problems(c18.get("numbers") or {})
     if start.started_at is None:
         incomplete.append(f"no {START_FILE} with M4's start")
-    if not (start.fp8_smoke_passed and start.fp8_smoke_runs):
+    if not (start.fp8_smoke_passed and start.counted_smoke_runs):
         incomplete.append(f"{START_FILE} records no passed FP8 smoke run (§3 step 3)")
     code = 1 if fails else (4 if incomplete else 0)
     doc = {
@@ -2156,6 +2228,7 @@ def parser() -> argparse.ArgumentParser:
         action="append",
         help="70B: each FP8 smoke run's reported cost (at most two)",
     )
+    plan.add_argument("--fp8-smoke-refused", action="append", help=REFUSED_HELP)
     _box_options(plan)
     reh = sub.add_parser("rehearse", help="mode m3, mock backend, free", allow_abbrev=False)
     reh.add_argument(
@@ -2184,6 +2257,7 @@ def parser() -> argparse.ArgumentParser:
         action="append",
         help="70B: that run's reported cost, in the same order as --fp8-smoke",
     )
+    run.add_argument("--fp8-smoke-refused", action="append", help=REFUSED_HELP)
     _box_options(run)
     tm = sub.add_parser(
         "teardown-money",

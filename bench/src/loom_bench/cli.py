@@ -99,6 +99,18 @@ DbOpt = Annotated[
     typer.Option("--db", help="Database URL (default: $LOOM_DATABASE_URL, else local Postgres)."),
 ]
 OutOpt = Annotated[Path, typer.Option("--out", help="Directory for Parquet and provenance files.")]
+AfterRefusedOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--after-refused-pod",
+        help=(
+            "The id of a pod the last RunPod run refused before its engine started. "
+            "Give it only after the owner was told of that refusal: the owner's rule of "
+            "2026-12-11, 'record it with its cost and tell me before creating another'. "
+            "Without it, the next RunPod run is refused (exit 3). Once per refused pod."
+        ),
+    ),
+]
 
 
 def _setup_logging() -> None:
@@ -174,7 +186,9 @@ def _db(db: str | None) -> str | None:
     return db
 
 
-def _context(db: str | None, out: Path) -> RunnerContext:
+def _context(
+    db: str | None, out: Path, after_refused_pods: Sequence[str] | None = None
+) -> RunnerContext:
     from loom_bench.store.db import upgrade
 
     upgrade(_db(db))
@@ -185,6 +199,7 @@ def _context(db: str | None, out: Path) -> RunnerContext:
             registry=load_registry(),
             prices=load_prices(),
             budget=load_budget(),
+            after_refused_pods=frozenset(after_refused_pods or ()),
         )
 
 
@@ -321,6 +336,36 @@ def render_goodput(results: list[ConfigResult]) -> None:
     console.print(table)
 
 
+def render_refused(outcome: Outcome) -> None:
+    """Each pod refused before its engine started, with what the owner asked for."""
+    from loom_bench.refused_pods import REFUSED_EVENT
+
+    lines = []
+    for e in outcome.events:
+        if e.get("kind") != REFUSED_EVENT:
+            continue
+        accrued = e.get("accrued_micros")
+        money = (
+            f"about {format_usd(int(accrued))} accrued for it (an estimate)"
+            if isinstance(accrued, int)
+            else "accrued with its host's spend"
+        )
+        done = "terminated" if e.get("terminated") else "terminate FAILED: check RunPod"
+        lines.append(f"pod {e.get('pod')}: {e.get('reason')} at {e.get('stage')}; {done}; {money}")
+    if lines:
+        lines.append(
+            "Tell the owner before another pod is created (the owner's rule of 2026-12-11); "
+            "the next RunPod run needs --after-refused-pod <pod id> after that."
+        )
+        console.print(
+            Panel(
+                escape("\n".join(lines)),
+                title="[bold red]POD REFUSED BEFORE ITS ENGINE STARTED",
+                border_style="red",
+            )
+        )
+
+
 def render_outcome(outcome: Outcome, results: list[ConfigResult] | None = None) -> None:
     color = {"completed": "green", "aborted": "red", "failed": "red"}[outcome.status.value]
     if outcome.status.value == "completed" and outcome.exit_code != EXIT_OK:
@@ -331,6 +376,7 @@ def render_outcome(outcome: Outcome, results: list[ConfigResult] | None = None) 
     )
     if outcome.reason:
         console.print(f"[{color}]reason:[/] {outcome.reason}")
+    render_refused(outcome)
     for g in outcome.gates:
         verdict = "[red]BLOCKED" if g.blocked else "[green]allowed"
         console.print(f"quality gate {g.cell} vs {g.baseline}: {g.decision} ({verdict}[/])")
@@ -338,10 +384,10 @@ def render_outcome(outcome: Outcome, results: list[ConfigResult] | None = None) 
 
 
 @app.command()
-def plan(experiment: Path, db: DbOpt = None) -> None:
+def plan(experiment: Path, db: DbOpt = None, after_refused_pod: AfterRefusedOpt = None) -> None:
     """Show hosts, step times and estimated spend against the caps."""
     exp = _load(experiment)
-    p = _plan(exp, _context(db, Path("results")))
+    p = _plan(exp, _context(db, Path("results"), after_refused_pod))
     render_plan(p)
     raise typer.Exit(EXIT_OK if p.ok else EXIT_REFUSED)
 
@@ -352,10 +398,11 @@ def run(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the plan and stop.")] = False,
     db: DbOpt = None,
     out: OutOpt = Path("results"),
+    after_refused_pod: AfterRefusedOpt = None,
 ) -> None:
     """Plan, check the caps, then run the experiment. Refuses if over budget."""
     exp = _load(experiment)
-    ctx = _context(db, out)
+    ctx = _context(db, out, after_refused_pod)
     p = _plan(exp, ctx)
     render_plan(p)
     if not p.ok:
@@ -407,9 +454,10 @@ def reproduce_cmd(
         Path | None, typer.Option(help="Experiment spec, when not next to provenance.json.")
     ] = None,
     tolerance: Annotated[float, typer.Option(help="Relative difference accepted.")] = 0.25,
+    after_refused_pod: AfterRefusedOpt = None,
 ) -> None:
     """Re-run one stored run from its provenance and compare with the original."""
-    ctx = _context(db, out)
+    ctx = _context(db, out, after_refused_pod)
     _setup_logging()
     try:
         result = asyncio.run(reproduce(ref, ctx, spec_path=spec, tolerance=tolerance))
