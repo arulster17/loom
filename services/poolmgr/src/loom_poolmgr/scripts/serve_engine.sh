@@ -526,13 +526,7 @@ if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
   sysinfo vllm_plugins "$plugin_names"
 fi
 # Where this start's engine output begins in engine.log (appended across starts).
-# LOG_DIR and engine.log are readable by the engine uid whatever umask this script runs
-# under (run_detached's launch sets 077, which made them 0700 and 0600 root): the traffic
-# warm-up, the compile probe and the compile guard read engine.log as that uid. It holds
-# only the engine's own output, which that uid writes anyway.
-install -d -m 0755 -o root -g root "$LOG_DIR"
 : >>"$LOG_DIR/engine.log"
-chmod 0644 "$LOG_DIR/engine.log"
 engine_log_offset="$(wc -c <"$LOG_DIR/engine.log" | tr -d ' ')"
 # Its own session and process group, so the whole tree can be signalled; its cwd is
 # ENGINE_HOME, entered as the engine uid (`env -C`), root's stays /.

@@ -434,10 +434,11 @@ def bootstrap_stdin() -> bytes:
 
 def engine_script() -> bytes:
     """serve_engine with the production paths and uid, the stand-in engine as ENGINE_CMD,
-    under `umask 077` as on a pod: the bench's run_detached launch sets it before `bash
-    run.sh` (`loom_bench.providers.runpod_ssh._launch_script`), where `docker exec` keeps
-    022. Under 077 engine.log was 0600 root and the compile probe, run as loomengine,
-    could not read it."""
+    started under `umask 077` as on a pod: the bench's run_detached launch sets it before
+    `bash run.sh` (`loom_bench.providers.runpod_ssh._launch_script`), where `docker exec`
+    keeps 022. The rendered script sets `umask 022` itself (`scripts.render`), so the
+    files it makes keep their modes and loomengine (the probe, the guard) reads
+    engine.log."""
     port = bootstrap.ENGINE_PORT
     return (
         b"umask 077\n"
@@ -812,7 +813,8 @@ def test_engine_starts_as_loomengine_and_reaches_its_weights(pod: Pod) -> None:
     port = f"{bootstrap.ENGINE_PORT:04X}"
     assert f"0100007F:{port} 10003" in listen  # 127.0.0.1:8000, loomengine
     assert not [x for x in listen if x.startswith(f"00000000:{port}")]
-    # Under the pod's umask 077 too: the probe and the guard read engine.log as loomengine.
+    # Started under the pod's umask 077 too: the probe and the guard read engine.log as
+    # loomengine.
     assert pod.modes({"mode": pod.check.get("logmode", [])}) == {
         "/var/log/loom": "755 root",
         "/var/log/loom/engine.log": "644 root",
@@ -888,7 +890,7 @@ def test_the_sampler_runs_as_loomengine_niced_and_writes_a_line_a_second(pod: Po
     assert pod.sampler.get("sampler_nice") == ["19"], pod.sampler
     assert pod.modes(pod.sampler) == {
         "/var/log/loom/podstats": "755 loomengine",
-        "/var/log/loom/podstats/podstats.jsonl": "600 loomengine",  # umask 077
+        "/var/log/loom/podstats/podstats.jsonl": "644 loomengine",
     }
     lines = [json.loads(x) for x in pod.sampler.get("line", [])]
     assert lines and lines[0]["kind"] == "start" and lines[0]["uid"] == bootstrap.ENGINE_UID
@@ -940,8 +942,8 @@ def test_the_warm_up_and_the_probe_run_as_loomengine_before_the_start_ends(pod: 
     assert re.search(r"^loom-sys compile_probe clean rounds=28 seconds=", out, re.M), out
     modes = {v.rsplit(" ", 2)[0]: v.rsplit(" ", 2)[1:] for v in pod.check.get("warmupmode", [])}
     assert modes == {
-        "/var/log/loom/warmup.jsonl": ["600", "root"],  # umask 077: read as root only
-        "/var/log/loom/warmup.log": ["600", "root"],
+        "/var/log/loom/warmup.jsonl": ["644", "root"],
+        "/var/log/loom/warmup.log": ["644", "root"],
     }, modes
     records = [json.loads(x) for x in pod.check.get("warmuprec", [])]
     starts = [r for r in records if r["kind"] == "start"]
@@ -1008,13 +1010,13 @@ def test_the_compile_guard_runs_as_loomengine_niced_and_names_a_new_file(pod: Po
     assert pod.guard.get("guard_nice") == ["19"], pod.guard
     assert pod.modes(pod.guard) == {
         "/var/log/loom/compile-guard": "755 loomengine",
-        "/var/log/loom/compile-guard/compile-guard.jsonl": "600 loomengine",  # umask 077
+        "/var/log/loom/compile-guard/compile-guard.jsonl": "644 loomengine",
     }
     lines = [json.loads(x) for x in pod.guard.get("line", [])]
     assert lines and lines[0]["kind"] == "start", (lines, pod.guard.get("guardlog"))
     assert lines[0]["uid"] == bootstrap.ENGINE_UID and lines[0]["nice"] == 19
     assert lines[0]["watch"] == ["/var/lib/loom/engine-home", "/tmp"]
-    # It reads engine.log as loomengine (the pod's umask 077 once made it root's 0600).
+    # It reads engine.log as loomengine (no `unreadable` line).
     assert not [x for x in lines if x["kind"] == "unreadable"], lines
     # The engine home's (another process may write under /tmp in the container).
     files = [
