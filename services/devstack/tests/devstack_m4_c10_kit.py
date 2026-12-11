@@ -298,7 +298,9 @@ def client_rows(
 ) -> dict[str, Any]:
     """The program's per-request rows (`m4_c10_direct.REQUEST_FIELDS`) for `recs`: wire
     0.5 ms after the send, the pod's first byte so that TTFT - first byte (from the wire)
-    is the profile's `oop_ms` on the direct path."""
+    is the profile's `oop_ms` on the direct path; each row's min_rtt the profile's
+    `row_min_rtt_ms` (default 30 ms direct, 0.05 ms gateway), or, with the profile's
+    `row_without_min_rtt`, no such field (a client from before it)."""
     rows = []
     for i, r in enumerate(recs):
         sent = r.sent_at_s * 1000
@@ -318,9 +320,15 @@ def client_rows(
             r.finished_at_s * 1000, "prompt_tokens": r.prompt_tokens,
             "completion_tokens": r.completion_tokens, "cached_tokens": r.cached_prompt_tokens,
             "new_conn": i == 0, "conn": 0,
+            "min_rtt_ms": p.get("row_min_rtt_ms", 30.0 if path == "direct" else 0.05),
         }  # fmt: skip
         rows.append([row[f] for f in client.REQUEST_FIELDS])
-    return {"fields": list(client.REQUEST_FIELDS), "rows": rows, "joined": len(rows)}
+    fields = list(client.REQUEST_FIELDS)
+    if p.get("row_without_min_rtt"):  # a client from before the field (2026-12-11)
+        at = fields.index("min_rtt_ms")
+        fields.pop(at)
+        rows = [r[:at] + r[at + 1 :] for r in rows]
+    return {"fields": fields, "rows": rows, "joined": len(rows)}
 
 
 def client_output(

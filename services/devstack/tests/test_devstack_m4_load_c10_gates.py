@@ -17,7 +17,7 @@ from typing import Any
 import devstack_m4_c10_old_rule as old_rule
 import numpy as np
 import pytest
-from devstack_m4_c10_kit import PROFILE, REPO, records
+from devstack_m4_c10_kit import PROFILE, REPO, records, run_c10, setup
 
 from loom_bench.metrics.summary import RunSummary, summarize_run
 from loom_devstack import m4_c10_direct
@@ -964,3 +964,88 @@ def test_the_gateways_loop_lag_lines_change_neither_the_split_nor_c2s_join() -> 
     out, sink, rtt = read(mixed)
     assert out["requests"] == 3 and len(rtt) == 3
     assert sink == {"r4": 44.0, "r12": 52.0, "r23": 63.0}
+
+
+# -- the per-request min_rtt in the records: information only (2026-12-11)
+
+
+def test_the_rows_min_rtt_never_changes_c2s_values() -> None:
+    """The rows' `min_rtt_ms` (the connection's min_rtt at the headers) is never a rule
+    input: rule c2's per-request values and record are the same with the field (at any
+    value) as without it (a client from before the field)."""
+    rows = [
+        {"sent_ms": 100.0, "wire_ms": 101.0, "first_byte_ms": 401.0, "first_token_ms": 406.0,
+         "x_request_id": "a"},
+        {"sent_ms": 200.0, "wire_ms": 200.5, "first_byte_ms": 300.5, "first_token_ms": 302.0,
+         "x_request_id": "b"},
+        {"sent_ms": 0.0, "warmup": True, "first_token_ms": 9.0, "x_request_id": "w"},
+    ]  # fmt: skip
+
+    def without(table: dict[str, Any]) -> dict[str, Any]:
+        at = table["fields"].index("min_rtt_ms")
+        return {
+            "fields": table["fields"][:at] + table["fields"][at + 1 :],
+            "rows": [r[:at] + r[at + 1 :] for r in table["rows"]],
+        }
+
+    for path, first_bytes in (("direct", None), ("gateway", {"a": 296.0, "b": 99.0})):
+        old = judge.out_of_pod(without(_table(rows)), first_bytes, path=path)
+        for rtt in (None, 0.0, 30.487, 48.221, 1e6):
+            with_rtt = _table([{**r, "min_rtt_ms": rtt} for r in rows])
+            assert judge.out_of_pod(with_rtt, first_bytes, path=path) == old, (path, rtt)
+
+
+def _c10_verdict(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, gw: dict[str, Any], dr: dict[str, Any]
+) -> tuple[dict[str, Any], list[list[str]]]:
+    """C10 on the kit's fakes: the verdict, each rule's result, the gates and bounds,
+    the RTT terms and each repetition's c2 record; and the stored tables' fields."""
+    ctx, _, _, box = setup(tmp_path, monkeypatch, gw)
+    box.direct_profiles = [dr]
+    res = run_c10(ctx)
+    n = res.numbers
+    attempts = [
+        {
+            **{k: a.get(k) for k in ("verdict", "rules", "gates", "bounds", "misses", "rtt")},
+            "invalid_reasons": a.get("invalid_reasons"),
+            "out_of_pod": [r.get("out_of_pod") for r in a.get("reps") or []],
+        }
+        for a in n.get("attempts") or []
+    ]
+    view = {"status": res.status, "verdict": n.get("verdict"), "rules": n.get("rules"),
+            "attempts": attempts}  # fmt: skip
+    stored = [list(r["table"]["fields"]) for r in ctx.shared.get("c10_requests") or []]
+    return json.loads(json.dumps(view, sort_keys=True, default=str)), stored
+
+
+@pytest.mark.parametrize(
+    ("gw", "dr", "missed"),
+    [
+        ({}, {}, []),
+        # (a) alone misses: 390 > 360.854 + 21 (the kit's RTT p95); (b) and (c) hold.
+        ({"ttft": 0.375}, {"ttft": 0.390}, ["a"]),
+        # c2 alone misses: 20 ms outside the pod on the gateway path against 3.5 + 10.
+        ({"oop_ms": 20.0}, {}, ["c2"]),
+    ],
+)
+def test_c10s_verdict_is_the_same_with_or_without_the_rows_min_rtt(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, gw: dict[str, Any], dr: dict[str, Any],
+    missed: list[str],
+) -> None:  # fmt: skip
+    """The whole item, judged on the same inputs: every rule's result, bound and the
+    verdict are the same whatever the rows' min_rtt holds (any value, None, or no such
+    field, as a client from before it). So the field never enters a rule; (a)'s RTT term
+    still comes from the client's own RTT lists."""
+    base, stored = _c10_verdict(tmp_path / "base", monkeypatch, gw, dr)
+    assert base["status"] == ("FAIL" if missed else "PASS")
+    (attempt,) = base["attempts"]
+    assert sorted(k for k, v in attempt["rules"].items() if v != "pass") == missed
+    assert attempt["gates"]["a"]["ttft_p95_ms"]["bound"] == pytest.approx(360.854 + 21.0)
+    assert stored and all(f[-1] == "min_rtt_ms" for f in stored)  # in the records file
+    for i, rows in enumerate(
+        ({"row_min_rtt_ms": 1e6}, {"row_min_rtt_ms": 0.0}, {"row_min_rtt_ms": None},
+         {"row_without_min_rtt": True})
+    ):  # fmt: skip
+        got, fields = _c10_verdict(tmp_path / f"v{i}", monkeypatch, {**gw, **rows}, {**dr, **rows})
+        assert got == base, rows
+        assert all(("min_rtt_ms" in f) != bool(rows.get("row_without_min_rtt")) for f in fields)

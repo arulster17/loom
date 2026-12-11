@@ -713,8 +713,11 @@ not c2's verdict. The FAIL of 24324b4 stands.
 acceptance directory (mode 0600; not `m4-*.json`, which the verdict reads as reports):
 every repetition's per-request rows on both paths (send, wire, headers, first byte, first
 token, last token, end, prompt, completion and cached tokens, status, HTTP status,
-warm-up, new connection, the request id: the gateway's on its path, the client's own on
-the direct path), in ms from the repetition's t0 (the transport's times converted with
+warm-up, new connection, the connection's min_rtt (a duration in ms) when the response
+headers arrived (information only, never a rule input; on the gateway path it is the
+round trip to the gateway on the Docker bridge, not to the pod; absent from the records
+of releases before this field), the request id: the gateway's on its path, the client's
+own on the direct path), in ms from the repetition's t0 (the transport's times converted with
 the open loop's t0 bounded from the sends, within µs), and the whole item's
 `docker stats` timeline of every container on the host (time-stamped CPU % and memory):
 the window observers' samples (one every 5 s in each measured window), and between
