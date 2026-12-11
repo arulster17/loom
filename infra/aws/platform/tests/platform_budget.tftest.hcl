@@ -26,17 +26,24 @@ variables {
   releases_bucket = "loom-test-releases"
 }
 
+# This run sets budget_usd to 51, a value no file names, so a budget.tf with the amount
+# written in (for example limit_amount = "108") fails here. The plan's figure, 108, is
+# checked in terraform.tfvars.example by the last run.
 run "budget_amount_follows_the_variable" {
   command = plan
+
+  variables {
+    budget_usd = 51
+  }
 
   assert {
     condition = (
       aws_budgets_budget.monthly.budget_type == "COST"
       && aws_budgets_budget.monthly.time_unit == "MONTHLY"
       && aws_budgets_budget.monthly.limit_unit == "USD"
-      && aws_budgets_budget.monthly.limit_amount == "108"
+      && aws_budgets_budget.monthly.limit_amount == "51"
     )
-    error_message = "The budget is a monthly COST budget of var.budget_usd USD (here 108); got ${aws_budgets_budget.monthly.budget_type}, ${aws_budgets_budget.monthly.time_unit}, ${aws_budgets_budget.monthly.limit_amount} ${aws_budgets_budget.monthly.limit_unit}."
+    error_message = "The budget is a monthly COST budget of var.budget_usd USD (here 51); got ${aws_budgets_budget.monthly.budget_type}, ${aws_budgets_budget.monthly.time_unit}, ${aws_budgets_budget.monthly.limit_amount} ${aws_budgets_budget.monthly.limit_unit}."
   }
 }
 
