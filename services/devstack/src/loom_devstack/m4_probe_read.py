@@ -1,12 +1,20 @@
 """Piped into the poolmgr container by `loom-m4-acceptance probe` (`m4_probe`, through
 `PoolmgrExec.module`), never run on the driver's side. It reads the probe's own copies of
 the pod's files in the manager's pod-log archive (`$LOOM_POOLMGR_STATE_DIR/pod-logs`,
-written by `m4_pod_checks pod-logs` with the label `probe`) and prints one JSON object of
-numbers and facts, never a log line:
+written by `m4_pod_checks pod-logs` with the labels of `LABELS`: `probe-after-b`, the copy
+right after the probe's step (b), and `probe`, its last copy, step (d)) and prints one JSON
+object of numbers and facts, never a log line:
 
-    python - read     # M4_DATA {files: [archive names], ready_at: epoch (the box's clock),
-                      #          theta_s: pod clock - box clock (or null), windows:
-                      #          [[step, from, to], ...] box epochs, until: box epoch}
+    python - read     # M4_DATA {copies: [{label, files: [archive names]}, ...] oldest
+                      #          first, ready_at: epoch (the box's clock), theta_s: pod
+                      #          clock - box clock (or null), windows: [[step, from, to],
+                      #          ...] box epochs, until: box epoch}
+                      # (`files: [names]` instead of `copies`: one copy, the names' label)
+
+Each kind of file (engine log, sampler lines, compile guard, warm-up) is read from the
+latest copy that holds a readable file of that kind, and `sources` names that copy's label
+per kind (None: no copy has one), so every number below says which copy it came from: a
+copy that failed, or a probe stopped before its last copy, leaves the earlier one's.
 
 What it prints (diagnostic only; no rule reads it):
 
@@ -48,7 +56,9 @@ from typing import Any
 
 M4_DATA: Any  # defined by the driver above this text (m4_session.with_data)
 
-LABEL = "m4-probe"  # m4_pod_checks pod-logs writes `m4-<label>`; the probe's label is `probe`
+# m4_pod_checks pod-logs writes `m4-<label>`; the probe's labels (`m4_probe`'s
+# POD_LOGS_AFTER_B_LABEL and POD_LOGS_LABEL).
+LABELS = ("probe", "probe-after-b")
 KINDS = {
     "-engine.log": "engine",
     "-podstats.jsonl": "podstats",
@@ -56,9 +66,9 @@ KINDS = {
     "-warmup.jsonl": "warmup",
 }
 NAME_RE = re.compile(
-    r"^\d{8}T\d{6}Z-[A-Za-z0-9][A-Za-z0-9_-]{0,63}-"
-    + LABEL
-    + r"-(engine\.log|podstats\.jsonl|compile-guard\.jsonl|warmup\.jsonl)$"
+    r"^\d{8}T\d{6}Z-[A-Za-z0-9][A-Za-z0-9_-]{0,63}-m4-(?P<label>"
+    + "|".join(re.escape(x) for x in sorted(LABELS, key=len, reverse=True))
+    + r")-(engine\.log|podstats\.jsonl|compile-guard\.jsonl|warmup\.jsonl)$"
 )
 # Read caps, above the fetch's own (podlogs.POD_FILES: engine 32 MiB, podstats 2 x 40 MiB,
 # guard 2 x 4 MiB, warm-up 4 MiB), so a copy is never cut here.
@@ -75,14 +85,33 @@ _REGISTERED = re.compile(
 _DONE = re.compile(r"loom-sampler-warmup done pid=(\d+) keys=(\d+) seconds=([0-9.]+)")
 
 
-def kind_of(name: str) -> str | None:
-    """The kind of an archived probe copy, None for any other name (`NAME_RE`)."""
-    if not NAME_RE.match(name):
+def parse_name(name: str) -> tuple[str, str] | None:
+    """(label, kind) of an archived probe copy's file, None for any other name
+    (`NAME_RE`)."""
+    m = NAME_RE.match(name)
+    if not m:
         return None
     for suffix, kind in KINDS.items():
         if name.endswith(suffix):
-            return kind
+            return m.group("label"), kind
     return None
+
+
+def kind_of(name: str) -> str | None:
+    """The kind of an archived probe copy, None for any other name (`NAME_RE`)."""
+    got = parse_name(name)
+    return None if got is None else got[1]
+
+
+def copies_of(data: Mapping[str, Any]) -> list[tuple[str | None, list[str]]]:
+    """The copies to read, oldest first: (label, archive names). `files` alone is one copy
+    whose label is its names' own."""
+    if data.get("copies") is not None:
+        return [
+            (str(c.get("label")), [str(n) for n in c.get("files") or []])
+            for c in data.get("copies") or []
+        ]
+    return [(None, [str(n) for n in data.get("files") or []])]
 
 
 def _int(text: str) -> int | None:
@@ -270,21 +299,40 @@ def _read_text(path: Path) -> str:
 def read(data: Mapping[str, Any], archive: Path, podlogs: Any) -> dict[str, Any]:
     """`data` (module docstring) against the archive directory; `podlogs` is
     `loom_poolmgr.podlogs` (its `compiles_after`)."""
-    texts: dict[str, list[str]] = {k: [] for k in KINDS.values()}
+    # Per copy (oldest first) and kind, the texts read; then per kind the latest copy
+    # that has one (`sources`).
+    by_copy: list[dict[str, list[str]]] = []
+    labels: list[str | None] = []
     files: list[dict[str, Any]] = []
     problems: list[str] = []
-    for name in data.get("files") or []:
-        name = str(name)
-        kind = kind_of(name)
-        if kind is None:
-            continue  # the copy's other kinds (proxy, sampler, kernel) are not read
-        try:
-            text = _read_text(archive / name)
-        except OSError as e:
-            problems.append(f"{name}: {type(e).__name__}")
-            continue
-        texts[kind].append(text)
-        files.append({"name": name, "kind": kind, "bytes": len(text.encode())})
+    for label, names in copies_of(data):
+        got: dict[str, list[str]] = {}
+        by_copy.append(got)
+        for name in names:
+            parsed = parse_name(name)
+            if parsed is None:
+                continue  # the copy's other kinds (proxy, sampler, kernel) are not read
+            own, kind = parsed
+            if label is not None and own != label:
+                problems.append(f"{name}: listed in the copy {label!r}, named {own!r}")
+                continue
+            try:
+                text = _read_text(archive / name)
+            except OSError as e:
+                problems.append(f"{name}: {type(e).__name__}")
+                continue
+            got.setdefault(kind, []).append(text)
+            files.append({"name": name, "kind": kind, "copy": own, "bytes": len(text.encode())})
+            label = own if label is None else label
+        labels.append(label)
+    texts: dict[str, list[str]] = {k: [] for k in KINDS.values()}
+    sources: dict[str, str | None] = {k: None for k in KINDS.values()}
+    for kind in KINDS.values():
+        for i in range(len(by_copy) - 1, -1, -1):
+            if by_copy[i].get(kind):
+                texts[kind] = by_copy[i][kind]
+                sources[kind] = labels[i]
+                break
     theta = data.get("theta_s")
     shift = float(theta) if isinstance(theta, int | float) and not isinstance(theta, bool) else 0.0
     guard_lines = [ln for t in texts["compile_guard"] for ln in t.splitlines()]
@@ -301,6 +349,8 @@ def read(data: Mapping[str, Any], archive: Path, podlogs: Any) -> dict[str, Any]
         by_step[str(step)] = counts(c)
     return {
         "files": files,
+        "copies": labels,
+        "sources": sources,
         "problems": problems,
         "clock_shift_s": shift,
         "clock_shift_measured": isinstance(theta, int | float) and not isinstance(theta, bool),

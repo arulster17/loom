@@ -23,8 +23,8 @@ STAMP = "20261211T010203Z"
 READY = 1_765_000_000.0
 
 
-def name(kind: str) -> str:
-    return f"{STAMP}-{POD}-m4-probe-{kind}"
+def name(kind: str, label: str = "probe", stamp: str = STAMP) -> str:
+    return f"{stamp}-{POD}-m4-{label}-{kind}"
 
 
 ENGINE = "\n".join(
@@ -121,6 +121,10 @@ def test_only_the_probes_own_copies_are_read() -> None:
     assert reader.kind_of(f"{STAMP}-{POD}-m4-c9-engine.log") is None  # a session's copy
     assert reader.kind_of(f"../{name('engine.log')}") is None
     assert reader.kind_of(f"{STAMP}-{POD}/x-m4-probe-engine.log") is None
+    # The copy after (b) is the probe's too, with its own label.
+    assert reader.parse_name(name("engine.log", "probe-after-b")) == ("probe-after-b", "engine")
+    assert reader.parse_name(name("warmup.jsonl")) == ("probe", "warmup")
+    assert reader.kind_of(name("engine.log", "probe-other")) is None
 
 
 def test_the_plugin_lines_are_read_behind_vllms_prefix() -> None:
@@ -230,3 +234,64 @@ def test_a_link_is_not_read(tmp_path: Path) -> None:
 def test_the_piped_program_compiles() -> None:
     src = (Path(reader.__file__)).read_text()
     compile(with_data(src, {"files": []}), "m4_probe_read", "exec")
+
+
+def test_each_kind_comes_from_the_latest_copy_that_has_it(tmp_path: Path) -> None:
+    """Two copies: the one after (b) with every kind, the last one without its engine log
+    (a fetch problem): the engine log is the first copy's, the rest the last copy's, and
+    `sources` says so."""
+    d = archive(tmp_path)  # the files of copy `probe` (STAMP)
+    early = "20261211T000000Z"
+    late_engine = ENGINE.replace("keys=120", "keys=999")
+    (d / name("engine.log", "probe-after-b", early)).write_text(late_engine + "\n")
+    (d / name("podstats.jsonl", "probe-after-b", early)).write_text(podstats_lines()[0] + "\n")
+    after_b = [
+        name("engine.log", "probe-after-b", early),
+        name("podstats.jsonl", "probe-after-b", early),
+    ]
+    last = [name(k) for k in ("podstats.jsonl", "compile-guard.jsonl", "warmup.jsonl")]
+    data = {
+        "copies": [{"label": "probe-after-b", "files": after_b}, {"label": "probe", "files": last}],
+        "ready_at": READY,
+        "windows": [],
+        "until": READY + 100,
+    }
+    got = reader.read(data, d, podlogs)
+    assert got["copies"] == ["probe-after-b", "probe"]
+    assert got["sources"] == {
+        "engine": "probe-after-b",
+        "podstats": "probe",
+        "compile_guard": "probe",
+        "warmup": "probe",
+    }
+    assert got["plugin"]["registered_keys"] == 999  # the copy after (b)'s engine log
+    assert got["records"]["podstats"]["s_lines"] == 6  # the last copy's sampler lines only
+    assert {(f["copy"], f["kind"]) for f in got["files"]} == {
+        ("probe-after-b", "engine"),
+        ("probe-after-b", "podstats"),
+        ("probe", "podstats"),
+        ("probe", "compile_guard"),
+        ("probe", "warmup"),
+    }
+    # Only the copy after (b): every kind it has from it, the others from none.
+    got = reader.read({**data, "copies": data["copies"][:1]}, d, podlogs)
+    assert got["sources"] == {
+        "engine": "probe-after-b",
+        "podstats": "probe-after-b",
+        "compile_guard": None,
+        "warmup": None,
+    }
+
+
+def test_a_file_listed_under_another_copys_label_is_not_read(tmp_path: Path) -> None:
+    d = archive(tmp_path)
+    got = reader.read(
+        {"copies": [{"label": "probe-after-b", "files": [name("engine.log")]}],
+         "ready_at": READY, "windows": [], "until": None},
+        d,
+        podlogs,
+    )  # fmt: skip
+    assert got["files"] == [] and got["sources"]["engine"] is None
+    assert got["problems"] == [
+        f"{name('engine.log')}: listed in the copy 'probe-after-b', named 'probe'"
+    ]

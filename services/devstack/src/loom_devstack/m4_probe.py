@@ -39,19 +39,35 @@ What it does, in order:
    sampled, seeded, temperature only, p-only, k-only, greedy with a presence penalty,
    min_p, each penalty, logit_bias, n 4 and 16, json_schema, tools with tool_choice
    required, and logprobs at each class of `SWEEP_LOGPROB_CLASSES`). Numbers only.
-6. (c) The pod sampler's on/off comparison on the direct path: `SAMPLER_ORDER` (on, off,
+6. The pod-log copy after (b) (label `probe-after-b`, `POD_LOGS_AFTER_B_LABEL`) and its
+   reading, as in step 8, so the evidence of (a) and (b) is on the box before (c)
+   starts: a stop during (c) (the time box, most likely: a slow cold start eats its
+   slack) never runs step 8. A copy or a reading that fails is recorded and the probe
+   goes on. It runs when both (c) and the copies are planned.
+7. (c) The pod sampler's on/off comparison on the direct path: `SAMPLER_ORDER` (on, off,
    off, on, off, on, on, off), 8 direct repetitions of the same fixed repetition (the
    same seed every time; `direct_rep` gives each a fresh cache_salt) at C10's rate and
-   window. Before each repetition the sampler is paused (SIGUSR1) or resumed (SIGUSR2)
-   over the manager's SSH, and its state is read back; after it, the state is read again.
-   Pairs are (0,1), (2,3), (4,5), (6,7); each holds one "on" and one "off".
-7. (d) The pod-log copy (`m4_items_pod.snapshot_pod_logs`, label `probe`), with the
+   window. First the sampler's start line is read: a sampler older than
+   `SAMPLER_PAUSE_VERSION` has no SIGUSR1 handler and would die on it, so then (or when
+   the line cannot be read) no signal is sent and (c) is skipped with its reason. Before
+   each repetition the sampler is paused (SIGUSR1) or resumed (SIGUSR2) over the
+   manager's SSH, and its state is read back ("off": its last `pause` line says paused
+   and no nvidia-smi is a child of it any more; "on": an `s` line after the signal);
+   after it, the state is read again, and the sampler's `s` lines inside the
+   repetition's measured window are counted: an "on" repetition with fewer than
+   `SAMPLER_ON_MIN_LINES_FRACTION` of the window's seconds, or an "off" one with any,
+   does not count ("sampler state not confirmed"). Pairs are (0,1), (2,3), (4,5), (6,7);
+   each holds one "on" and one "off".
+8. (d) The pod-log copy (`m4_items_pod.snapshot_pod_logs`, label `probe`), with the
    compile guard's and the warm-up's files, and the reader `m4_probe_read` in the poolmgr
    container: the pod fix's own `compiles_after` counts after ready, the plugin's lines,
-   the warm-up's results and the sampler's host facts.
+   the warm-up's results and the sampler's host facts. The reader takes each kind of
+   file from the latest copy that has it; the report's `pod_evidence` names the copies
+   made (or failed) and the copy each kind came from (`read_from`).
 
-Each of steps 3-7 can be skipped by its flag; by default all run. A step that raises is
-recorded (its `error`) and the probe goes on; a stop (`SessionStop`) ends it.
+Each of steps 3-8 can be skipped by its flag (`--skip-pod-logs` skips both copies); by
+default all run. A step that raises is recorded (its `error`) and the probe goes on; a
+stop (`SessionStop`) ends it.
 
 Money. Three bounds, all checked before the first create:
 - M4's own rule, unchanged: the driver's $35 cap (`M4_CAP_USD`) and M4's open cap
@@ -92,8 +108,12 @@ stop rule, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod, w
 same 630 s fallback terminate as a session (`SessionCtx.stop_and_wait`).
 
 The report, `m4-probe-<UTC>.json`, holds numbers and facts only. Its first field says it
-is diagnostic only. It never holds an item status or a verdict word (`neutral` rewrites
-any that an error text brings in), never reads or writes `m4-8b.json` (or any other
+is diagnostic only. It never holds an item verdict: no field whose value is an item
+status (`ITEM_STATUSES`), no `verdict` field and no item record (`item` with `status`);
+`withhold_verdicts` replaces any such field before the report is written and lists it in
+`verdict_fields_withheld`. Every other text (identifiers, keys, the driver's stop reasons
+and state names, an error's own words) is written exactly as the driver has it. It never
+reads or writes `m4-8b.json` (or any other
 session or verdict report), and never writes `m4-start.json`. It reads `m4-start.json`
 (M4's start and balance baseline, for the money rules above) and `m4-rehearse.json` (the
 rehearsal check `run` makes), both read-only. It also writes the repetitions'
@@ -109,7 +129,6 @@ import contextlib
 import datetime as dt
 import json
 import math
-import re
 import statistics
 import time
 from collections import Counter
@@ -255,15 +274,35 @@ PATHS_PREFLIGHT_S = 120.0  # both paths' 3 streams, the log join (an estimate)
 # The sweep's load and one batch begun at its end (a batch waits at most its timeout).
 SWEEP_PLANNED_S = SWEEP_LOAD_S + SWEEP_TIMEOUT_S
 SWITCH_PLANNED_S = 30.0  # two SSH calls per repetition, 15 s each at most (SWITCH_WAIT_S)
+# Each pod-log copy (the one after (b) and the last one): the copy and its reading.
 POD_LOGS_PLANNED_S = pod.POD_LOGS_TIMEOUT_S + pod.POD_LOGS_EXEC_EXTRA_S + 60.0
 SWITCH_WAIT_S = 15.0
 SWITCH_SSH_TIMEOUT_S = 60.0
 READ_TIMEOUT_S = 300.0
+# The pod-log copies' labels (`m4_probe_read.LABELS`): the one right after (b), the last.
+POD_LOGS_AFTER_B_LABEL = "probe-after-b"
+POD_LOGS_LABEL = "probe"
+# The pod sampler's VERSION that added the pause and resume signals (SIGUSR1, SIGUSR2;
+# `loom_poolmgr/scripts/pod_sampler.py`: "VERSION = 2  # 2: the start line's host facts,
+# the pause and resume lines"), copied. Its start line's `version` must be at least this
+# before the first pause is sent: an older sampler has no handler and SIGUSR1 kills it.
+SAMPLER_PAUSE_VERSION = 2
+# An "on" repetition counts only when the sampler's `s` lines inside its measured window
+# are at least this fraction of the window's seconds. Who needs it: the owner, reading
+# the paired comparison, so that an "on" arm is one in which the sampler sampled. Where
+# it comes from: the sampler writes one `s` line a second (`pod_sampler.EVERY_S`, 1 s),
+# so a window of W s holds about W lines; 0.9 is this probe's own choice, not measured,
+# for a few seconds of clock offset (the pod's clock against the box's is measured only
+# at a copy) and a late line.
+SAMPLER_ON_MIN_LINES_FRACTION = 0.9
 
-# Words a report never holds (`neutral`): the item statuses and verdict words.
-VERDICT_WORDS = re.compile(
-    r"(?i)(?<![a-z])(pass(?:ed|es|ing)?|fail(?:ed|s|ing|ures?)?|verdicts?)(?![a-z])"
-)
+# An M4 item's statuses (`ItemResult.status`, `m4_session.PENDING`) and their past
+# tenses, as the driver writes them (upper case): a report value that is exactly one of
+# these is an item verdict field, which the probe never writes (`withhold_verdicts`). A
+# lower-case word ("failed", a pod's state) is the driver's own name and stays.
+ITEM_STATUSES = frozenset({"PASS", "FAIL", "NOT RUN", "N/A", "PENDING", "PASSED", "FAILED"})
+VERDICT_KEYS = frozenset({"verdict", "verdicts"})
+WITHHELD = "withheld: an item verdict (the probe gives none)"
 
 
 class ProbeRefused(AcceptanceError):
@@ -298,9 +337,14 @@ class ProbePlan:
             out.append(ProbeStep("gateway_rep", REP_PLANNED_S + load.C10_REP_OVERHEAD_S))
         if self.sweep:
             out.append(ProbeStep("sweep", SWEEP_PLANNED_S))
+        if self.pod_logs and self.sampler_ab:
+            out.append(ProbeStep("pod_logs_after_b", POD_LOGS_PLANNED_S))
         if self.sampler_ab:
             each = REP_PLANNED_S + load.C10_REP_OVERHEAD_S + load.DIRECT_START_LEAD_S
-            out.append(ProbeStep("sampler_ab", len(SAMPLER_ORDER) * (each + SWITCH_PLANNED_S)))
+            # Each repetition with its switch and check, plus the version read before
+            # the first and the resume after the last (one SWITCH_PLANNED_S for both).
+            reps_s = len(SAMPLER_ORDER) * (each + SWITCH_PLANNED_S)
+            out.append(ProbeStep("sampler_ab", reps_s + SWITCH_PLANNED_S))
         if self.pod_logs:
             out.append(ProbeStep("pod_logs", POD_LOGS_PLANNED_S))
         return out
@@ -678,14 +722,13 @@ def rtt_figures(raw: Sequence[float] | None, hist: Any = None) -> dict[str, Any]
 def rep_figures(
     doc: dict[str, Any], page: dict[str, Any] | None, rtt: dict[str, Any]
 ) -> dict[str, Any]:
-    """A repetition's numbers: the client's TTFT and TPOT, vLLM's own, the RTT, and the
-    measurement problems C10's code found (a test client that fell behind, a missing
-    sample; recorded, never judged here)."""
-    problems = [
-        *(doc.get("invalid") or []),
-        *(doc.get("invalid_new") or []),
-        *(doc.get("product") or []),
-    ]
+    """A repetition's numbers: the client's TTFT and TPOT, vLLM's own, the RTT, and C10's
+    code's two lists, kept apart: `measurement_problems`, its invalid-measurement reasons
+    (a test client that fell behind, a missing sample), and `c10_product_reasons`, the
+    reasons it would charge to the product (for example "gateway CPU-bound"). Both are
+    recorded, never judged here."""
+    problems = [*(doc.get("invalid") or []), *(doc.get("invalid_new") or [])]
+    product = list(doc.get("product") or [])
     return {
         "rep": doc.get("rep"),
         "seed": doc.get("seed"),
@@ -705,6 +748,7 @@ def rep_figures(
         "cached_prompt_fraction": doc.get("cached_prompt_fraction"),
         "send_lag_p99_ms": doc.get("send_lag_p99_ms"),
         "measurement_problems": [str(p) for p in problems],
+        "c10_product_reasons": [str(p) for p in product],
     }
 
 
@@ -785,18 +829,29 @@ def paired_differences(reps: Sequence[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------- the sampler switch
 
 # Runs on the pod as root (`bash -s`, `m4_items_pod.pod_sh`): pause (SIGUSR1) or resume
-# (SIGUSR2) the pod sampler, or only read its state, and print one `loom-sampler <json>`
-# line. The pid comes from serve_engine's root-owned `sampler.pid`, and is signalled only
-# when its command line is the sampler's (`--engine-pid` and its `--out` directory):
-# SIGUSR1 kills a process with no handler for it. The state is read back from the
-# sampler's own lines (regular files only, never through a link): "off" once its last
-# `pause` line says paused; "on" once an `s` line came after the signal (a check: within
-# the last 3 s) with no pause in force.
-SAMPLER_SWITCH_PY = r"""import json, os, signal, stat, sys, time
+# (SIGUSR2) the pod sampler, or only read its state or its version, and print one
+# `loom-sampler <json>` line. The pid comes from serve_engine's root-owned `sampler.pid`,
+# and is signalled only when its command line is the sampler's (`--engine-pid` and its
+# `--out` directory): SIGUSR1 kills a process with no handler for it. Everything is read
+# from the sampler's own lines (regular files only, never through a link) and /proc:
+# - "version": the `version` of the sampler's last `start` line (the probe sends no
+#   signal to a sampler older than `SAMPLER_PAUSE_VERSION`);
+# - "off" once its last `pause` line says paused and no nvidia-smi (or the stdbuf it runs
+#   under) is a live child of the sampler pid (the sampler terminates its nvidia-smi on
+#   SIGUSR1; a zombie is not live);
+# - "on" once an `s` line came after the signal (a check: within the last 3 s) with no
+#   pause in force;
+# - a check given a window (two epochs, `W0 W1`, the box's clock) also counts the `s`
+#   lines whose time falls inside it (`s_lines_in_window`; the times are the pod's clock).
+SAMPLER_SWITCH_PY = r"""import json, os, re, signal, stat, sys, time
 
 want, mode, wait_s, LOG = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+W = sys.argv[5:7] if len(sys.argv) >= 7 and "-" not in sys.argv[5:7] else None
 OUT = LOG + "/podstats/podstats.jsonl"
 TAIL = 262144
+READ_CAP = 128 * 1024 * 1024
+S_LINE = re.compile(rb'^\{"kind":"s","t":(-?[0-9]+(?:\.[0-9]+)?)[,}]')
+SMI = ("nvidia-smi", "stdbuf")
 
 
 def say(**kw):
@@ -804,15 +859,23 @@ def say(**kw):
     sys.exit(0)
 
 
-def tail(path):
+def opened(path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
+        return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return fd
+
+
+def tail(path):
+    fd = opened(path)
+    if fd is None:
         return []
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return []
         os.lseek(fd, max(0, st.st_size - TAIL), 0)
         data = os.read(fd, TAIL)
     finally:
@@ -829,6 +892,14 @@ def tail(path):
     return out
 
 
+def whole(path):
+    fd = opened(path)
+    if fd is None:
+        return []
+    with os.fdopen(fd, "rb") as f:
+        return f.read(READ_CAP).splitlines()
+
+
 def state():
     paused, last_s = None, None
     for r in tail(OUT + ".1") + tail(OUT):
@@ -840,6 +911,45 @@ def state():
         elif k == "s" and isinstance(r.get("t"), (int, float)):
             last_s = float(r["t"])
     return paused, last_s
+
+
+def version():
+    found = None
+    for line in whole(OUT + ".1") + whole(OUT):
+        if line.startswith(b'{"kind":"start"'):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                found = obj.get("version")
+    return found
+
+
+def s_lines(w0, w1):
+    n = 0
+    for line in whole(OUT + ".1") + whole(OUT):
+        m = S_LINE.match(line)
+        if m and w0 <= float(m.group(1)) <= w1:
+            n += 1
+    return n
+
+
+def smi_children(pid):
+    kids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/" + name + "/stat", "rb") as f:
+                raw = f.read().decode("ascii", "replace")
+        except OSError:
+            continue
+        comm = raw[raw.find("(") + 1 : raw.rfind(")")]
+        rest = raw[raw.rfind(")") + 2 :].split()
+        if len(rest) >= 2 and rest[1] == str(pid) and rest[0] != "Z" and comm in SMI:
+            kids.append([int(name), comm, rest[0]])
+    return kids
 
 
 try:
@@ -854,6 +964,15 @@ except OSError:
     say(confirmed=False, why="the sampler is not running", pid=pid)
 if b"--engine-pid" not in argv or (LOG + "/podstats").encode() not in argv:
     say(confirmed=False, why="the pid file does not name the sampler", pid=pid)
+if mode == "version":
+    v = version()
+    if v is None:
+        say(confirmed=False, why="no start line with a version", pid=pid, version=None)
+    say(confirmed=True, pid=pid, version=v)
+extra = {}
+if mode == "check" and W is not None:
+    w0, w1 = float(W[0]), float(W[1])
+    extra = {"s_lines_in_window": s_lines(w0, w1), "window_s": round(w1 - w0, 3)}
 t_sig = time.time()
 if mode == "set":
     os.kill(pid, signal.SIGUSR1 if want == "off" else signal.SIGUSR2)
@@ -861,13 +980,18 @@ since = t_sig if mode == "set" else t_sig - 3.0
 deadline = t_sig + wait_s
 while True:
     paused, last_s = state()
-    if want == "off" and paused is True:
-        say(confirmed=True, state="off", pid=pid, after_s=round(time.time() - t_sig, 3))
+    kids = smi_children(pid) if want == "off" and paused is True else None
+    if want == "off" and paused is True and not kids:
+        say(confirmed=True, state="off", pid=pid, smi_children=0,
+            after_s=round(time.time() - t_sig, 3), **extra)
     if want == "on" and paused is not True and last_s is not None and last_s > since:
-        say(confirmed=True, state="on", pid=pid, after_s=round(time.time() - t_sig, 3))
+        say(confirmed=True, state="on", pid=pid, after_s=round(time.time() - t_sig, 3), **extra)
     if time.time() >= deadline:
+        if kids:
+            say(confirmed=False, why="an nvidia-smi child of the sampler still runs", pid=pid,
+                paused=paused, smi_children=len(kids), children=kids[:8], **extra)
         say(confirmed=False, why="the state did not show", pid=pid, paused=paused,
-            last_s_age=None if last_s is None else round(time.time() - last_s, 3))
+            last_s_age=None if last_s is None else round(time.time() - last_s, 3), **extra)
     time.sleep(0.25)
 """
 # The pod's log directory (bootstrap's LOG_DIR), where serve_engine writes `sampler.pid`
@@ -882,21 +1006,30 @@ SAMPLER_SWITCH = (
     "fi\n"
     '"$py" -I - @WANT@ @MODE@ @WAIT@ '
     + POD_LOG_DIR
-    + " <<'LOOM_SAMPLER_PY'\n"
+    + " @W0@ @W1@ <<'LOOM_SAMPLER_PY'\n"
     + SAMPLER_SWITCH_PY
     + "LOOM_SAMPLER_PY\n"
 )
 
 
-def sampler_script(want: str, mode: str, wait_s: float = SWITCH_WAIT_S) -> str:
+def sampler_script(
+    want: str,
+    mode: str,
+    wait_s: float = SWITCH_WAIT_S,
+    window: tuple[float, float] | None = None,
+) -> str:
     """`SAMPLER_SWITCH` for `want` ("on" or "off") and `mode` ("set": signal, then read
-    back; "check": read only)."""
-    if want not in ("on", "off") or mode not in ("set", "check"):
+    back; "check": read only; "version": the start line's version only). A check given
+    `window` (box epochs) also counts the sampler's `s` lines inside it."""
+    if want not in ("on", "off") or mode not in ("set", "check", "version"):
         raise ValueError(f"sampler_script: {want!r} {mode!r}")
+    w0, w1 = ("-", "-") if window is None else (f"{window[0]:.3f}", f"{window[1]:.3f}")
     return (
         SAMPLER_SWITCH.replace("@WANT@", want)
         .replace("@MODE@", mode)
         .replace("@WAIT@", f"{float(wait_s):g}")
+        .replace("@W0@", w0)
+        .replace("@W1@", w1)
     )
 
 
@@ -913,11 +1046,20 @@ def parse_switch(stdout: str) -> dict[str, Any]:
     return {"confirmed": False, "why": "no loom-sampler line"}
 
 
-def sampler_switch(ctx: SessionCtx, row: PodRow, want: str, mode: str) -> dict[str, Any]:
-    """The pod sampler set to (or read as) `want` over the manager's SSH. Never raises but
-    for a stop: a failed call is `{"confirmed": false, "why": ...}`."""
+def sampler_switch(
+    ctx: SessionCtx,
+    row: PodRow,
+    want: str,
+    mode: str,
+    *,
+    window: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """The pod sampler set to (or read as) `want` over the manager's SSH (a check with
+    `window` also counts its `s` lines inside it). Never raises but for a stop: a failed
+    call is `{"confirmed": false, "why": ...}`."""
+    script = sampler_script(want, mode, window=window)
     try:
-        out = pod.pod_sh(ctx, row, sampler_script(want, mode), timeout_s=SWITCH_SSH_TIMEOUT_S)
+        out = pod.pod_sh(ctx, row, script, timeout_s=SWITCH_SSH_TIMEOUT_S)
     except SessionStop:
         raise
     except Exception as e:
@@ -926,6 +1068,48 @@ def sampler_switch(ctx: SessionCtx, row: PodRow, want: str, mode: str) -> dict[s
     doc["want"] = want
     doc["mode"] = mode
     return doc
+
+
+def sampler_version(ctx: SessionCtx, row: PodRow) -> dict[str, Any]:
+    """The pod sampler's start-line version, read before the first pause (no signal).
+    `pausable` only when it is an integer of at least `SAMPLER_PAUSE_VERSION`, else
+    `why`. Never raises but for a stop."""
+    try:
+        out = pod.pod_sh(ctx, row, sampler_script("on", "version"), timeout_s=SWITCH_SSH_TIMEOUT_S)
+    except SessionStop:
+        raise
+    except Exception as e:
+        return {"pausable": False, "why": f"{type(e).__name__}: {e}"[:300]}
+    doc = parse_switch(out)
+    v = doc.get("version")
+    if not doc.get("confirmed"):
+        doc["pausable"] = False
+        doc.setdefault("why", "its start line could not be read")
+    elif not isinstance(v, int) or isinstance(v, bool):
+        doc["pausable"] = False
+        doc["why"] = f"its start line's version {v!r} is not a number"
+    elif v < SAMPLER_PAUSE_VERSION:
+        doc["pausable"] = False
+        doc["why"] = (
+            f"its version {v} is older than {SAMPLER_PAUSE_VERSION}, the first with the pause"
+            " handler"
+        )
+    else:
+        doc["pausable"] = True
+    doc["needs_version"] = SAMPLER_PAUSE_VERSION
+    return doc
+
+
+def window_epochs(doc: dict[str, Any]) -> tuple[float, float] | None:
+    """A repetition's measured window (`window`, two ISO times) as epochs, or None."""
+    w = doc.get("window")
+    if not isinstance(w, list | tuple) or len(w) != 2:
+        return None
+    try:
+        a, b = (dt.datetime.fromisoformat(str(x)).timestamp() for x in w)
+    except ValueError:
+        return None
+    return (a, b) if b > a else None
 
 
 # ---------------------------------------------------------------------------- the sweep
@@ -1131,6 +1315,29 @@ def step_sweep(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: An
     out["kinds_not_sent"] = [k for k in SWEEP_KINDS if k not in kinds]
 
 
+def sampler_window_reasons(arm: str, held: dict[str, Any]) -> list[str]:
+    """Why the sampler's state over a repetition's window is not confirmed by its own
+    `s` lines inside it (`held`'s count): an "on" window with fewer than
+    `SAMPLER_ON_MIN_LINES_FRACTION` of its seconds, an "off" one with any, or no count."""
+    lines = held.get("s_lines_in_window")
+    window_s = held.get("window_s")
+    if (
+        not isinstance(lines, int)
+        or isinstance(lines, bool)
+        or not isinstance(window_s, int | float)
+        or window_s <= 0
+    ):
+        return ["sampler state not confirmed: its lines in the window were not counted"]
+    if arm == "on" and lines < SAMPLER_ON_MIN_LINES_FRACTION * float(window_s):
+        return [
+            f"sampler state not confirmed: {lines} sample lines in the {float(window_s):.0f} s"
+            f" window (fewer than {SAMPLER_ON_MIN_LINES_FRACTION:g} a second)"
+        ]
+    if arm == "off" and lines > 0:
+        return [f"sampler state not confirmed: {lines} sample lines in the off window"]
+    return []
+
+
 def ab_rep_record(
     i: int,
     arm: str,
@@ -1142,22 +1349,27 @@ def ab_rep_record(
     page: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """One sampler-comparison repetition: its arm, the switch before it and the check
-    after it, its figures, and whether it counts in the pairs (and why not)."""
+    after it (with the sampler's `s` lines counted inside its window), its figures, and
+    whether it counts in the pairs (and why not)."""
     fig = rep_figures(doc, page, rtt_figures(raw.get("per_request")))
     why: list[str] = []
     if summary is None:
         why.append("the repetition has no summary")
     if fig["measurement_problems"]:
         why.append("measurement problems")
+    if fig["c10_product_reasons"]:
+        why.append("C10's product reasons")
     if not switch.get("confirmed"):
         why.append(f"the sampler was not confirmed {arm} before it")
     if not held.get("confirmed"):
         why.append(f"the sampler was not confirmed {arm} after it")
+    why += sampler_window_reasons(arm, held)
     return {
         "index": i,
         "arm": arm,
         "switch": switch,
         "held": held,
+        "sampler_lines_in_window": held.get("s_lines_in_window"),
         **fig,
         "counted": not why,
         "not_counted_because": why,
@@ -1166,10 +1378,21 @@ def ab_rep_record(
 
 def step_sampler_ab(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any) -> None:
     """(c) The paired sampler comparison on the direct path (`SAMPLER_ORDER`), then the
-    sampler resumed (the pod-log copy and the guard's lines need it)."""
+    sampler resumed (the pod-log copy and the guard's lines need it). Skipped, with no
+    signal sent, when the sampler's start line does not show a pausable version."""
     rp = _rep_plan(ctx, plan)
     row = ctx.ready_pod()
     gpus = _gpus(ctx)
+    version = sampler_version(ctx, row)
+    out["sampler_version"] = version
+    if not version.get("pausable"):
+        out["skipped"] = (
+            f"(c) not run: the pod sampler is not known to be pausable ({version.get('why')});"
+            f" a sampler older than version {SAMPLER_PAUSE_VERSION} has no SIGUSR1 handler"
+            " and would die on the pause, so no signal was sent"
+        )
+        say(f"   {out['skipped']}")
+        return
     reps: list[dict[str, Any]] = []
     out.update(order=list(SAMPLER_ORDER), reps=reps)
     stopped = False
@@ -1178,7 +1401,7 @@ def step_sampler_ab(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], repor
             ctx.checkpoint()
             switch = sampler_switch(ctx, row, arm, "set")
             summary, doc, raw = load.direct_rep(ctx, rp, ctx.ready_replica(), gpus)
-            held = sampler_switch(ctx, row, arm, "check")
+            held = sampler_switch(ctx, row, arm, "check", window=window_epochs(doc))
             reps.append(
                 ab_rep_record(i, arm, switch, held, summary, doc, raw, _last_page(ctx, "direct"))
             )
@@ -1191,32 +1414,67 @@ def step_sampler_ab(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], repor
             out["resumed"] = sampler_switch(ctx, row, "on", "set")
 
 
-def step_pod_logs(
-    ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: dict[str, Any]
-) -> None:
-    """(d) The pod's clock against the box's, the pod-log copy (label `probe`), and the
-    reader in the poolmgr container (`m4_probe_read`); its findings go to the report's
-    `cause_a`, `records`, `plugin`, `warmup` and `host`."""
-    row = ctx.ready_pod()
-    theta: float | None = None
+def new_evidence() -> dict[str, Any]:
+    """The report's `pod_evidence`: the pod-log copies made (or failed), in order, and
+    which copy each kind of file the report's `cause_a`, `records`, `plugin`, `warmup`
+    and `host` were read from."""
+    return {
+        "copies": [],
+        "read_after_copy": None,
+        "read_from": None,
+        "note": (
+            "cause_a, records, plugin, warmup and host come from the reading after the copy"
+            " named in read_after_copy, each kind of file from the latest copy that holds it"
+            " (read_from); a later copy that failed leaves them as they were"
+        ),
+    }
+
+
+def _pod_clock(ctx: SessionCtx, row: PodRow, out: dict[str, Any]) -> float | None:
+    """The pod's clock against the box's (`m4_pod_checks pod-clock`): its offset, or None."""
     try:
         clock = pod.probe(ctx, "pod-clock", pod.target(row), timeout=120)
         out["pod_clock"] = clock
         if clock.get("measured"):
-            theta = (float(clock["theta_lo"]) + float(clock["theta_hi"])) / 2
+            return (float(clock["theta_lo"]) + float(clock["theta_hi"])) / 2
     except SessionStop:
         raise
     except Exception as e:
         out["pod_clock"] = {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}
-    snap = pod.snapshot_pod_logs(ctx, row, "probe")
+    return None
+
+
+def copy_and_read(ctx: SessionCtx, label: str, out: dict[str, Any], report: dict[str, Any]) -> None:
+    """The pod's clock against the box's, the pod-log copy `label`, and the reader in the
+    poolmgr container (`m4_probe_read`) over every copy made so far; its findings go to
+    the report's `cause_a`, `records`, `plugin`, `warmup` and `host`, and the copy and
+    the sources to `pod_evidence`. A copy that failed is recorded (`not_copied`) and
+    leaves the report's earlier reading as it was."""
+    evidence = report.get("pod_evidence")
+    if not isinstance(evidence, dict):
+        evidence = report["pod_evidence"] = new_evidence()
+    row = ctx.ready_pod()
+    theta = _pod_clock(ctx, row, out)
+    snap = pod.snapshot_pod_logs(ctx, row, label)
     out["copy"] = snap
+    entry: dict[str, Any] = {
+        "label": label,
+        "at": snap.get("at"),
+        "fetched": bool(snap.get("fetched")),
+    }
+    evidence["copies"].append(entry)
     if not snap.get("fetched"):
+        entry["error"] = str(snap.get("error") or "no file came back")[:300]
+        out["not_copied"] = f"the pod-log copy {label!r} was not made: {entry['error']}"
+        say(f"   {out['not_copied']}")
         return
+    copies = ctx.shared.setdefault("probe_copies", [])
+    copies.append({"label": label, "files": [f.get("name") for f in snap.get("files") or []]})
     ready_at = ctx.shared.get("probe_ready_at") or row.ready_at
     if ready_at is None:
         raise AcceptanceError("the pod has no ready_at: the counts after ready cannot be read")
     data = {
-        "files": [f.get("name") for f in snap.get("files") or []],
+        "copies": [dict(c) for c in copies],
         "ready_at": ready_at.timestamp(),
         "theta_s": theta,
         "windows": list(ctx.shared.get("probe_windows") or []),
@@ -1233,10 +1491,40 @@ def step_pod_logs(
         raise AcceptanceError("m4_probe_read: no output")
     got = json.loads(lines[-1])
     out["read"] = {
-        k: got.get(k) for k in ("files", "problems", "clock_shift_s", "clock_shift_measured")
+        k: got.get(k)
+        for k in ("files", "copies", "sources", "problems", "clock_shift_s", "clock_shift_measured")
     }
     for key in ("cause_a", "records", "plugin", "warmup", "host"):
         report[key] = got.get(key)
+    evidence["read_after_copy"] = label
+    evidence["read_from"] = got.get("sources")
+
+
+def step_pod_logs_after_b(
+    ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: dict[str, Any]
+) -> None:
+    """The pod-log copy right after (b) and its reading (`copy_and_read`, label
+    `POD_LOGS_AFTER_B_LABEL`), so the evidence of (a) and (b) is on the box and in the
+    report before (c). Any failure but a stop is recorded plainly and the probe goes on."""
+    try:
+        copy_and_read(ctx, POD_LOGS_AFTER_B_LABEL, out, report)
+    except SessionStop:
+        raise
+    except Exception as e:
+        out["error"] = redact(f"{type(e).__name__}: {e}")[:1000]
+        out["not_read"] = (
+            f"the copy {POD_LOGS_AFTER_B_LABEL!r} or its reading did not complete; the"
+            " evidence of (a) and (b) rests on the last copy (d), if it runs"
+        )
+        say(f"   {out['not_read']}: {out['error']}")
+
+
+def step_pod_logs(
+    ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: dict[str, Any]
+) -> None:
+    """(d) The last pod-log copy and its reading (`copy_and_read`, label `POD_LOGS_LABEL`)
+    over every copy made: each kind of file from the latest copy that holds it."""
+    copy_and_read(ctx, POD_LOGS_LABEL, out, report)
 
 
 STEPS: dict[str, StepFn] = {
@@ -1244,6 +1532,7 @@ STEPS: dict[str, StepFn] = {
     "paths_preflight": step_paths_preflight,
     "gateway_rep": step_gateway_rep,
     "sweep": step_sweep,
+    "pod_logs_after_b": step_pod_logs_after_b,
     "sampler_ab": step_sampler_ab,
     "pod_logs": step_pod_logs,
 }
@@ -1281,6 +1570,7 @@ def new_report(ctx: SessionCtx, plan: ProbePlan) -> dict[str, Any]:
         "probe_budget": [],
         "windows": [],
         "steps": {},
+        "pod_evidence": new_evidence(),
         "cause_a": None,
         "records": None,
         "plugin": None,
@@ -1291,43 +1581,53 @@ def new_report(ctx: SessionCtx, plan: ProbePlan) -> dict[str, Any]:
         "stop": None,
         "stopping": None,
         "session": {},
-        "words_rewritten": 0,
+        "verdict_fields_withheld": [],
     }
 
 
-def neutral(doc: Any) -> tuple[Any, int]:
-    """`doc` with every verdict word (`VERDICT_WORDS`) in its keys and strings rewritten
-    (pass... -> ok, fail... -> error, verdict -> outcome), and how many were: the report
-    never says pass or fail, even when an error's text did."""
-    n = 0
+def withhold_verdicts(doc: Any) -> tuple[Any, list[str]]:
+    """`doc` (JSON-shaped) with every item verdict field replaced by `WITHHELD`, and the
+    paths of those it replaced: a value that is exactly an item status (`ITEM_STATUSES`),
+    a `verdict` field (`VERDICT_KEYS`), an item record's `status` (a mapping with `item`
+    and `status`), and a key that is an item status. Nothing else is changed: keys,
+    identifiers, stop reasons, state names and the words inside a longer text stay as
+    they are."""
+    found: list[str] = []
 
-    def word(m: re.Match[str]) -> str:
-        nonlocal n
-        n += 1
-        w = m.group(1).lower()
-        if w.startswith("pass"):
-            return "ok"
-        if w.startswith("fail"):
-            return "error"
-        return "outcome"
+    def is_status(x: Any) -> bool:
+        return isinstance(x, str) and x.strip() in ITEM_STATUSES
 
-    def walk(x: Any) -> Any:
-        if isinstance(x, str):
-            return VERDICT_WORDS.sub(word, x)
+    def walk(x: Any, path: str) -> Any:
         if isinstance(x, dict):
-            return {walk(str(k)): walk(v) for k, v in x.items()}
-        if isinstance(x, list | tuple):
-            return [walk(v) for v in x]
+            item_record = "item" in x and "status" in x
+            out: dict[str, Any] = {}
+            for k, v in x.items():
+                key, here = str(k), f"{path}.{k}"
+                if is_status(key):
+                    found.append(here)
+                    out[f"withheld_key_{len(found)}"] = WITHHELD
+                elif key.lower() in VERDICT_KEYS or (item_record and key == "status"):
+                    if v != WITHHELD:  # already withheld: nothing to take out
+                        found.append(here)
+                    out[key] = WITHHELD
+                else:
+                    out[key] = walk(v, here)
+            return out
+        if isinstance(x, list):
+            return [walk(v, f"{path}[{i}]") for i, v in enumerate(x)]
+        if is_status(x):
+            found.append(path)
+            return WITHHELD
         return x
 
-    out = walk(json.loads(json.dumps(doc, default=str)))
-    return out, n
+    return walk(doc, "$"), found
 
 
 def write_report(report: dict[str, Any], path: Path) -> None:
-    """The report as it stands (after every step), verdict words rewritten (`neutral`)."""
-    doc, n = neutral(report)
-    doc["words_rewritten"] = n
+    """The report as it stands (after every step), with no item verdict field
+    (`withhold_verdicts`)."""
+    doc, found = withhold_verdicts(json.loads(json.dumps(report, default=str)))
+    doc["verdict_fields_withheld"] = found
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")

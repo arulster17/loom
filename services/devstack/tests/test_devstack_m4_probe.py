@@ -1,7 +1,8 @@
 """`loom-m4-acceptance probe` (m4_probe) on fakes: its money (the owner's $2.50 cap, never
 above M4's open cap, M4's own rule unchanged), its refusals before any pod, the sampler
-comparison's order and pairs, the report's shape (diagnostic only, numbers, no verdict
-word), and the stop on every exit path with a fake manager. The clock moves only when
+comparison's order and pairs, the report's shape (diagnostic only, numbers, no item
+verdict field), the pod-log copy after (b), and the stop on every exit path with a fake
+manager. The clock moves only when
 slept on, so nothing here waits.
 """
 
@@ -22,6 +23,7 @@ from devstack_m4_driver_kit import T0, Kit, answer_manual, make_ctx
 from loom_devstack import m4_acceptance as m4
 from loom_devstack import m4_items_load as load
 from loom_devstack import m4_probe as probe
+from loom_devstack import m4_probe_read as reader
 from loom_devstack.acceptance import AcceptanceError
 from loom_devstack.m4_session import (
     MODEL_OF,
@@ -34,6 +36,7 @@ from loom_devstack.m4_session import (
     Tenant,
     usd_micros,
 )
+from loom_poolmgr import podlogs
 
 M8 = MODEL_OF["8b"]
 STARTED = T0 - dt.timedelta(days=5)
@@ -65,6 +68,7 @@ def test_the_parsers_defaults_are_the_probes_constants() -> None:
         "paths_preflight",
         "gateway_rep",
         "sweep",
+        "pod_logs_after_b",
         "sampler_ab",
         "pod_logs",
     ]
@@ -90,11 +94,26 @@ def test_each_step_can_be_skipped() -> None:
         "paths_preflight",
         "sampler_ab",
     ]
+    # The copy after (b) only when (c) and the copies both run: else the last copy follows.
+    args = p.parse_args(["probe", "--skip-sampler-ab"])
+    assert "pod_logs_after_b" not in [s.name for s in probe.plan_of(args).steps()]
+    args = p.parse_args(["probe", "--skip-gateway-rep", "--skip-sweep"])
+    assert [s.name for s in probe.plan_of(args).steps()][-3:] == [
+        "pod_logs_after_b",
+        "sampler_ab",
+        "pod_logs",
+    ]
 
 
 def test_the_default_plan_fits_its_time_box_and_the_owners_cap() -> None:
     plan = probe.ProbePlan()
     assert plan.planned_s <= plan.time_box_s
+    # The copy after (b) is counted like the last one: 420 + 120 + 345 + 720 + 300 + 3190
+    # + 300 s, inside the 5400 s box (the box and the cap are unchanged).
+    planned = {s.name: s.planned_s for s in plan.steps()}
+    assert planned["pod_logs_after_b"] == planned["pod_logs"] == probe.POD_LOGS_PLANNED_S
+    assert planned["sampler_ab"] == 8 * (315 + 30 + 20 + 30) + 30  # + the version read, resume
+    assert plan.planned_s == 5395.0 and plan.time_box_s == 5400.0
     # $1.16/h x (5400 + 1200) s = $2.1267, inside the owner's $2.50.
     assert probe.probe_estimate_micros(plan.time_box_s, 1200) == 2_126_667
     assert probe.probe_estimate_micros(plan.time_box_s, 1200) <= usd_micros("2.50")
@@ -307,19 +326,76 @@ def test_paired_differences_are_on_minus_off_with_their_standard_error() -> None
 
 def test_a_comparison_repetition_counts_only_when_measured_and_its_arm_confirmed() -> None:
     ok = {"confirmed": True}
+    off_held = {"confirmed": True, "s_lines_in_window": 0, "window_s": 255.0}
+    on_held = {"confirmed": True, "s_lines_in_window": 255, "window_s": 255.0}
     doc = {"rep": 2, "seed": 7, "path": "direct", "invalid": [], "invalid_new": []}
     raw = {"per_request": [20.0, 30.0], "per_connection": [20.0]}
-    rec = probe.ab_rep_record(1, "off", ok, ok, object(), doc, raw, None)
-    assert rec["counted"] and rec["rtt"]["n"] == 2
-    rec = probe.ab_rep_record(1, "off", {"confirmed": False}, ok, object(), doc, raw, None)
+    rec = probe.ab_rep_record(1, "off", ok, off_held, object(), doc, raw, None)
+    assert rec["counted"] and rec["rtt"]["n"] == 2 and rec["sampler_lines_in_window"] == 0
+    rec = probe.ab_rep_record(1, "off", {"confirmed": False}, off_held, object(), doc, raw, None)
     assert not rec["counted"] and rec["not_counted_because"] == [
         "the sampler was not confirmed off before it"
     ]
-    rec = probe.ab_rep_record(1, "on", ok, ok, None, {**doc, "invalid": ["send lag"]}, raw, None)
+    rec = probe.ab_rep_record(
+        1, "on", ok, on_held, None, {**doc, "invalid": ["send lag"]}, raw, None
+    )
     assert rec["not_counted_because"] == [
         "the repetition has no summary",
         "measurement problems",
     ]
+
+
+def test_the_samplers_own_lines_confirm_its_state_over_the_window() -> None:
+    ok = {"confirmed": True}
+    doc = {"rep": 2, "seed": 7, "path": "direct", "invalid": [], "invalid_new": []}
+    raw = {"per_request": [20.0]}
+
+    def rec(arm: str, lines: Any, window_s: Any = 255.0) -> dict[str, Any]:
+        held = {"confirmed": True, "s_lines_in_window": lines, "window_s": window_s}
+        return probe.ab_rep_record(0, arm, ok, held, object(), doc, raw, None)
+
+    # "on": at least 0.9 a second (230 of 255 s) counts; 229 does not.
+    assert rec("on", 230)["counted"]
+    got = rec("on", 229)
+    assert not got["counted"] and got["not_counted_because"] == [
+        "sampler state not confirmed: 229 sample lines in the 255 s window (fewer than 0.9"
+        " a second)"
+    ]
+    assert got["sampler_lines_in_window"] == 229
+    # "off": no line in the window; one is enough to drop it.
+    assert rec("off", 0)["counted"]
+    assert rec("off", 1)["not_counted_because"] == [
+        "sampler state not confirmed: 1 sample lines in the off window"
+    ]
+    # No count (no window, a failed read): never counted, whichever the arm.
+    for arm in ("on", "off"):
+        for lines, window_s in ((None, 255.0), (10, None), (True, 255.0), (0, 0)):
+            assert rec(arm, lines, window_s)["not_counted_because"] == [
+                "sampler state not confirmed: its lines in the window were not counted"
+            ]
+
+
+def test_c10s_product_reasons_are_not_measurement_problems() -> None:
+    doc = {
+        "rep": 2,
+        "invalid": ["the test client fell behind"],
+        "invalid_new": ["a missing stats sample"],
+        "product": ["gateway CPU-bound"],
+    }
+    fig = probe.rep_figures(doc, None, probe.rtt_figures(None))
+    assert fig["measurement_problems"] == [
+        "the test client fell behind",
+        "a missing stats sample",
+    ]
+    assert fig["c10_product_reasons"] == ["gateway CPU-bound"]
+    fig = probe.rep_figures({"product": ["gateway CPU-bound"]}, None, probe.rtt_figures(None))
+    assert fig["measurement_problems"] == [] and fig["c10_product_reasons"] == ["gateway CPU-bound"]
+    # A direct repetition with a product reason still does not count in the pairs.
+    ok = {"confirmed": True, "s_lines_in_window": 0, "window_s": 255.0}
+    rec = probe.ab_rep_record(
+        1, "off", ok, ok, object(), {"product": ["x"]}, {"per_request": []}, None
+    )
+    assert rec["not_counted_because"] == ["C10's product reasons"]
 
 
 # -- the comparison step: the switch, the repetitions and the resume
@@ -336,11 +412,16 @@ def _ttft_page(n: int) -> str:
     )
 
 
+WINDOW = (T0.timestamp() + 100.0, T0.timestamp() + 355.0)  # a 255 s measured window
+
+
 class AB:
-    """`step_sampler_ab` on fakes: the switch and `run_direct` record their calls in one
-    list; `direct_rep` is the real one (so `cache_salt` and the engine pages are its own),
-    its result then replaced by a clean repetition. `bad_check` is the repetition whose
-    check after it is not confirmed; `stop_at` the one whose run raises a stop."""
+    """`step_sampler_ab` on fakes: the version read, the switch and `run_direct` record
+    their calls in one list; `direct_rep` is the real one (so `cache_salt` and the engine
+    pages are its own), its result then replaced by a clean repetition with `WINDOW`. The
+    check after a repetition counts a line a second in an "on" window and none in an
+    "off" one. `bad_check` is the repetition whose check after it is not confirmed;
+    `stop_at` the one whose run raises a stop; `version` the sampler's start line's."""
 
     def __init__(
         self,
@@ -349,6 +430,7 @@ class AB:
         *,
         bad_check: int | None = None,
         stop_at: int | None = None,
+        version: dict[str, Any] | None = None,
     ) -> None:
         self.ctx, self.k = probe_ctx(tmp_path)
         self.k.platform.add_row("pod1", ready=True)
@@ -359,13 +441,21 @@ class AB:
         self.calls: list[tuple[str, Any]] = []
         self.sent: list[tuple[Any, dict[str, Any]]] = []
         self.bad_check, self.stop_at = bad_check, stop_at
+        self.version = version or {"confirmed": True, "version": 2, "pausable": True}
+        self.windows: list[Any] = []
         real_direct = load.direct_rep
 
         def direct(ctx: SessionCtx, rp: Any, rep: Any, gpus: int) -> Any:
             real_direct(ctx, rp, rep, gpus)
             doc = {"rep": rp.rep, "seed": rp.seed, "path": "direct", "invalid": []}
-            return object(), {**doc, "invalid_new": []}, {"per_request": [20.0]}
+            window = [dt.datetime.fromtimestamp(t, dt.UTC).isoformat() for t in WINDOW]
+            return object(), {**doc, "invalid_new": [], "window": window}, {"per_request": [20.0]}
 
+        def version_of(ctx: SessionCtx, row: Any) -> dict[str, Any]:
+            self.calls.append(("version", None))
+            return dict(self.version)
+
+        monkeypatch.setattr(probe, "sampler_version", version_of)
         monkeypatch.setattr(probe, "sampler_switch", self.switch)
         monkeypatch.setattr(load, "run_direct", self.run_direct)
         monkeypatch.setattr(load, "direct_rep", direct)
@@ -373,10 +463,17 @@ class AB:
     def reps_run(self) -> int:
         return sum(1 for c in self.calls if c[0] == "rep")
 
-    def switch(self, ctx: SessionCtx, row: Any, want: str, mode: str) -> dict[str, Any]:
+    def switch(
+        self, ctx: SessionCtx, row: Any, want: str, mode: str, *, window: Any = None
+    ) -> dict[str, Any]:
         self.calls.append((mode, want))
         ok = not (mode == "check" and self.reps_run() - 1 == self.bad_check)
-        return {"confirmed": ok, "state": want, "want": want, "mode": mode}
+        got: dict[str, Any] = {"confirmed": ok, "state": want, "want": want, "mode": mode}
+        if mode == "check":
+            self.windows.append(window)
+            seconds = window[1] - window[0]
+            got.update(s_lines_in_window=int(seconds) if want == "on" else 0, window_s=seconds)
+        return got
 
     def run_direct(self, ctx: SessionCtx, rp: Any, rep: Any, data: Any, run_id: str) -> Any:
         i = self.reps_run()
@@ -394,10 +491,15 @@ def test_the_comparison_switches_before_each_repetition_and_checks_after_it(
     ab = AB(tmp_path, monkeypatch)
     out: dict[str, Any] = {}
     probe.step_sampler_ab(ab.ctx, probe.ProbePlan(), out, {})
-    want: list[tuple[str, Any]] = []
+    want: list[tuple[str, Any]] = [("version", None)]  # read before any signal
     for i, arm in enumerate(probe.SAMPLER_ORDER):
         want += [("set", arm), ("rep", i), ("check", arm)]
     assert ab.calls == [*want, ("set", "on")]  # resumed at the end
+    # Each check counted the sampler's lines over its own repetition's measured window.
+    assert ab.windows == [pytest.approx(WINDOW)] * len(probe.SAMPLER_ORDER)
+    assert [r["sampler_lines_in_window"] for r in out["reps"]] == [
+        255 if a == "on" else 0 for a in probe.SAMPLER_ORDER
+    ]
     assert out["resumed"]["confirmed"] and out["resumed"]["state"] == "on"
     # The same repetition every time: one plan, the same requests, arrivals and seed.
     assert len(ab.sent) == len(probe.SAMPLER_ORDER)
@@ -443,6 +545,69 @@ def test_a_stop_in_the_comparison_leaves_the_sampler_and_keeps_the_pairs_so_far(
     assert ("set", "on") not in ab.calls[ab.calls.index(("rep", 3)) :]
     assert "resumed" not in out and len(out["reps"]) == 3
     assert [p["counted"] for p in out["paired"]["pairs"]] == [True]
+
+
+@pytest.mark.parametrize(
+    ("version", "why"),
+    [
+        ({"confirmed": True, "version": 1, "pausable": False, "why": "its version 1 is older"},
+         "its version 1 is older"),
+        ({"pausable": False, "why": "its start line could not be read"},
+         "its start line could not be read"),
+    ],
+)  # fmt: skip
+def test_a_sampler_not_known_to_pause_is_never_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: dict[str, Any], why: str
+) -> None:
+    ab = AB(tmp_path, monkeypatch, version=version)
+    out: dict[str, Any] = {}
+    probe.step_sampler_ab(ab.ctx, probe.ProbePlan(), out, {})
+    assert ab.calls == [("version", None)]  # no pause, no resume, no repetition
+    assert out["sampler_version"] == version
+    assert out["skipped"].startswith("(c) not run: the pod sampler is not known to be pausable")
+    assert why in out["skipped"] and "no signal was sent" in out["skipped"]
+    assert "reps" not in out and "paired" not in out and "resumed" not in out
+
+
+def _version_doc(ctx: SessionCtx, monkeypatch: pytest.MonkeyPatch, stdout: str) -> Any:
+    sent: list[str] = []
+
+    def pod_sh(ctx: SessionCtx, row: Any, script: str, *, timeout_s: float = 60) -> str:
+        sent.append(script)
+        return stdout
+
+    monkeypatch.setattr(probe.pod, "pod_sh", pod_sh)
+    got = probe.sampler_version(ctx, object())  # type: ignore[arg-type]
+    assert len(sent) == 1 and '"$py" -I - on version 15 /var/log/loom - -' in sent[0]
+    return got
+
+
+def test_the_sampler_version_read_says_whether_it_can_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, _ = probe_ctx(tmp_path)
+    assert probe.SAMPLER_PAUSE_VERSION == 2
+    line = 'loom-sampler {"confirmed":true,"pid":7,"version":%s}'
+    assert _version_doc(ctx, monkeypatch, line % "2")["pausable"] is True
+    assert _version_doc(ctx, monkeypatch, line % "3")["pausable"] is True
+    got = _version_doc(ctx, monkeypatch, line % "1")
+    assert got["pausable"] is False and "older than 2" in got["why"]
+    for bad in ('"2"', "null", "true", "2.5"):
+        assert _version_doc(ctx, monkeypatch, line % bad)["pausable"] is False
+    got = _version_doc(ctx, monkeypatch, 'loom-sampler {"confirmed":false,"why":"no pid"}')
+    assert got == {"confirmed": False, "why": "no pid", "pausable": False, "needs_version": 2}
+    assert _version_doc(ctx, monkeypatch, "nothing")["pausable"] is False
+
+
+def test_the_pause_version_is_the_pod_samplers() -> None:
+    """The sampler on main has the pause handler from `SAMPLER_PAUSE_VERSION` on, and its
+    start line carries `version`."""
+    from loom_poolmgr.scripts import pod_sampler
+
+    assert pod_sampler.VERSION >= probe.SAMPLER_PAUSE_VERSION
+    src = Path(pod_sampler.__file__).read_text()
+    assert "signal.signal(signal.SIGUSR1, on_pause)" in src
+    assert '"version": VERSION' in src
 
 
 # -- the figures
@@ -694,26 +859,94 @@ def test_the_switch_reads_its_last_line_and_never_raises_on_none() -> None:
     assert probe.parse_switch("nothing")["confirmed"] is False
     assert probe.parse_switch("loom-sampler {bad")["confirmed"] is False
     script = probe.sampler_script("off", "set")
-    assert '"$py" -I - off set 15 /var/log/loom' in script
+    assert '"$py" -I - off set 15 /var/log/loom - -' in script
+    script = probe.sampler_script("on", "check", window=(100.0, 355.5))
+    assert '"$py" -I - on check 15 /var/log/loom 100.000 355.500' in script
     with pytest.raises(ValueError):
         probe.sampler_script("maybe", "set")
+    with pytest.raises(ValueError):
+        probe.sampler_script("on", "other")
 
 
-# -- the report: diagnostic only, no verdict word
+def test_a_repetitions_window_as_epochs() -> None:
+    a = dt.datetime(2026, 12, 11, 1, 0, 0, tzinfo=dt.UTC)
+    b = a + dt.timedelta(seconds=255)
+    got = probe.window_epochs({"window": [a.isoformat(), b.isoformat()]})
+    assert got == (a.timestamp(), b.timestamp())
+    for bad in (None, [], ["x", "y"], [b.isoformat(), a.isoformat()], "ab"):
+        assert probe.window_epochs({"window": bad}) is None
 
 
-def test_neutral_rewrites_every_verdict_word_in_keys_and_values() -> None:
+# -- the report: diagnostic only, no item verdict
+
+
+def item_verdicts(doc: Any) -> list[str]:
+    """Every item verdict field in a written report: a value that is exactly an item
+    status, a `verdict` key, an item record (`item` with `status`), an item status as a
+    key. The guarantee itself, checked on the written file, independent of the code."""
+    found: list[str] = []
+    statuses = {"PASS", "FAIL", "NOT RUN", "N/A", "PENDING", "PASSED", "FAILED"}
+
+    def walk(x: Any, path: str) -> None:
+        if isinstance(x, dict):
+            if "item" in x and "status" in x and x["status"] != probe.WITHHELD:
+                found.append(f"{path} (an item record)")
+            for k, v in x.items():
+                if str(k).strip() in statuses:
+                    found.append(f"{path}.{k} (key)")
+                if str(k).lower() in ("verdict", "verdicts") and v != probe.WITHHELD:
+                    found.append(f"{path}.{k}")
+                walk(v, f"{path}.{k}")
+        elif isinstance(x, list):
+            for i, v in enumerate(x):
+                walk(v, f"{path}[{i}]")
+        elif isinstance(x, str) and x.strip() in statuses:
+            found.append(path)
+
+    walk(doc, "$")
+    return found
+
+
+def test_withhold_verdicts_takes_out_verdict_fields_and_keeps_every_other_text() -> None:
     doc = {
-        "FAIL": "PASS",
-        "notes": ["C10 failed", "it passed", "a verdict", "bootstrap_failed", "Failures: 2"],
-        "kept": ["bypass", "password", "compass", "failover?"],
+        "steps": {
+            "c10_like": {"status": "PASS", "item": "c10", "numbers": {"n": 3}},
+            "verdict": "FAIL",
+            "outcome": "NOT RUN",
+            "pod": {"state": "failed", "words": ["pass", "Fail"]},
+            "NOT RUN": 2,
+        },
+        "notes": ["C10 failed", "it passed", "a verdict", "Failures: 2", "PASS"],
+        "stop": {"reason": "bootstrap_failed", "detail": "pod failure: bootstrap_failed"},
+        "failure": {"failed_by_status": {"502": 1}, "state": "failed"},
+        "diagnostic_only": probe.DIAGNOSTIC_ONLY,
+        "status": {"200": 5},
     }
-    out, n = probe.neutral(doc)
-    text = json.dumps(out)
-    assert not probe.VERDICT_WORDS.search(text)
-    assert out["notes"] == ["C10 error", "it ok", "a outcome", "bootstrap_error", "error: 2"]
-    assert out["kept"][:3] == ["bypass", "password", "compass"]
-    assert n == 7
+    out, found = probe.withhold_verdicts(doc)
+    assert item_verdicts(out) == []
+    assert sorted(found) == sorted(
+        [
+            "$.steps.c10_like.status",
+            "$.steps.verdict",
+            "$.steps.outcome",
+            "$.steps.NOT RUN",
+            "$.notes[4]",
+        ]
+    )
+    assert out["steps"]["c10_like"] == {
+        "status": probe.WITHHELD,
+        "item": "c10",
+        "numbers": {"n": 3},
+    }
+    # Every other text exactly as the driver had it: words inside a longer text, the
+    # driver's stop reasons and state names, keys, and the report's own sentence.
+    assert out["notes"][:4] == ["C10 failed", "it passed", "a verdict", "Failures: 2"]
+    assert out["stop"] == doc["stop"] and out["failure"] == doc["failure"]
+    assert out["steps"]["pod"] == doc["steps"]["pod"]  # lower case: names, not statuses
+    assert out["diagnostic_only"] == probe.DIAGNOSTIC_ONLY
+    assert "never a verdict on any M4 item" in out["diagnostic_only"]
+    assert out["status"] == {"200": 5}
+    assert probe.withhold_verdicts(out)[1] == []  # nothing left to take out
 
 
 # -- the run: the stop on every exit path
@@ -769,7 +1002,8 @@ def run(tmp_path: Path, box: Box, plan: probe.ProbePlan | None = None, **kw: Any
         save=lambda: probe.write_report(report, path),
     )
     doc: dict[str, Any] = json.loads(path.read_text())
-    assert doc["exit_reason"] == probe.neutral(reason)[0]
+    assert doc["exit_reason"] == reason  # the driver's own stop reason, as it is
+    assert item_verdicts(doc) == []
     return doc
 
 
@@ -799,16 +1033,30 @@ def test_the_report_says_first_that_it_is_diagnostic_and_holds_no_verdict(
     box = Box(ctx, k)
 
     def bad(ctx: SessionCtx, out: dict[str, Any]) -> None:
+        out["c10"] = {"item": "c10", "status": "FAIL", "verdict": "PASS"}  # never written
         raise AcceptanceError("C10 FAIL: the client failed, PASSED nothing (verdict)")
 
     box.act["sweep"] = bad
     doc = run(tmp_path, box)
     raw = (tmp_path / "acceptance" / "m4-probe-20261211T000000Z.json").read_text()
     assert next(iter(doc)) == "diagnostic_only"
+    assert doc["diagnostic_only"] == probe.DIAGNOSTIC_ONLY
     assert doc["diagnostic_only"].startswith("Diagnostic only.")
     assert doc["driver"] == "loom-m4-acceptance probe" and doc["format"] == "loom-m4-probe/1"
-    assert not probe.VERDICT_WORDS.search(raw)
-    assert "error" in doc["steps"]["sweep"] and doc["words_rewritten"] >= 4
+    # No item verdict field anywhere; the error's own text is kept as the driver had it.
+    assert item_verdicts(doc) == []
+    assert doc["steps"]["sweep"]["c10"] == {
+        "item": "c10",
+        "status": probe.WITHHELD,
+        "verdict": probe.WITHHELD,
+    }
+    assert sorted(doc["verdict_fields_withheld"]) == [
+        "$.steps.sweep.c10.status",
+        "$.steps.sweep.c10.verdict",
+    ]
+    assert doc["steps"]["sweep"]["error"] == (
+        "AcceptanceError: C10 FAIL: the client failed, PASSED nothing (verdict)"
+    )
     assert doc["exit_reason"] == "end"  # a step's error is recorded; the probe went on
     assert "pod_logs" in box.calls and stopped(k)
     for word in ("passed", "PASS", "FAIL", "PENDING", "NOT RUN"):
@@ -833,7 +1081,7 @@ def test_a_refused_preflight_wakes_nothing_and_stops_nothing(tmp_path: Path) -> 
     [
         ("gateway_rep", "time_box", "time_box"),
         ("sweep", "SIGTERM", "signal"),
-        ("sampler_ab", "bootstrap_failed", "bootstrap_error"),  # as `neutral` writes it
+        ("sampler_ab", "bootstrap_failed", "bootstrap_failed"),  # the driver's own name
         ("pod_logs", "SIGHUP", "signal"),
     ],
 )
@@ -886,7 +1134,7 @@ def test_the_probes_cap_stops_it_before_a_step_it_cannot_afford(tmp_path: Path) 
     ctx, k = probe_ctx(tmp_path)
     box = Box(ctx, k)
     # $0.60: the wake ($0.52) and the paths' preflight ($0.43) fit; the comparison
-    # ($1.16 x (3160 + 1200) s = $1.40) does not.
+    # ($1.16 x (3190 + 1200) s = $1.41) does not.
     plan = probe.ProbePlan(
         cap_micros=usd_micros("0.60"), gateway_rep=False, sweep=False, pod_logs=False
     )
@@ -930,6 +1178,205 @@ def test_a_wake_that_leaves_no_ready_pod_stops(tmp_path: Path) -> None:
     doc = run(tmp_path, box)
     assert doc["exit_reason"] == "error" and "is not ready" in doc["stop"]["detail"]
     assert stopped(k)
+
+
+# -- the pod-log copies: one right after (b), the last one at the end
+
+
+def data_of(stdin: str) -> Any:
+    m = re.search(r"^M4_DATA = __import__\('json'\)\.loads\((.*)\)$", stdin, re.M)
+    assert m, "no M4_DATA"
+    return json.loads(json.loads(m.group(1)))
+
+
+# Each copy's plugin `keys` (`Copies`): which copy a reported number came from.
+COPY_KEYS = {probe.POD_LOGS_AFTER_B_LABEL: 120, probe.POD_LOGS_LABEL: 130}
+
+
+class Copies:
+    """The poolmgr container's side of the copies on a temporary archive: `pod-logs`
+    writes a copy's four kinds (its engine log's plugin line says `keys` of the copy, so
+    the report shows which copy a number came from), `read` is the real `m4_probe_read`
+    over the real `loom_poolmgr.podlogs`. `fail` names the labels whose copy fails."""
+
+    def __init__(self, tmp_path: Path, k: Kit, fail: tuple[str, ...] = ()) -> None:
+        self.archive = tmp_path / "pod-logs"
+        self.archive.mkdir()
+        self.k, self.fail = k, fail
+        self.labels: list[str] = []
+        self.reads: list[Any] = []
+        k.runner.scripts["pod-clock"] = lambda a, s: json.dumps({"measured": False})
+        k.runner.scripts["pod-logs"] = self.pod_logs
+        k.runner.scripts["read"] = self.read
+
+    def pod_logs(self, args: list[str], stdin: str) -> str:
+        data = data_of(stdin)
+        label = str(data["label"])
+        self.labels.append(label)
+        if label in self.fail:
+            return json.dumps({"rc": 255, "files": [], "stderr_tail": "no route to host"})
+        stamp = f"20261211T0{len(self.labels)}0000Z"
+        t = self.k.clock.now().timestamp()
+        bodies = {
+            "engine.log": f"(EngineCore pid=88) loom-sampler-warmup registered pid=88"
+            f" kernels=4 keys={COPY_KEYS[label]} per_kernel=a:1 num_sm=142 max_num_seqs=256"
+            " vllm=0.30.0 cuda_initialized=True\n",
+            "podstats.jsonl": json.dumps({"kind": "start", "t": t - 900, "version": 2})
+            + "\n"
+            + json.dumps({"kind": "s", "t": t - 1})
+            + "\n",
+            "compile-guard.jsonl": json.dumps({"kind": "start", "t": t - 900}) + "\n",
+            "warmup.jsonl": json.dumps({"kind": "result", "phase": "warm", "exit": 0}) + "\n",
+        }
+        files = []
+        for kind, body in bodies.items():
+            name = f"{stamp}-pod1-m4-{label}-{kind}"
+            (self.archive / name).write_text(body)
+            files.append({"name": name, "bytes": len(body)})
+        return json.dumps({"rc": 0, "files": files, "problems": []})
+
+    def read(self, args: list[str], stdin: str) -> str:
+        data = data_of(stdin)
+        self.reads.append(data)
+        return json.dumps(reader.read(data, self.archive, podlogs))
+
+
+def copies_box(tmp_path: Path, fail: tuple[str, ...] = ()) -> tuple[Box, Copies]:
+    """A `Box` whose wake makes a ready pod with an SSH endpoint and whose two copy steps
+    are the real ones (`step_pod_logs_after_b`, `step_pod_logs`) on `Copies`."""
+    ctx, k = probe_ctx(tmp_path)
+    box = Box(ctx, k)
+    copies = Copies(tmp_path, k, fail)
+
+    def wake(ctx: SessionCtx, plan: Any, out: dict[str, Any], report: Any) -> None:
+        box.calls.append("wake")
+        k.platform.add_row(
+            "pod1", ready=True, public_ip="198.51.100.7", ssh_port=40022, ready_at=k.clock.now()
+        )
+        ctx.note_first_create(ctx.rows())
+
+    def real(name: str, fn: Any) -> Any:
+        def step(ctx: SessionCtx, plan: Any, out: dict[str, Any], report: Any) -> None:
+            box.calls.append(name)
+            fn(ctx, plan, out, report)
+
+        return step
+
+    table = box.table()
+    table.steps.update(
+        wake=wake,
+        pod_logs_after_b=real("pod_logs_after_b", probe.step_pod_logs_after_b),
+        pod_logs=real("pod_logs", probe.step_pod_logs),
+    )
+    box.table = lambda refuse=None: table  # type: ignore[method-assign]
+    return box, copies
+
+
+def test_the_copy_after_b_comes_before_c_and_the_last_copy_reads_both(tmp_path: Path) -> None:
+    box, copies = copies_box(tmp_path)
+    doc = run(tmp_path, box)
+    assert box.calls == ["preflight", *probe.STEPS]
+    assert box.calls.index("pod_logs_after_b") == box.calls.index("sweep") + 1
+    assert box.calls.index("pod_logs_after_b") < box.calls.index("sampler_ab")
+    assert copies.labels == [probe.POD_LOGS_AFTER_B_LABEL, probe.POD_LOGS_LABEL]
+    # The first reading saw only its own copy; the last one both, the latest per kind.
+    assert [[c["label"] for c in r["copies"]] for r in copies.reads] == [
+        [probe.POD_LOGS_AFTER_B_LABEL],
+        [probe.POD_LOGS_AFTER_B_LABEL, probe.POD_LOGS_LABEL],
+    ]
+    ev = doc["pod_evidence"]
+    assert [(c["label"], c["fetched"]) for c in ev["copies"]] == [
+        (probe.POD_LOGS_AFTER_B_LABEL, True),
+        (probe.POD_LOGS_LABEL, True),
+    ]
+    assert ev["read_after_copy"] == probe.POD_LOGS_LABEL
+    assert set(ev["read_from"].values()) == {probe.POD_LOGS_LABEL}
+    assert doc["plugin"]["registered_keys"] == 130  # the last copy's
+    assert doc["host"]["sampler_version"] == 2
+    after_b = doc["steps"]["pod_logs_after_b"]
+    assert after_b["read"]["sources"]["engine"] == probe.POD_LOGS_AFTER_B_LABEL
+    assert doc["exit_reason"] == "end" and stopped(box.k)
+
+
+def test_a_time_box_stop_in_c_leaves_the_evidence_of_a_and_b_labelled(tmp_path: Path) -> None:
+    box, copies = copies_box(tmp_path)
+
+    def past_the_box(ctx: SessionCtx, out: dict[str, Any]) -> None:
+        box.k.clock.sleep(probe.PROBE_TIME_BOX_S + 1)
+        ctx.checkpoint()
+
+    box.act["sampler_ab"] = past_the_box
+    doc = run(tmp_path, box)
+    assert doc["exit_reason"] == "time_box" and doc["stop"]["reason"] == "time_box"
+    assert box.calls[-1] == "sampler_ab" and "pod_logs" not in box.calls  # (d) never ran
+    assert stopped(box.k) and box.finished  # the stop ran on this path
+    assert copies.labels == [probe.POD_LOGS_AFTER_B_LABEL]
+    ev = doc["pod_evidence"]
+    assert [c["label"] for c in ev["copies"]] == [probe.POD_LOGS_AFTER_B_LABEL]
+    assert ev["read_after_copy"] == probe.POD_LOGS_AFTER_B_LABEL
+    assert ev["read_from"] == {
+        "engine": probe.POD_LOGS_AFTER_B_LABEL,
+        "podstats": probe.POD_LOGS_AFTER_B_LABEL,
+        "compile_guard": probe.POD_LOGS_AFTER_B_LABEL,
+        "warmup": probe.POD_LOGS_AFTER_B_LABEL,
+    }
+    assert doc["plugin"]["registered_keys"] == 120  # (a) and (b)'s evidence, read
+    assert doc["cause_a"]["by_step"].keys() >= {"gateway_rep", "sweep"}
+    # The copy's files are on the box, readable by the reader on their own.
+    names = sorted(p.name for p in copies.archive.iterdir())
+    assert len(names) == 4 and all(f"-m4-{probe.POD_LOGS_AFTER_B_LABEL}-" in n for n in names)
+    again = reader.read(
+        {"copies": [{"label": probe.POD_LOGS_AFTER_B_LABEL, "files": names}],
+         "ready_at": 0, "windows": [], "until": None},
+        copies.archive,
+        podlogs,
+    )  # fmt: skip
+    assert again["plugin"]["registered_keys"] == 120 and again["problems"] == []
+
+
+def test_a_failed_copy_after_b_is_recorded_and_the_probe_goes_on(tmp_path: Path) -> None:
+    box, copies = copies_box(tmp_path, fail=(probe.POD_LOGS_AFTER_B_LABEL,))
+    doc = run(tmp_path, box)
+    assert box.calls == ["preflight", *probe.STEPS] and doc["exit_reason"] == "end"
+    step = doc["steps"]["pod_logs_after_b"]
+    assert step["not_copied"].startswith("the pod-log copy 'probe-after-b' was not made: ssh")
+    assert "error" not in step
+    ev = doc["pod_evidence"]
+    assert [(c["label"], c["fetched"]) for c in ev["copies"]] == [
+        (probe.POD_LOGS_AFTER_B_LABEL, False),
+        (probe.POD_LOGS_LABEL, True),
+    ]
+    assert ev["read_after_copy"] == probe.POD_LOGS_LABEL
+    assert doc["plugin"]["registered_keys"] == 130
+    assert [[c["label"] for c in r["copies"]] for r in copies.reads] == [[probe.POD_LOGS_LABEL]]
+
+
+def test_a_failed_last_copy_keeps_the_reading_after_b(tmp_path: Path) -> None:
+    box, copies = copies_box(tmp_path, fail=(probe.POD_LOGS_LABEL,))
+    doc = run(tmp_path, box)
+    assert doc["exit_reason"] == "end" and len(copies.reads) == 1
+    ev = doc["pod_evidence"]
+    assert [(c["label"], c["fetched"]) for c in ev["copies"]] == [
+        (probe.POD_LOGS_AFTER_B_LABEL, True),
+        (probe.POD_LOGS_LABEL, False),
+    ]
+    assert ev["read_after_copy"] == probe.POD_LOGS_AFTER_B_LABEL
+    assert set(ev["read_from"].values()) == {probe.POD_LOGS_AFTER_B_LABEL}
+    assert doc["plugin"]["registered_keys"] == 120
+    assert "not_copied" in doc["steps"]["pod_logs"]
+
+
+def test_a_reading_that_raises_after_b_is_recorded_and_the_probe_goes_on(
+    tmp_path: Path,
+) -> None:
+    box, _ = copies_box(tmp_path)
+    box.k.runner.scripts["read"] = lambda a, s: ""  # no output
+    doc = run(tmp_path, box)
+    assert box.calls == ["preflight", *probe.STEPS] and doc["exit_reason"] == "end"
+    step = doc["steps"]["pod_logs_after_b"]
+    assert step["error"] == "AcceptanceError: m4_probe_read: no output"
+    assert "did not complete" in step["not_read"]
+    assert doc["pod_evidence"]["read_after_copy"] is None and stopped(box.k)
 
 
 # -- the command line

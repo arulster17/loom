@@ -2236,7 +2236,9 @@ def parser() -> argparse.ArgumentParser:
     pr.add_argument("--skip-gateway-rep", action="store_true", help="skip (a)")
     pr.add_argument("--skip-sweep", action="store_true", help="skip (b), the mixed sweep")
     pr.add_argument("--skip-sampler-ab", action="store_true", help="skip (c), the sampler A/B")
-    pr.add_argument("--skip-pod-logs", action="store_true", help="skip (d), the pod-log copy")
+    pr.add_argument(
+        "--skip-pod-logs", action="store_true", help="skip both pod-log copies (after (b), and (d))"
+    )
     _box_options(pr)
     return p
 
