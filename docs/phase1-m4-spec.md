@@ -159,14 +159,17 @@ site key (P10), so no IP is committed; `monthly_cap_usd: 32.5`: M4's $35 cap (§
 two FP8 smoke caps of $1.25 (step 3, the smoke and at most one retry; `bench plan`'s cap,
 `runbook-runpod.md:111`), which run in the bench account where the guard cannot see them
 (less in a later month, §6);
-`max_price_ratio: 1.05` (the default 1.25 admits a 2x H100 SXM at $9.98/h, `serving.yaml:15`,
-listed $7.98 with stock "Low" on 2026-10-08, `bench/prices.yaml`); `max_replacements_per_hour:
+`max_price_ratio: 1.05` (the default 1.25 admits a 2x H100 SXM at $10.98/h, `serving.yaml:15`,
+listed $8.78 with stock "High" in the API read of 2026-12-11, `bench/prices.yaml`; before
+2026-12-11 the row was $7.98, stock "Low" on 2026-10-08, and the default admitted $9.98/h);
+`max_replacements_per_hour:
 1` (the lowest allowed, `serving.py:107` is `PositiveInt`; the manager holds the model at
 `crash_loop` after the second failure, `manager.py:1532`); `lease_ttl_s: 1200`;
 `bootstrap_timeout_s: 1200`; `idle_stop_s: 600`; `max_replicas: 1`. Why 1200 s: it is above
 the slowest 70B cold start estimate (13.5 min, plan §5), a lost manager then costs at most
-one 1200 s lease on the 70B instead of an hour, and the guard reserves $2.66 per 70B create
-instead of $7.98, so a failed 70B bootstrap still leaves room for one retry
+one 1200 s lease on the 70B instead of an hour, and the guard reserves $2.93 per 70B create
+instead of $8.78 ($2.66 instead of $7.98 before 2026-12-11), so a failed 70B bootstrap still
+leaves room for one retry
 ([m4-local-gateway-check.md](m4-local-gateway-check.md), "Why `lease_ttl_s` 1200").
 Switching modes is `loom-deploy apply --serving <mode>`, done only after `serving_pods`
 shows no live pod.
@@ -317,11 +320,12 @@ playground.
   for at least 2.5 h (`REAPER_TAIL_S`): until its container starts it has no watchdog,
   and a lost manager leaves it to the reaper (§6, "Lost manager"; 2 h, the reaper's
   15-minute schedule and one failed reaper run). So no create the driver starts could be
-  taken past $35 by a lost manager: on the 70B ($21.05) none once M4-to-date is above
-  $13.95, on the 8B ($2.90) none above $29.60 ($32.10 once r is 0). Otherwise
+  taken past $35 by a lost manager: on the 70B ($23.10) none once M4-to-date is above
+  $11.90, on the 8B ($2.90) none above $29.60 ($32.10 once r is 0). Otherwise
   `loom-poolmgr stop <model>`, wait for no live pod, report, exit. With the 70B up at the
-  ratio's price ($8.42/h) this stops the run at about $32.19 M4-to-date ($35 − 1200 s ×
-  $8.42/h), less the step.
+  ratio's price ($9.24/h) this stops the run at $31.92 M4-to-date ($35 − 1200 s ×
+  $9.24/h), less the step. (Before 2026-12-11, at the $7.98 row and an $8.42/h ceiling:
+  $21.05, $13.95 and about $32.19.)
 - Every exit path (error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live
   pod. If `drain_max_s` + 2 × `reconcile_every_s` (630 s) pass without that, the driver
   terminates the pod with `RunpodApi.terminate_pod` from the poolmgr container and reports
@@ -823,8 +827,23 @@ CLAUDE.md's standing approval (`CLAUDE.md:62`) says so from the user's change of
 it).
 Rates from plan §11: 8B $1.10/h, 70B $8.02/h, disk included. Plan
 estimate: 8B 1.5 h $1.65 + 70B 1.5 h $12.02 = **$13.67**. At the M4 files'
-`max_price_ratio` 1.05 the manager accepts up to about $1.16/h (8B) and $8.42/h (70B,
-$7.98 × 1.05 + disk); the worst case below uses those.
+`max_price_ratio` 1.05 the manager accepts up to about $1.16/h (8B) and $9.24/h (70B,
+$8.78 × 1.05 + disk, rounded up to the cent; `PRICE_CEILING_USD_PER_H`); the worst case
+below uses those. Before 2026-12-11 the 70B's row was $7.98 and its ceiling $8.42/h.
+
+**The 70B's price from 2026-12-11.** RunPod's API (a public `gpuTypes` query, no key, at
+2026-12-11 06:05:17 UTC) gave $8.78/h for a Secure Cloud 2x H100 SXM pod, stock "High";
+`bench/prices.yaml` holds it since. With the 120 GB disk ($0.016439/h) the 70B's list
+rate is $8.80/h (it was $8.02/h in plan §11's rates) and its ratio ceiling $9.24/h. The
+table's 70B column below and the worst case keep the earlier figures as history; at the
+new price they are: cold start $0.75-1.98; C1-C17 block $2.64; C11 $0.59; C10 both paths
+$4.62 (and $4.62 for a re-run); C19 $2.20-3.08 (15-20 min at $8.80-9.24/h); C6 $0.15; a
+session with no re-runs $10.94-13.05; the plan estimate for 1.5 h, $13.20. The driver's
+`plan` for the 70B is $23.87 (9300 s at $9.24/h; it was $21.75), the reaper's tail on
+the 70B $23.10 (it was $21.05), and the guard reserves $2.93 per 70B create (it was
+$2.66). Not known: whether RunPod's `cost` for a 2-GPU pod is per pod or per GPU
+(`docs/runpod-v2-migration-spec.md`, D10); a per-GPU $4.39 is refused by the manager's
+"looks per GPU" rule (it refuses below 3/4 of the listed price, $6.585/h).
 
 | Step (list price unless noted) | 8B | 70B |
 |---|---|---|
@@ -853,7 +872,8 @@ the session's steps and one C10 re-run with the slack it had before (the driver'
 re-run is cut by the box, as before. The 70B keeps its 450 s for its cold start's spread
 (C7 is planned at the worst, 13.5 min); a first draft cut it to 150 s to keep the 70B's
 `plan` at the reaper's tail ($21.05). With 450 s, the 70B's 135 min and a 1200 s lease
-(9300 s) are above the tail (9000 s), so its `plan` estimate is $21.75.
+(9300 s) are above the tail (9000 s), so its `plan` estimate is $21.75 ($23.87 from
+2026-12-11, at $9.24/h, against a tail of $23.10).
 The 8B's C19 already fit under $20; the $5 is what C19 on the 70B needs. P11's gate and
 the lost-manager case below are unchanged by it.
 
@@ -873,7 +893,12 @@ second), and the FP8 smoke at its cap ($1.25): **$28.86**; a retried smoke adds 
 $1.25 more ($30.11). With the 8B session of 2026-12-05 already spent (about $1.22, its
 C10 and C11 missed, §9 Q10), M4's worst case is **$30.08** ($31.33 with a smoke retry):
 $4.92 under the $35 cap the driver enforces (`M4_CAP_USD`; $3.67 with the retry), and above
-the ~$25 plan. Until
+the ~$25 plan. From 2026-12-11, at the 70B's $9.24/h ceiling: the 70B's box $20.79
+(8100 s), two failed 70B bootstraps $6.16 ($3.08 each), so $3.04 + $20.79 + $6.16 +
+$1.25 = **$31.24** ($32.49 with a smoke retry); with the same $1.22 spent, **$32.46**
+($33.71), $2.54 under the $35 cap ($1.29 with the retry). This sum does not count the
+8B sessions of 2026-12-09 and 2026-12-10 (M4 to date was $3.6251 by the driver after
+them). Until
 §9 Q10 it was $23.22 ($24.47): the two-path C10 and C11's epochs moved the boxes by 37 and
 35 min (+$0.72 and +$4.92). Before the 2026-12-01 decisions it was $19.17 under $20. C19 on
 the 70B and C5b moved the 70B's box by 20 min (+$2.81), and the smoke adds $1.25. The $5
@@ -888,18 +913,19 @@ its deadline less 60 s, it restarts the download once on the other transport and
 fails the start with the measured and needed rates. A 70B pod on a ~6 MB/s host then
 fails about 8 min into `serve_engine` (two windows, the restart, two more), about 9-17
 min after its create with the image pull: about $1.15-2.40 at the ratio's price instead
-of $2.55-2.81 for the full 1200 s. The worst case above still prices each of the two
-failed bootstraps at 1200 s ($5.62), and it stays the upper bound: a failure of another
+of $2.55-2.81 for the full 1200 s (from 2026-12-11, at $8.80-9.24/h: about $1.32-2.62
+instead of $2.93-3.08). The worst case above still prices each of the two
+failed bootstraps at 1200 s ($5.62; $6.16 from 2026-12-11), and it stays the upper bound: a failure of another
 kind costs that, and so does a download somewhat short of the needed rate, which the
 5/4 deliberately leaves to run and which then fails at the deadline. A re-run after
 such a failure (§3) spends from the same $35 under the same rules, and from the user's
 $48 for all of M4 (§9 Q11).
 
 **Bounds.** The guard refuses a create when month-to-date + listed $/h × `lease_ttl_s` > cap
-(`spend.py:56-61`, `manager.py:1099-1110`); at 1200 s it reserves $0.36 (8B) and $2.66
-(70B). It reserves the listed GPU price only, without disk (`manager.py:1100`), while the
+(`spend.py:56-61`, `manager.py:1099-1110`); at 1200 s it reserves $0.36 (8B) and $2.93
+(70B; $2.66 before 2026-12-11). It reserves the listed GPU price only, without disk (`manager.py:1100`), while the
 row's cost adds disk (`manager.py:1304-1306`), so a lost manager costs at most one lease at
-the row's price ($0.39 / $2.81 at the ratio). The guard counts this database's rows in this
+the row's price ($0.39 / $3.08 at the ratio; $2.81 before 2026-12-11). The guard counts this database's rows in this
 UTC month (`spend.py:33-36`) and cannot see the FP8 smoke: if a session falls in a later
 month than M4's start, that mode's `monthly_cap_usd` is set to 32.5 minus M4's
 `serving_pods` spend in earlier months (C0 checks it). The driver's own rule (§3) uses
@@ -907,8 +933,8 @@ M4-to-date, the smoke runs included, and counts each create for at least the rea
 tail (2.5 h, "Lost manager" below). Stop and report before any step that could cross
 $35; the driver's `plan` exits 3 instead of starting it, never a higher cap. `plan`
 counts the session for its box and a lease, but at least the reaper's tail. Since §9 Q10
-both boxes and a lease (8B 157 + 20 min, $3.422; 70B 135 + 20 min, $21.75) are above the
-tail ($2.90 and $21.05), so the box sets a full session's estimate and a shorter
+both boxes and a lease (8B 157 + 20 min, $3.422; 70B 135 + 20 min, $23.87, $21.75 before
+2026-12-11) are above the tail ($2.90 and $23.10, $21.05 before 2026-12-11), so the box sets a full session's estimate and a shorter
 selection lowers it, never below the tail. An exit 3 means stop and go to the user. M5's
 serving file carries M5's own cap.
 
@@ -920,8 +946,8 @@ reaps it once it is 2 h old with no lease record (`runpod_reaper_lambda.py`, `SE
 2.25 h after the create. A failed run is not retried (`reaper_serving.tf:51`,
 `maximum_retry_attempts = 0`): a listing oddity, a call timeout or a Lambda timeout makes
 the run raise, and the next scheduled run is the retry. The bound counts one failed run:
-up to 2.5 h × $8.42, $21.05 on the 70B, which crosses $35 after more than $13.95 of
-earlier spend. Two failed runs in a row are outside it: P1a (reaper errors) reports any
+up to 2.5 h × $9.24, $23.10 on the 70B, which crosses $35 after more than $11.90 of
+earlier spend (before 2026-12-11: 2.5 h × $8.42, $21.05, and $13.95). Two failed runs in a row are outside it: P1a (reaper errors) reports any
 failed run, and after a second the operator terminates the pod by hand. Until 2026-12-04
 the bound
 for this case was the account balance, held at most at M4's open cap (§3), so M4 as a
@@ -937,16 +963,17 @@ the manager starts them on its own and the driver does not price them:
   second create the manager started anyway is not a driver step. The wake fit only if
   M4-to-date + the tail ≤ the open cap, so if the manager is lost before the second pod
   reaches `ssh_online`, M4 ends at most the failed pod's cost over $35: on the 70B a
-  wake at the highest M4-to-date the driver allows ($13.95), one failed bootstrap
-  (1200 s, $2.81 at the ratio, "Worst case") and the second pod's tail ($21.05), **$37.81**; on the
+  wake at the highest M4-to-date the driver allows ($11.90), one failed bootstrap
+  (1200 s, $3.08 at the ratio, "Worst case") and the second pod's tail ($23.10), **$38.08**
+  (before 2026-12-11: $13.95 + $2.81 + $21.05 = $37.81); on the
   8B $0.39 over, $35.39 with both smoke runs. (From the worst case before the 70B,
   $6.76, the 8B's box, the 2026-12-05 session and two smoke runs, it is $30.62.)
 - *A replacement after a ready pod is lost mid-session* (`pod_lost`). The trickle keeps
   the wake alive, and the manager replaces the pod (`max_replacements_per_hour: 1`,
   within its guard). The driver priced the lost pod for its step and a lease, not the
   replacement's tail, so if the manager is lost before the replacement reaches
-  `ssh_online`, M4 can end up to that tail over $35 ($21.05 on the 70B, $2.90 on the
-  8B).
+  `ssh_online`, M4 can end up to that tail over $35 ($23.10 on the 70B, $21.05 before
+  2026-12-11; $2.90 on the 8B).
 
 The backstop for both is the serving balance (at most $50 for all of M4, P5's no
 top-up) plus the smoke runs on the bench account (at most $2.50): M4 ends at **$52.50**
@@ -1311,10 +1338,10 @@ answer recorded in 19 (2026-12-10: the probe pod).
    under $35 by the balance. So that no step could cross $35 (CLAUDE.md), the driver's
    per-step rule and `plan` now count each create the driver starts for at least the
    reaper's tail, 2.5 h with one failed reaper run (§3; on the 70B no create once
-   M4-to-date is above $13.95). What is left are the creates the manager starts on its
+   M4-to-date is above $13.95; $11.90 from 2026-12-11, at the $8.78 row). What is left are the creates the manager starts on its
    own, when the manager or the box is then lost before the new pod reaches `ssh_online`
-   (§6, "Lost manager"): a second create after a failed bootstrap (M4 up to $37.81 on the 70B, $2.81 over the cap) and a replacement
-   after a ready pod is lost mid-session (up to $21.05 over the cap on the 70B, so up
+   (§6, "Lost manager"): a second create after a failed bootstrap (M4 up to $37.81 on the 70B, $2.81 over the cap; from 2026-12-11, at the $8.78 row, $38.08 and $3.08) and a replacement
+   after a ready pod is lost mid-session (up to $21.05 over the cap on the 70B, $23.10 from 2026-12-11, so up
    to the backstop: the $50 balance plus $2.50 of smoke runs, **$52.50**). Each needs
    two failures in one session, and is held under $35 only by P11 and the operator
    watching the console. **Answered 2026-12-04: accepted.** The user, verbatim: "you can
@@ -1427,7 +1454,7 @@ answer recorded in 19 (2026-12-10: the probe pod).
     **Time and cost.** C10 runs about twice as long (36 / 31.5 min an attempt), C11 3 / 4
     min (it stops at the first unverified rotation, so a gateway that keeps hung-up
     connections costs at most one rotation window, 60 s, more); the boxes are 157 and 135
-    min; `plan` is $3.422 (8B) and $21.75 (70B); M4's worst case is $30.08 with the
+    min; `plan` is $3.422 (8B) and $21.75 (70B; $23.87 from 2026-12-11, §6); M4's worst case is $30.08 with the
     2026-12-05 session spent, under the $35 cap (§6). Before the
     paid 8B re-run: the gateway fix merged first (done: PR #72, c501e90, on `main`
     2026-12-05; the rehearsal's C10 preflight fails on a gateway that does not reuse its

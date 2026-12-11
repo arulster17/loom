@@ -11,7 +11,7 @@
 # instance names (l40s-x1, ...) are Loom's names for a GPU type x count. RunPod picks
 # the datacenter; the provider accrues at max(the pod's API `cost`, this price).
 
-last_checked: 2026-11-03
+last_checked: 2026-12-11
 
 clouds:
   aws:
@@ -337,10 +337,16 @@ clouds:
             - https://docs.runpod.io/pods/pricing
           last_checked: 2026-10-06
         # H100 SXM (RunPod id "NVIDIA H100 80GB HBM3", HGX boards: the pod's GPUs talk over
-        # NVLink/NVSwitch). From the API on 2026-10-08 19:03 UTC (gpuTypes lowestPrice,
+        # NVLink/NVSwitch). From the API on 2026-12-11 06:05:17 UTC (public gpuTypes query,
+        # no API key; lowestPrice, gpuCount 2, secureCloud: true): uninterruptablePrice
+        # $8.78/h, stockStatus "High"; the same query with gpuCount 1 gave $4.39/h. The
+        # API's minVcpu 16 and minMemory 377 differ from vcpus and memory_gib below, which
+        # are kept as they were (not changed with the price on 2026-12-11).
+        # Before 2026-12-11: from the API on 2026-10-08 19:03 UTC (gpuTypes lowestPrice,
         # gpuCount 2, secureCloud: true): $7.98/h ($3.99 per GPU), stockStatus "Low".
         # Same query: H100 NVL $3.19/GPU with 1x "Low" and no 2x listed; 4x L40S none listed.
-        # Used by llama-3.3-70b-h100-tp2-runpod (approved 2026-10-08) and its smoke.
+        # Used by llama-3.3-70b-h100-tp2-runpod (approved 2026-10-08) and its smoke, and by
+        # the pool manager's price guard and spend for M4's 70B (deploy/serving.m4-70b.yaml).
         h100-sxm-x2:
           gpu: H100
           gpu_count: 2
@@ -348,11 +354,11 @@ clouds:
           vcpus: 56
           memory_gib: 502
           local_nvme_gb: 0
-          on_demand_per_hour: 7_980_000
+          on_demand_per_hour: 8_780_000
           sources:
             - https://www.runpod.io/pricing
             - https://docs.runpod.io/pods/pricing
-          last_checked: 2026-10-08
+          last_checked: 2026-12-11
         # H200 SXM (RunPod id "NVIDIA H200", 141 GB HBM3e, 4.8 TB/s). From the API on
         # 2026-10-31 20:10 UTC (gpuTypes lowestPrice, gpuCount 1, secureCloud: true):
         # $5.29/h, stockStatus "Low"; vcpus and memory are minVcpu / minMemory. Same query:

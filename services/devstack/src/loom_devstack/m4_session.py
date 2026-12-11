@@ -163,11 +163,20 @@ REAPER_TAIL_S = (
     SERVING_MIN_AGE.total_seconds() + (1 + REAPER_FAILED_RUNS_COVERED) * REAPER_SCHEDULE_S
 )
 # The highest price per hour the M4 serving files' max_price_ratio 1.05 admits, disk
-# included (§6: $7.98 x 1.05 + disk for the 70B, about $1.16/h for the 8B). Used for a pod
-# the step is about to create (no row yet) and by `plan`.
+# included. Used for a pod the step is about to create (no row yet), by the
+# before-each-step rule and by `plan` and C0. The rule (§6): the pod's listed price in
+# bench/prices.yaml x the manager's max_price_ratio (1.05, deploy/serving.m4-*.yaml), plus
+# the container disk's hourly price (its GB x $0.10 per GB-month / 730 h, rounded up to a
+# micro-dollar, as the manager counts it), rounded up to the cent.
+# - 8B (l40s-x1, 80 GB): 1.09 x 1.05 + 0.010959 = 1.155459, so $1.16.
+# - 70B (h100-sxm-x2, 120 GB), from 2026-12-11 (API read $8.78/h):
+#   8.78 x 1.05 + 0.016439 = 9.235439, so $9.24. Before 2026-12-11 the row was $7.98 and
+#   this ceiling was $8.42 (the exact value then was 8.395439; the comment then did not
+#   say why it was $8.42 and not $8.40).
+# test_devstack_m4_driver_budget.py recomputes both from those files.
 PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
     "8b": Decimal("1.16"),
-    "70b": Decimal("8.42"),
+    "70b": Decimal("9.24"),
     "rehearse": Decimal("0"),  # the mock backend's pods cost nothing
     "teardown": Decimal("0"),
     "teardown-money": Decimal("0"),
@@ -181,9 +190,10 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
 # s): 8B 7140 + 2160 + 120 s; 70B 5760 + 1890 + 450 s (test_devstack_m4_driver_budget.py
 # derives them from `STEPS`). The 70B's 450 s covers its cold start's spread (C7 is
 # planned at the worst, 13.5 min, and still varies). Its 8100 s and a 1200 s lease are
-# above the reaper's tail (9000 s), so `plan`'s 70B estimate is the box's, $21.75. The
-# rehearsal is free; its box only bounds a hung run, and holds its steps (1760 s with C10's
-# one pair at the 8B's window, 740 s) and two C10 re-runs (3240 s).
+# above the reaper's tail (9000 s), so `plan`'s 70B estimate is the box's: 9300 s at
+# $9.24/h, $23.87 ($21.75 at $8.42/h before 2026-12-11). The rehearsal is free; its box
+# only bounds a hung run, and holds its steps (1760 s with C10's one pair at the 8B's
+# window, 740 s) and two C10 re-runs (3240 s).
 TIME_BOX_S: dict[str, float] = {
     "8b": 9420,
     "70b": 8100,

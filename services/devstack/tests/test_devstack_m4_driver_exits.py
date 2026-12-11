@@ -55,8 +55,8 @@ def test_a_signal_during_the_drivers_own_stop_is_recorded_not_raised(tmp_path: P
 
 def test_the_wake_is_priced_before_it_creates_a_pod(tmp_path: Path) -> None:
     """§3 "Before each step": with no live row, only the create's price stands between
-    the wake and the cap. A 70B wake counts at $8.42/h for at least the reaper's tail
-    (2.5 h, §6 "Lost manager"), $21.05, though its step is only 810 + 1200 s."""
+    the wake and the cap. A 70B wake counts at $9.24/h for at least the reaper's tail
+    (2.5 h, §6 "Lost manager"), $23.10, though its step is only 810 + 1200 s."""
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     # $29 already spent: the open cap is 35 - 29 - 2 x 1.25 = $3.50.
     k.platform.add_row("old", model=M70, price=29_000_000, created_at=T0)

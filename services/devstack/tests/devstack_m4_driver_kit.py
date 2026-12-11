@@ -33,7 +33,7 @@ from loom_devstack.m4_session import (
 
 T0 = dt.datetime(2026, 12, 7, 12, 0, tzinfo=dt.UTC)
 PRICE_8B = 1_160_000  # $1.16/h, the 8B's ratio price (spec §6)
-PRICE_70B = 8_420_000  # $8.42/h
+PRICE_70B = 9_240_000  # $9.24/h, the 70B's ratio price (spec §6; $8.42 before 2026-12-11)
 
 
 class FakeClock:

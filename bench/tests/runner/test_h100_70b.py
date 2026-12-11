@@ -76,8 +76,9 @@ def test_the_l40s_fp8_spec_is_on_hold():
 def test_the_h100_price_is_recorded_with_its_source_and_date():
     it = PRICES.instance("runpod", "secure", "h100-sxm-x2")
     assert (it.gpu, it.gpu_count, it.gpu_memory_gb) == ("H100", 2, 80)
-    assert it.on_demand_per_hour == parse_usd("$7.98")
-    assert it.sources and str(it.last_checked) == "2026-10-08"
+    # The API read of 2026-12-11 (it was $7.98, read 2026-10-08).
+    assert it.on_demand_per_hour == parse_usd("$8.78")
+    assert it.sources and str(it.last_checked) == "2026-12-11"
 
 
 def test_the_h100_run_serves_bf16_and_its_fp8_row_on_one_pod():
