@@ -171,6 +171,9 @@ PRICE_CEILING_USD_PER_H: dict[str, Decimal] = {
     "rehearse": Decimal("0"),  # the mock backend's pods cost nothing
     "teardown": Decimal("0"),
     "teardown-money": Decimal("0"),
+    # `loom-m4-acceptance probe` (m4_probe): one pod of the 8B's serving file, so the 8B's
+    # ceiling (copied from the "8b" entry above, not a new number).
+    "probe": Decimal("1.16"),
 }
 # §3 "Time boxes from the first create": 8B 157 min, 70B 135 min (§9 Q10: C10 runs each
 # repetition on two paths). Each holds the session's steps and one C10 re-run, with the
@@ -1096,6 +1099,9 @@ class SessionCtx:
     stop_signal: str | None = None
     stopping: bool = False
     woke: bool = False  # the session began its steps: its exit path stops the model
+    # The time box from the first create, when not the phase's `TIME_BOX_S` (None, every
+    # session): only `loom-m4-acceptance probe` sets it (its own `--time-box-min`).
+    time_box_s: float | None = None
 
     # -- the stop rules every loop goes through
 
@@ -1109,7 +1115,7 @@ class SessionCtx:
             raise StopRequested(self.stop_signal or "stop")
         if self.first_create_at is not None:
             elapsed = (self.clock.now() - self.first_create_at).total_seconds()
-            box = TIME_BOX_S[self.phase]
+            box = TIME_BOX_S[self.phase] if self.time_box_s is None else self.time_box_s
             if elapsed > box:
                 raise SessionStop(
                     "time_box", f"{elapsed:.0f} s since the first create > {box:.0f} s"
