@@ -73,7 +73,8 @@ or datacenter mismatch fails the pod (counted toward `crash_loop`). A row's rate
 `max(RunPod's cost, the listed price) + disk`, and a pod of 2 or more GPUs whose cost x GPUs
 is under 1.5 x the listed per-pod price is refused `price_too_high` (the cost reads per GPU).
 An ambiguous create (no answer, a 5xx, or a 2xx Loom cannot use) whose pod is found by name
-and terminated gets that pod's id and a cost floor (listed + disk) on the row; a 2xx Loom
+and terminated gets that pod's id and a cost floor (listed + disk) on the row, whether the
+create's own cleanup found it or a later listing did (`_settle_by_name`); a 2xx Loom
 cannot use repeats on every attempt, so it fails as `create_unusable` (counted toward
 `crash_loop`), while a timeout or 5xx stays `create_failed` (backoff only).
 
@@ -902,13 +903,26 @@ class PoolManager:
 
     async def _settle_by_name(self, pod: _Pod, info: PodInfo | None, now: float) -> None:
         """A row without a pod id, against a listing requested after it went `failed`:
-        no pod by its name means none exists; one found is terminated."""
+        no pod by its name means none exists; one found is terminated. The one found was
+        billed since its create: like the pod an ambiguous create's own cleanup finds, its
+        row gets its id and the same cost floor (listed + disk) before the terminate, so
+        its spend counts."""
         if info is None:
             log.info("no pod named %s exists: its row is closed", pod.row.pod_name)
             pod.no_pod = True
         else:
             log.warning("terminating pod %s, found by the name %s", info.pod_id, pod.row.pod_name)
             pod.known_id = info.pod_id
+            dep = self.deployments.get(pod.model)
+            if dep is not None:
+                floor = (dep.listed_price_per_hr_micros or 0) + dep.disk_per_hr_micros
+                await self._update(
+                    pod,
+                    pod_id=info.pod_id,
+                    cost_per_hr_micros=floor or None,
+                    gpu_type_id=dep.gpu_type_id,
+                    gpu_count=dep.gpu_count,
+                )
         pod.pending_name = False
         await self._terminate(pod, by=pod.terminate_by)
         await self._publish(pod.model, now)
