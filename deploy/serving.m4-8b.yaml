@@ -8,7 +8,14 @@
 version: 1
 provider: runpod
 spend:
-  monthly_cap_usd: 32.5            # M4's $35 cap less two FP8 smoke caps of $1.25 (spec §3, §6)
+  # The M4 guard: the user's answer of 2026-12-11, "$29.50, checked by C0 (Recommended)"
+  # (spec §9 Q22; it was 32.5). Who needs it: the manager; it is the only check on the
+  # creates the manager starts itself. Where it comes from (spec §6 "Lost manager"): at
+  # least 29.06, so the 70B's wake after a passed C0 fits (50 - 23.87 + 8.78 x 1200 s /
+  # 3600); at most 29.5779, so one lost-manager case stays inside the $50 balance
+  # ((G + 20.1733) x 1.005 <= 50). C0 and the probe refuse any other value
+  # (m4_session.SERVING_GUARD_USD).
+  monthly_cap_usd: 29.5
   alert_fractions: [0.5, 0.8, 1.0]
   max_price_ratio: 1.05            # the default 1.25 admits a 2x H100 SXM at $10.98/h ($8.78 x 1.25)
 placement:

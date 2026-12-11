@@ -142,8 +142,8 @@ def test_check_release() -> None:
 
 def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
     for phase in ("8b", "70b"):
-        # #37: the guard's cap is M4's $35 less two FP8 smoke caps, exactly C0's ceiling.
-        assert serving(phase).spend.monthly_cap_usd == float(m4.MONTHLY_CAP_CEILING_USD) == 32.5
+        # §9 Q22: the guard is exactly the M4 guard, $29.50 (the user's answer of 2026-12-11).
+        assert serving(phase).spend.monthly_cap_usd == float(m4.SERVING_GUARD_USD) == 29.5
         assert (
             m4.check_serving(serving(phase), phase, elastic_ip=EIP, earlier_months_micros=0) == []
         )
@@ -153,25 +153,29 @@ def test_the_committed_m4_serving_files_pass_their_own_session() -> None:
     assert any("gateway_egress_cidrs" in p for p in other_ip)
 
 
-def test_monthly_cap_leaves_room_for_two_smoke_runs_and_earlier_months() -> None:
-    # $35 − 2 x $1.25 = $32.50 is the most the guard may allow in M4's first month
-    # (the smoke and one retry run in the bench account, where it cannot see them).
-    assert (
-        m4.check_serving(
-            serving("8b", monthly_cap_usd=32.5), "8b", elastic_ip=EIP, earlier_months_micros=0
+def test_the_guard_must_be_exactly_29_50_and_counts_earlier_months() -> None:
+    # §9 Q22 (the user's answer of 2026-12-11): the guard is exactly $29.50. Before it, C0
+    # took any guard up to the cap less two smoke caps ($32.50 at the $35 cap): a higher
+    # or a lower value is now refused, so the check is stricter than before.
+    def check(cap: float, earlier: int = 0) -> list[str]:
+        return m4.check_serving(
+            serving("8b", monthly_cap_usd=cap), "8b", elastic_ip=EIP, earlier_months_micros=earlier
         )
-        == []
-    )
-    for over_cap in (32.51, 33.75):
-        over = m4.check_serving(
-            serving("8b", monthly_cap_usd=over_cap), "8b", elastic_ip=EIP, earlier_months_micros=0
+
+    assert check(29.5) == []
+    for other in (29.49, 29.51, 32.5, 50, 1):
+        problems = check(other)
+        assert any("monthly_cap_usd" in p and "not the M4 guard $29.50" in p for p in problems), (
+            other,
+            problems,
         )
-        assert any("monthly_cap_usd" in p and "2 FP8 smoke caps" in p for p in over), over
-    # $10 spent in an earlier UTC month: the guard cannot see it, so at most $22.50.
-    later = m4.check_serving(
-        serving("8b", monthly_cap_usd=25), "8b", elastic_ip=EIP, earlier_months_micros=10_000_000
-    )
-    assert any("earlier UTC months" in p for p in later)
+    # $10 spent in an earlier UTC month: the guard cannot see it, so it may be at most
+    # $19.50; and it must be $29.50. Both checks apply, so no file passes in such a month.
+    later = check(29.5, earlier=10_000_000)
+    assert any("earlier UTC months" in p for p in later), later
+    lowered = check(19.5, earlier=10_000_000)
+    assert any("not the M4 guard" in p for p in lowered), lowered
+    assert not any("earlier UTC months" in p for p in lowered), lowered
 
 
 GOOD_FLAGS = {
@@ -416,7 +420,7 @@ def box_ready(
 
 
 CONFIRM = {
-    "cap_usd": 35,
+    "cap_usd": 52.50,
     "auto_pay_off": True,
     "auto_reload_off": True,
     "no_top_up": True,
@@ -488,7 +492,7 @@ def test_c0_before_the_70b_records_a_retried_smoke(
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
     assert [r.run_id for r in start.fp8_smoke_runs] == ["smoke-run-7", "smoke-run-8"]
     assert res.numbers["plan"]["m4_to_date_usd"] == "2.1200"
-    assert res.numbers["plan"]["open_cap_usd"] == "32.8800"
+    assert res.numbers["plan"]["open_cap_usd"] == "50.3800"  # 52.50 - 2.12
 
 
 def test_c0_refuses_a_third_smoke_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -676,12 +680,14 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
     ("answer", "why"),
     [
         ({**CONFIRM, "cap_usd": 25}, "cap_usd is $25"),
-        # §9 Q11: the user's $48 covers all of M4; the driver's own cap stays $35.
-        ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $35"),
+        # §9 Q21: the driver's cap and the user's M4 total are one number, $52.50; the
+        # old cap ($35) and the old total ($48) are refused.
+        ({**CONFIRM, "cap_usd": 35}, "cap_usd is $35, not the driver's $52.50"),
+        ({**CONFIRM, "cap_usd": 48}, "cap_usd is $48, not the driver's $52.50"),
         ({**CONFIRM, "auto_pay_off": False}, "not confirmed"),
         # P5: a top-up would make the $50 bound per session, not for M4.
         ({**CONFIRM, "no_top_up": False}, "not confirmed"),
-        ({"cap_usd": 35}, "lacks"),
+        ({"cap_usd": 52.50}, "lacks"),
         (None, "no answer within 300 s"),
     ],
 )
@@ -698,12 +704,12 @@ def test_c0_refuses_on_the_operators_answer(
     assert not (ctx.acceptance_dir / START_FILE).exists()
 
 
-@pytest.mark.parametrize("balance", ["50", "40", "32.50"])
+@pytest.mark.parametrize("balance", ["50", "40", "29.50"])
 def test_c0_takes_a_serving_balance_up_to_50(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balance: str
 ) -> None:
     # The user's decision of 2026-12-04 (spec §9 Q8, P5): the balance may be up to $50, above
-    # M4's open cap ($32.50 before the first session); it is a backstop, not the bound. The
+    # what the guard lets the manager spend ($29.50); it is a backstop, not the bound. The
     # driver reads it (§9 Q16), the operator no longer types it.
     ctx, k = make_ctx(tmp_path, phase="8b")
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
@@ -712,7 +718,8 @@ def test_c0_takes_a_serving_balance_up_to_50(
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     assert res.numbers["balance_usd"] == balance
-    assert res.numbers["plan"]["open_cap_usd"] == "32.5000"
+    # The open cap before the first session: $52.50 less two smoke caps held out.
+    assert res.numbers["plan"]["open_cap_usd"] == "50.0000"
     assert (ctx.acceptance_dir / START_FILE).exists()
 
 

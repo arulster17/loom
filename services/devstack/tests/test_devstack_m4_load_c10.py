@@ -484,10 +484,13 @@ def test_c10_rerun_refused_by_the_budget_stops_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx, k, fake, _ = setup(tmp_path, monkeypatch, {"saturated": 1})  # invalid: a re-run
-    k.platform.update("pod1", cost_per_hr_micros=100_000_000)  # $100/h
+    # $200/h: the re-run's step and a lease (over 1200 s) need more than $66, above the
+    # open cap of $50.00 ($52.50 less two FP8 smoke caps held out).
+    k.platform.update("pod1", cost_per_hr_micros=200_000_000)
     with pytest.raises(SessionStop, match="budget"):
         load.c10(ctx, ItemResult("c10", ""))
     assert len(fake.calls) == 3 and ctx.report.budget[-1]["ok"] is False
+    assert float(ctx.report.budget[-1]["need_usd"]) > 66
 
 
 def test_c10_stops_on_a_signal_mid_gateway_run(

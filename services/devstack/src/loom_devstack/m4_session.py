@@ -126,28 +126,54 @@ def c5b_problems(c5b: Any, who: str) -> list[str]:
 
 
 MICROS_PER_USD = 1_000_000
-# M4's cap. CLAUDE.md's standing approval (user, 2026-12-01): "M4 serving runs (cap $35:
+# M4's cap: $52.50 since 2026-12-11. The user's answer in the question form of that day
+# (spec §9 Q21), to "M4's driver cap and your M4 total (one number for both; today $35 and
+# $48). The 70B now plans $23.87 at RunPod's new price, so under $35 no 70B retry fits.
+# Which number?": "$52.50 (Recommended)". The option's own text gave the source: "the
+# most the $50 balance plus $2.50 of bench-paid smoke can back". Who needs it: the
+# driver, to admit the next session's whole plan on top of M4-to-date (C0, and the
+# budget before each step).
+# History: $20 at first; $35 from 2026-12-01 (CLAUDE.md's standing approval: "cap $35:
 # the user raised it from $20 on 2026-12-01, $5 of it for the CA rollover check C19 on
-# both models and the rest as retry headroom; the spec's plan, docs/phase1-m4-spec.md §6,
-# is about $25; the FP8 smoke runpod-smoke-fp8 before the 70B counts in it)". A constant,
-# not a flag: only the user changes it, in CLAUDE.md first (§6).
-M4_CAP_USD = Decimal("35")
+# both models and the rest as retry headroom"). A constant, not a flag: only the user
+# changes it, in CLAUDE.md first (§6).
+M4_CAP_USD = Decimal("52.50")
 M4_CAP_REASON = (
-    "CLAUDE.md standing approval, user 2026-12-01: M4 cap $35 ($20, +$5 for C19 on both "
-    "models, the rest retry headroom); plan about $25 (spec §6, worst case $23.22)"
+    'CLAUDE.md "Spending money": the user\'s answer of 2026-12-11, "$52.50 (Recommended)",'
+    " for M4's driver cap and M4 total, one number for both (spec §9 Q21; before: $35 from"
+    " 2026-12-01, $20 before that)"
 )
 # runpod-smoke-fp8's cap (`bench plan`, runbook-runpod.md:111): held out of the open cap
 # for each smoke run still allowed, because the bench account pays it (§3, §6;
 # PR #37): the smoke and at most one retry, so $2.50 before the first run.
 FP8_SMOKE_CAP_USD = Decimal("1.25")
 MAX_SMOKE_RUNS = 2
-# The serving files' `monthly_cap_usd` ceiling in M4's first month: the cap less two smoke
-# caps (32.5, §3 "Serving files"), less M4's spend in earlier UTC months.
-MONTHLY_CAP_CEILING_USD = M4_CAP_USD - MAX_SMOKE_RUNS * FP8_SMOKE_CAP_USD
+# The pool manager's monthly spend guard in the M4 serving files (`spend.monthly_cap_usd`
+# in deploy/serving.m4-8b.yaml and serving.m4-70b.yaml): $29.50 since 2026-12-11. The
+# user's answer in the question form of that day (spec §9 Q22), to "The pool manager's
+# monthly spend guard (today 32.5). It is the only code that stops pods the manager
+# creates on its own. Which value?": "$29.50, checked by C0 (Recommended)".
+# Who needs it: the pool manager. Its guard is the only check on the creates the manager
+# starts itself (the second pod after a failed bootstrap, a replacement for a lost ready
+# pod); the driver does not price those. Where it comes from (spec §6 "Lost manager"):
+# - At least 29.06, so the 70B's wake after a passed C0 is admitted. C0 needs a balance
+#   of at least the 70B's plan, $23.87, so the serving spend is then at most 50 - 23.87 =
+#   26.13; the guard reserves 8.78 x 1200 s / 3600 = 2.9267 for the create (the listed
+#   price x `lease_ttl_s`, `loom_poolmgr.spend.guard_allows`): 26.13 + 2.9267 = 29.0567.
+# - At most 29.5779, so one lost-manager case stays inside the $50 balance. The manager's
+#   create passes at a month-to-date of at most G - 2.9267, and the reaper's tail adds
+#   9.24 x 9000 s / 3600 = 23.10: the month ends at most at G + 20.1733. With RunPod
+#   billing 0.5% above the count (C18's limit), (G + 20.1733) x 1.005 <= 50 gives
+#   G <= 29.5779.
+# With 29.50 such a case ends at most at 49.6733 counted (49.92 at +0.5%). C0 and the probe
+# check that both files hold exactly this value (`m4_acceptance.check_serving`).
+SERVING_GUARD_USD = Decimal("29.50")
 # The most the RunPod serving account may hold at C0 (P5, §9 Q8). The user, 2026-12-04:
 # "can you just allow 50 dollars because i put that much in. tell it to keep the cap at
 # 32 or 35 or whatever". A backstop, not the bound on spend: the open cap (§3), the
-# guard's `monthly_cap_usd` and `plan` bound M4; the cap above stays $35.
+# guard's `monthly_cap_usd` and `plan` bound M4. The cap above is higher than this
+# balance by the two FP8 smoke caps (50 + 2 x 1.25 = 52.50): the smoke runs count in
+# M4-to-date, but the bench account pays them, so they never lower this balance.
 SERVING_BALANCE_MAX_USD = Decimal("50")
 # §6 "Lost manager": a pod whose container has not started yet has no watchdog, so if the
 # manager or the box is lost then, only the serving reaper ends it: once it is
@@ -380,15 +406,16 @@ def m4_to_date_micros(
 
 
 def open_cap_micros(to_date_micros: int, *, smoke_runs_left: int) -> int:
-    """§3 "M4's open cap": $35 − M4-to-date − $1.25 x r, r the FP8 smoke runs still
-    allowed (2 before the first, 1 after a failed first run, 0 once a run passed or two
-    have run), so the serving sessions leave room for every smoke run still allowed. With
-    the per-step rule (`step_need_micros`, which counts a new pod's reaper tail) this keeps
-    the creates the driver starts, and the smoke runs, within $35. The exceptions are the
-    creates the manager starts on its own (§6 "Lost manager"): a second create after a
-    failed bootstrap, and a replacement after a ready pod is lost mid-session. If the
-    manager is then lost before that pod reaches `ssh_online`, its reaper tail is not
-    priced; the serving balance (at most $50 for all of M4, P5) backstops it."""
+    """§3 "M4's open cap": the cap (`M4_CAP_USD`, $52.50) − M4-to-date − $1.25 x r, r the
+    FP8 smoke runs still allowed (2 before the first, 1 after a failed first run, 0 once a
+    run passed or two have run), so the serving sessions leave room for every smoke run
+    still allowed. With the per-step rule (`step_need_micros`, which counts a new pod's
+    reaper tail) this keeps the creates the driver starts, and the smoke runs, within the
+    cap. The exceptions are the creates the manager starts on its own (§6 "Lost manager"):
+    a second create after a failed bootstrap, and a replacement after a ready pod is lost
+    mid-session. If the manager is then lost before that pod reaches `ssh_online`, its
+    reaper tail is not priced here; the serving guard (`SERVING_GUARD_USD`, $29.50) keeps
+    one such case inside the serving balance (at most $50 for all of M4, P5)."""
     held = smoke_runs_left * usd_micros(FP8_SMOKE_CAP_USD)
     return usd_micros(M4_CAP_USD) - to_date_micros - held
 

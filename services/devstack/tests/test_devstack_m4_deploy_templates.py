@@ -1,10 +1,10 @@
 """M4's serving files and the compose side of the serving modes (docs/phase1-m4-spec.md
-§2 P10, §3; the user's cap for M4 is $35, 2026-12-01, §6).
+§2 P10, §3; the M4 guard $29.50, the user's answer of 2026-12-11, §6, §9 Q22).
 
 - `deploy/serving.m4-8b.yaml` and `deploy/serving.m4-70b.yaml` list one model each and are
   exactly §3: provider runpod, `gateway_egress_cidrs` the Elastic IP's slot (one, filled
-  by loom-deploy), `monthly_cap_usd` 32.5 (the $35 cap less two FP8 smoke caps of $1.25,
-  which run in the bench account where the guard cannot see them), `max_price_ratio` 1.05,
+  by loom-deploy), `monthly_cap_usd` 29.5 (`m4_session.SERVING_GUARD_USD`, which C0 and
+  the probe check the file against), `max_price_ratio` 1.05,
   `max_replacements_per_hour` 1, `lease_ttl_s` 1200, `bootstrap_timeout_s` 1200,
   `idle_stop_s` 600, `max_replicas` 1; every other value is config/serving.yaml's. Filled,
   each loads with the model registry check, as the manager loads it.
@@ -32,6 +32,7 @@ from devstack_m4_kit import ELASTIC_IP, LEASE_BUCKET, M4_MODES, MOCK
 
 from loom_bench.registry import load_registry
 from loom_devstack import deploy
+from loom_devstack.m4_session import SERVING_GUARD_USD
 from loom_platform.serving import load_serving
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -73,7 +74,7 @@ def test_the_template_is_section_3(mode: str) -> None:
     assert doc["provider"] == "runpod"
     assert list(doc["models"]) == [model], doc["models"]
     assert doc["network"]["gateway_egress_cidrs"] == [f"{ELASTIC_IP}/32"]
-    assert doc["spend"]["monthly_cap_usd"] == 32.5
+    assert doc["spend"]["monthly_cap_usd"] == 29.5 == float(SERVING_GUARD_USD)
     assert doc["spend"]["max_price_ratio"] == 1.05
     assert doc["lifecycle"]["max_replacements_per_hour"] == 1
     assert doc["lifecycle"]["lease_ttl_s"] == 1200
@@ -90,7 +91,7 @@ def test_everything_else_is_config_serving_yaml(mode: str) -> None:
     model = MODELS[mode]
     want = copy.deepcopy(committed())
     want["provider"] = "runpod"
-    want["spend"].update(monthly_cap_usd=32.5, max_price_ratio=1.05)
+    want["spend"].update(monthly_cap_usd=29.5, max_price_ratio=1.05)
     want["placement"]["container_disk_gb"] = {model: want["placement"]["container_disk_gb"][model]}
     want["network"]["gateway_egress_cidrs"] = [f"{ELASTIC_IP}/32"]
     want["lifecycle"].update(lease_ttl_s=1200, max_replacements_per_hour=1)
