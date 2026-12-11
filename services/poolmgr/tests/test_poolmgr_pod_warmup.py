@@ -68,7 +68,9 @@ class StandIn:
     - `refuse`: answer 400 to bodies holding any of these field names;
     - `probe_files`: paths (under the home) written when the first probe request comes;
     - `probe_log`: a line appended to the engine log then;
-    - `warm_file`: a path (under the home) written when the first W2 request comes."""
+    - `warm_file`: a path (under the home) written when the first W2 request comes;
+    - `http10`: answer POSTs as HTTP/1.0 (no chunks; the answer ends when the connection
+      closes), as the pod-root test's stand-in engine does."""
 
     def __init__(self, tmp: Path, **opts: Any) -> None:
         tmp.mkdir(parents=True)
@@ -118,7 +120,10 @@ class StandIn:
                 self.wfile.write(raw)
 
             def _chunk(self, data: bytes) -> None:
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                if standin.opts.get("http10"):
+                    self.wfile.write(data)  # no framing: the end is the connection's
+                else:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                 self.wfile.flush()
 
             def _event(self, doc: Any) -> None:
@@ -141,6 +146,8 @@ class StandIn:
 
             def do_POST(self) -> None:
                 assert self.headers["User-Agent"] == pw.USER_AGENT
+                if standin.opts.get("http10"):
+                    self.protocol_version = "HTTP/1.0"
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 with standin.cond:
                     standin.bodies.append((self.path, data))
@@ -174,7 +181,8 @@ class StandIn:
             def _stream(self, data: dict[str, Any], reads_at_start: int) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Transfer-Encoding", "chunked")
+                if not standin.opts.get("http10"):
+                    self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 token = {"choices": [{"text": COMPLETION_TEXT}]}
                 greedy = data.get("temperature") == 0 and data["max_tokens"] == pw.G_MAX_TOKENS
@@ -337,6 +345,21 @@ def test_a_clean_engine_passes_the_warm_up_then_the_probe(make: Any) -> None:
     assert int(m.group(2)) == files["log_end"] == e.log.stat().st_size
     first_round = min(r["t"] for r in probe.kind("round"))
     assert files["guard_since"] <= first_round + 0.001  # (`t` is rounded to 1 ms)
+
+
+def test_the_greedy_stream_is_dropped_when_the_answer_owns_the_connection(make: Any) -> None:
+    """An HTTP/1.0 answer (or `Connection: close`) makes http.client hand the socket to
+    the response and drop the connection's reference to it. Dropping G must still reach
+    that socket, or G runs on and the engine never goes idle (the pod-root test's
+    stand-in answers so, and every warm-up there ran into the start's deadline)."""
+    e = make(http10=True)
+    warm = e.run("warm")
+    assert warm.rc == 0, warm.err
+    gs = warm.kind("g")
+    assert [g["name"] for g in gs] == ["w1_g", "w3_g"], gs
+    assert all(g["error"] is None for g in gs), gs
+    with e.cond:
+        assert e.running == 0
 
 
 def test_every_matrix_body_carries_its_fields(make: Any) -> None:

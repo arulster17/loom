@@ -48,7 +48,9 @@ def plugin(tmp_path: Path) -> Path:
 
 
 def test_the_payload_holds_the_package_and_its_entry_point() -> None:
-    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(scripts.plugin_b64()))) as tar:
+    raw = base64.b64decode(scripts.plugin_b64())
+    assert raw[:2] == b"\x1f\x8b"  # gzip'd: serve_engine unpacks it with `tar -xz`
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
         members = {m.name: m for m in tar.getmembers()}
         entry = tar.extractfile("loom_vllm_warmup-1.0.dist-info/entry_points.txt")
         assert entry is not None

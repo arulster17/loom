@@ -449,6 +449,10 @@ class Stream(threading.Thread):
         self.status: int | None = None
         self.error: str | None = None
         self._conn: http.client.HTTPConnection | None = None
+        # The request's socket, kept apart from `_conn`: http.client hands it to the
+        # response and drops `_conn.sock` when the answer closes the connection (HTTP/1.0,
+        # `Connection: close`), and `close()` must still reach it.
+        self._sock: socket.socket | None = None
         self._closing = False
 
     def run(self) -> None:
@@ -461,6 +465,9 @@ class Stream(threading.Thread):
                 body=json.dumps(self.data).encode(),
                 headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
             )
+            self._sock = conn.sock
+            if self._closing:  # dropped while it was being sent
+                self.close()
             resp = conn.getresponse()
             self.status = resp.status
             if resp.status != 200:
@@ -522,10 +529,10 @@ class Stream(threading.Thread):
     def close(self) -> None:
         """Drop the connection: the engine aborts the request."""
         self._closing = True
-        conn = self._conn
-        if conn is not None and conn.sock is not None:
+        sock = self._sock
+        if sock is not None:
             with contextlib.suppress(OSError):
-                conn.sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
 
     def finish(self, timeout: float) -> None:
         self.join(timeout)

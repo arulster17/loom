@@ -339,7 +339,7 @@ def unpack_plugin(dest: Path) -> Path:
     """`PLUGIN_B64` unpacked into `dest`, as serve_engine unpacks it."""
     dest.mkdir(parents=True, exist_ok=True)
     data = base64.b64decode(scripts.plugin_b64())
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         tar.extractall(dest, filter="data")
     return dest
 

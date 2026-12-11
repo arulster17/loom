@@ -25,7 +25,7 @@
 # one restart on the other transport (wait_weights); WEIGHTS_MIN_BYTES_PER_S is the
 # bench's floor for that check, 0 here: the start's deadline is the bootstrap's.
 # Pod fix part 1: PLUGIN_B64 is the vLLM sampler warm-up plugin (scripts/vllm_plugin/, a
-# tar in base64), unpacked root-owned into PLUGIN_DIR and put first on the engine's
+# gzip'd tar in base64), unpacked root-owned into PLUGIN_DIR and put first on the engine's
 # PYTHONPATH; JIT_WARMUP_RANKS is how many engine ranks must report it in engine.log
 # (tensor x pipeline parallel size), 0 for an engine that is not vLLM (no plugin).
 
@@ -421,7 +421,7 @@ if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
   rm -rf "$PLUGIN_DIR"
   install -d -m 0755 -o root -g root "$PLUGIN_DIR"
   printf '%s' "$PLUGIN_B64" | base64 -d 2>/dev/null \
-    | tar -x -C "$PLUGIN_DIR" --no-same-owner --no-same-permissions 2>/dev/null \
+    | tar -xz -C "$PLUGIN_DIR" --no-same-owner --no-same-permissions 2>/dev/null \
     || fail "the sampler warm-up plugin (PLUGIN_B64) does not unpack"
   find "$PLUGIN_DIR" -type d -exec chmod 0755 {} + && find "$PLUGIN_DIR" -type f -exec chmod 0644 {} + \
     || fail "cannot set the modes of $PLUGIN_DIR"

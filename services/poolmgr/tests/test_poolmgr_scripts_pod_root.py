@@ -860,7 +860,14 @@ def test_the_sampler_runs_as_loomengine_niced_and_writes_a_line_a_second(pod: Po
     assert len(full) >= 3, (lines, pod.sampler.get("samplerlog"))
     row = full[-1]
     assert row["gpu"][0]["i"] == 0 and row["gpu"][0]["reasons"] == "0x0000000000000001"
-    assert row["vllm"] == {"num_requests_running": 0.0, "kv_cache_usage_perc": 0.0}
+    # (The stand-in's /metrics also has the waiting and preemption counters the traffic
+    # warm-up reads, part 2.)
+    assert row["vllm"] == {
+        "num_requests_running": 0.0,
+        "num_requests_waiting": 0.0,
+        "num_preemptions_total": 0.0,
+        "kv_cache_usage_perc": 0.0,
+    }, row["vllm"]
     assert row["cg_cpu"] is not None and "nr_throttled" in row["cg_cpu"], row
     assert [p[1] for p in row["procs"]] == ["engine-standin"], row["procs"]
     # The sampler's own cost, apart from the engine's (its session is not the engine's).

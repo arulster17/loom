@@ -6,7 +6,7 @@
   uids, the proxy's files, the proxy;
 - `serve_engine`: over SSH, detached (`run_detached`), no secrets: weights, engine,
   the pod's 1 s sampler (`pod_sampler.py`, its source in `SAMPLER_B64`: `sampler_b64()`),
-  the vLLM sampler warm-up plugin (`vllm_plugin/`, a tar in `PLUGIN_B64`: `plugin_b64()`),
+  the vLLM sampler warm-up plugin (`vllm_plugin/`, a gzip'd tar in `PLUGIN_B64`),
   isolation checks, then the traffic warm-up and compile probe (`pod_warmup.py`, its
   source in `WARMUP_B64`: `warmup_b64()`), then the compile guard (`pod_compile_guard.py`,
   its source in `GUARD_B64`: `guard_b64()`);
@@ -23,6 +23,7 @@ carries a secret: secrets reach a pod only on SSH stdin (`loom_poolmgr.bootstrap
 from __future__ import annotations
 
 import base64
+import gzip
 import io
 import re
 import shlex
@@ -88,8 +89,11 @@ def plugin_tar() -> bytes:
 
 
 def plugin_b64() -> str:
-    """serve_engine's `PLUGIN_B64`: `plugin_tar()` as one line of base64."""
-    return base64.b64encode(plugin_tar()).decode()
+    """serve_engine's `PLUGIN_B64`: `plugin_tar()` gzip'd (mtime 0, so the same tree
+    gives the same bytes) as one line of base64. Gzip'd because a plain tar's zero padding
+    encodes as long runs of `A`, which match any other tar's base64, the secrets payload's
+    included (test_poolmgr_mgr_create's search for it in the rendered scripts)."""
+    return base64.b64encode(gzip.compress(plugin_tar(), compresslevel=9, mtime=0)).decode()
 
 
 # Part 2 of the Cause A fix (C10 FAIL, 2026-12-10): the traffic warm-up and compile probe.
