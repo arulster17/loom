@@ -446,10 +446,18 @@ playground.
   clears it. Any other failed 70B bootstrap (a timeout of another kind, `price_too_high`,
   `crash_loop`, any other reason) ends the session for a re-plan, as before. A second
   create that started anyway is reported and counted against the cap. Nothing in the
-  driver blocks the re-run: `m4-start.json` keeps M4's start and the smoke runs (the 70B's
-  re-run gives the same `--fp8-smoke` pairs, which replace themselves by run id),
-  `loom-deploy acceptance --driver m4` moves the failed session's report aside, and C0
-  refuses only a live row, a hold or a pod RunPod still lists.
+  driver blocks the re-run by itself: `m4-start.json` keeps M4's start, the smoke runs
+  and the allowed smoke starts (the 70B's re-run gives the same bench records again,
+  `--fp8-smoke-record` and `--fp8-smoke-refused`; each is then the same entry as the one
+  kept, so nothing changes; a typed `--fp8-smoke` pair for a run kept from a bench record
+  is refused and C0 FAILs, so give the records, not typed pairs), and
+  `loom-deploy acceptance --driver m4` moves the failed session's report aside. C0 still
+  refuses a live row, a hold or a pod RunPod still lists, and on the 70B it also refuses
+  on the smoke runs, as on a first 70B start: a run given again that differs from the one
+  kept, an allowed start with no run record after it, a counted run with no allowed start
+  before it or on another commit than that start's release, two runs on one start, a
+  counted run begun on a passed run's commit after that pass, more than two counted runs,
+  and no counted run passed on this release (`M4Start.start_problems`, `order_problems`).
 - MANUAL steps in paid sessions wait at most 300 s (`--manual-timeout-s`, 900 in M3,
   `m3_acceptance.py:689`). On timeout the item is recorded NOT RUN and the session goes
   on, but it does not pass: NOT RUN makes the report incomplete (exit 4; §7, §9 Q11), and
