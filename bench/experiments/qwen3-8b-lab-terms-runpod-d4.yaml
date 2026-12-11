@@ -24,8 +24,14 @@
 # first, on the same commit with a clean tree.
 #
 # TTL. `bench plan` accrues the pod at 1.100959 USD/h (prices.yaml's 1.09 USD/h plus the
-# 80 GB container disk). 54 min x 1.100959 USD/h = 0.9909 USD, under the 1.00 USD cap even
-# if the pod lives to its TTL; 55 min would be 1.0092 USD, over it. The plan puts the pod
+# 80 GB container disk). At prices.yaml's rate, 54 min x 1.100959 USD/h = 0.9909 USD,
+# under the 1.00 USD cap even if the pod lives to its TTL; 55 min would be 1.0092 USD,
+# over it. RunPod's price can be higher: the provider accepts a pod whose API price is up
+# to 1.25 x prices.yaml (`max_price_ratio`) and accrues the higher of the two. At that
+# most (1.373459 USD/h with the disk), 54 min is 1.2361 USD, over this cap if the runner
+# dies and the pod lives to its TTL (a live runner's guard still stops at max_spend). So
+# the operator reads RunPod's price before the pods start and keeps the five pods' worst
+# case at their TTLs within the owner's 6.00 USD. The plan puts the pod
 # at 30.8 min (about 0.57 USD), so the TTL leaves 23 min beyond the plan. Draw 1's 90 min
 # leaves more: a host slow enough (a slow weight download) can run out of this TTL where
 # draw 1's would not. Such a draw has no result: "not measured", never a band. All of
