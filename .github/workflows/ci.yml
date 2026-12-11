@@ -4,6 +4,24 @@ on:
     branches: [main]
   pull_request:
 
+# Cancel a pull request's superseded run. Who needs it: every open PR and the operator,
+# because overlapping runs queue each other. Measured on the 40 completed ci runs
+# 48438577059 to 48644974678 (all 2026-12-10): 12 were superseded while still running
+# and used 856 of 2,989 runner-minutes (29%); the account never ran more than 20 jobs at
+# once (its concurrent-job limit, inferred), so runs took up to 27.4 min against a
+# 16.0 min median. One group per pull request, keyed by its number (never the branch
+# name, which two PRs can share), so a newer run of that PR cancels the older one and
+# runs of different PRs never share a group. A push to `main` is never cancelled and
+# never cancels anything: its group is its own commit SHA, and `cancel-in-progress` is
+# false for it. The `ci-` prefix keeps these groups apart from other workflows' (groups
+# are repository-wide). The `if: always()` steps and job `acceptance` still run in a
+# cancelled run, so part of a superseded run's minutes is still spent, and the newer run
+# waits, pending, until the cancelled run's `always()` steps and job `acceptance` have
+# ended: a group has at most one running workflow at a time (neither is measured).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   bench:
     runs-on: ubuntu-latest
@@ -343,21 +361,30 @@ jobs:
   # backend, gateway, billing, web, Stripe stub, Mailpit) built from this commit, driven
   # from outside by `loom-m1-acceptance` (docs/phase1-m1-acceptance.md),
   # `loom-m2-acceptance` (the manager: cold start, pod kill, no capacity, spend cap, idle
-  # stop) and M4's local rehearsal (`loom-m4-acceptance rehearse --local`). Each suite is
-  # one leg of this matrix, on its own runner and its own freshly built stack, so the
-  # three run in parallel; each driver sets up what it needs (M1 signs up its own users,
-  # M2 and the rehearsal write their own tenants into Postgres and stop the model first)
-  # and none reads what another leaves behind. Job `acceptance` below is the verdict over
-  # the three legs. The pytest twins of these runs are marker-deselected in the `bench`
-  # job; this job is where they run. Free: no cloud, no accounts. Ports are moved off the
-  # defaults so nothing else on the runner collides.
+  # stop) and M4's local rehearsal (`loom-m4-acceptance rehearse --local`). The matrix has
+  # four legs, each on its own runner and its own freshly built stack, all in parallel:
+  # `m1`, `m4-rehearsal`, and M2 split over two legs with the driver's `--only`: `m2-pool`
+  # runs cold_wake_ready, pod_kill_replaced, no_capacity and spend_cap, and `m2-idle`
+  # runs idle_stop. Every M2 check runs exactly once per run, with the same driver, stack
+  # settings and pass rule (exit 0 only when every check it ran is PASS);
+  # services/devstack/tests/test_devstack_ci_acceptance_split.py fails if the two lists
+  # overlap or miss a check of the driver's CHECKS. Why the split (measured on 2026-12-10
+  # over the 34 successful runs among ci runs 48438577059 to 48644974678): the one M2 leg
+  # ended last in 32 of the 34 (median 15.8 min; stack build about 148 s, the suite 770 s,
+  # of which idle_stop is a fixed ~324 s wait). Each driver sets up what
+  # it needs (M1 signs up its own users, M2 and the rehearsal write their own tenants into
+  # Postgres and stop the model first; idle_stop warms the model itself) and none reads
+  # what another leaves behind. Job `acceptance` below is the verdict over the four legs.
+  # The pytest twins of these runs are marker-deselected in the `bench` job; this job is
+  # where they run. Free: no cloud, no accounts. Ports are moved off the defaults so
+  # nothing else on the runner collides.
   acceptance-suite:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        suite: [m1, m2, m4-rehearsal]
+        suite: [m1, m2-pool, m2-idle, m4-rehearsal]
     env:
       COMPOSE_PROJECT_NAME: loom-ci
       LOOM_ADMIN_EMAILS: admin@m1.test
@@ -373,7 +400,7 @@ jobs:
       LOOM_MAILPIT_SMTP_PORT: "11025"
       LOOM_POOLMGR_METRICS_PORT: "19102"
       # Every model idles out after 300 s instead of compose's 600, on every leg (the same
-      # stack settings for all three suites), so M2's idle_stop check waits 5 minutes
+      # stack settings for every leg), so M2's idle_stop check waits 5 minutes
       # less. M1 acceptance must not see a ready model go cold. Its longest stretch
       # without a request to a ready model is qwen3-8b's, from item a's slow-reader
       # stream to item h's first request: the other model's killed pod is replaced
@@ -401,12 +428,19 @@ jobs:
         run: |
           set -o pipefail
           uv run loom-m1-acceptance --json m1-acceptance.json 2>&1 | tee m1-acceptance.log
-      - name: M2 acceptance
-        id: m2
-        if: matrix.suite == 'm2'
+      # M2 on two legs: each `--only` list is written out here, so the test can read both.
+      - name: M2 acceptance (pool)
+        id: m2-pool
+        if: matrix.suite == 'm2-pool'
         run: |
           set -o pipefail
-          uv run loom-m2-acceptance --json m2-acceptance.json 2>&1 | tee m2-acceptance.log
+          uv run loom-m2-acceptance --only cold_wake_ready,pod_kill_replaced,no_capacity,spend_cap --json m2-pool-acceptance.json 2>&1 | tee m2-pool-acceptance.log
+      - name: M2 acceptance (idle stop)
+        id: m2-idle
+        if: matrix.suite == 'm2-idle'
+        run: |
+          set -o pipefail
+          uv run loom-m2-acceptance --only idle_stop --json m2-idle-acceptance.json 2>&1 | tee m2-idle-acceptance.log
       # M4's free rehearsal (docs/phase1-m4-spec.md §3 step 1) on this stack: the driver's
       # wake, C1, C4, C5a, C5b (the slow reader's cut), C10's one pair at the 8B's rate and
       # window on the mock engine at the 8B's C10 shape (§5) and the stop and teardown
@@ -423,9 +457,11 @@ jobs:
         run: |
           docker compose ps -a
           docker compose logs --no-color --timestamps > compose.log 2>&1 || true
-      # One artifact per leg (`acceptance-m1`, `acceptance-m2`, `acceptance-m4-rehearsal`):
-      # its suite's JSON and log (the other suites' files do not exist on this leg) and
-      # this leg's compose log.
+      # One artifact per leg (`acceptance-m1`, `acceptance-m2-pool`, `acceptance-m2-idle`,
+      # `acceptance-m4-rehearsal`): its suite's JSON and log (the other legs' files do not
+      # exist on this leg) and this leg's compose log. M2's result is the two M2 legs'
+      # artifacts together: neither JSON alone covers every M2 check, and neither marks
+      # itself as a part.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -433,8 +469,10 @@ jobs:
           path: |
             m1-acceptance.json
             m1-acceptance.log
-            m2-acceptance.json
-            m2-acceptance.log
+            m2-pool-acceptance.json
+            m2-pool-acceptance.log
+            m2-idle-acceptance.json
+            m2-idle-acceptance.log
             m4-rehearse.json
             m4-rehearse.log
             compose.log
@@ -449,7 +487,7 @@ jobs:
         if: always()
         env:
           SUITE: ${{ matrix.suite }}
-          OUTCOMES: m1=${{ steps.m1.outcome }} m2=${{ steps.m2.outcome }} m4-rehearsal=${{ steps.m4-rehearsal.outcome }}
+          OUTCOMES: m1=${{ steps.m1.outcome }} m2-pool=${{ steps.m2-pool.outcome }} m2-idle=${{ steps.m2-idle.outcome }} m4-rehearsal=${{ steps.m4-rehearsal.outcome }}
         run: |
           echo "leg $SUITE: $OUTCOMES"
           case " $OUTCOMES " in
@@ -461,7 +499,7 @@ jobs:
   # `acceptance`; the legs' check names carry the matrix value, as `flake-session`'s do).
   # `always()`: it runs after failed, cancelled or skipped legs too, and is never itself
   # skipped (GitHub counts a skipped required check as passed). It passes only when the
-  # matrix's result, over all three legs, is exactly `success`.
+  # matrix's result, over all four legs, is exactly `success`.
   acceptance:
     needs: acceptance-suite
     if: always()
@@ -472,7 +510,7 @@ jobs:
         env:
           SUITES: ${{ needs.acceptance-suite.result }}
         run: |
-          echo "acceptance-suite (m1, m2, m4-rehearsal): $SUITES"
+          echo "acceptance-suite (m1, m2-pool, m2-idle, m4-rehearsal): $SUITES"
           if [ "$SUITES" != success ]; then echo "::error::an acceptance suite did not pass ($SUITES): see the acceptance-suite legs"; exit 1; fi
 
   # The GPU hosts' client environment rebuilt from uv.lock exactly as RunPod and AWS
