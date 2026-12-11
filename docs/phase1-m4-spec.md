@@ -333,9 +333,9 @@ playground.
   $29.40, on the 8B ($2.90) none above $47.10 ($49.60 once r is 0). Otherwise
   `loom-poolmgr stop <model>`, wait for no live pod, report, exit. With the 70B up at the
   ratio's price ($9.24/h) this stops the run at $49.42 M4-to-date ($52.50 − 1200 s ×
-  $9.24/h), less the step. (At the $35 cap of 2026-12-01 to 2026-12-11: $11.90, $29.60,
-  $32.10 and $31.92. Before 2026-12-11, at the $7.98 row and an $8.42/h ceiling, with the
-  $35 cap: $21.05, $13.95 and about $32.19.)
+  $9.24/h), less the step. (Before 2026-12-11, with the $35 cap, the $7.98 row and an
+  $8.42/h ceiling: the 70B's tail $21.05, no 70B create above $13.95, no 8B create above
+  $29.60 ($32.10 once r is 0), and the stop at about $32.19.)
 - Every exit path (error, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live
   pod. If `drain_max_s` + 2 × `reconcile_every_s` (630 s) pass without that, the driver
   terminates the pod with `RunpodApi.terminate_pod` from the poolmgr container and reports
@@ -1012,8 +1012,8 @@ reaps it once it is 2 h old with no lease record (`runpod_reaper_lambda.py`, `SE
 `maximum_retry_attempts = 0`): a listing oddity, a call timeout or a Lambda timeout makes
 the run raise, and the next scheduled run is the retry. The bound counts one failed run:
 up to 2.5 h × $9.24, $23.10 on the 70B, which crosses the $52.50 cap after more than
-$29.40 of earlier spend (at the $35 cap: $11.90; before 2026-12-11: 2.5 h × $8.42,
-$21.05, and $13.95). Two failed runs in a row are outside it: P1a (reaper errors) reports any
+$29.40 of earlier spend (before 2026-12-11, with the $35 cap: 2.5 h × $8.42, $21.05,
+and $13.95). Two failed runs in a row are outside it: P1a (reaper errors) reports any
 failed run, and after a second the operator terminates the pod by hand. Until 2026-12-04
 the bound
 for this case was the account balance, held at most at M4's open cap (§3), so M4 as a
@@ -1043,11 +1043,11 @@ account (at most $2.50), M4 ends at most at $52.17, inside the $52.50. In Decemb
 month-to-date count is M4's serving spend: the serving account billed no pod from
 2026-11-10 until M4's start on 2026-12-05. This bound holds only while all of M4's serving
 spend is in one UTC month (the guard counts only this month, `spend.py:33-36`; a create
-after midnight UTC sees the new month's count only). (Under the 32.5 guard and the $35
-cap, before 2026-12-11: on the 70B a wake at the highest M4-to-date the driver allowed,
-$11.90, one failed bootstrap, $3.08, and the second pod's tail, $23.10, gave **$38.08**,
-$3.08 over $35 (before the price change $37.81); a lost replacement could add its whole
-tail over the cap, $23.10; on the 8B $0.39 over, $35.39 with both smoke runs.)
+after midnight UTC sees the new month's count only). (Before 2026-12-11, under the 32.5
+guard, the $35 cap, the $7.98 row and an $8.42/h ceiling: on the 70B a wake at the
+highest M4-to-date the driver allowed, $13.95, one failed bootstrap, $2.81, and the
+second pod's tail, $21.05, gave **$37.81**, $2.81 over $35; a lost replacement could add
+its whole tail over the cap, $21.05; on the 8B $0.39 over, $35.39 with both smoke runs.)
 
 Two such cases in one month, or two failed reaper runs in a row, are outside that
 bound. The backstop for them is the serving balance (at most $50 for all of M4, P5's no
@@ -1416,10 +1416,10 @@ answer recorded in 19 (2026-12-10: the probe pod).
    under $35 by the balance. So that no step could cross $35 (CLAUDE.md), the driver's
    per-step rule and `plan` now count each create the driver starts for at least the
    reaper's tail, 2.5 h with one failed reaper run (§3; on the 70B no create once
-   M4-to-date is above $13.95; $11.90 from 2026-12-11, at the $8.78 row). What is left are the creates the manager starts on its
+   M4-to-date is above $13.95). What is left are the creates the manager starts on its
    own, when the manager or the box is then lost before the new pod reaches `ssh_online`
-   (§6, "Lost manager"): a second create after a failed bootstrap (M4 up to $37.81 on the 70B, $2.81 over the cap; from 2026-12-11, at the $8.78 row, $38.08 and $3.08) and a replacement
-   after a ready pod is lost mid-session (up to $21.05 over the cap on the 70B, $23.10 from 2026-12-11, so up
+   (§6, "Lost manager"): a second create after a failed bootstrap (M4 up to $37.81 on the 70B, $2.81 over the cap) and a replacement
+   after a ready pod is lost mid-session (up to $21.05 over the cap on the 70B, so up
    to the backstop: the $50 balance plus $2.50 of smoke runs, **$52.50**). Each needs
    two failures in one session, and is held under $35 only by P11 and the operator
    watching the console. **Answered 2026-12-04: accepted.** The user, verbatim: "you can
@@ -1428,7 +1428,11 @@ answer recorded in 19 (2026-12-10: the probe pod).
    overrun from these manager-started creates, up to the $50 balance, is accepted and is
    not a reason to stop M4. The operator still watches the console during the 70B session
    and terminates a stranded pod by hand. (Changed on 2026-12-11 by answers 21 and 22: the
-   cap is $52.50 and the guard $29.50; the balance and this acceptance stand as given.)
+   cap is $52.50 and the guard $29.50; the balance and this acceptance stand as given.
+   The figures above are those of 2026-12-04, at the $35 cap, the 32.5 guard and the
+   $7.98 row. From 2026-12-11, at the $8.78 row and the $9.24/h ceiling: on the 70B no
+   create the driver starts once M4-to-date is above $29.40 ($52.50 − $23.10), and the
+   guard holds one lost-manager case to at most $49.67 counted; §6, "Lost manager".)
 9. **Answered 2026-12-04: weight download speed.** After the 2026-12-04 smokes (EU-NL-1
    downloaded at ~6 MB/s; the 70B FP8's 72.7 GB needs ~84-145 MB/s inside the 1200 s
    bootstrap), the user answered the four questions below:
