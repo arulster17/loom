@@ -50,9 +50,11 @@ The kinds of call (a fake must answer each; the order is at the end):
    information), then, after the isolation checks, the traffic warm-up's stage
    `traffic_warm` (with `loom-sys traffic_warm ok ...`) and the compile probe's stage
    `compile_probe` (with `loom-sys compile_probe clean rounds=<n> seconds=<s>`;
-   `scripts/pod_warmup.py`); the local backend prints `loom-sys jit_warmup not
-   measured: mock engine`, `loom-sys traffic_warm not measured: mock engine` and
-   `loom-sys compile_probe not measured: mock engine` instead, and none of those stages.
+   `scripts/pod_warmup.py`), then `loom-sys compile_guard started <pid>` or
+   `loom-sys compile_guard none: <why>` (information); the local backend prints
+   `loom-sys jit_warmup not measured: mock engine`, `loom-sys traffic_warm not
+   measured: mock engine` and `loom-sys compile_probe not measured: mock engine`
+   instead, and none of those stages.
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.
@@ -384,8 +386,9 @@ def engine_script(
 ) -> str:
     """The rendered serve_engine for `model` (no secrets): the bench's launch, bound to
     loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), the pod's 1 s
-    sampler (`scripts/pod_sampler.py`), and the traffic warm-up and compile probe before
-    ready (`scripts/pod_warmup.py`). For vLLM also the sampler warm-up plugin
+    sampler (`scripts/pod_sampler.py`), the traffic warm-up and compile probe before
+    ready (`scripts/pod_warmup.py`), and the compile guard after ready
+    (`scripts/pod_compile_guard.py`). For vLLM also the sampler warm-up plugin
     (`scripts/vllm_plugin/`, checked in each of the tp x pp ranks) and
     `--jit-monitor-verbose` (pod fix part 1). The script ends by `start_timeout_s` (the
     manager sets it before its own bootstrap deadline)."""
@@ -435,6 +438,8 @@ def engine_script(
         JIT_WARMUP_RANKS=jit_warmup_ranks,
         # Part 2 of the Cause A fix: the traffic warm-up and compile probe before ready.
         WARMUP_B64=scripts.warmup_b64(),
+        # Part 3 of the pod fix: the compile guard after ready (`scripts/pod_compile_guard.py`).
+        GUARD_B64=scripts.guard_b64(),
     )
 
 

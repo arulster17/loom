@@ -8,7 +8,8 @@
   the pod's 1 s sampler (`pod_sampler.py`, its source in `SAMPLER_B64`: `sampler_b64()`),
   the vLLM sampler warm-up plugin (`vllm_plugin/`, a tar in `PLUGIN_B64`: `plugin_b64()`),
   isolation checks, then the traffic warm-up and compile probe (`pod_warmup.py`, its
-  source in `WARMUP_B64`: `warmup_b64()`);
+  source in `WARMUP_B64`: `warmup_b64()`), then the compile guard (`pod_compile_guard.py`,
+  its source in `GUARD_B64`: `guard_b64()`);
 - `serve_lease`: over SSH (`bash -s`): an atomic write of the lease file.
 
 `render(name, **values)` has the bench's `render_script` contract
@@ -89,6 +90,8 @@ def plugin_tar() -> bytes:
 def plugin_b64() -> str:
     """serve_engine's `PLUGIN_B64`: `plugin_tar()` as one line of base64."""
     return base64.b64encode(plugin_tar()).decode()
+
+
 # Part 2 of the Cause A fix (C10 FAIL, 2026-12-10): the traffic warm-up and compile probe.
 def warmup_source() -> str:
     """`pod_warmup.py`'s source (serve_engine runs it with `python3 -I -c`)."""
@@ -99,6 +102,18 @@ def warmup_source() -> str:
 def warmup_b64() -> str:
     """serve_engine's `WARMUP_B64`: `warmup_source()` as one line of base64."""
     return base64.b64encode(warmup_source().encode()).decode()
+
+
+# Part 3 of the pod fix (C10 FAIL of 2026-12-10, Cause A): the compile guard's source.
+def guard_source() -> str:
+    """`pod_compile_guard.py`'s source (serve_engine runs it with `python3 -I -c`)."""
+    text = (files("loom_poolmgr.scripts") / "pod_compile_guard.py").read_text()
+    return text.replace("\r\n", "\n")
+
+
+def guard_b64() -> str:
+    """serve_engine's `GUARD_B64`: `guard_source()` as one line of base64."""
+    return base64.b64encode(guard_source().encode()).decode()
 
 
 def required_vars(name: str) -> frozenset[str]:

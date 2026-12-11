@@ -48,8 +48,10 @@ Output: one JSON object per line on stdout (serve_engine appends it to
 `$LOG_DIR/warmup.jsonl`, root's file): `start`, `item`, `round`, `files`, `result` (see
 `Recorder`); on stderr (serve_engine keeps it in `$LOG_DIR/warmup.log`) one progress line
 per step, then `loom-sys traffic_warm ...` or `loom-sys compile_probe clean ...` on
-success, or `loom-warmup-error <reason>` on failure. Never a prompt or a completion's
-text: names, sampling fields, status, timings and counts only.
+success (a clean P first writes `loom-warmup-mark since=<epoch> log_offset=<bytes>`: the
+time before its first file look and the engine log's size at its end, where serve_engine
+starts the compile guard's watch), or `loom-warmup-error <reason>` on failure. Never a
+prompt or a completion's text: names, sampling fields, status, timings and counts only.
 
 Time: everything ends by `--deadline` (serve_engine's own start deadline: no new number);
 each request and each wait is bounded by `--stall-s` (serve_engine's ENGINE_STALL_S, the
@@ -132,6 +134,9 @@ IDLE_POLL_S = 0.5
 
 # Every request says who sent it (the engine's access log, stand-ins in tests).
 USER_AGENT = f"loom-pod-warmup/{VERSION}"
+# A clean P's stderr line for serve_engine, which hands it to the compile guard (part 3):
+# `loom-warmup-mark since=<epoch> log_offset=<bytes>`.
+MARK_PREFIX = "loom-warmup-mark "
 
 INFERENCE_RE = re.compile(r"during inference: ([A-Za-z0-9_.:\-]+)")
 PLUGIN_RE = re.compile(r"loom-sampler-warmup registered\b(.*)")
@@ -701,7 +706,8 @@ class Recorder:
     `g_chunk_after`, `read_during_item`, `running`, `preemptions_moved`); `beside` (W3:
     name, `beside_g`); `round` (P: name, `b`, statuses, ms); `files` (the new or changed
     files and their kernel names; P adds `offending`, `inference`, `compilers`,
-    `proc_looks`); `result` (ok, exit, reason, seconds, counts)."""
+    `proc_looks`, and the compile guard's baseline `guard_since` and `log_end`); `result`
+    (ok, exit, reason, seconds, counts)."""
 
     def __init__(self, out: TextIO, err: TextIO, phase: str) -> None:
         self.out = out
@@ -1015,6 +1021,9 @@ def run_probe(cfg: Config, eng: Engine, rec: Recorder) -> tuple[int, str, dict[s
         sizes_from="engine log num_sm" if facts["num_sm"] else "fixed list (no plugin line)",
     )
     session = session_of(cfg.engine_pid, cfg.proc)
+    # The compile guard's file baseline (part 3): taken before P's first look, so a file
+    # written after it is either P's (P fails) or the guard's (its mtime is later).
+    guard_since = time.time()
     snap = walk(cfg.watch)
     offset = log_size(cfg.engine_log)
     watch = ProcWatch(session, cfg.proc)
@@ -1037,6 +1046,9 @@ def run_probe(cfg: Config, eng: Engine, rec: Recorder) -> tuple[int, str, dict[s
     finally:
         watch.stop()
     after = walk(cfg.watch)
+    # The guard's engine-log baseline: taken before P reads its last lines, so a line
+    # written after it is read by P, by the guard, or by both.
+    log_end = log_size(cfg.engine_log)
     names = inference_lines(cfg.engine_log, offset)
     files = offending(written(snap, after))
     procs = sorted(set(watch.seen.values()))
@@ -1050,6 +1062,8 @@ def run_probe(cfg: Config, eng: Engine, rec: Recorder) -> tuple[int, str, dict[s
         proc_looks=watch.looks,
         truncated=after.truncated or snap.truncated,
         unreadable=after.unreadable,
+        guard_since=round(guard_since, 6),
+        log_end=log_end,
     )
     if snap.truncated or after.truncated:
         raise Unchecked(f"the file walk passed {WATCH_MAX_ENTRIES} entries: not shown clean")
@@ -1063,6 +1077,9 @@ def run_probe(cfg: Config, eng: Engine, rec: Recorder) -> tuple[int, str, dict[s
         if procs:
             parts.append("compiler processes " + ",".join(procs))
         raise CompileFound("; ".join(parts)[:300])
+    # Where the compile guard starts watching (serve_engine passes it on as `--since` and
+    # `--log-offset`), so nothing falls between P and the guard.
+    rec.line(f"{MARK_PREFIX}since={guard_since:.6f} log_offset={log_end}")
     return EXIT_CLEAN, "", {"rounds": rounds, "items": counts.items, "sizes": len(sizes)}
 
 

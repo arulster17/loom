@@ -53,14 +53,15 @@ REPO, REV = "Qwen/Qwen3-8B", "b" * 40
 # The image's python3 stubs answer the sampler's start (`python3 -I -c <source> ...`, M4
 # D2) apart from the weights step: they record its arguments after the source, its nice
 # value and uid in logs/sampler, and exit (test_poolmgr_pod_sampler.py runs the real one).
+# Pod fix part 1: the engine uid's entry-point check (`python3 -s -c ...`) runs on this
+# interpreter, so it finds the unpacked plugin through the engine's PYTHONPATH.
+PLUGIN_CHECK_STUB = (
+    'if [ "${1:-}" = "-s" ]; then exec ' + shlex.quote(sys.executable) + ' "$@"; fi\n'
+)
 SAMPLER_STUB = (
     'if [ "${{1:-}}" = "-I" ]; then shift 3; '
     'echo "args $* nice $(nice) uid $(id -u)" >>{logs}/sampler; exit 0; fi\n'
-    # Pod fix part 1: the engine uid's entry-point check (`python3 -s -c ...`) runs on
-    # this interpreter, so it finds the unpacked plugin through the engine's PYTHONPATH.
-    'if [ "${{1:-}}" = "-s" ]; then exec '
-    + shlex.quote(sys.executable).replace("{", "{{").replace("}", "}}")
-    + ' "$@"; fi\n'
+    + PLUGIN_CHECK_STUB.replace("{", "{{").replace("}", "}}")
 )
 # Pod fix part 1: what vLLM 0.30.0 with the sampler warm-up plugin writes to engine.log
 # before it is healthy (each line prefixed as vLLM prefixes an engine process's lines).
@@ -82,16 +83,21 @@ def health_when_up(ready: Path) -> str:
     (10 s), as a real engine's /health starts answering when it is up."""
     r = shlex.quote(str(ready))
     return f"for _ in $(seq 200); do [ -e {r} ] && exit 0; sleep 0.05; done; exit 7"
+
+
 # Part 2 of the Cause A fix: they answer the traffic warm-up and compile probe too
 # (`python3 -I -c <source> warm|probe ...`): they record the phase, its arguments and uid
 # in logs/warmup, run logs/warmup-<phase>.sh when a test wrote one (to print lines and
-# exit as it wants), else print the phase's success line and exit 0
-# (test_poolmgr_pod_warmup.py runs the real one).
+# exit as it wants), else print the phase's success lines (the probe's with its mark for
+# the compile guard, MARK) and exit 0 (test_poolmgr_pod_warmup.py runs the real one).
+MARK_SINCE, MARK_OFFSET = "1765400000.250000", 42
 WARMUP_STUB = (
     'if [ "${{1:-}}" = "-I" ] && {{ [ "${{4:-}}" = warm ] || [ "${{4:-}}" = probe ]; }}; then '
     'phase=$4; shift 4; echo "$phase $* uid $(id -u)" >>{logs}/warmup; '
     "if [ -f {logs}/warmup-$phase.sh ]; then . {logs}/warmup-$phase.sh; fi; "
-    'if [ "$phase" = probe ]; then echo "loom-sys compile_probe clean rounds=0 seconds=0" >&2; '
+    'if [ "$phase" = probe ]; then '
+    f'echo "loom-warmup-mark since={MARK_SINCE} log_offset={MARK_OFFSET}" >&2; '
+    'echo "loom-sys compile_probe clean rounds=0 seconds=0" >&2; '
     'else echo "loom-sys traffic_warm ok items=0" >&2; fi; exit 0; fi\n'
 )
 
@@ -188,6 +194,7 @@ class World:
             "PLUGIN_B64": scripts_module().plugin_b64(),
             "JIT_WARMUP_RANKS": 1,
             "WARMUP_B64": scripts_module().warmup_b64(),  # part 2 of the Cause A fix
+            "GUARD_B64": scripts_module().guard_b64(),  # part 3 (pod fix)
         }
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(tmp)}
 
@@ -306,10 +313,11 @@ def test_serve_engine_starts_the_sampler_next_to_the_engine_niced(w: World) -> N
     engine_pid = w.pidfile.read_text().strip()
     out = w.log_dir / "podstats"
     deadline = time.monotonic() + 30
-    while not (w.logs / "sampler").exists():  # it runs in the background
+    # part 3 (pod fix): the compile guard is started the same way (its args start --log).
+    while not _sampler_calls(w):  # it runs in the background
         assert time.monotonic() < deadline, "the sampler never ran"
         time.sleep(0.05)
-    [line] = (w.logs / "sampler").read_text().splitlines()
+    [line] = _sampler_calls(w)
     home = w.pidfile.parent / "engine-home"  # serve_engine's ENGINE_HOME
     assert line == (
         f"args --engine-pid {engine_pid} --port 8000 --out {out} --watch {home},/tmp "
@@ -328,7 +336,14 @@ def test_a_sampler_without_its_directory_never_fails_the_start(w: World) -> None
     assert proc.returncode == 0, proc.stderr
     assert f"loom-sys sampler none: cannot make {w.log_dir}/podstats" in proc.stdout.splitlines()
     assert stage(proc, "first_token")
-    assert not (w.logs / "sampler").exists()
+    assert not _sampler_calls(w)  # part 3 (pod fix): the guard's own call may be there
+
+
+def _sampler_calls(w: World) -> list[str]:
+    """The stub's lines for the sampler's start (part 3 of the pod fix: not the guard's)."""
+    path = w.logs / "sampler"
+    lines = path.read_text().splitlines() if path.exists() else []
+    return [x for x in lines if x.startswith("args --engine-pid")]
 
 
 def test_a_sampler_source_that_does_not_decode_never_fails_the_start(w: World) -> None:
@@ -486,6 +501,109 @@ def test_a_warm_up_source_that_does_not_decode_fails_the_start(w: World) -> None
     assert proc.returncode == 1
     assert proc.stderr.splitlines()[-1] == "loom-error WARMUP_B64 does not decode"
     assert warmup_calls(w) == []
+
+
+# ---------------------------------------------------------------------------- part 3
+
+# Part 3 of the pod fix (the C10 FAIL of 2026-12-10, Cause A): the compile guard starts
+# once the pod is ready; the sampler gets PID 1's allowed RunPod facts and leaves its pid.
+
+
+def _iargs_python(w: World) -> Path:
+    """The image's python3 recording, for each `python3 -I -c <source> ...` (the sampler,
+    the guard), its arguments, nice value, uid and the RunPod names and values it was given;
+    the traffic warm-up, the plugin's entry-point check and the weights step as before."""
+    calls = w.logs / "icalls"
+    stub(
+        w.bin,
+        "python3",
+        WARMUP_STUB.format(logs=shlex.quote(str(w.logs)))  # part 2's warm-up and probe
+        + 'if [ "${1:-}" = "-I" ]; then shift 3; '
+        "echo \"args $* nice $(nice) uid $(id -u) env $(env | grep '^RUNPOD_' | sort | "
+        f'paste -sd, -)" >>{shlex.quote(str(calls))}; exit 0; fi\n'
+        + PLUGIN_CHECK_STUB  # part 1's entry-point check
+        + 'echo "Fetching 5 files for $3"\n',
+    )
+    return calls
+
+
+def _calls(path: Path, n: int) -> list[str]:
+    deadline = time.monotonic() + 30
+    while len(path.read_text().splitlines() if path.exists() else []) < n:  # in the background
+        assert time.monotonic() < deadline, "not every call ran"
+        time.sleep(0.05)
+    return path.read_text().splitlines()
+
+
+def test_the_compile_guard_starts_last_as_the_engine_uid_niced(w: World) -> None:
+    calls = _iargs_python(w)
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    m = re.search(r"^loom-sys compile_guard started (\d+)$", proc.stdout, re.MULTILINE)
+    assert m, proc.stdout
+    # After the isolation checks, the sampler's own lines and the clean compile probe: the
+    # pod is ready by then.
+    assert proc.stdout.index("loom-sys engine_isolation ok") < m.start()
+    assert proc.stdout.index("loom-sys sampler_alive") < m.start()
+    assert proc.stdout.index("loom-stage compile_probe ") < m.start()
+    engine_pid = w.pidfile.read_text().strip()
+    home = w.pidfile.parent / "engine-home"
+    out = w.log_dir / "compile-guard"
+    [guard] = [x for x in _calls(calls, 2) if x.startswith("args --log")]
+    # Its baseline is the probe's mark (`loom-warmup-mark`): no gap after the probe.
+    assert guard == (
+        f"args --log {w.log_dir}/engine.log --engine-pid {engine_pid} --port 8000 "
+        f"--out {out} --watch {home},/tmp --since {MARK_SINCE} --log-offset {MARK_OFFSET} "
+        f"nice 19 uid {os.getuid()} env "
+    )
+    assert out.is_dir() and out.stat().st_mode & 0o777 == 0o755
+    assert (w.log_dir / "compile-guard.log").exists()  # its stderr, root's file
+
+
+@pytest.mark.parametrize(
+    "mark",
+    ["", "loom-warmup-mark since=soon log_offset=42", "loom-warmup-mark since=1.5 log_offset="],
+)
+def test_without_the_probes_mark_the_guard_starts_from_its_own_start(w: World, mark: str) -> None:
+    calls = _iargs_python(w)
+    body = f'echo "{mark}" >&2\n' if mark else ""
+    phase_script(
+        w, "probe", body + 'echo "loom-sys compile_probe clean rounds=1 seconds=1" >&2\nexit 0\n'
+    )
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^loom-sys compile_guard started \d+$", proc.stdout, re.MULTILINE)
+    [guard] = [x for x in _calls(calls, 2) if x.startswith("args --log")]
+    assert f"--watch {w.pidfile.parent / 'engine-home'},/tmp nice 19 " in guard, guard
+    assert "--since" not in guard and "--log-offset" not in guard
+
+
+def test_the_sampler_gets_only_the_allowed_runpod_facts_and_leaves_its_pid(w: World) -> None:
+    calls = _iargs_python(w)
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    [sampler] = [x for x in _calls(calls, 2) if x.startswith("args --engine-pid")]
+    # PID 1 has RUNPOD_API_KEY, RUNPOD_POD_ID and RUNPOD_DC_ID: the key never reaches it.
+    assert sampler.endswith(" env RUNPOD_DC_ID=US-TX-3,RUNPOD_POD_ID=fakepod000001")
+    assert POD_KEY not in calls.read_text()
+    m = re.search(r"^loom-sys sampler started (\d+)$", proc.stdout, re.MULTILINE)
+    assert m and (w.log_dir / "sampler.pid").read_text().strip() == m.group(1)
+
+
+def test_a_guard_without_its_directory_never_fails_the_start(w: World) -> None:
+    w.log_dir.mkdir(parents=True)
+    (w.log_dir / "compile-guard").write_text("a file where the guard's directory goes")
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    line = f"loom-sys compile_guard none: cannot make {w.log_dir}/compile-guard"
+    assert line in proc.stdout.splitlines()
+    assert stage(proc, "first_token")
+
+
+def test_a_guard_source_that_does_not_decode_never_fails_the_start(w: World) -> None:
+    proc = w.run(GUARD_B64="not*base64")
+    assert proc.returncode == 0, proc.stderr
+    assert "loom-sys compile_guard none: GUARD_B64 does not decode" in proc.stdout.splitlines()
 
 
 # ---------------------------------------------------------------------------- weights

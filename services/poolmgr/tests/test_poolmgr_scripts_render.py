@@ -91,6 +91,8 @@ VALUES: dict[str, dict[str, Any]] = {
         "JIT_WARMUP_RANKS": 1,
         # The traffic warm-up and compile probe's source, base64 (part 2 of the Cause A fix).
         "WARMUP_B64": "cHJpbnQoMSkK",
+        # part 3 (pod fix): the compile guard's source, base64.
+        "GUARD_B64": "cHJpbnQoMikK",
     },
 }
 NAMES = sorted(VALUES)

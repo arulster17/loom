@@ -141,6 +141,17 @@ co-scheduling: ...`, `... engine error: ...`). Its records go to
 it never writes a prompt or a completion's text. The local backend's mock engine compiles
 nothing: it reports both as `not measured: mock engine`, never as passed.
 
+**The compile guard** (`scripts/pod_compile_guard.py`; part 3 of the same fix; measurement
+only, it never fails the start). Started last, once the probe is clean, as `loomengine` at
+nice 19, from the probe's own mark (files since just before the probe's first look, the
+engine log from the probe's end). It writes a `sign` line to
+`/var/log/loom/compile-guard/compile-guard.jsonl` for a new file under the engine's home or
+`/tmp`, a compiler process in the engine's session, a JIT monitor or Triton autotuning line,
+or a running engine whose token counter stays flat while every GPU is at 0%. The pod-log
+fetch brings that file and `warmup.jsonl` back (`-compile-guard.jsonl`, `-warmup.jsonl`).
+The pod sampler pauses on SIGUSR1 and resumes on SIGUSR2; its pid is in
+`/var/log/loom/sampler.pid`.
+
 ## CLI
 
 Admin commands act on the running manager's Postgres and Redis; `drain`, `stop`, `reset`,

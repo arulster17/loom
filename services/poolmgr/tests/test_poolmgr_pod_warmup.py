@@ -31,6 +31,7 @@ import base64
 import http.server
 import io
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -327,6 +328,15 @@ def test_a_clean_engine_passes_the_warm_up_then_the_probe(make: Any) -> None:
     [files] = probe.kind("files")
     assert files["offending"] == [] and files["inference"] == [] and files["compilers"] == []
     assert files["proc_looks"] >= 2
+    # The compile guard's baseline (part 3), on stderr for serve_engine and in the record:
+    # before P's first round, and the engine log's size at P's end.
+    [mark] = [x for x in probe.err.splitlines() if x.startswith("loom-warmup-mark ")]
+    m = re.fullmatch(r"loom-warmup-mark since=(\d+\.\d{6}) log_offset=(\d+)", mark)
+    assert m, mark
+    assert float(m.group(1)) == pytest.approx(files["guard_since"], abs=1e-6)
+    assert int(m.group(2)) == files["log_end"] == e.log.stat().st_size
+    first_round = min(r["t"] for r in probe.kind("round"))
+    assert files["guard_since"] <= first_round + 0.001  # (`t` is rounded to 1 ms)
 
 
 def test_every_matrix_body_carries_its_fields(make: Any) -> None:
@@ -428,6 +438,8 @@ def test_a_file_written_during_the_probe_fails_it_and_is_named_and_never_retried
     assert "kernels _topk_topp_kernel" in probe.error()
     assert "_topk_topp_kernel.cubin" in probe.error()
     assert not [x for x in probe.err.splitlines() if x.startswith("loom-sys compile_probe")]
+    # No baseline for the compile guard from a probe that failed.
+    assert not [x for x in probe.err.splitlines() if x.startswith("loom-warmup-mark")]
     # One pass: every planned round once, the file written by the first round only.
     rounds = probe.kind("round")
     assert len(rounds) == len({(r["name"], r["b"]) for r in rounds})
