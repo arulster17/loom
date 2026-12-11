@@ -1862,11 +1862,12 @@ answer recorded in 19 (2026-12-10: the probe pod).
     - **The measured causes, from the read-only diagnosis** (`m4ops/m4-a0f7154/evidence/
       8b-2/diag/DIAGNOSIS.md`; not a verdict). The engine stopped five times in C10, about
       2.5 to 6.8 s each, while it compiled vLLM 0.30.0's Triton sampling kernels
-      (`_topk_topp_kernel`, the three `_topp_sb_*` split kernels, `_gumbel_sample_kernel`;
-      `_topk_log_softmax_kernel` on a logprobs request), each stop starting when the
-      driver's once-a-minute sampled trickle request reached the pod during greedy load;
-      vLLM 0.30.0's V2 model runner registers no warm-up for these kernels ("JIT kernel
-      warmup finished in 0.00s"), and every pod starts with an empty compile cache. With
+      (`_topk_topp_kernel`, the three `_topp_sb_*` split kernels, `_gumbel_sample_kernel`),
+      each stop starting when the driver's once-a-minute sampled trickle request reached
+      the pod during greedy load; `_topk_log_softmax_kernel` compiled earlier, at 20:22:13Z
+      on C5b's logprobs request, outside the stops; vLLM 0.30.0's V2 model runner registers
+      no warm-up for these kernels ("JIT kernel warmup finished in 0.00s"), and, read from
+      code (not seen on a second pod), every pod starts with an empty compile cache. With
       no stop in any direct repetition, rule (a) still missed by 16.9 ms; no product fix
       for that part is known.
     - **The user's answers** (question form, read at about 23:34:04Z;

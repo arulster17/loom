@@ -22,7 +22,8 @@ rehearsal's passes, the C5b cut among them (spec §3 step 1's gate for the paid 
 are not 8B session results. No M4 spend that day up to then; M4 to date was unchanged.
 Section "Release a0f7154 (2026-12-10)".
 
-Later on 2026-12-10: the box was moved from t4g.medium to c8g.large in a free trial
+Later on 2026-12-10: the box was moved from t4g.medium to c8g.large, by way of
+m8g.medium, in a free trial
 (18:42:41Z to 19:52:11Z), whose three rehearsals on c8g.large had both forms at or under
 10 ms. **The paid 8B session on a0f7154 (20:09:42Z to 22:20:37Z, on c8g.large) FAILED:**
 the driver exited 1 with 20 items PASS, C10 FAIL and C18 PENDING (its console look not
@@ -587,9 +588,10 @@ the run sheet's step C5, which names `-var instance_type=c8g.large`) and at 19:4
 `infra/aws/platform/variables.tf` still has the default `t4g.medium`; by the operator's
 notes, a line in the gitignored `terraform.tfvars` on the PC keeps the box on c8g.large.
 The site's downtime in each switch by the Route 53 health check was not read. Alarms in
-ALARM state, as read: D1 (root disk, since 11:54:07Z) only at 18:42:04Z; D1, H3 (webhook
-unreachable, since 18:49:19Z) and S5 (retry job stopped, since 18:44:47Z) at 18:49:38Z; D1
-only at 19:11:24Z and at 19:53:48Z.
+ALARM state, as read in the trial's `alarms-*.txt` files: D1 (root disk, since 11:54:07Z)
+only at 18:42:04Z; D1, H3 (webhook unreachable, since 18:49:19Z) and S5 (retry job
+stopped, since 18:44:47Z) at 18:49:38Z; D1 only at 19:04:57Z, at 19:11:24Z and at
+19:53:48Z.
 
 The rehearsals (mode m3, mock pod; the forms recorded, not gated; read by the operator's
 `rehearsal-forms.py`, whose exit 0 means both forms valid and at or under 10.0 ms). In
@@ -605,9 +607,10 @@ requests on each path:
 
 Reports `m4-rehearse.json`: m8g.medium run 1 sha256 dddad3a7...cece993d; c8g.large runs 1
 to 3 0c784974...fb0a9fa1, c23d023b...9fa73a12, c4e6b331...b872821c. No paid run and no RunPod
-money in the trial. Monthly list prices in the run sheet (an estimate, not a bill):
-t4g.medium $24.53 ($0.0336 an hour), m8g.medium $8.23 more, c8g.large $58.22 ($0.07975 an
-hour), $33.69 more than t4g.medium. The trial's own instance hours were not priced.
+money in the trial. List prices in the run sheet (an estimate, not a bill): t4g.medium
+$0.0336 an hour (the run sheet gives no monthly figure for it; $0.0336 x 730 h = $24.53 a
+month, computed here), m8g.medium $8.23 a month more, c8g.large $58.22 a month ($0.07975 an
+hour), $33.69 a month more than t4g.medium. The trial's own instance hours were not priced.
 
 The user's words after the operator showed the m8g.medium run and c8g.large's runs 1 and 2
 (run 3 was running), typed, read at about 19:44:46Z (`8b-2/user-session-1.txt`): "yes on
@@ -648,13 +651,16 @@ PR #135, "Cut to quotes and facts, then merge (Recommended)".
 
 Before the run: `before.txt` (20:04:48Z) names PR #123, in a0f7154, as the product change
 for C10's measured cause on 24324b4, and names the box type, c8g.large (the 24324b4
-session ran on t4g.medium). The go/no-go form `gonogo.md`: every line yes, GO written at
-20:08:17Z. New pod CA `Loom pod CA 2026-12-10` (sha256 b6c44cb8..., not after
+session ran on t4g.medium). The go/no-go form `gonogo.md`: every line "yes" but two, G10 "yes (by
+the user's answer on 2.4661)" and G13c "covered" ("covered by the 2026-12-09 decision
+(billing page look); not a GO condition"); GO written at 20:08:17Z. New pod CA `Loom pod CA 2026-12-10` (sha256 b6c44cb8..., not after
 2028-12-09T20:07:47Z) made at 20:07:47Z. Switch to mode m4-8b sent 20:08:52Z, box exit 0
 at 20:09:26Z. Driver started 20:09:42Z (report `started_at` 20:09:46Z); C0 answered at
-20:10:16Z; driver exit 1 at 22:20:37Z. Two pods, both US-TX-4, 1x L40S, $1.1010/h:
-`qou60t81wen57s` (created 20:17:46Z, ready 20:21:10Z, terminated by C6) and its
-replacement `c58cewx6pkmyxh` (gone at its lease at 21:20:52.743Z, in C15). The wake's 503
+20:10:16Z; driver exit 1 at 22:20:37Z. Two pods, both US-TX-4:
+`qou60t81wen57s` (1x L40S, $1.1010/h, created 20:17:46Z, ready 20:21:10Z, terminated by C6)
+and its replacement `c58cewx6pkmyxh` (gone at its lease at 21:20:52.743Z, in C15; RunPod's
+bill for it $0.3861 for 1,262.918 s, `balance-end.txt`; its GPU type and price are not in
+the evidence). The wake's 503
 was at 20:10:16Z (the report's `first_create_at` 20:10:16.324Z), 7 min 30 s before
 `qou60t81wen57s` was created; the report's `session.creates` reads 6. What happened in
 between is not in the report and is not known here. The report: `passed` false, `complete` false, `not_run` [],
