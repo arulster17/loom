@@ -1611,6 +1611,7 @@ class PoolManager:
             # A failure the script reported and the poll read just after the deadline
             # keeps its reason and log tail.
             deadline_errors=(BootstrapTimeout,),
+            label=f"pod {pod_id} ({pod.model})",
         )
         stages.update(stage_offsets(pod_stages, created))
         replica = pod.replica()

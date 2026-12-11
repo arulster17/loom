@@ -188,6 +188,37 @@ async def test_a_lost_pod_wins_over_a_reported_failure() -> None:
         await start(pod, check_host=lost_once_collected, deadline_errors=(Deadline,))
 
 
+async def test_a_started_engines_facts_are_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    # The facts survive nowhere else: run_detached deletes the pod's copy of stdout.
+    stdout = (
+        "loom-stage first_token 5.0\n"
+        "loom-sys vllm_plugins loom_sampler_warmup,other_plugin\n"
+        "loom-sys engine_pythonpath /opt/loom/vllm-plugin:/usr/lib/extra\n"
+        "loom-sys engine_isolation ok\n"
+        "loom-sys compile_guard started 4242\n"
+    )
+    caplog.set_level("INFO", logger="loom_poolmgr.bootstrap")
+    stages = await bootstrap.start_engine(
+        ScriptedPod(rc=0, stderr="", stdout=stdout),
+        target(),
+        "# script\n",
+        timeout_s=600.0,
+        poll_s=5.0,
+        check_host=alive,
+        sleep=no_sleep,
+        label="pod p1 (qwen3-8b)",
+    )
+    assert stages == {"first_token": 5.0}
+    [record] = [r for r in caplog.records if "serve_engine facts" in r.getMessage()]
+    assert record.levelname == "INFO"
+    assert record.getMessage() == (
+        "pod p1 (qwen3-8b): serve_engine facts: "
+        "vllm_plugins loom_sampler_warmup,other_plugin; "
+        "engine_pythonpath /opt/loom/vllm-plugin:/usr/lib/extra; "
+        "engine_isolation ok; compile_guard started 4242"
+    )
+
+
 def test_the_last_loom_error_line_is_the_reason_and_the_tail_is_cut() -> None:
     long = "".join(f"line {i:04d} of the weights log\n" for i in range(200))
     stderr = "loom-error first\n" + long + "loom-error the reason\n"
