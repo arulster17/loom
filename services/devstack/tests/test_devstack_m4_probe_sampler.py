@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -31,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 # The stand-in: the real sampler's lines and signals, an `s` line every 0.1 s, and an
-# `nvidia-smi` child (a link to sleep, so its comm is nvidia-smi) that the pause
+# `nvidia-smi` child (`SMI`, a script file of that name, so its comm is nvidia-smi) that the pause
 # terminates and reaps and the resume starts again, as the real sampler's GpuReader does.
 # `--version` is its start line's; `--old 1` installs no handler (SIGUSR1 kills it, as it
 # would a sampler before version 2); `--keep-smi 1` leaves the child running on a pause.
@@ -65,6 +64,10 @@ while True:
     time.sleep(0.1)
 """
 WAIT_S = 15.0  # the switch's own wait (SWITCH_WAIT_S)
+# The stand-in's nvidia-smi: a Python script named `nvidia-smi` that sleeps until it is
+# terminated. A script, not a link to `sleep`: a multi-call coreutils binary run under
+# another name exits at once.
+SMI = "#!{python} -I\nimport time\ntime.sleep(600)\n"
 
 
 def wait_for(cond: Callable[[], bool], what: str, timeout_s: float = 30.0) -> None:
@@ -100,9 +103,8 @@ def start_pod(
     stats = log_dir / "podstats"
     stats.mkdir()
     smi = log_dir / "nvidia-smi"
-    sleep = shutil.which("sleep")
-    assert sleep, "no sleep on this runner"
-    smi.symlink_to(sleep)
+    smi.write_text(SMI.format(python=sys.executable))
+    smi.chmod(0o755)
     proc = subprocess.Popen(
         [sys.executable, "-I", "-c", STAND_IN, "--engine-pid", "1", "--out", str(stats),
          "--smi", str(smi), "--version", str(version), "--old", "1" if old else "0",
