@@ -119,6 +119,80 @@ def test_no_defaults_change_how_the_deciding_steps_run() -> None:
     assert set(verdict) == VERDICT_STEP_KEYS, sorted(verdict)
 
 
+# Everything outside the deciding steps that could change how they run, as ci.yml has it
+# today. PyYAML reads the key `on` as the boolean True.
+WORKFLOW_KEYS = {"name", True, "concurrency", "jobs"}
+SUITE_JOB_KEYS = {"runs-on", "timeout-minutes", "strategy", "env", "steps"}
+SUITE_JOB_ENV_NAMES = {
+    "COMPOSE_PROJECT_NAME",
+    "LOOM_ADMIN_EMAILS",
+    "LOOM_PG_PORT",
+    "LOOM_REDIS_PORT",
+    "LOOM_GATEWAY_PORT",
+    "LOOM_GATEWAY_METRICS_PORT",
+    "LOOM_BILLING_PORT",
+    "LOOM_BILLING_METRICS_PORT",
+    "LOOM_STRIPE_STUB_PORT",
+    "LOOM_WEB_PORT",
+    "LOOM_MAILPIT_UI_PORT",
+    "LOOM_MAILPIT_SMTP_PORT",
+    "LOOM_POOLMGR_METRICS_PORT",
+    "LOOM_POOLMGR_IDLE_STOP_S",
+}
+VERDICT_JOB_KEYS = {"needs", "if", "runs-on", "timeout-minutes", "steps"}
+VERDICT_ENV = {"SUITES": "${{ needs.acceptance-suite.result }}"}
+# acceptance-suite's other steps, in order: (keys, the action without its ref, run text).
+OTHER_SUITE_STEPS = [
+    ({"uses"}, "actions/checkout", None),
+    ({"uses"}, "astral-sh/setup-uv", None),
+    ({"run"}, None, "uv sync --frozen"),
+    ({"name", "run"}, None, "docker compose up -d --build --wait --wait-timeout 600"),
+    (
+        {"name", "if", "run"},
+        None,
+        "docker compose ps -a\n"
+        "docker compose logs --no-color --timestamps > compose.log 2>&1 || true",
+    ),
+    ({"uses", "if", "with"}, "actions/upload-artifact", None),
+    ({"name", "if", "run"}, None, "docker compose down -v"),
+]
+
+
+def test_nothing_outside_the_deciding_steps_changes_how_they_run() -> None:
+    """The suite steps, the leg guard and the verdict run bash, whose behaviour the
+    environment can change (`BASH_ENV` or `SHELLOPTS: noexec` make it exit 0 without
+    running a line), as can a `container`, a `defaults`, another `runs-on` or an earlier
+    step. So the workflow's top-level keys, both acceptance jobs' keys and `runs-on`,
+    acceptance-suite's env names (values free unless pinned elsewhere), the verdict step's
+    env, and acceptance-suite's other steps (keys, action and run text) are pinned exactly
+    as they are today.
+
+    A later, deliberate change to any of these has to change the pinned values here in
+    the same PR, where a reviewer sees it."""
+    doc: dict[str, Any] = yaml.safe_load(CI.read_text())
+    assert set(doc) == WORKFLOW_KEYS, sorted(map(str, doc))
+    suite = suite_job()
+    assert set(suite) == SUITE_JOB_KEYS, sorted(suite)
+    assert set(suite["env"]) == SUITE_JOB_ENV_NAMES, sorted(suite["env"])
+    assert suite["runs-on"] == "ubuntu-latest"
+    verdict = jobs()["acceptance"]
+    assert set(verdict) == VERDICT_JOB_KEYS, sorted(verdict)
+    assert verdict["runs-on"] == "ubuntu-latest"
+    (step,) = verdict["steps"]
+    assert step["env"] == VERDICT_ENV, step["env"]
+    deciding = {STEP_NAMES[leg] for leg in SUITES} | {"This leg's suite ran and passed"}
+    others = [s for s in suite["steps"] if s.get("name") not in deciding]
+    seen = [
+        (
+            set(s),
+            str(s["uses"]).split("@")[0] if "uses" in s else None,
+            str(s["run"]).strip() if "run" in s else None,
+        )
+        for s in others
+    ]
+    assert seen == OTHER_SUITE_STEPS, seen
+
+
 def m2_driver_args(job: dict[str, Any]) -> dict[str, list[str]]:
     """leg -> the arguments of its M2 driver call, for every step of the job that starts
     the M2 driver in either form (`loom-m2-acceptance` or the module `m2_acceptance`),
