@@ -146,6 +146,7 @@ class World:
             "ENGINE_UID": os.getuid(),
             "PROXY_DIR": str(self.proxy_dir),
             "SAMPLER_B64": scripts_module().sampler_b64(),
+            "GUARD_B64": scripts_module().guard_b64(),  # part 3 (pod fix)
         }
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(tmp)}
 
@@ -253,10 +254,11 @@ def test_serve_engine_starts_the_sampler_next_to_the_engine_niced(w: World) -> N
     engine_pid = w.pidfile.read_text().strip()
     out = w.log_dir / "podstats"
     deadline = time.monotonic() + 30
-    while not (w.logs / "sampler").exists():  # it runs in the background
+    # part 3 (pod fix): the compile guard is started the same way (its args start --log).
+    while not _sampler_calls(w):  # it runs in the background
         assert time.monotonic() < deadline, "the sampler never ran"
         time.sleep(0.05)
-    [line] = (w.logs / "sampler").read_text().splitlines()
+    [line] = _sampler_calls(w)
     home = w.pidfile.parent / "engine-home"  # serve_engine's ENGINE_HOME
     assert line == (
         f"args --engine-pid {engine_pid} --port 8000 --out {out} --watch {home},/tmp "
@@ -275,7 +277,14 @@ def test_a_sampler_without_its_directory_never_fails_the_start(w: World) -> None
     assert proc.returncode == 0, proc.stderr
     assert f"loom-sys sampler none: cannot make {w.log_dir}/podstats" in proc.stdout.splitlines()
     assert stage(proc, "first_token")
-    assert not (w.logs / "sampler").exists()
+    assert not _sampler_calls(w)  # part 3 (pod fix): the guard's own call may be there
+
+
+def _sampler_calls(w: World) -> list[str]:
+    """The stub's lines for the sampler's start (part 3 of the pod fix: not the guard's)."""
+    path = w.logs / "sampler"
+    lines = path.read_text().splitlines() if path.exists() else []
+    return [x for x in lines if x.startswith("args --engine-pid")]
 
 
 def test_a_sampler_source_that_does_not_decode_never_fails_the_start(w: World) -> None:
@@ -283,6 +292,85 @@ def test_a_sampler_source_that_does_not_decode_never_fails_the_start(w: World) -
     assert proc.returncode == 0, proc.stderr
     assert "loom-sys sampler none: SAMPLER_B64 does not decode" in proc.stdout.splitlines()
     assert stage(proc, "first_token")
+
+
+# ---------------------------------------------------------------------------- part 3
+
+# Part 3 of the pod fix (the C10 FAIL of 2026-12-10, Cause A): the compile guard starts
+# once the pod is ready; the sampler gets PID 1's allowed RunPod facts and leaves its pid.
+
+
+def _iargs_python(w: World) -> Path:
+    """The image's python3 recording, for each `python3 -I -c <source> ...` (the sampler,
+    the guard), its arguments, nice value, uid and the RunPod names and values it was given;
+    the weights step as before."""
+    calls = w.logs / "icalls"
+    stub(
+        w.bin,
+        "python3",
+        'if [ "${1:-}" = "-I" ]; then shift 3; '
+        "echo \"args $* nice $(nice) uid $(id -u) env $(env | grep '^RUNPOD_' | sort | "
+        f'paste -sd, -)" >>{shlex.quote(str(calls))}; exit 0; fi\n'
+        'echo "Fetching 5 files for $3"\n',
+    )
+    return calls
+
+
+def _calls(path: Path, n: int) -> list[str]:
+    deadline = time.monotonic() + 30
+    while len(path.read_text().splitlines() if path.exists() else []) < n:  # in the background
+        assert time.monotonic() < deadline, "not every call ran"
+        time.sleep(0.05)
+    return path.read_text().splitlines()
+
+
+def test_the_compile_guard_starts_last_as_the_engine_uid_niced(w: World) -> None:
+    calls = _iargs_python(w)
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    m = re.search(r"^loom-sys compile_guard started (\d+)$", proc.stdout, re.MULTILINE)
+    assert m, proc.stdout
+    # After the isolation checks and the sampler's own lines: the pod is ready by then.
+    assert proc.stdout.index("loom-sys engine_isolation ok") < m.start()
+    assert proc.stdout.index("loom-sys sampler_alive") < m.start()
+    engine_pid = w.pidfile.read_text().strip()
+    home = w.pidfile.parent / "engine-home"
+    out = w.log_dir / "compile-guard"
+    [guard] = [x for x in _calls(calls, 2) if x.startswith("args --log")]
+    assert guard == (
+        f"args --log {w.log_dir}/engine.log --engine-pid {engine_pid} --port 8000 "
+        f"--out {out} --watch {home},/tmp nice 19 uid {os.getuid()} env "
+    )
+    assert out.is_dir() and out.stat().st_mode & 0o777 == 0o755
+    assert (w.log_dir / "compile-guard.log").exists()  # its stderr, root's file
+
+
+def test_the_sampler_gets_only_the_allowed_runpod_facts_and_leaves_its_pid(w: World) -> None:
+    calls = _iargs_python(w)
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    [sampler] = [x for x in _calls(calls, 2) if x.startswith("args --engine-pid")]
+    # PID 1 has RUNPOD_API_KEY, RUNPOD_POD_ID and RUNPOD_DC_ID: the key never reaches it.
+    assert sampler.endswith(" env RUNPOD_DC_ID=US-TX-3,RUNPOD_POD_ID=fakepod000001")
+    assert POD_KEY not in calls.read_text()
+    m = re.search(r"^loom-sys sampler started (\d+)$", proc.stdout, re.MULTILINE)
+    assert m and (w.log_dir / "sampler.pid").read_text().strip() == m.group(1)
+
+
+def test_a_guard_without_its_directory_never_fails_the_start(w: World) -> None:
+    w.log_dir.mkdir(parents=True)
+    (w.log_dir / "compile-guard").write_text("a file where the guard's directory goes")
+    proc = w.run()
+    assert proc.returncode == 0, proc.stderr
+    line = f"loom-sys compile_guard none: cannot make {w.log_dir}/compile-guard"
+    assert line in proc.stdout.splitlines()
+    assert stage(proc, "first_token")
+
+
+def test_a_guard_source_that_does_not_decode_never_fails_the_start(w: World) -> None:
+    proc = w.run(GUARD_B64="not*base64")
+    assert proc.returncode == 0, proc.stderr
+    assert "loom-sys compile_guard none: GUARD_B64 does not decode" in proc.stdout.splitlines()
 
 
 # ---------------------------------------------------------------------------- weights

@@ -43,7 +43,8 @@ The kinds of call (a fake must answer each; the order is at the end):
    (`weights_ready`, `engine_started`, `engine_healthy`, `first_token`, plus
    serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`
    (and `loom-sys sampler started <pid>` or `loom-sys sampler none: <why>`, then
-   `loom-sys sampler_alive yes` or `no: <why>`: information).
+   `loom-sys sampler_alive yes` or `no: <why>`, then `loom-sys compile_guard started
+   <pid>` or `loom-sys compile_guard none: <why>`: information).
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.
@@ -370,7 +371,8 @@ def engine_script(
 ) -> str:
     """The rendered serve_engine for `model` (no secrets): the bench's launch, bound to
     loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), and the pod's 1 s
-    sampler (`scripts/pod_sampler.py`). The script ends by `start_timeout_s` (the manager
+    sampler (`scripts/pod_sampler.py`) and the compile guard after ready
+    (`scripts/pod_compile_guard.py`). The script ends by `start_timeout_s` (the manager
     sets it before its own bootstrap deadline)."""
     launch = engine_launch(model)
     argv = engine_process_argv(launch, host="127.0.0.1")
@@ -407,6 +409,8 @@ def engine_script(
         ENGINE_UID=ENGINE_UID,
         PROXY_DIR=PROXY_DIR,
         SAMPLER_B64=scripts.sampler_b64(),
+        # Part 3 of the pod fix: the compile guard after ready (`scripts/pod_compile_guard.py`).
+        GUARD_B64=scripts.guard_b64(),
     )
 
 

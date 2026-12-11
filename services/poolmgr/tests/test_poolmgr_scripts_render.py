@@ -83,6 +83,8 @@ VALUES: dict[str, dict[str, Any]] = {
         "PROXY_DIR": "/etc/loom/proxy",
         # The pod's 1 s sampler's source, base64 (M4 decision D2, 2026-12-09).
         "SAMPLER_B64": "cHJpbnQoMSkK",
+        # part 3 (pod fix): the compile guard's source, base64.
+        "GUARD_B64": "cHJpbnQoMikK",
     },
 }
 NAMES = sorted(VALUES)

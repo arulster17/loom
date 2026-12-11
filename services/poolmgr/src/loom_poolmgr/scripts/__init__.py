@@ -6,7 +6,8 @@
   uids, the proxy's files, the proxy;
 - `serve_engine`: over SSH, detached (`run_detached`), no secrets: weights, engine,
   the pod's 1 s sampler (`pod_sampler.py`, its source in `SAMPLER_B64`: `sampler_b64()`),
-  isolation checks;
+  isolation checks, then the compile guard (`pod_compile_guard.py`, its source in
+  `GUARD_B64`: `guard_b64()`);
 - `serve_lease`: over SSH (`bash -s`): an atomic write of the lease file.
 
 `render(name, **values)` has the bench's `render_script` contract
@@ -50,6 +51,18 @@ def sampler_b64() -> str:
     """serve_engine's `SAMPLER_B64`: `sampler_source()` as one line of base64, so the
     rendered script keeps one line per variable (`script_var` reads them that way)."""
     return base64.b64encode(sampler_source().encode()).decode()
+
+
+# Part 3 of the pod fix (C10 FAIL of 2026-12-10, Cause A): the compile guard's source.
+def guard_source() -> str:
+    """`pod_compile_guard.py`'s source (serve_engine runs it with `python3 -I -c`)."""
+    text = (files("loom_poolmgr.scripts") / "pod_compile_guard.py").read_text()
+    return text.replace("\r\n", "\n")
+
+
+def guard_b64() -> str:
+    """serve_engine's `GUARD_B64`: `guard_source()` as one line of base64."""
+    return base64.b64encode(guard_source().encode()).decode()
 
 
 def required_vars(name: str) -> frozenset[str]:

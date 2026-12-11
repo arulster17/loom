@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import gzip
+import json
 import os
 import shutil
 import subprocess
@@ -257,3 +258,232 @@ def test_the_kernel_part_keeps_only_gpu_driver_lines_or_says_it_cannot_read(
         assert lines[1:] == ["[ 99.5] NVRM: Xid (PCI:0000:01:00): 119, pid=42, GSP RPC timeout"]
     else:
         assert kinds["kernel"].files == [("dmesg", None)] and kinds["kernel"].data == b""
+
+
+# ---------------------------------------------------------------------------- part 3
+
+# Part 3 of the pod fix (the C10 FAIL of 2026-12-10 on release a0f7154, Cause A): the
+# compile guard's files and the traffic warm-up's record come back with the others, and
+# `compiles_after` reads the signs of a compile after a time back from the records.
+
+
+def test_the_fetch_brings_back_the_guard_and_warmup_files_as_the_engine_uid() -> None:
+    script = podlogs.FETCH_SCRIPT
+    guard = "/var/log/loom/compile-guard/compile-guard.jsonl"
+    assert f"one compile_guard 4194304 0 as_engine {guard}.1\n" in script
+    assert f"one compile_guard 4194304 0 as_engine {guard}\n" in script
+    assert script.index(f"{guard}.1") < script.index(f"{guard}\n")  # the older file first
+    assert "one warmup 4194304 1048576 as_engine /var/log/loom/warmup.jsonl\n" in script
+    # The guard keeps each of its files under its own bound, which the cap keeps whole.
+    from loom_poolmgr.scripts import pod_compile_guard
+
+    caps = {f.path: f.cap for f in podlogs.POD_FILES if f.kind == "compile_guard"}
+    assert set(caps.values()) == {pod_compile_guard.MAX_BYTES}
+    assert archive_name(NOW, "pod1", "compile_guard") == "20261209T005557Z-pod1-compile-guard.jsonl"
+    assert archive_name(NOW, "pod1", "warmup") == "20261209T005557Z-pod1-warmup.jsonl"
+
+
+def test_the_guard_and_warmup_kinds_are_archived(tmp_path: Path) -> None:
+    out = (
+        "loom-log-missing compile_guard /var/log/loom/compile-guard/compile-guard.jsonl.1\n"
+        + block(
+            "compile_guard",
+            "/var/log/loom/compile-guard/compile-guard.jsonl",
+            b'{"kind":"start","t":1}\n',
+        )
+        + "loom-log-missing warmup /var/log/loom/warmup.jsonl\n"
+        + "loom-log-end\n"
+    )
+    [p], problems = archive_fetched(tmp_path, "pod1", out, why="test", now=NOW)
+    assert problems == []
+    assert p.name == "20261209T005557Z-pod1-compile-guard.jsonl"
+    assert p.read_text().splitlines()[0] == '{"kind":"start","t":1}'
+
+
+# The 2026-12-10 pod's records, cut (`fixtures/podstats_8b_2026-12-10_cut.jsonl`): 260 of
+# the sampler's 2,457 lines (its start line and the seconds around each of the five stops
+# F1-F5, the 20:22:13 logprobs compile, stretches of the three direct repetitions with
+# their trickles, the three usage_stats.json writes and some low-load seconds), each kept
+# with only the fields `compiles_after` reads (`t`, the GPU rows' `i` and `util`, the
+# engine's running and generated-token counters and `vllm_t`, the processes' pid and
+# command name, `new_files`). No request, prompt or completion text is in it. Times are
+# the pod's clock.
+FIXTURE = Path(__file__).parent / "fixtures" / "podstats_8b_2026-12-10_cut.jsonl"
+# Its engine log's JIT-monitor lines (the monitor logs a kernel name once: none after F1).
+ENGINE_LOG = "\n".join(
+    [
+        "(EngineCore pid=5449) INFO 12-10 20:20:49 [kernel_warmup.py:185] JIT kernel warmup "
+        "finished in 0.00s.",
+        "(EngineCore pid=5449) INFO 12-10 20:21:03 [jit_monitor.py:85] Kernel JIT monitor "
+        "activated; monitored JIT compilations during inference will use mode=warn.",
+    ]
+    + [
+        f"(EngineCore pid=5449) WARNING 12-10 {hms} [jit_monitor.py:141] Triton kernel JIT "
+        f"compilation during inference: {k}. This causes a latency spike; consider extending "
+        "warmup to cover this shape/config."
+        for hms, k in (
+            ("20:22:13", "_topk_log_softmax_kernel"),
+            ("20:25:37", "_topk_topp_kernel"),
+            ("20:25:38", "_topp_sb_stats_kernel"),
+            ("20:25:38", "_topp_sb_step_kernel"),
+            ("20:25:40", "_topp_sb_mask_kernel"),
+            ("20:25:40", "_gumbel_sample_kernel"),
+        )
+    ]
+)
+
+
+def at(hms: str) -> float:
+    """Epoch seconds of `HH:MM:SS[.fff]` on 2026-12-10 UTC."""
+    return dt.datetime.fromisoformat(f"2026-12-10T{hms}+00:00").timestamp()
+
+
+def hms(t: float) -> str:
+    return dt.datetime.fromtimestamp(t, dt.UTC).strftime("%H:%M:%S.%f")[:-3]
+
+
+# The five stops (DIAGNOSIS.md of 2026-12-10, pod clock), and the three direct repetitions'
+# windows (first send to last completion, from the C10 record; the box's clock).
+STOPS = {
+    "F1": ("20:25:33.8", "20:25:40.6"),
+    "F2": ("20:26:34.1", "20:26:36.9"),
+    "F3": ("20:27:35.1", "20:27:37.9"),
+    "F4": ("20:39:40.1", "20:39:44.0"),
+    "F5": ("20:43:41.5", "20:43:44.0"),
+}
+DIRECT = {
+    "direct 0": ("20:29:36.559", "20:34:09.713"),
+    "direct 1": ("20:34:29.982", "20:39:01.591"),
+    "direct 2": ("20:44:06.233", "20:48:38.366"),
+}
+# The 11 seconds with requests running, the token counter flat and the GPU at 0%, all
+# inside F1-F5 (the fix plan's count on the whole file, MEASURED).
+FLAT_SECONDS = [
+    "20:25:35.790",
+    "20:25:36.791",
+    "20:25:37.791",
+    "20:25:38.791",
+    "20:25:39.791",
+    "20:25:40.791",
+    "20:26:36.790",
+    "20:27:37.791",
+    "20:39:42.790",
+    "20:39:43.790",
+    "20:43:43.790",
+]
+
+
+def _fixture() -> list[str]:
+    return FIXTURE.read_text(encoding="ascii").splitlines()
+
+
+def test_the_recorded_stops_are_the_flat_seconds_and_nothing_else() -> None:
+    lines = _fixture()
+    assert len(lines) <= 300
+    found = podlogs.compiles_after(0.0, [], lines, ENGINE_LOG)
+    assert [hms(t) for t in found.stall_seconds] == FLAT_SECONDS
+    # Not vacuous: the cut keeps seconds with the GPU at 0% and requests running whose
+    # token counter moved (low load, the seconds next to a stop), and none counts.
+    samples = [json.loads(x) for x in lines if '"kind":"s"' in x]
+    idle_gpu = [
+        x
+        for x in samples
+        if x["vllm"]
+        and x["vllm"]["num_requests_running"] > 0
+        and x["gpu"]
+        and all(g["util"] == 0 for g in x["gpu"])
+    ]
+    assert len(idle_gpu) - len(FLAT_SECONDS) >= 5
+    # vLLM's usage stats (every 10 minutes) never count as a compile.
+    assert not [p for _, _, p in found.files if p.endswith("usage_stats.json")]
+    assert (
+        sum(
+            1
+            for x in samples
+            for _, _, p in (x.get("new_files") or {}).get("newest", [])
+            if p.endswith("usage_stats.json")
+        )
+        == 3
+    )
+
+
+@pytest.mark.parametrize("stop", sorted(STOPS))
+def test_each_recorded_stop_counts(stop: str) -> None:
+    start, end = STOPS[stop]
+    found = podlogs.compiles_after(at(start) - 1, [], _fixture(), ENGINE_LOG, until=at(end) + 1)
+    assert found.stall_seconds, stop
+    assert found.compiler_seconds and {c for _, _, c in found.compiler_seconds} == {"ptxas"}
+    assert found.files, stop
+    assert found.signs > 0
+
+
+@pytest.mark.parametrize("rep", sorted(DIRECT))
+def test_nothing_counts_in_the_direct_repetitions(rep: str) -> None:
+    start, end = DIRECT[rep]
+    lines = _fixture()
+    found = podlogs.compiles_after(at(start), [], lines, ENGINE_LOG, until=at(end))
+    assert found.signs == 0, found
+    # Not vacuous: the cut holds busy seconds of each repetition.
+    busy = [
+        x
+        for x in (json.loads(y) for y in lines if '"kind":"s"' in y)
+        if at(start) < x["t"] <= at(end) and x["vllm"] and x["vllm"]["num_requests_running"] > 0
+    ]
+    assert len(busy) >= 30, rep
+
+
+def test_the_monitor_lines_after_a_time() -> None:
+    lines = _fixture()
+    f1 = podlogs.compiles_after(at("20:25:33.8"), [], lines, ENGINE_LOG)
+    assert [x.split("inference: ")[1].split(".")[0] for x in f1.monitor_lines] == [
+        "_topk_topp_kernel",
+        "_topp_sb_stats_kernel",
+        "_topp_sb_step_kernel",
+        "_topp_sb_mask_kernel",
+        "_gumbel_sample_kernel",
+    ]
+    # The 20:22:13 logprobs compile (C5b) is before F1, and counted from before it.
+    before = podlogs.compiles_after(at("20:22:00"), [], lines, ENGINE_LOG)
+    assert len(before.monitor_lines) == 6
+    assert any("_topk_log_softmax_kernel" in p for _, _, p in before.files)
+    # A line with no time (Triton's autotuning print) is kept whatever the window.
+    untimed = podlogs.compiles_after(at("20:50:00"), [], [], "Triton autotuning for function f,")
+    assert untimed.monitor_untimed == ["Triton autotuning for function f,"]
+    assert untimed.signs == 1
+
+
+def test_the_guards_signs_in_the_window() -> None:
+    guard = [
+        '{"kind":"start","t":100.0}',
+        '{"kind":"sign","t":150.0,"sign":"file","path":"/tmp/x.cubin"}',
+        '{"kind":"known","t":160.0,"path":"/x/usage_stats.json"}',
+        '{"kind":"flat","t":170.0,"note":"GPU busy"}',
+        {"kind": "sign", "t": 250.0, "sign": "stall"},
+        "2026-12-10 21:00:00,000 INFO loom_poolmgr.podlogs pod p: compile_guard log fetched",
+    ]
+    found = podlogs.compiles_after(120.0, guard, [], "", until=200.0)
+    assert [g["sign"] for g in found.guard_signs] == ["file"]
+    assert podlogs.compiles_after(120.0, guard, [], "").signs == 2
+
+
+def test_a_pause_or_a_repeated_scrape_is_never_a_flat_second() -> None:
+    def s(t: float, gen: float, vllm_t: float) -> dict[str, object]:
+        return {
+            "kind": "s",
+            "t": t,
+            "gpu": [{"i": 0, "util": 0}],
+            "vllm": {"num_requests_running": 3.0, "generation_tokens_total": gen},
+            "vllm_t": vllm_t,
+            "procs": [],
+        }
+
+    flat = [s(10.0, 5.0, 9.5), s(11.0, 5.0, 10.5)]
+    assert podlogs.compiles_after(0.0, [], flat, "").stall_seconds == [11.0]
+    paused = [flat[0], {"kind": "pause", "paused": True, "t": 10.2}, flat[1]]
+    assert podlogs.compiles_after(0.0, [], paused, "").stall_seconds == []
+    resumed = [flat[0], {"kind": "pause", "paused": False, "t": 10.2}, flat[1]]
+    assert podlogs.compiles_after(0.0, [], resumed, "").stall_seconds == []
+    same_scrape = [s(10.0, 5.0, 9.5), s(11.0, 5.0, 9.5)]
+    assert podlogs.compiles_after(0.0, [], same_scrape, "").stall_seconds == []
+    no_gpu_row = [flat[0], {**flat[1], "gpu": []}]
+    assert podlogs.compiles_after(0.0, [], no_gpu_row, "").stall_seconds == []

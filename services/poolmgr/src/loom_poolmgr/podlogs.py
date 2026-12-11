@@ -27,7 +27,20 @@ The kinds (`POD_FILES`), each with its suffix, its files on the pod and what is 
   1 MiB;
 - `kernel`, `-kernel.log`: when `dmesg` can be read on the pod (not known for RunPod's
   containers), a first line saying so and its last 500 `NVRM` / `Xid` lines (GPU driver
-  errors); when it cannot, `loom-log-missing kernel dmesg` and no file.
+  errors); when it cannot, `loom-log-missing kernel dmesg` and no file;
+- `compile_guard`, `-compile-guard.jsonl` (part 3 of the pod fix for the C10 FAIL of
+  2026-12-10): `/var/log/loom/compile-guard/compile-guard.jsonl.1`, then
+  `compile-guard.jsonl` (`scripts/pod_compile_guard.py`, the engine uid's); whole (the
+  guard keeps each under 4 MiB);
+- `warmup`, `-warmup.jsonl` (part 2 of the same fix, the traffic warm-up and compile
+  probe before ready): `/var/log/loom/warmup.jsonl`, read as the engine uid (its writer
+  runs as that uid); the first 1 MiB and the last 3 MiB.
+
+`compiles_after` reads the guard's, the sampler's and the engine's lines back: the signs
+of a compile after a time (a new file, a compiler process, a second with the engine's
+token counter flat while it runs and every GPU at 0%, a JIT-monitor line). It is a
+reader for records and for the paid proof pod's pass rule (fixed before that run); no
+gate calls it.
 
 Retention is per kind, as for the proxy logs: the newest `ARCHIVE_KEEP_FILES` files within
 `ARCHIVE_KEEP_BYTES`, the newest file always kept. On the wire each file is gzip'd and
@@ -35,7 +48,7 @@ base64'd on one line; the engine uid's files (the sampler's) are read as that ui
 link it planted never makes root copy a file it could not read itself; only regular files
 are read (a link, FIFO or device is `refused`, a problem in the mark), and every read is
 bounded by `head -c` at its cap, so the fetch's output stays under the caps' sum (about
-130 MiB before gzip) whatever the files turn into.
+142 MiB before gzip) whatever the files turn into.
 """
 
 from __future__ import annotations
@@ -45,11 +58,14 @@ import binascii
 import contextlib
 import datetime as dt
 import gzip
+import json
 import logging
+import math
 import os
+import re
 import shlex
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -60,12 +76,16 @@ ENGINE_SUFFIX = "-engine.log"
 PODSTATS_SUFFIX = "-podstats.jsonl"
 SAMPLER_SUFFIX = "-sampler.log"
 KERNEL_SUFFIX = "-kernel.log"
+COMPILE_GUARD_SUFFIX = "-compile-guard.jsonl"
+WARMUP_SUFFIX = "-warmup.jsonl"
 SUFFIXES: Mapping[str, str] = {
     "proxy": PROXY_SUFFIX,
     "engine": ENGINE_SUFFIX,
     "podstats": PODSTATS_SUFFIX,
     "sampler": SAMPLER_SUFFIX,
     "kernel": KERNEL_SUFFIX,
+    "compile_guard": COMPILE_GUARD_SUFFIX,
+    "warmup": WARMUP_SUFFIX,
 }
 ARCHIVE_KEEP_FILES = 200
 ARCHIVE_KEEP_BYTES = 256 * 1024 * 1024
@@ -91,6 +111,11 @@ POD_FILES: tuple[PodFile, ...] = (
     PodFile("podstats", "/var/log/loom/podstats/podstats.jsonl.1", 40 * MIB, 0, True),
     PodFile("podstats", "/var/log/loom/podstats/podstats.jsonl", 40 * MIB, 0, True),
     PodFile("sampler", "/var/log/loom/sampler.log", 1 * MIB, 0),
+    # Part 3 of the pod fix: the compile guard's files (its MAX_BYTES, 4 MiB each) and the
+    # traffic warm-up's record (part 2).
+    PodFile("compile_guard", "/var/log/loom/compile-guard/compile-guard.jsonl.1", 4 * MIB, 0, True),
+    PodFile("compile_guard", "/var/log/loom/compile-guard/compile-guard.jsonl", 4 * MIB, 0, True),
+    PodFile("warmup", "/var/log/loom/warmup.jsonl", 4 * MIB, 1 * MIB, True),
 )
 ENGINE_UID = 10003  # bootstrap.ENGINE_UID (imported there from here would be circular)
 
@@ -327,3 +352,187 @@ def prune_archive(
             count -= 1
             total -= size
     return deleted
+
+
+# ---------------------------------------------------------------------------- compiles_after
+
+# The same lists as `scripts/pod_compile_guard.py` (which runs on the pod from its own
+# source and cannot import this module).
+COMPILER_COMMS = frozenset(
+    {"ptxas", "nvcc", "cicc", "nvlink", "cc1", "cc1plus", "gcc", "g++", "ld", "ninja"}
+)
+KNOWN_FILES = frozenset({"usage_stats.json"})
+MONITOR_MARKS = (" during inference: ", "Triton autotuning for function")
+_LOG_TIME_RE = re.compile(r"\b(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\b")
+
+
+@dataclass
+class Compiles:
+    """The signs of a compile in a window (`compiles_after`), each with its time:
+
+    - `files`: files the pod sampler's walk found written (mtime, size, path), the known
+      ones (`KNOWN_FILES`) left out; `files_not_listed`: files its walks counted but did
+      not name (it names the newest 20 per walk), in walks that named one in the window;
+    - `compiler_seconds`: sampler lines with a compiler process in the engine's session
+      (line time, pid, command name);
+    - `stall_seconds`: sampler line times whose engine scrape is new, shows requests
+      running and the generated-token counter unchanged since the line before, while
+      every GPU row of the line reads 0% (a line after a `start`, `pause` or `stop` line,
+      or after a line with no scrape, has nothing to compare with and never counts);
+    - `monitor_lines`: engine-log lines of vLLM's JIT monitor or Triton's autotuning print,
+      by the second in their prefix; `monitor_untimed`: such lines with no time (Triton
+      prints autotuning without one), whatever the window;
+    - `guard_signs`: the compile guard's `sign` lines.
+    """
+
+    files: list[tuple[float, int, str]] = field(default_factory=list)
+    files_not_listed: int = 0
+    compiler_seconds: list[tuple[float, int, str]] = field(default_factory=list)
+    stall_seconds: list[float] = field(default_factory=list)
+    monitor_lines: list[str] = field(default_factory=list)
+    monitor_untimed: list[str] = field(default_factory=list)
+    guard_signs: list[dict[str, object]] = field(default_factory=list)
+
+    @property
+    def signs(self) -> int:
+        """Every sign counted once per entry (a file, a sampler second, a log line, a guard
+        line): 0 only when none of the records shows a compile in the window."""
+        return (
+            len(self.files)
+            + self.files_not_listed
+            + len(self.compiler_seconds)
+            + len(self.stall_seconds)
+            + len(self.monitor_lines)
+            + len(self.monitor_untimed)
+            + len(self.guard_signs)
+        )
+
+
+def _json_lines(lines: Iterable[str | Mapping[str, object]]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for line in lines:
+        if isinstance(line, Mapping):
+            out.append(dict(line))
+            continue
+        text = line.strip()
+        if not text.startswith("{"):
+            continue  # the manager's mark, a cut line
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _in(t: object, after: float, until: float | None) -> bool:
+    return (
+        isinstance(t, int | float)
+        and not isinstance(t, bool)
+        and t > after
+        and (until is None or t <= until)
+    )
+
+
+def _number(x: object) -> float | None:
+    if isinstance(x, int | float) and not isinstance(x, bool):
+        return float(x)
+    return None
+
+
+def _flat_second(prev: Mapping[str, object], cur: Mapping[str, object]) -> bool:
+    pv, cv = prev.get("vllm"), cur.get("vllm")
+    if not isinstance(pv, Mapping) or not isinstance(cv, Mapping):
+        return False
+    if prev.get("vllm_t") is not None and prev.get("vllm_t") == cur.get("vllm_t"):
+        return False  # the same scrape twice: not a new reading
+    running = _number(cv.get("num_requests_running"))
+    gen, gen_before = (
+        _number(cv.get("generation_tokens_total")),
+        _number(pv.get("generation_tokens_total")),
+    )
+    if running is None or running <= 0 or gen is None or gen_before is None:
+        return False
+    rows = cur.get("gpu")
+    if not isinstance(rows, list):
+        return False
+    utils = [_number(r.get("util")) for r in rows if isinstance(r, Mapping)]
+    known = [u for u in utils if u is not None]
+    return bool(known) and all(u == 0 for u in known) and gen == gen_before
+
+
+def compiles_after(
+    t: float,
+    guard_lines: Iterable[str | Mapping[str, object]],
+    podstats_lines: Iterable[str | Mapping[str, object]],
+    engine_log: str | Iterable[str],
+    *,
+    until: float | None = None,
+) -> Compiles:
+    """The signs of a compile after epoch `t` (and up to `until`, when given) in a pod's
+    records: the compile guard's `compile-guard.jsonl` lines, the pod sampler's
+    `podstats.jsonl` lines (`scripts/pod_sampler.py`) and the engine log (text or lines).
+    Records from the pod's clock. The engine log's `MM-DD HH:MM:SS` is read as UTC, in
+    the year of `until` (else of `t`): on 2026-12-10 its monitor lines fell inside the
+    stops that the sampler's UTC times show. A record (the guard's or the sampler's) that
+    is missing gives no sign: whether the window was watched is the caller's to check (the
+    guard's `start` and `summary` lines, the sampler's line times)."""
+    out = Compiles()
+    for g in _json_lines(guard_lines):
+        if g.get("kind") == "sign" and _in(g.get("t"), t, until):
+            out.guard_signs.append(g)
+    prev: dict[str, object] | None = None
+    for line in _json_lines(podstats_lines):
+        if line.get("kind") != "s":
+            prev = None  # a start, pause or stop line: the next line has nothing before it
+            continue
+        when = line.get("t")
+        if _in(when, t, until):
+            assert isinstance(when, int | float)
+            if prev is not None and _flat_second(prev, line):
+                out.stall_seconds.append(float(when))
+            procs = line.get("procs")
+            for p in procs if isinstance(procs, list) else []:
+                if isinstance(p, list) and len(p) >= 2 and p[1] in COMPILER_COMMS:
+                    out.compiler_seconds.append((float(when), int(p[0]), str(p[1])))
+        nf = line.get("new_files")
+        if isinstance(nf, Mapping):
+            newest = nf.get("newest")
+            named = (
+                [e for e in newest if isinstance(e, list) and len(e) == 3]
+                if isinstance(newest, list)
+                else []
+            )
+            hit = False
+            for mtime, size, path in named:
+                if not _in(mtime, t, until):
+                    continue
+                if str(path).rsplit("/", 1)[-1] in KNOWN_FILES:
+                    continue
+                hit = True
+                out.files.append((float(mtime), int(size), str(path)))
+            n = nf.get("n")
+            if hit and isinstance(n, int) and n > len(named):
+                out.files_not_listed += n - len(named)
+        prev = line if isinstance(line.get("vllm"), Mapping) else None
+    lines = engine_log.splitlines() if isinstance(engine_log, str) else list(engine_log)
+    year = dt.datetime.fromtimestamp(t if until is None else until, dt.UTC).year
+    floor_t = math.floor(t)
+    for raw in lines:
+        if not any(m in raw for m in MONITOR_MARKS):
+            continue
+        m = _LOG_TIME_RE.search(raw)
+        if m is None:
+            out.monitor_untimed.append(raw)
+            continue
+        mo, day, hh, mi, ss = (int(x) for x in m.groups())
+        try:
+            when_s = dt.datetime(year, mo, day, hh, mi, ss, tzinfo=dt.UTC).timestamp()
+        except ValueError:
+            out.monitor_untimed.append(raw)
+            continue
+        # Second resolution: a line in the second `t` falls in counts.
+        if when_s >= floor_t and (until is None or when_s <= until):
+            out.monitor_lines.append(raw)
+    return out
