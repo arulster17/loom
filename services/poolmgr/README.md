@@ -146,8 +146,10 @@ only, it never fails the start). Started last, once the probe is clean, as `loom
 nice 19, from the probe's own mark (files since just before the probe's first look, the
 engine log from the probe's end). It writes a `sign` line to
 `/var/log/loom/compile-guard/compile-guard.jsonl` for a new file under the engine's home or
-`/tmp`, a compiler process in the engine's session, a JIT monitor or Triton autotuning line,
-or a running engine whose token counter stays flat while every GPU is at 0%. The pod-log
+`/tmp`, a compiler process in the engine's session, or a JIT monitor or Triton autotuning
+line; it asks the engine nothing and never runs nvidia-smi (a running engine whose token
+counter stays flat while every GPU is at 0% is read from the sampler's lines, by
+`podlogs.compiles_after`). Its cost on the engine is not measured. The pod-log
 fetch brings that file and `warmup.jsonl` back (`-compile-guard.jsonl`, `-warmup.jsonl`).
 The pod sampler pauses on SIGUSR1 and resumes on SIGUSR2; its pid is in
 `/var/log/loom/sampler.pid`.

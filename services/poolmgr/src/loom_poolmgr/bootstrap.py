@@ -54,7 +54,9 @@ The kinds of call (a fake must answer each; the order is at the end):
    `loom-sys compile_guard none: <why>` (information); the local backend prints
    `loom-sys jit_warmup not measured: mock engine`, `loom-sys traffic_warm not
    measured: mock engine` and `loom-sys compile_probe not measured: mock engine`
-   instead, and none of those stages.
+   instead, and none of those stages. `start_engine` logs every `loom-sys` line of a
+   start that ended (rc 0) at INFO, one manager log line per start: the pod's copy of
+   stdout is deleted, so that line is where these facts are kept.
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.
@@ -90,6 +92,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import logging
 import re
 import tarfile
 import textwrap
@@ -114,6 +117,8 @@ from loom_bench.providers.runpod_ssh import (
 from loom_bench.providers.weights import checkpoint_sizes, fetch_bytes
 from loom_poolmgr import scripts
 from loom_poolmgr.provider import Deployment
+
+log = logging.getLogger(__name__)
 
 SSH_PROBE = "echo loom-online\n"
 PAYLOAD_MARKER = "loom-payload-v1"
@@ -505,6 +510,7 @@ async def start_engine(
     check_host: Callable[[], Awaitable[None]],
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     deadline_errors: tuple[type[Exception], ...] = (),
+    label: str = "",
 ) -> dict[str, float]:
     """Run the rendered serve_engine detached; returns the stage epochs it reported.
 
@@ -514,7 +520,13 @@ async def start_engine(
     `RemoteCommandError` passes through. `check_host`'s exception wins over the script's
     result, except one of `deadline_errors` raised once that result is read: a failure
     the script reported before the caller's deadline, and read just after it, keeps its
-    reason and log (`EngineStartFailed`, from the deadline error)."""
+    reason and log (`EngineStartFailed`, from the deadline error).
+
+    Its `loom-sys` facts (the plugin names, the engine's PYTHONPATH, the JIT warm-up's
+    counts, the sampler's and the compile guard's starts) are logged at INFO, one line,
+    after `label` (the caller's pod; by default the SSH target), whenever the script
+    ended with rc 0: `run_detached` deletes the pod's copy of stdout, and nothing else
+    keeps them."""
     try:
         stdout = await run_detached(
             pod_exec,
@@ -541,6 +553,8 @@ async def start_engine(
             raise
         raise failed from e
     stages, system = parse_markers(stdout)
+    facts = "; ".join(f"{k} {v}" for k, v in system.items())
+    log.info("%s: serve_engine facts: %s", label or f"{target.host}:{target.port}", facts)
     if system.get("engine_isolation") != "ok":
         raise BootstrapError("serve_engine did not prove the engine's isolation")
     return stages

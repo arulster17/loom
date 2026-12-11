@@ -526,7 +526,13 @@ if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
   sysinfo vllm_plugins "$plugin_names"
 fi
 # Where this start's engine output begins in engine.log (appended across starts).
+# LOG_DIR and engine.log are readable by the engine uid whatever umask this script runs
+# under (run_detached's launch sets 077, which made them 0700 and 0600 root): the traffic
+# warm-up, the compile probe and the compile guard read engine.log as that uid. It holds
+# only the engine's own output, which that uid writes anyway.
+install -d -m 0755 -o root -g root "$LOG_DIR"
 : >>"$LOG_DIR/engine.log"
+chmod 0644 "$LOG_DIR/engine.log"
 engine_log_offset="$(wc -c <"$LOG_DIR/engine.log" | tr -d ' ')"
 # Its own session and process group, so the whole tree can be signalled; its cwd is
 # ENGINE_HOME, entered as the engine uid (`env -C`), root's stays /.
@@ -813,8 +819,9 @@ guard_mark="$(sed -n 's/^loom-warmup-mark since=\([0-9][0-9]*\.[0-9][0-9]*\) log
 # (pod_compile_guard.py; measurement only). Once the pod is ready (with part 2, after
 # `stage compile_probe`: this block stays last), it watches for a compile after ready: a
 # new file under the engine's home or /tmp, a compiler process in the engine's session, a
-# JIT-monitor line in engine.log, a running engine with a flat token counter and every GPU
-# at 0%. As the engine uid, niced, in its own session; it writes
+# JIT-monitor line in engine.log (it never scrapes the engine nor runs nvidia-smi: the
+# stall sign is read from the sampler's lines). As the engine uid, niced, in its own
+# session; it writes
 # $LOG_DIR/compile-guard/compile-guard.jsonl (bounded: about 2 x 4 MiB) and exits when the
 # engine does. Its stderr goes to compile-guard.log, root's. Nothing here may fail or hold
 # the start (the line `loom-sys compile_guard` says what happened).
@@ -832,7 +839,7 @@ start_compile_guard() {
   if command -v ionice >/dev/null 2>&1; then prio+=(ionice -c 3 -t); fi
   setsid "${prio[@]}" setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups \
     --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$src" \
-    --log "$LOG_DIR/engine.log" --engine-pid "$engine_pid" --port "$PORT" --out "$dir" \
+    --log "$LOG_DIR/engine.log" --engine-pid "$engine_pid" --out "$dir" \
     --watch "$ENGINE_HOME,/tmp" ${guard_from[@]+"${guard_from[@]}"} \
     >>"$LOG_DIR/compile-guard.log" 2>&1 </dev/null &
   guard_pid=$!
