@@ -1,16 +1,37 @@
 # Draw 4 of 4 of the Lab-terms check of the 8B row: the same check as
-# qwen3-8b-lab-terms-runpod.yaml (draw 1), on its own fresh RunPod 1x L40S pod, run at
-# the same time as draw 1. The terms are draw 1's, byte for byte: model, variant,
-# workload, load value, window, repetitions, SLO block, seed and container disk, so
-# the same config hash as the Lab row. Draw 1's header gives them field by field.
-# Only these differ: the name, the description, the datacenter, max_spend and the
-# TTL. bench/tests/runner/test_lab_terms_draws.py fails if anything else drifts.
+# qwen3-8b-lab-terms-runpod.yaml (draw 1), on its own fresh RunPod 1x L40S pod, planned
+# to run at the same time as draw 1 (since the move below, it may start later). The terms
+# are draw 1's, byte for byte: model, variant, workload, load value, window, repetitions,
+# SLO block, seed and container disk, so the same config hash as the Lab row. Draw 1's
+# header gives them field by field. Only these differ: the name, the description, the
+# datacenter, max_spend and the TTL. bench/tests/runner/test_lab_terms_draws.py fails if
+# anything else drifts.
 #
-# Datacenter: US-TX-3, the datacenter of the 2026-12-09 session's pod, as draw 3.
-# Draws 1 and 2 run in US-TX-4, draws 3 and 4 in US-TX-3.
-# The smoke runs in US-TX-4 only. The smoke rule is per commit (docs/runbook-runpod.md,
-# "Smoke test"), so it covers this spec on the same commit; a create in US-TX-3 is
-# not exercised before this draw pays.
+# Datacenter: US-NC-1 (North Carolina), moved from US-TX-3 (the 2026-12-09 session's
+# datacenter). Draws 1 and 2 stay in US-TX-4 (Texas), draws 3 and 4 run in US-NC-1, so the
+# four draws still cover two datacenters and keep Texas draws. The datacenter is not part
+# of the config hash; the terms, the cap (1.00 USD) and the TTL (54 min) did not move.
+# Why: RunPod listed no L40S in US-TX-3 at 02:38:46Z, 02:41:26Z and 03:02:02Z UTC on
+# 2026-12-11, and listed US-NC-1 as available at 02:41:26Z and 03:02:02Z. The owner's
+# typed message, read at about 2026-12-11 03:12 UTC: "If US-TX-4 and US-TX-3 still have
+# no L40S after your 40 minutes, you may move draws to a datacenter that has stock (US-NC-1
+# or another), same terms, same caps, same $6 total. Say in the results which datacenter
+# each draw ran in. Keep at least one draw for a Texas datacenter if stock comes back
+# before you finish."
+#
+# Smoke. The smoke rule is per commit (docs/runbook-runpod.md, "Smoke test"). The first
+# smoke (runpod-smoke-lab-terms.yaml, US-TX-4) ran on 3e28ac0, where this draw was pinned
+# to US-TX-3; this spec runs from a later commit, so that commit gets its own smoke, a
+# separate run of the same smoke spec, before this draw pays. The smoke stays in US-TX-4,
+# so a create in US-NC-1 is not exercised before this draw pays.
+#
+# Money for the move (the operator's procedure for this run, not a rule of the bench).
+# On paper the caps of every run made come to more than 6.00 USD: 2.00 (draw 1) + 1.00
+# (the first smoke) + 1.00 (draw 2) already started, plus 1.00 (the second smoke) + 2 x
+# 1.00 (draws 3 and 4) = 7.00 USD. The operator keeps the owner's 6.00 USD total by
+# starting the second smoke and draws 3 and 4 only when 6.00 USD minus the money actually
+# spent by the finished runs (a run still going counts at its cap) is at least the caps of
+# the runs still to start.
 #
 # Approval and money. The owner's typed message, read at about 2026-12-11 00:01 UTC, which
 # changes their item 2 of 2026-12-10: "Change to item 2: don't wait for the first result.
@@ -30,19 +51,19 @@
 # to 1.25 x prices.yaml (`max_price_ratio`) and accrues the higher of the two. At that
 # most (1.373459 USD/h with the disk), 54 min is 1.2361 USD, over this cap if the runner
 # dies and the pod lives to its TTL (a live runner's guard still stops at max_spend). So
-# the operator reads RunPod's price before the pods start and keeps the five pods' worst
-# case at their TTLs within the owner's 6.00 USD. The plan puts the pod
-# at 30.8 min (about 0.57 USD), so the TTL leaves 23 min beyond the plan. Draw 1's 90 min
-# leaves more: a host slow enough (a slow weight download) can run out of this TTL where
-# draw 1's would not. Such a draw has no result: "not measured", never a band. All of
-# these are planner estimates, not measurements.
+# the operator reads RunPod's price before the pods start and keeps the pods' worst
+# case at their TTLs within the owner's 6.00 USD ("Money for the move" above). The plan
+# puts the pod at 30.8 min (about 0.57 USD), so the TTL leaves 23 min beyond the plan.
+# Draw 1's 90 min leaves more: a host slow enough (a slow weight download) can run out of
+# this TTL where draw 1's would not. Such a draw has no result: "not measured", never a
+# band. All of these are planner estimates, not measurements.
 name: qwen3-8b-lab-terms-runpod-d4
-description: Draw 4 of 4 of the Lab-terms check. The Lab's 8B row (7a8237d0 bf16, chat-sharegpt at 2.213 req/s, 3 reps) on one fresh RunPod 1x L40S in US-TX-3, on the Lab's terms.
+description: Draw 4 of 4 of the Lab-terms check. The Lab's 8B row (7a8237d0 bf16, chat-sharegpt at 2.213 req/s, 3 reps) on one fresh RunPod 1x L40S in US-NC-1, on the Lab's terms.
 model: qwen3-8b
 provider:
   kind: runpod
   container_disk_gb: 80
-  data_center_ids: [US-TX-3]
+  data_center_ids: [US-NC-1]
 variants:
   - name: bf16
 workloads:

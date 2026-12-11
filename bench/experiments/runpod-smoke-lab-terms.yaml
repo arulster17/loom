@@ -7,9 +7,12 @@
 # a bench Lab-terms run with a cap of 3 USD for the smoke and the run together, from the
 # bench budget. This smoke has max_spend 1.00 USD and the run 2.00 USD: 3.00 USD together,
 # the owner's cap of 2026-12-10. Each run still needs the owner's go. Since the owner's
-# message of about 2026-12-11 00:01 UTC, this one smoke also covers three more draws of
+# message of about 2026-12-11 00:01 UTC, this smoke also covers three more draws of
 # the run on the same commit (qwen3-8b-lab-terms-runpod-d2/-d3/-d4.yaml, 1.00 USD each),
 # and the owner's cap is 6.00 USD for all of them: 2.00 + 1.00 + 3 x 1.00 = 6.00.
+# Draws 3 and 4 moved to US-NC-1 (no L40S listed in US-TX-3 on 2026-12-11) in a later
+# commit, so that commit gets its own run of this smoke before they pay (the smoke rule
+# is per commit); their headers say how the operator keeps that within the 6.00 USD.
 #
 # The same as the real run: the model and its `bf16` variant with no overrides (so the
 # same image by digest, vLLM 0.30.0, engine args, model revision and BF16, and the same

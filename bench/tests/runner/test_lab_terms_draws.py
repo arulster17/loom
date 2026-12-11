@@ -22,11 +22,12 @@ MAIN_PATH = EXPERIMENTS_DIR / "qwen3-8b-lab-terms-runpod.yaml"
 MAIN = load_experiment(MAIN_PATH)
 SMOKE = load_experiment(EXPERIMENTS_DIR / "runpod-smoke-lab-terms.yaml")
 # Each draw and its planned datacenter: draw 2 where draw 1 runs (the 2026-12-10
-# session's), draws 3 and 4 in the 2026-12-09 session's.
+# session's), draws 3 and 4 in US-NC-1, moved from US-TX-3 (the 2026-12-09 session's),
+# which listed no L40S on 2026-12-11 (owner's message of about 2026-12-11 03:12 UTC).
 PLANNED = {
     "qwen3-8b-lab-terms-runpod-d2": "US-TX-4",
-    "qwen3-8b-lab-terms-runpod-d3": "US-TX-3",
-    "qwen3-8b-lab-terms-runpod-d4": "US-TX-3",
+    "qwen3-8b-lab-terms-runpod-d3": "US-NC-1",
+    "qwen3-8b-lab-terms-runpod-d4": "US-NC-1",
 }
 DRAW_PATHS = {name: EXPERIMENTS_DIR / f"{name}.yaml" for name in PLANNED}
 DRAWS = {name: load_experiment(path) for name, path in DRAW_PATHS.items()}
@@ -115,7 +116,7 @@ def test_a_draw_runs_in_its_planned_datacenter(name):
 def test_the_draws_and_draw_one_cover_two_datacenters():
     centers = {dc for exp in (MAIN, *DRAWS.values()) for dc in exp.provider.data_center_ids or []}
     assert MAIN.provider.data_center_ids == ["US-TX-4"]
-    assert centers == {"US-TX-3", "US-TX-4"}
+    assert centers == {"US-NC-1", "US-TX-4"}
 
 
 def test_the_five_caps_sum_to_the_owners_six_dollars():
