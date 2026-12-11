@@ -56,7 +56,7 @@ variable "site_email" {
 }
 
 variable "budget_usd" {
-  description = "Monthly AWS cost budget in USD (§15 D12); mail at 50%, 80% and 100% actual and 100% forecast."
+  description = "Monthly AWS cost budget in USD for the whole account (§14, §15 D12); mail at 50%, 80% and 100% actual and 100% forecast. The plan: 108 with the c8g.large box (75 before)."
   type        = number
 
   validation {
@@ -84,9 +84,9 @@ variable "serving_reaper_dry_run" {
 }
 
 variable "instance_type" {
-  description = "EC2 instance type of the platform box (Graviton: the images are arm64)."
+  description = "EC2 instance type of the platform box (Graviton: the images are arm64). c8g.large since 2026-12-10 (docs/phase1-m3-spec.md §14, §15 D3); it was t4g.medium before."
   type        = string
-  default     = "t4g.medium"
+  default     = "c8g.large"
 }
 
 variable "db_deletion_protection" {
