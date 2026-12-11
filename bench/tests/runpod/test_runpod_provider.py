@@ -376,6 +376,12 @@ async def test_a_multi_gpu_pod_priced_per_gpu_is_refused(s3, tmp_path, cost, ref
         with pytest.raises(RuntimeError, match="per GPU"):
             await p.provision(req)
         assert fake.pods == {}
+        # Its estimate is at the listed per-pod price; the event says it can be low if
+        # RunPod bills the cost per GPU (cost x 4), without changing the rule.
+        (refusal,) = [e for e in p.take_events() if e["kind"] == "pod_refused"]
+        assert refusal["reason"] == "per_gpu_price"
+        assert refusal["per_gpu_times_count_micros"] == 4 * round(cost * 1e6)
+        assert "can be low" in refusal["estimate_note"]
     else:
         host = await p.provision(req)
         assert host.hourly_micros == max(round(cost * 1e6), L40S_X4) + 10_959

@@ -728,10 +728,54 @@ async def test_a_pod_a_failed_create_made_is_refused_and_accrued(
     assert terminated["reason"] == "create failed; found by name"
 
 
-async def test_a_failed_create_that_made_no_pod_records_no_refusal(fake, s3, tmp_path) -> None:
+def the_unknown_create(fake: FakeRunpod, events: list[dict[str, Any]]) -> dict[str, Any]:
+    """The one `pod_create_unknown` of a provision whose single create failed: no pod
+    refused or terminated, and the event names the create's pod by its name."""
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 1  # one create, no retry
+    assert kinds(events, "pod_refused") == [] and kinds(events, "pod_terminated") == []
+    (unknown,) = kinds(events, "pod_create_unknown")
+    (body,) = fake.bodies("POST", rest_path("/pods"))
+    assert unknown["pod"] == unknown["name"] == body["name"] and unknown["pod_id"] is None
+    assert (unknown["stage"], unknown["reason"]) == ("create", "create_unknown")
+    assert (unknown["create_status"], unknown["terminated"]) == (503, None)
+    assert "503" in unknown["create_error"] and "not known" in unknown["error"]
+    assert (unknown["accrued_micros"], unknown["accrued_by"]) == (0, "unknown")
+    assert unknown["money_note"] == "unknown pod: RunPod's billing is the record"
+    return unknown
+
+
+async def test_a_failed_create_whose_search_finds_no_pod_is_an_unknown_create(
+    fake, s3, tmp_path
+) -> None:
+    # The create answered 503 and the list shows no pod of its name. RunPod's list may
+    # lag a create, so a billed pod may still exist: whether one does is not known.
     fake.fail[("POST", rest_path("/pods"))] = [(503, "service unavailable")]
     p = provider(fake, s3, tmp_path)
     with pytest.raises(RunpodApiError, match="503"):
         await p.provision(request())
     assert fake.pods == {}
-    assert kinds(p.take_events(), "pod_refused") == []
+    unknown = the_unknown_create(fake, p.take_events())
+    assert (unknown["search_error"], unknown["search_found"]) == (None, 0)
+    assert "found no pod" in unknown["error"]
+
+
+async def test_a_failed_create_whose_search_fails_is_an_unknown_create(fake, s3, tmp_path) -> None:
+    # The create answered 503 and the search by name (GET /pods) raised too.
+    fake.fail[("POST", rest_path("/pods"))] = [(503, "service unavailable")]
+    fake.fail[("GET", rest_path("/pods"))] = [(403, "forbidden")]
+    p = provider(fake, s3, tmp_path)
+    with pytest.raises(RunpodApiError, match="403"):
+        await p.provision(request())
+    unknown = the_unknown_create(fake, p.take_events())
+    assert "403" in unknown["search_error"] and unknown["search_found"] is None
+    assert "search by name failed" in unknown["error"]
+
+
+async def test_a_create_refused_with_a_4xx_is_not_an_unknown_create(fake, s3, tmp_path) -> None:
+    # A clear refusal (4xx) made no pod: nothing to search for, nothing held.
+    fake.fail[("POST", rest_path("/pods"))] = [(400, "bad request")]
+    p = provider(fake, s3, tmp_path)
+    with pytest.raises(RunpodApiError, match="400"):
+        await p.provision(request())
+    events = p.take_events()
+    assert kinds(events, "pod_create_unknown") == [] and kinds(events, "pod_refused") == []

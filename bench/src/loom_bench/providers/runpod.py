@@ -34,7 +34,10 @@ whether a 404 `pod not found` was taken as already gone); each pod refused for i
 placement (`pod_misplaced`: where it was placed, how long it lived, its API price); and
 each pod refused before its engine started, for any reason (`pod_refused`: the reason,
 the stage, its life and its money). That includes a pod a failed create made anyway,
-found by its name and terminated (`create_failed`). A pod refused at create never
+found by its name and terminated (`create_failed`); and a failed create whose pod the
+search by name could not find, or whose search failed (`pod_create_unknown`: whether a
+pod exists is not known; $0 with the note "unknown pod: RunPod's billing is the record",
+held like a refused pod until it is named). A pod refused at create never
 becomes a host, so the runner adds its `accrued_micros` to the bench's spend (the owner,
 2026-12-11: "Yes, count refused pods' money in the bench's spend"); an estimate, RunPod's
 billing is the record. For a persistent volume the estimate leaves out the volume's own
@@ -118,6 +121,7 @@ from loom_bench.providers.weights import (
     flat,
 )
 from loom_bench.records import Market
+from loom_bench.refused_pods import UNKNOWN_EVENT, UNKNOWN_NOTE, UNKNOWN_REASON
 from loom_bench.registry import load_registry, read_yaml
 from loom_bench.tokenize import hf_cache_folder
 from loom_bench.workloads.profiles import DatasetDownload
@@ -378,6 +382,57 @@ def _refused_rate(cost: Any, listed: Micros, disk: Micros) -> Micros:
     return max(usd_to_micros(api) if api is not None else 0, listed) + disk
 
 
+def _short_error(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"[:500]
+
+
+def unknown_create_facts(
+    name: str,
+    create_error: BaseException,
+    *,
+    lived_s: float,
+    search_error: str | None,
+) -> dict[str, Any]:
+    """The `pod_create_unknown` event's facts: a create that got no usable answer (no
+    answer, a 5xx, or a 2xx Loom cannot use) and whose pod the search by name then could
+    not find (`search_error` None: the search found no pod) or could not run.
+
+    The pod's id is not known, so `pod` holds the pod's name: the operator names it with
+    `--after-refused-pod <pod name>`, after checking RunPod's pod list for a pod of that
+    name and RunPod's billing for its charge, and telling the owner. The bench cannot
+    know whether a pod exists, so its money is recorded as $0 (`accrued_micros` 0) with
+    the note "unknown pod: RunPod's billing is the record". `terminated` is None: not
+    known. If such a pod exists, its own TTL watchdog (once its container starts) and the
+    RunPod reaper (which reads the TTL back from the name) end it."""
+    status = getattr(create_error, "status", None)
+    search = (
+        f"the search by name failed ({search_error})"
+        if search_error is not None
+        else "the search by name found no pod"
+    )
+    return {
+        "pod": name,
+        "pod_id": None,
+        "name": name,
+        "stage": "create",
+        "reason": UNKNOWN_REASON,
+        "error": (
+            f"the create of pod {name} got no usable answer ({_short_error(create_error)}) and"
+            f" {search}: whether RunPod made a pod is not known"
+        )[:500],
+        "create_status": status,
+        "create_error": _short_error(create_error),
+        "search_error": search_error,
+        "search_found": None if search_error is not None else 0,
+        "terminated": None,
+        "lived_s": round(lived_s, 3),
+        "hourly_micros": None,
+        "accrued_micros": 0,
+        "accrued_by": "unknown",
+        "money_note": UNKNOWN_NOTE,
+    }
+
+
 # What a persistent-volume refusal's money estimate leaves out: the volume bills apart
 # from the pod's `cost` (D5), and the bench has no price for it.
 VOLUME_EXCLUDED = "persistent volume charge"
@@ -539,6 +594,22 @@ class RunpodProvider:
             accrued_by="refusal" if at_create else "host",
             **(refused.facts if refused is not None else {}),
         )
+
+    def _create_unknown(
+        self,
+        name: str,
+        create_error: RunpodApiError,
+        *,
+        launched_at: datetime,
+        search_error: str | None,
+    ) -> None:
+        """Record a create whose pod is not known (`pod_create_unknown`): the create got
+        no usable answer, and the search by `name` raised (`search_error`) or found no
+        pod. The facts: `unknown_create_facts`."""
+        lived_s = max((self.clock() - launched_at).total_seconds(), 0.0)
+        facts = unknown_create_facts(name, create_error, lived_s=lived_s, search_error=search_error)
+        log.warning("%s", facts["error"])
+        self._event(UNKNOWN_EVENT, **facts)
 
     def _misplaced(
         self,
@@ -782,12 +853,27 @@ class RunpodProvider:
         started: it is recorded as `pod_refused` (reason `create_failed`) and accrued in
         the bench's spend, priced from `launched_at` (taken before the POST) to the
         terminate's answer at `_refused_rate` (its listed `cost` when that is higher). The
-        owner's rule of 2026-12-11 then holds the next RunPod run as for any refused pod."""
+        owner's rule of 2026-12-11 then holds the next RunPod run as for any refused pod.
+
+        When the search by name raises, or finds no pod, whether RunPod made a pod is not
+        known: a pod may exist and bill that the bench cannot see (the list can lag a
+        create). That is recorded as `pod_create_unknown` (`_create_unknown`) and held
+        like a refused pod until it is named."""
         try:
             return self.api.create_pod(body)
         except RunpodApiError as e:
             if e.status is None or e.status >= 500 or 200 <= e.status < 300:
-                for pod in self.api.find_pods_by_name(str(body["name"])):
+                name = str(body["name"])
+                try:
+                    found = self.api.find_pods_by_name(name)
+                except Exception as search:
+                    self._create_unknown(
+                        name, e, launched_at=launched_at, search_error=_short_error(search)
+                    )
+                    raise
+                if not found:
+                    self._create_unknown(name, e, launched_at=launched_at, search_error=None)
+                for pod in found:
                     pod_id = str(pod["id"])
                     error = PodRefused(
                         f"pod {pod_id} was made by a create that failed ({e}); terminated",
@@ -1056,6 +1142,18 @@ class RunpodProvider:
                 "terminated (a real price cut: update bench/prices.yaml)",
                 pod_id=pod_id,
                 reason="per_gpu_price",
+                # The refusal is accrued at the larger of this cost and the listed per-pod
+                # price (`_refused_rate`). If RunPod bills this cost per GPU, the pod's
+                # real rate is cost x GPUs, up to 1.5 x the listed price, so the estimate
+                # can be low by that much. Recorded, not priced: RunPod's billing is the
+                # record (the rule itself is unchanged).
+                per_gpu_times_count_micros=observed * gpus,
+                estimate_note=(
+                    f"the API cost looks per GPU: if RunPod bills it x{gpus}"
+                    f" ({observed * gpus / 1e6:.4f} $/h), this estimate at the larger of the"
+                    " API cost and the listed per-pod price can be low; RunPod's billing is"
+                    " the record"
+                ),
             )
         data_center = _data_center(pod)
         allowed = self.spec.data_center_ids

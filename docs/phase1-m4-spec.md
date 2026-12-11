@@ -230,8 +230,9 @@ shows no live pod.
    of the two either, but it is recorded with its cost: the bench writes its
    `refused-before-engine.json` only when the run's own events show a `pod_refused` and no
    `engine_started`, the 70B's C0 takes that file as `--fp8-smoke-refused <path>`, and its
-   cost counts in M4-to-date. A run without that file is given as `--fp8-smoke` and
-   counts. After such a run the bench starts no other RunPod pod until the operator, once
+   cost counts in M4-to-date. A run without that file counts: it is given as the bench's
+   own `run-record.json` (`--fp8-smoke-record`), or, only when the bench wrote no record,
+   as `--fp8-smoke <run id> --fp8-smoke-usd <usd>`. After such a run the bench starts no other RunPod pod until the operator, once
    the owner was told, names each refused pod (`bench run ... --after-refused-pod <pod
    id>`). Before any FP8 smoke, one L40S smoke runs on the code of PR #145 (§9 answer 20;
    `runbook-runpod.md`, "Before the FP8 smoke: one L40S smoke that shows a real create
@@ -244,6 +245,21 @@ shows no live pod.
    stops M4 before the 70B for a re-plan, after which one retry may run (two runs at
    most; §3, stop rules). Each run's cost counts in M4-to-date (§6) though the bench
    account pays it; the 70B's C0 takes the id and cost of every run that got a pod.
+   **After a pass** (§9 answer 21, the owner's "One more after a pass"): a second counted
+   run may start only for a new 70B release, that is, when the release on the box
+   differs from the commit the passed run was made on; still two counted runs in all.
+   If run 1 fails, run 2 goes to the first 70B and no run is left for a retry. The
+   driver decides this from recorded facts only: each counted run's `run-record.json`,
+   which the bench writes at the end of every run, gives its id, its cost (the bench's
+   recorded spend), the commit it ran on (`git_sha`, taken only when `git_dirty` is
+   false) and the facts of the pass rule above, which the driver applies (and also needs
+   the run's status `completed`: the operator's reading, at least as strict as the
+   runbook's list).
+   A passed run whose commit is not recorded, and a run given without its record, let
+   no further counted run start (the stricter reading). The 70B's C0 needs a counted run
+   recorded as passed on the release's commit; a pass made on another release is not
+   this release's smoke. The operator's MANUAL confirmation that the smoke passed on the
+   release's commit is still asked, in addition.
    Still not smoked through the manager before the 70B: TP=2 and NCCL (`NCCL_P2P_LEVEL`),
    sm_90 FP8 GEMMs, about
    70 GB of weights on a 120 GB disk against the 1200 s bootstrap timeout (~84-145 MB/s
@@ -296,9 +312,11 @@ playground.
 
 - **M4's open cap** is $35 (M4's cap: the user raised it from $20 on 2026-12-01, $5 for
   C19 on both models and the rest retry headroom, §6) − M4-to-date − $1.25 × r, where
-  $1.25 is the FP8 smoke's cap (step 3) and r the smoke runs still allowed: 2 before the
-  first (the smoke and one retry), 1 after a failed first run, 0 once a run passed or two
-  have run. M4-to-date is every `serving_pods` row's cost since M4's start (the first
+  $1.25 is the FP8 smoke's cap (step 3) and r the counted smoke runs not yet used: 2
+  before the first (the smoke and one retry), 1 after one counted run, 0 after two. Until
+  §9 answer 21 (2026-12-11) r was 0 once a run passed; since then one more counted run may
+  start after a pass, for a new 70B release, so its $1.25 stays held out (in the 70B's
+  session too) until both runs are used. M4-to-date is every `serving_pods` row's cost since M4's start (the first
   session's first create, recorded in `/var/lib/loom/acceptance/m4-start.json`), not
   month to date (`spend.py:33-36` resets on the 1st), plus the reported cost of every
   FP8 smoke run that got a pod, the failed one too, and of every run whose pods were
@@ -311,8 +329,8 @@ playground.
   manager or the box is then lost before the new pod reaches `ssh_online` (§6, "Lost
   manager"): a second create after a failed bootstrap, and a replacement after a ready
   pod is lost mid-session. Example: the 8B session runs under an open cap of $32.50
-  and spends s8; the smoke passes at $0.93; before the 70B the open cap is $35 − s8 − $0.93 =
-  $34.07 − s8. The serving balance (P5, at most $50 since 2026-12-04, §9 Q8) is not part
+  and spends s8; the smoke passes at $0.93; before the 70B the open cap is $35 − s8 − $0.93
+  − $1.25 = $32.82 − s8 (r = 1: one counted run may still start, for a new release). The serving balance (P5, at most $50 since 2026-12-04, §9 Q8) is not part
   of this arithmetic; C0 checks only that it is at most $50 and covers the session's plan.
 - **A second FP8 smoke run** (a retry, after a failed first run and its re-plan, step 3)
   adds its reported cost to M4-to-date like the first, and the 70B's C0 takes both runs.
@@ -320,7 +338,9 @@ playground.
   with runs costing c1 and c2 (each ≤ $1.25), the open cap before the 70B is
   $35 − s8 − c1 − c2 ≥ $32.50 − s8. Had only one cap been held out ($33.75), the 8B could
   have spent up to $33.75, and a failed run and its retry would then take M4 past $35. A third run is not allowed:
-  two failed smoke runs stop M4 before the 70B and go to the user. A run that never got a
+  two failed smoke runs stop M4 before the 70B and go to the user. The same holds for a
+  second run after a pass (§9 answer 21), which may start only on a new release: its
+  $1.25 was held out from the start too. A run that never got a
   pod (it only waited for stock) is not counted (step 3), nor is a run whose pods were all
   refused before any engine started (§9 answer 20), whose cost still counts in
   M4-to-date.
@@ -332,9 +352,16 @@ playground.
   70B's C0 refuses. The rule: before any FP8 smoke run,
   M4-to-date (the serving pods since M4's start, and every smoke run so far, refused runs
   included) + $1.25 x the counted runs still allowed must be at most $35; otherwise the
-  smoke does not start, and M4 stops and reports to the owner. The driver checks it:
-  `loom-m4-acceptance plan --phase 70b --before-fp8-smoke`, given every smoke run so
-  far (`--fp8-smoke-usd`, `--fp8-smoke-refused`); exit 3 = stop (`smoke_room_verdict`).
+  smoke does not start, and M4 stops and reports to the owner. Also, by §9 answer 21:
+  fewer than two counted runs so far, and, after a pass, the release on the box
+  (`release.json`, which must agree with `--release` when that is given) differs from the
+  passed run's recorded commit; a counted run given without its record, a pass with no
+  recorded commit, or a release that cannot be read stops the smoke too. The driver checks
+  it: `loom-m4-acceptance plan --phase 70b --before-fp8-smoke`, given every smoke run so
+  far (`--fp8-smoke-record`, `--fp8-smoke-refused`); exit 3 = stop (`smoke_room_verdict`).
+  Example of the money after a pass on an older release: run 1 passed on release A at
+  $0.93 with $32.82 of serving spend, so M4-to-date is $33.75; + $1.25 x 1 = $35.00: the
+  run on release B may start; one cent more of serving spend and it may not.
   Who needs it: the owner, whose $35 for M4 must hold by plan. Its numbers are this
   section's ($1.25, the smoke's cap; $35, M4's cap); none is new. The cost of a counted
   run never breaks it: with M4-to-date + $1.25 x r ≤ $35 before a run of at most
@@ -406,7 +433,7 @@ model" items run in both sessions. Every item writes its numbers to the JSON rep
 
 | ID | Check | How | Pass | Recorded |
 |---|---|---|---|---|
-| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke <run id> --fp8-smoke-usd <usd>` given once per counted smoke run that got a pod, the failed one too (refused without one; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` and added to M4-to-date. A run whose pods were all refused before any engine started is given instead as `--fp8-smoke-refused <its refused-before-engine.json>`, once per such run: recorded in `m4-start.json` with each pod's id and reason and added to M4-to-date, but not one of the two (§9 answer 20). Refused: a record that is not the bench's, not of `runpod-smoke-fp8`, does not say that no engine started, names no refused pod, or whose cost leaves something out (`spent_excludes`, a persistent volume's charge) or is known to be too low (a pod refused at create that was not terminated); a run given both ways. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). **The balance** (§9 Q16, rule 6): the driver reads the RunPod serving balance itself, from the poolmgr container (`m4_billing_ops`: GraphQL `clientBalance` and REST `/v2/billing/pods`), and takes it only settled: its drop since M4's baseline equals RunPod's per-pod GPU + disk + CPU bill for every pod created since, within $0.0001, read every minute up to 2 h after M4's last pod was gone (a C0 long after the last session reads once); unsettled, unreadable, or a billed pod no `serving_pods` row holds: refused. Then ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, at most $50 and at least today's balance, which the settled read then checks against RunPod's bill; with no baseline at all, M4 has spent nothing and this read is the baseline, recorded as not checked against a bill (`settled: null`): the session's C18 identity checks it). RunPod's per-pod bill answers about one month back only (`metadata.query.startTime`; the driver sends no start), so once M4's baseline is older than that C0 refuses, never passes | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
+| C0 | Preflight | Driver, before each session | Release is a clean commit of `main`; the mode and the serving file agree (P10) and the file is as §3 with provider runpod and `[<EIP>/32]`; no mock-backend flag; P3-P13 and P15 present; the rehearsal's report for this release exists, from the box through the public URL, every item PASS recomputed from its items, and its C5b cut under 6 MB read from the gateway's log (§3 step 1; no exception, §9 Q11); before the 70B, the 8B's report the same: every 8B item PASS (NOT RUN refuses the 70B), its C5b cut under 6 MB from the log, the same release; the request sets match their sha256; RunPod `list_pods()` empty; `loom-poolmgr status` shows no holds; no other org holds an unrevoked key; the budget rule (§3) holds; `monthly_cap_usd` ≤ 32.5 − M4's `serving_pods` spend in earlier UTC months (the guard cannot see that, nor the FP8 smoke runs, §6). From the poolmgr container, the lease writer check (`infra/aws/platform/README.md`, "M4", "Live check"): STS `GetCallerIdentity` is the IAM user `loom-poolmgr-lease-writer`, and a put, a list of the prefix showing it, a get, a delete and a second delete of `serving/leases/m4-check` succeed (each failure reported as its error code only). C3's CSR (`--c3-csr`) parses, its self-signature verifies and its key is EC P-256. Before the 70B: `--fp8-smoke-record <run-record.json>` (the bench's own record of the run) given once per counted smoke run that got a pod, the failed one too (refused without one; at most two; a run that only waited for stock is not given, §3 step 3), each recorded in `m4-start.json` with its id, cost, commit and pass, and added to M4-to-date; `--fp8-smoke <run id> --fp8-smoke-usd <usd>` only for a counted run the bench wrote no record for (it counts; its result and commit are not recorded). One counted run must be recorded as passed (§3 step 3's pass rule and status `completed`, applied by the driver to the record) on the release's commit (§9 answer 21); a pass on another commit, or with no recorded commit, is refused. A run record is refused when its cost is known to be too low or not known to be complete (as below, and a create whose pod is not known). A run whose pods were all refused before any engine started is given instead as `--fp8-smoke-refused <its refused-before-engine.json>`, once per such run: recorded in `m4-start.json` with each pod's id and reason and added to M4-to-date, but not one of the two (§9 answer 20). Refused: a record that is not the bench's, not of `runpod-smoke-fp8`, does not say that no engine started, names no refused pod, or whose cost leaves something out (`spent_excludes`, a persistent volume's charge), is known to be too low (a pod refused at create that was not terminated) or is not known to be complete (`unknown_creates`: a create whose pod is not known, §9 answer 20); a run given both ways. **Manual:** the operator confirms the driver's $35 cap (CLAUDE.md's standing approval, the user's change of 2026-12-01, §6; within the user's $48 approval for all of M4, 2026-12-05, §9 Q11: the answer is 35, and anything else is refused), auto-pay and auto-reload off and no top-up since the $50 funding (P5; refused otherwise) and, before the 70B, that P11 is live and the FP8 smoke passed on the release's commit (§3 step 3). **The balance** (§9 Q16, rule 6): the driver reads the RunPod serving balance itself, from the poolmgr container (`m4_billing_ops`: GraphQL `clientBalance` and REST `/v2/billing/pods`), and takes it only settled: its drop since M4's baseline equals RunPod's per-pod GPU + disk + CPU bill for every pod created since, within $0.0001, read every minute up to 2 h after M4's last pod was gone (a C0 long after the last session reads once); unsettled, unreadable, or a billed pod no `serving_pods` row holds: refused. Then ≤ $50 (P5's backstop, the user's decision of 2026-12-04, §9 Q8) and ≥ the session's plan (`plan`'s estimate, §7). The first paid C0's balance is recorded in `m4-start.json` as C18's teardown baseline, dated at M4's start (when M4 started earlier with none recorded: the balance at `started_at` from the report of the session that set it, else the operator's `m4_start_balance_usd`, at most $50 and at least today's balance, which the settled read then checks against RunPod's bill; with no baseline at all, M4 has spent nothing and this read is the baseline, recorded as not checked against a bill (`settled: null`): the session's C18 identity checks it). RunPod's per-pod bill answers about one month back only (`metadata.query.startTime`; the driver sends no start), so once M4's baseline is older than that C0 refuses, never passes | Release sha, M4-to-date, balance, free memory, each FP8 smoke run's id and cost, the lease writer as the ARN's resource part (`user/loom-poolmgr-lease-writer`; never the ARN, which holds the account id) |
 | C1 | mTLS path through the real gateway, per model | Wake with one request (503 `model_unavailable` + `Retry-After`), wait until ready, then the SDK's four calls (chat and completions, streamed and not) through `https://api.<domain>/v1` | All 200. Pool hash URL is `https://<public_ip>:<mapped 8443>` and `server_name` = pod id, equal to the `serving_pods` row. A TLS connection from the poolmgr container with SNI = pod id sees a certificate whose SAN is the pod id; one expecting another name fails. The proxy logs no peer for accepted connections (`proxy.py:240,262,266` are its only peer lines), so the source address is proven by C2's log lines (the proxy sees the EIP), C13's `allow` file (exactly `<EIP>/32`) and these calls passing that allowlist | Pod id, data center, URL |
 | C2 | Refused without our client certificate, per model | From the poolmgr container (the EIP passes the allowlist): TLS with no client certificate; with a certificate from a throwaway CA; with a valid client certificate but no `X-Loom-Pod-Token`. The first two send an HTTP request after the handshake and read until EOF or the alert (TLS 1.3 checks the client certificate after the client's Finished) | No HTTP response in the first two, and the proxy log has `TLS handshake with <EIP> failed` (WARNING, `proxy.py:266`) for each, not the DEBUG close (`:262`); the third gets 403 (`proxy.py:374`) | Log lines (counts only) |
 | C3 | Refused from another IP with a valid client certificate, per model (§9 Q6) | **Manual**, overlapped with C10 so it costs no extra pod time; design below the table. Before the session, on the laptop: `loom-m4-acceptance --external --c3-prepare` prints the laptop's public IPv4, makes a fresh EC P-256 key (mode 0600 in `--c3-dir`, never printed) and prints a CSR for it as one base64 line. The operator starts the box run with `--other-ip <ip> --c3-csr <base64>` (no TTY: `compose run -T`, `deploy.py:1995`). At C3 the driver has the poolmgr container sign the CSR with the pod CA (valid 15 min) and prints the certificate as one base64 line, its serial and validity, the pod's `<ip>:<port>` and pod id (never the pool hash: it holds the token). On the laptop: `loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> --client-cert <base64>` checks the certificate, opens TLS 1.3 to the pod with that certificate and key (an HTTP request follows if a handshake completes), then deletes the key and certificate whatever the result; the operator writes its JSON report to the box (`manual/<phase>-c3.json`), which the box run requires; the box run polls the proxy log. Since 2026-12-05 the other-IP host is the operator EC2 instance `loom-m4-operator` (or a laptop); "laptop" below means that host | The whole pass row (§9 Q11): without the other-IP host's report within the wait C3 is NOT RUN, and the session does not pass. Laptop: TCP connects, zero bytes back, no ServerHello, its own `pass`, its `laptop_ip` equal to `--other-ip` (a probe that could not read its address does not pass), key and certificate deleted. Pod log: `refused connection from <laptop IP>: source address not allowed` (`proxy.py:238-240`) inside the probe window, and no `TLS handshake with <laptop IP>` line. Match the laptop's IP: scanners leave refused lines too. The certificate was valid at the probe: the box's check that it chains to the `pod-ca` in use (one of the CAs a pod's `ca.crt` trusts, `proxy.py:143-146`) passed, the laptop's check that it holds the laptop key's public key passed, and the probe time lies within its notBefore-notAfter. The laptop's key file is gone after the probe. The proxy log neither rotated nor the proxy restarted during the probe (a lost `TLS handshake with` line would pass unseen) | Laptop IP, log line time, certificate serial, notBefore, notAfter, probe time, key deleted |
@@ -897,7 +924,9 @@ and never got a pod (about $0) is not counted (§3 step 3). A run whose pods wer
 refused before any engine started is not one of the two runs, but its cost (the bench's
 estimate) is part of M4-to-date like any run's (§9 answer 20); it is not held out ahead,
 so §3's check before each smoke run keeps the $35 (§3, stop rules). Until a run has
-happened, its $1.25 cap is held out of M4's open cap (§3: $2.50 before the first run).
+happened, its $1.25 cap is held out of M4's open cap (§3: $2.50 before the first run);
+since §9 answer 21 that holds after a pass too, while a counted run may still start for a
+new 70B release.
 
 **Worst case**, at the ratio's prices: the 8B for its whole box ($3.04, one re-run
 included), the 70B for its whole box ($18.95, one re-run included), two failed 70B
@@ -1016,12 +1045,12 @@ MANUAL steps that poll up to `--manual-timeout-s` (300 in paid sessions), a JSON
 
 ```
 loom-m4-acceptance plan --phase 8b|70b       # estimate vs M4's open cap (§3); exit 3 = refused
-loom-m4-acceptance plan --phase 70b --before-fp8-smoke [--fp8-smoke-usd <usd> ...] \
+loom-m4-acceptance plan --phase 70b --before-fp8-smoke [--fp8-smoke-record <path> ...] \
     [--fp8-smoke-refused <path> ...]         # before each FP8 smoke run (§3); exit 3 = stop
 loom-m4-acceptance rehearse                  # mode m3, mock backend, free (§3 step 1)
 loom-m4-acceptance run --phase 8b --other-ip <ip> --c3-csr <base64> [--only c1,c4] [--json <path>]
 loom-m4-acceptance run --phase 70b --other-ip <ip> --c3-csr <base64> \
-    --fp8-smoke <run id> --fp8-smoke-usd <usd> [--fp8-smoke-refused <path>] \
+    --fp8-smoke-record <run-record.json> [--fp8-smoke-refused <path>] \
     [--only ...] [--json <path>]
 loom-m4-acceptance teardown-money            # C18's money step, in the M4 mode (§9 Q17)
 loom-m4-acceptance teardown                  # C18 in mode m3, after the switch
@@ -1036,9 +1065,12 @@ loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <po
 ```
 
 Each session needs its own `--c3-prepare` (a fresh key and CSR): the laptop deletes the key
-after the probe. `--fp8-smoke` and `--fp8-smoke-usd` come in pairs, one pair per FP8
-smoke run that got a pod, the failed one too (at most two; a run that only waited for
-stock is not given, §3 step 3). `--fp8-smoke-refused` takes the bench's
+after the probe. `--fp8-smoke-record` takes the bench's `run-record.json` of each counted
+FP8 smoke run that got a pod, the failed one too (at most two; a run that only waited for
+stock is not given, §3 step 3): the driver reads the run's id, cost, commit and pass from
+it (§9 answer 21). `--fp8-smoke` and `--fp8-smoke-usd` come in pairs, one pair per
+counted run the bench wrote no record for; such a run counts, and lets no further
+counted run start. `--fp8-smoke-refused` takes the bench's
 `refused-before-engine.json` of a run whose pods were all refused before any engine
 started, once per such run: its cost counts in M4-to-date, and it is not one of the two
 (§9 answer 20). A record that is not the bench's, not of `runpod-smoke-fp8`, or does not
@@ -1124,8 +1156,8 @@ handlers and the report. `m4_session.py` holds the contract the items follow:
 stdin-piped scripts, data in the program text, never in argv), `Trickle`, the budget
 arithmetic, and the cap: `M4_CAP_USD` is $35, CLAUDE.md's standing approval as the user
 raised it on 2026-12-01 (the plan stays about $25), and the open cap is the rule of PR
-#37: $35 − M4-to-date − $1.25 × r, r the FP8 smoke runs still allowed (2 before the
-first, so $32.50; `MAX_SMOKE_RUNS`), with the cost of every run that got a pod in
+#37: $35 − M4-to-date − $1.25 × r, r the counted FP8 smoke runs not yet used (2 before
+the first, so $32.50; `MAX_SMOKE_RUNS`; a pass no longer sets r to 0, §9 answer 21), with the cost of every run that got a pod in
 M4-to-date and the serving
 files' `monthly_cap_usd` at most 32.5 less earlier months (the committed files hold 32.5).
 `SERVING_BALANCE_MAX_USD` is $50, the most C0's MANUAL half accepts for the serving
@@ -1966,12 +1998,29 @@ answer recorded in 19 (2026-12-10: the probe pod).
       `terminated` not true): no teardown knows that pod, it can bill until its TTL
       watchdog or the reaper stops it, and the bench accrued it only up to the failed
       terminate. Each kept pod's `terminated` goes into `m4-start.json`.
+    - **A create whose pod is not known** (added after review; the owner's answer in the
+      question form read at about 2026-12-11T07:48Z, the option chosen: "Fix, then merge
+      (Recommended)", to the question "PR #145 (bench: refused pods' money counted, the
+      FP8 smoke count, your item 4 recorded) is green and reviewed with one finding left:
+      a pod made by a failed create can go uncounted when the bench cannot find it (rare;
+      up to about $1.18). It changes how M4 counts smoke runs, so it needs your own yes.
+      Merge it?"; the option's description: "A worker fixes the finding: such a create is
+      recorded and holds the next RunPod run until you are told."). When a create gets no
+      usable answer and the search by its name raises or finds no pod, the bench cannot
+      know whether RunPod made a billed pod. It records `pod_create_unknown` (the pod's
+      name, the create's status and error, the search's error or "found no pod"), one
+      spend row of $0 with the note "unknown pod: RunPod's billing is the record", and
+      holds the next RunPod run until the pod's name is given with `--after-refused-pod`.
+      Before that, the operator checks RunPod's pod list for a pod of that name and
+      RunPod's billing for its charge, and tells the owner. Both of the run's records
+      list it (`unknown_creates`), and M4's driver refuses such a record (as for
+      `terminated: false`): its cost is not known to be complete.
     - **Not one of the two runs, decided by recorded facts.** The bench writes
       `refused-before-engine.json` only when the run's own events show a `pod_refused`
-      and no `engine_started`; the 70B's C0 takes it as `--fp8-smoke-refused`, keeps it
-      in `m4-start.json` with each pod's id and reason, adds its cost to M4-to-date and
-      does not count it in `MAX_SMOKE_RUNS`. Without that file the run is given as
-      `--fp8-smoke` and counts. `MAX_SMOKE_RUNS` (2), the $1.25 smoke cap, the $35 and
+      (or a `pod_create_unknown`) and no `engine_started`; the 70B's C0 takes it as
+      `--fp8-smoke-refused`, keeps it in `m4-start.json` with each pod's id and reason,
+      adds its cost to M4-to-date and does not count it in `MAX_SMOKE_RUNS`. Without
+      that file the run counts (given as `--fp8-smoke-record`, answer 21). `MAX_SMOKE_RUNS` (2), the $1.25 smoke cap, the $35 and
       the $48 are unchanged.
     - **Tell the owner before another.** After a RunPod run with a refused pod, `bench
       plan` (so `bench run` and `bench reproduce` too) refuses the next RunPod run, exit
@@ -1991,6 +2040,45 @@ answer recorded in 19 (2026-12-10: the probe pod).
       smoke: one L40S smoke that shows a real create answer". If its create answer names
       a persistent volume, that smoke fails by the rule above, and that answer goes to
       the owner before any FP8 smoke.
+21. **Decided 2026-12-11: one more FP8 smoke run after a pass (PR #145).** The owner's
+    answer in the question form asked at about 2026-12-11T07:47Z and read at about
+    07:48Z (the PC clock), the option chosen: "One more after a pass (Recommended)", to
+    the question "A 70B retry after a failed 70B runs on a new release, and that release
+    needs its own FP8 smoke run. As PR #145 is built, no FP8 smoke may start once one has
+    passed, so the retry your $52.50 cap covers could not run. What should the FP8 smoke
+    rule be?"; the option's description, exact: "A second counted run may start after a
+    pass, only for a new 70B release; still two runs in all. Costs nothing beyond what
+    $52.50 already prices. If run 1 fails, run 2 goes to the first 70B and no retry is
+    left. It changes the recorded smoke rule in #145. Recommended because without it the
+    70B retry you chose to cover cannot run at all." This changes §3 step 3 and the stop
+    rules, which allowed no run once one had passed. How PR #145 builds it (the
+    operator's reading, not the owner's words):
+    - **The rule, by recorded facts only.** Before each FP8 smoke run
+      (`plan --before-fp8-smoke`): fewer than `MAX_SMOKE_RUNS` (2) counted runs so far;
+      and, if a counted run passed, the release on the box differs from the commit that
+      run was made on. A refused run (answer 20) uses no run.
+    - **Where the facts come from.** The bench writes `run-record.json` at the end of
+      every run: its id, `git_sha` and `git_dirty` (the bench's `git_info`, the values its
+      provenance carries), its status, its recorded spend, and the facts of §3 step 3's
+      pass rule (which cells' engines started, which have a `quality` event, the `gate`
+      events with their reasons, `quality_failed`, `divergence_failed`). The driver takes
+      it as `--fp8-smoke-record` and applies the pass rule itself, plus the status
+      `completed`. The commit counts only when the tree was clean. Never the operator's
+      typing: a run given as `--fp8-smoke <run id> --fp8-smoke-usd <usd>` (no record)
+      counts, but its result and commit are not recorded, so it lets no further counted
+      run start and cannot be the 70B's smoke.
+    - **Stricter than before, for the 70B's C0.** C0 now needs a counted run recorded as
+      passed on the release's commit (the spec's "on the M4 release's commit", which only
+      the operator's MANUAL answer checked before); the MANUAL answer is still asked. A
+      pass with no recorded commit allows no second run and is not this release's smoke.
+      `verdict` asks the same of `m4-start.json`.
+    - **The money.** Nothing changes in the caps: `MAX_SMOKE_RUNS` 2, the $1.25 smoke cap,
+      `M4_CAP_USD` (another PR changes it). Since one counted run may still start after a
+      pass, r (§3, the open cap) is now the counted runs not yet used, so after a pass
+      with one run used $1.25 stays held out, in the 70B's session too: there the open
+      cap is $35 − M4-to-date − $1.25. Before a second run on a new release, §3's check
+      still needs M4-to-date + $1.25 ≤ $35 (a test shows the arithmetic: $33.75 + $1.25 =
+      $35.00 may start, $33.76 may not).
 
 The questions as first asked:
 

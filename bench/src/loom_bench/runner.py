@@ -120,7 +120,7 @@ from loom_bench.quality.tasks.base import ItemResult
 from loom_bench.records import LoadMode, Market
 from loom_bench.refused_pods import (
     ACK_EVENT,
-    REFUSED_EVENT,
+    HELD_EVENTS,
     refused_before_engine,
     refused_pod_refusals,
     write_record,
@@ -128,6 +128,7 @@ from loom_bench.refused_pods import (
 from loom_bench.registry import REPO_ROOT, ModelSpec, Registry, read_yaml
 from loom_bench.report.analyze import costs_at, default_price_resolver
 from loom_bench.report.compare import Comparison, compare
+from loom_bench.run_record import write_run_record
 from loom_bench.slo import bisect_next_load, find_goodput, slo_met
 from loom_bench.store import repo
 from loom_bench.store.db import session_scope
@@ -448,9 +449,10 @@ class _Executor:
     def _provider_events(self) -> None:
         """Write the events a provider recorded about its hosts (`take_events`, optional:
         the runpod provider's create and terminate answers and refused placements). A
-        pod refused before its engine started (`pod_refused`) also goes into the bench's
-        spend (`BudgetGuard.add_refused`), where max_spend, the overall cap and the next
-        `bench plan` read it."""
+        pod refused before its engine started (`pod_refused`), and a create whose pod is
+        not known (`pod_create_unknown`, $0), also go into the bench's spend
+        (`BudgetGuard.add_refused`), where max_spend, the overall cap and the next `bench
+        plan` read them."""
         take = getattr(self.provider, "take_events", None)
         if take is None:
             return
@@ -458,7 +460,7 @@ class _Executor:
             data = dict(entry)
             kind = str(data.pop("kind"))
             self.event(kind, **data)
-            if kind == REFUSED_EVENT:
+            if kind in HELD_EVENTS:
                 self.guard.add_refused(data, at=_now())
 
     # --- hosts -----------------------------------------------------------------
@@ -1369,6 +1371,19 @@ async def _execute(
             spent_micros=spent,
             refused=refused,
         )
+    # Every run's own record (M4's driver reads an FP8 smoke run's commit and pass rule
+    # facts from it, `--fp8-smoke-record`; loom_bench.run_record).
+    write_run_record(
+        run_dir,
+        experiment_id=experiment_id,
+        experiment=exp.name,
+        git_sha=git.sha,
+        git_dirty=git.dirty,
+        status=status.value,
+        reason=reason,
+        spent_micros=spent,
+        events=ex.events,
+    )
     if interrupted is not None:
         raise interrupted
     (run_dir / "goodput.json").write_text(

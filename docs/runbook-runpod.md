@@ -897,18 +897,31 @@ was told, with `--after-refused-pod <pod id>`. The run records that flag in its 
 
 Before each FP8 smoke run in M4 (M4 spec §3, stop rules): a refused run is not one of the
 two runs, so its cost is not held out of M4's open cap ahead of time. Check first, on the
-box, with every smoke run so far (each counted run's cost with `--fp8-smoke-usd`, each
+box, with every smoke run so far (each counted run's `run-record.json`, which the bench
+writes in the run's directory at the end of every run, with `--fp8-smoke-record`; each
 refused run's record with `--fp8-smoke-refused`):
 
 ```sh
 loom-m4-acceptance plan --phase 70b --before-fp8-smoke \
-    [--fp8-smoke-usd <usd> ...] [--fp8-smoke-refused <refused-before-engine.json> ...]
+    [--fp8-smoke-record <run-record.json> ...] \
+    [--fp8-smoke-refused <refused-before-engine.json> ...]
 ```
 
-It passes (exit 0) only when M4-to-date (the serving pods since M4's start and every smoke
-run given, refused ones too) + $1.25 x the counted runs still allowed is at most $35. Exit
-3: do not start the smoke; stop and report to the owner. $1.25 is the smoke's cap and $35
-M4's cap (both M4 spec §3); the check adds no new number.
+It passes (exit 0) only when fewer than two counted runs have run; after a pass, only when
+the release on the box (`release.json`) differs from the commit the passed run was made on
+(M4 spec §9 answer 21: one more counted run after a pass, only for a new 70B release); and
+when M4-to-date (the serving pods since M4's start and every smoke run given, refused ones
+too) + $1.25 x the counted runs not yet used is at most $35. Exit 3: do not start the
+smoke; stop and report to the owner. $1.25 is the smoke's cap and $35 M4's cap (both M4
+spec §3); the check adds no new number. Run the FP8 smoke with a clean tree: the driver
+takes a run's commit only from a record whose `git_dirty` is false.
+
+A failed create whose pod the bench cannot find (`pod_create_unknown` in `events.jsonl`;
+the create got no usable answer and the search by the pod's name failed or found no pod):
+whether RunPod made a pod is not known, so the bench recorded $0 for it ("unknown pod:
+RunPod's billing is the record"). Before the owner is told, check RunPod's pod list for a
+pod of that name and RunPod's billing for its charge, and bring both. The next RunPod run
+is refused until `--after-refused-pod <pod name>`. M4's driver refuses that run's records.
 
 Smoke test result (redesigned smoke with the hard divergence prompts): pending. Smoke
 28d301fa (2026-10-07, ASCII-only divergence prompts) passed every item; the byte-split bug

@@ -21,6 +21,16 @@ What this module does for it:
   another pod. The flag is the operator's statement that the owner was told; the bench
   cannot check that, so the run records it (`after_refused_pods` event).
 
+A create whose pod is not known (`pod_create_unknown`, the runpod provider): the create
+got no usable answer (no answer, a 5xx, or a 2xx the bench cannot use), and the search by
+the pod's name then failed or found no pod. RunPod may have made a billed pod that the
+bench cannot see. It is held like a refused pod: one spend row of $0 (the bench cannot
+know whether a pod exists: "unknown pod: RunPod's billing is the record"), the next
+RunPod run refused until it is named with `--after-refused-pod <pod name>` (its id is
+not known), and the run's records list it (`unknown_creates`), so M4's driver refuses
+the run's record. The operator checks RunPod's pod list for a pod of that name, and
+RunPod's billing for its charge, before the owner is told.
+
 The money itself: each refusal is one `bench_spend` row (`BudgetGuard.add_refused`),
 whose basis holds the refusal under `refused_before_engine`; that row is what the check
 above reads. The amount is an estimate (the pod's rate times its life); RunPod's billing
@@ -46,6 +56,13 @@ from loom_bench.money import MICROS_PER_USD, Micros, format_usd
 from loom_bench.store.models import BenchExperiment, BenchSpend
 
 REFUSED_EVENT = "pod_refused"
+# A create that got no usable answer whose pod the search by name could not find (or the
+# search failed): whether RunPod made a pod is not known. Held like a refused pod.
+UNKNOWN_EVENT = "pod_create_unknown"
+UNKNOWN_REASON = "create_unknown"
+UNKNOWN_NOTE = "unknown pod: RunPod's billing is the record"
+# The provider events the bench holds the next RunPod run for, and records as refused.
+HELD_EVENTS = (REFUSED_EVENT, UNKNOWN_EVENT)
 ENGINE_STARTED_EVENT = "engine_started"
 ACK_EVENT = "after_refused_pods"
 RECORD_FILE = "refused-before-engine.json"
@@ -56,16 +73,21 @@ PLANNER_REFUSED = "refused by planner"
 
 
 def refused_before_engine(events: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]] | None:
-    """The run's `pod_refused` events when it has at least one and no engine started on
-    any pod; else None. Read from the run's own events only."""
+    """The run's `pod_refused` and `pod_create_unknown` events when it has at least one
+    and no engine started on any pod; else None. Read from the run's own events only."""
     refused: list[dict[str, Any]] = []
     for e in events:
         kind = e.get("kind")
         if kind == ENGINE_STARTED_EVENT:
             return None
-        if kind == REFUSED_EVENT:
+        if kind in HELD_EVENTS:
             refused.append(dict(e))
     return refused or None
+
+
+def unknown_creates(events: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The pod names of the run's creates whose pod is not known (`pod_create_unknown`)."""
+    return [str(e.get("pod")) for e in events if e.get("kind") == UNKNOWN_EVENT]
 
 
 def _usd(micros: Micros) -> str:
@@ -100,7 +122,9 @@ def write_record(
     """Write `refused-before-engine.json`: the run, its whole recorded spend (the refused
     pods' estimates included), and each refused pod as its `pod_refused` event has it.
     `spent_excludes` lists what that spend is known to leave out (a persistent volume's
-    charge); M4's driver refuses a record that names anything there."""
+    charge); M4's driver refuses a record that names anything there. `unknown_creates`
+    lists the pod names of creates whose pod is not known (`pod_create_unknown`): the
+    run's spend is then not known to be complete, and M4's driver refuses the record."""
     excludes = sorted({str(r["excludes"]) for r in refused if r.get("excludes")})
     doc = {
         "kind": RECORD_KIND,
@@ -114,6 +138,9 @@ def write_record(
         "spent_usd": _usd(spent_micros),
         "spent_is_estimate": True,
         "spent_excludes": excludes,
+        "unknown_creates": [
+            str(r.get("pod")) for r in refused if r.get("reason") == UNKNOWN_REASON
+        ],
         "pods": [
             {k: v for k, v in r.items() if k not in ("kind", "at", "observed_at")} for r in refused
         ],
@@ -181,6 +208,17 @@ def refused_pod_refusals(
         if pod in acked:
             continue
         assert row is not None
+        if r.get("reason") == UNKNOWN_REASON:
+            out.append(
+                f"the last RunPod run, experiment {row.id} ({row.name}), had a create whose pod"
+                f" is not known (pod name {pod}: {str(r.get('error'))[:300]}). Whether RunPod"
+                f" made a pod is not known, so the bench recorded $0 for it ({UNKNOWN_NOTE})."
+                " Check RunPod's pod list for a pod of that name and RunPod's billing for its"
+                " charge, then tell the owner (the owner's rule of 2026-12-11: record it with"
+                " its cost and tell the owner before creating another pod). After the owner"
+                f" was told, give --after-refused-pod {pod}"
+            )
+            continue
         accrued = r.get("accrued_micros")
         spent = format_usd(row.spent_micros)
         money = (

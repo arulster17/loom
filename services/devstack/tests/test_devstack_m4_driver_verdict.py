@@ -116,8 +116,8 @@ def box(tmp_path: Path, **docs: dict[str, Any] | None) -> Path:
             (tmp_path / f"m4-{phase}.json").write_text(json.dumps(doc))
     M4Start(
         started_at=BASELINE_AT,
-        fp8_smoke_runs=[SmokeRun("smoke-1", Decimal("0.93"))],
-        fp8_smoke_passed=True,
+        # The bench's record shows the smoke passed on the release's commit (§9 answer 21).
+        fp8_smoke_runs=[SmokeRun("smoke-1", Decimal("0.93"), commit=RELEASE, passed=True)],
         balance_baseline_usd=Decimal("50.00"),
         balance_baseline_at=BASELINE_AT,
     ).save(tmp_path / START_FILE)
@@ -238,6 +238,25 @@ def test_no_passed_smoke_is_incomplete(tmp_path: Path) -> None:
     M4Start(started_at=NOW).save(d / START_FILE)
     doc, code = verdict(d)
     assert code == 4 and any("FP8 smoke" in p for p in doc["incomplete"]), doc
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        # A pass on another release's commit is not this release's smoke (§9 answer 21).
+        [SmokeRun("smoke-1", Decimal("0.93"), commit="b" * 40, passed=True)],
+        # A run whose result and commit are not recorded (given by id and cost alone).
+        [SmokeRun("smoke-1", Decimal("0.93"))],
+        # A failed run on the release's commit.
+        [SmokeRun("smoke-1", Decimal("0.93"), commit=RELEASE, passed=False)],
+    ],
+)
+def test_only_a_recorded_pass_on_the_release_counts(tmp_path: Path, runs: list[SmokeRun]) -> None:
+    d = box(tmp_path)
+    # The old flag alone (a pass with no run or commit named) no longer counts either.
+    M4Start(started_at=BASELINE_AT, fp8_smoke_runs=runs, fp8_smoke_passed=True).save(d / START_FILE)
+    doc, code = verdict(d)
+    assert code != 0 and any("passed on the release's commit" in p for p in doc["incomplete"])
 
 
 def test_cmd_verdict_writes_its_report(tmp_path: Path) -> None:

@@ -424,6 +424,71 @@ LEASE_OK = {
 }
 
 
+PASS_EVENTS: list[dict[str, Any]] = [
+    {"kind": "engine_started", "cell": "vllm"},
+    {"kind": "quality", "cell": "vllm"},
+    {"kind": "engine_started", "cell": "vllm-fp8"},
+    {"kind": "quality", "cell": "vllm-fp8"},
+    {
+        "kind": "gate",
+        "cell": "vllm-fp8",
+        "baseline": "vllm",
+        "decision": "pass",
+        "blocked": False,
+        "reasons": ["gsm8k: within limits", "divergence: mean KL 0.0100 nats", "sanity: ok"],
+    },
+]
+# A failed run: the FP8 cell's eval failed, so its gate is inconclusive with no divergence.
+FAIL_EVENTS: list[dict[str, Any]] = [
+    *PASS_EVENTS[:3],
+    {"kind": "quality_failed", "cell": "vllm-fp8", "error": "eval job failed"},
+    {
+        "kind": "gate",
+        "cell": "vllm-fp8",
+        "baseline": "vllm",
+        "decision": "inconclusive",
+        "blocked": True,
+        "reasons": ["candidate eval failed: eval job failed"],
+    },
+]
+
+
+def smoke_record(
+    tmp_path: Path,
+    run_id: str = "smoke-run-7",
+    *,
+    commit: str | None = RELEASE,
+    passed: bool = True,
+    usd: str = "0.93",
+    dirty: bool | None = False,
+    events: list[dict[str, Any]] | None = None,
+    status: str | None = None,
+) -> Path:
+    """A counted FP8 smoke run's run-record.json, written by the bench's own writer
+    (loom_bench.run_record.write_run_record), so the driver reads the bench's real shape."""
+    import uuid
+
+    from loom_bench.run_record import write_run_record
+
+    run_dir = tmp_path / f"bench-{run_id}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = write_run_record(
+        run_dir,
+        experiment_id=uuid.uuid5(uuid.NAMESPACE_URL, run_id),
+        experiment="runpod-smoke-fp8",
+        git_sha=commit,
+        git_dirty=dirty,
+        status=status or ("completed" if passed else "failed"),
+        reason=None,
+        spent_micros=int(Decimal(usd) * 1_000_000),
+        events=events if events is not None else (PASS_EVENTS if passed else FAIL_EVENTS),
+    )
+    doc = json.loads(path.read_text())
+    doc["experiment_id"] = run_id  # a readable id for the tests
+    path.write_text(json.dumps(doc))
+    return path
+
+
 def test_c0_passes_and_records_m4s_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx, k = make_ctx(tmp_path, phase="8b")
     box_ready(tmp_path, ctx, k, "8b", monkeypatch)
@@ -453,18 +518,24 @@ def test_c0_before_the_70b_records_the_smoke(
 ) -> None:
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path))]
     answer_manual(
         ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
     )
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "PASS", res.notes
     start = M4Start.load(ctx.acceptance_dir / START_FILE)
-    assert start.fp8_smoke_runs == [SmokeRun("smoke-run-7", Decimal("0.93"))]
-    assert start.fp8_smoke_passed and start.smoke_micros == 930_000
+    assert start.fp8_smoke_runs == [
+        SmokeRun("smoke-run-7", Decimal("0.93"), commit=RELEASE, passed=True)
+    ]
+    assert start.release_pass(RELEASE) is not None and start.smoke_micros == 930_000
+    assert res.numbers["fp8_smoke_passed_on_release"] == "smoke-run-7"
     assert res.numbers["plan"]["m4_to_date_usd"] == "0.9300"
-    assert res.numbers["plan"]["fp8_smoke_held_out"] is False
-    assert ctx.start.smoke_runs_left == 0  # the session's budget holds no smoke out
+    # One counted run may still start, for a new 70B release (§9 answer 21): its $1.25
+    # stays held out of the 70B's open cap, $35 - $0.93 - $1.25 = $32.82.
+    assert res.numbers["plan"]["fp8_smoke_held_out"] is True
+    assert res.numbers["plan"]["open_cap_usd"] == "32.8200"
+    assert ctx.start.smoke_runs_left == 1
 
 
 def test_c0_before_the_70b_records_a_retried_smoke(
@@ -473,8 +544,10 @@ def test_c0_before_the_70b_records_a_retried_smoke(
     """§3: a failed first run and a passed retry both count in M4-to-date."""
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke = ["smoke-run-7", "smoke-run-8"]
-    ctx.args.fp8_smoke_usd = [Decimal("1.19"), Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [
+        str(smoke_record(tmp_path, "smoke-run-7", passed=False, usd="1.19")),
+        str(smoke_record(tmp_path, "smoke-run-8")),
+    ]
     answer_manual(
         ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
     )
@@ -660,7 +733,7 @@ def test_the_70b_c0_refuses_without_a_passed_8b_and_m4s_start(
 ) -> None:
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path))]
     mutate(ctx, k)
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "FAIL" and any(why in n for n in res.notes), res.notes
@@ -722,7 +795,7 @@ def test_the_70b_c0_needs_a_balance_of_at_least_the_sessions_plan(
     ctx, k = make_ctx(tmp_path, phase="70b", start=start)
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
     FakeBilling(k, balance=balance)  # nothing billed since the baseline: settled
-    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path))]
     confirm = {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}
     answer_manual(ctx, k.clock, "c0", confirm, at=5)
     res = m4.run_item(ctx, "c0", m4.c0)
@@ -1085,7 +1158,7 @@ def test_the_70b_c0_refuses_an_8b_item_that_did_not_run(
     (never its stored `passed`): any NOT RUN refuses the 70B, C5b's included."""
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path))]
     eight_b_with(ctx.acceptance_dir / "m4-8b.json", cut, **status)
     answer_manual(ctx, k.clock, "c0", CONFIRM_70B, at=5)
     res = m4.run_item(ctx, "c0", m4.c0)
@@ -1124,7 +1197,7 @@ def test_the_70b_c0_needs_p11_live_and_the_smoke_passed(
 ) -> None:
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path))]
     answer_manual(ctx, k.clock, "c0", answer, at=5)
     res = m4.run_item(ctx, "c0", m4.c0)
     assert res.status == "FAIL" and any(why in n for n in res.notes), res.notes
@@ -1156,7 +1229,7 @@ def test_c0_takes_the_baseline_from_the_session_that_started_m4(
     C0 of the session that set `started_at` recorded (here the 8B's), at `started_at`."""
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = ["smoke-run-7"], [Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path))]
     answer_manual(
         ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
     )
@@ -1275,8 +1348,10 @@ def test_c0_records_a_refused_smoke_run_with_its_cost_but_not_as_one_of_two(
     # runs given, two counted, all three in M4-to-date.
     ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
     box_ready(tmp_path, ctx, k, "70b", monkeypatch)
-    ctx.args.fp8_smoke = ["smoke-run-5", "smoke-run-7"]
-    ctx.args.fp8_smoke_usd = [Decimal("1.19"), Decimal("0.93")]
+    ctx.args.fp8_smoke_record = [
+        str(smoke_record(tmp_path, "smoke-run-5", passed=False, usd="1.19")),
+        str(smoke_record(tmp_path, "smoke-run-7")),
+    ]
     ctx.args.fp8_smoke_refused = [str(refused_record(tmp_path))]
     answer_manual(
         ctx, k.clock, "c0", {**CONFIRM, "p11_reaper_live": True, "fp8_smoke_passed": True}, at=5
@@ -1304,7 +1379,7 @@ def test_c0_needs_a_counted_smoke_run_besides_refused_ones(
     ctx.args.fp8_smoke, ctx.args.fp8_smoke_usd = [], []
     ctx.args.fp8_smoke_refused = [str(refused_record(tmp_path))]
     res = m4.run_item(ctx, "c0", m4.c0)
-    assert res.status == "FAIL" and any("--fp8-smoke <run id>" in n for n in res.notes)
+    assert res.status == "FAIL" and any("--fp8-smoke-record" in n for n in res.notes)
 
 
 def test_a_refused_run_does_not_open_a_third_counted_run(
@@ -1494,7 +1569,7 @@ def test_a_refused_run_is_not_held_out_so_the_next_run_can_be_stopped() -> None:
 
 
 def test_after_a_failed_counted_run_one_cap_is_held_out() -> None:
-    failed = SmokeRun("smoke-run-1", Decimal("1.25"))
+    failed = SmokeRun("smoke-run-1", Decimal("1.25"), commit=RELEASE, passed=False)
     v = m4.smoke_room_verdict(
         [serving_row("32.50")], M4Start(started_at=T0), NOW, smoke_runs=[failed]
     )
@@ -1505,13 +1580,282 @@ def test_after_a_failed_counted_run_one_cap_is_held_out() -> None:
     assert not over.ok
 
 
-def test_no_smoke_run_after_two_counted_runs_or_a_pass() -> None:
-    runs = [SmokeRun("smoke-run-1", Decimal("1")), SmokeRun("smoke-run-2", Decimal("1"))]
-    two = m4.smoke_room_verdict([], M4Start(started_at=T0), NOW, smoke_runs=runs)
+def test_no_smoke_run_after_two_counted_runs() -> None:
+    runs = [
+        SmokeRun("smoke-run-1", Decimal("1"), commit=RELEASE, passed=False),
+        SmokeRun("smoke-run-2", Decimal("1"), commit=RELEASE, passed=False),
+    ]
+    two = m4.smoke_room_verdict([], M4Start(started_at=T0), NOW, smoke_runs=runs, release=B)
     assert not two.ok and "counted FP8 smoke runs have run" in two.to_json()["refused"]
-    passed = M4Start(started_at=T0, fp8_smoke_runs=runs[:1], fp8_smoke_passed=True)
-    done = m4.smoke_room_verdict([], passed, NOW)
-    assert not done.ok and "already passed" in done.to_json()["refused"]
+
+
+# --- §9 answer 21: one more counted run after a pass, only for a new 70B release -----------
+
+B = "b" * 40  # a later release than RELEASE (release A)
+
+
+def run_on(run_id: str, commit: str | None, passed: bool, usd: str = "0.93") -> SmokeRun:
+    return SmokeRun(run_id, Decimal(usd), commit=commit, passed=passed)
+
+
+def room(*runs: SmokeRun, release: str | None, spent: str = "10.00") -> m4.SmokeRoomVerdict:
+    return m4.smoke_room_verdict(
+        [serving_row(spent)], M4Start(started_at=T0), NOW, smoke_runs=list(runs), release=release
+    )
+
+
+def test_a_pass_on_a_release_allows_no_second_run_on_that_release() -> None:
+    v = room(run_on("s1", RELEASE, True), release=RELEASE)
+    assert not v.ok and "already passed on this release" in v.to_json()["refused"]
+
+
+def test_a_pass_on_a_then_one_run_for_release_b_then_none() -> None:
+    v = room(run_on("s1", RELEASE, True), release=B)
+    assert v.ok and v.smoke_runs_left == 1 and v.to_json()["held_out_usd"] == "1.2500"
+    # Run 2 on B is counted, passed or failed: no third run, on any release.
+    for passed in (True, False):
+        after = room(run_on("s1", RELEASE, True), run_on("s2", B, passed), release="c" * 40)
+        assert not after.ok and after.smoke_runs_left == 0
+        assert "counted FP8 smoke runs have run" in after.to_json()["refused"]
+
+
+def test_a_fail_then_a_pass_on_a_leaves_no_run_for_b() -> None:
+    v = room(run_on("s1", RELEASE, False), run_on("s2", RELEASE, True), release=B)
+    assert not v.ok and v.smoke_runs_left == 0
+
+
+def test_a_run_refused_before_its_engine_uses_no_run() -> None:
+    refused = SmokeRun("s0", Decimal("0.30"), ({"pod": "p1", "reason": "misplaced"},))
+    v = room(run_on("s1", RELEASE, True), refused, release=B)
+    assert v.ok and v.smoke_runs_left == 1
+
+
+@pytest.mark.parametrize("dirty", [True, None])
+def test_a_pass_with_no_recorded_commit_allows_no_second_run(tmp_path: Path, dirty: Any) -> None:
+    # The bench recorded a tree with changes (or did not know): the commit is not
+    # recorded, so a new release cannot be shown (the stricter reading).
+    run = m4.smoke_record_run(smoke_record(tmp_path, "s1", dirty=dirty))
+    assert run.passed is True and run.commit is None
+    v = room(run, release=B)
+    assert not v.ok and "no clean commit" in v.to_json()["refused"]
+    no_sha = m4.smoke_record_run(smoke_record(tmp_path, "s2", commit=None))
+    assert no_sha.commit is None and not room(no_sha, release=B).ok
+
+
+def test_a_run_given_without_its_record_allows_no_further_run() -> None:
+    # Given by id and cost alone (--fp8-smoke): whether it passed is not recorded.
+    v = room(SmokeRun("s1", Decimal("0.93")), release=B)
+    assert not v.ok and "--fp8-smoke-record" in v.to_json()["refused"]
+
+
+def test_the_old_passed_flag_alone_allows_no_further_run() -> None:
+    start = M4Start(
+        started_at=T0, fp8_smoke_runs=[run_on("s1", RELEASE, False)], fp8_smoke_passed=True
+    )
+    v = m4.smoke_room_verdict([], start, NOW, release=B)
+    assert not v.ok and "records a passed FP8 smoke run but no run" in v.to_json()["refused"]
+
+
+def test_a_pass_needs_the_box_release_to_be_known() -> None:
+    v = room(run_on("s1", RELEASE, True), release=None)
+    assert not v.ok and "is not known" in v.to_json()["refused"]
+
+
+def test_after_a_pass_on_an_old_release_the_open_cap_still_holds_one_smoke_cap() -> None:
+    # Run 1 passed on A at $0.93; one counted run may still start for B, so $1.25 stays
+    # held out: M4-to-date + $1.25 x 1 must be at most $35.
+    # $32.82 of serving + $0.93 = $33.75; + $1.25 = $35.00: the run on B may start.
+    edge = room(run_on("s1", RELEASE, True), release=B, spent="32.82")
+    assert edge.ok and edge.to_date_micros == 33_750_000 and edge.held_micros == 1_250_000
+    # One cent more: $33.76 + $1.25 = $35.01 > $35: stop and report.
+    over = room(run_on("s1", RELEASE, True), release=B, spent="32.83")
+    assert not over.ok and "35.01" in over.to_json()["refused"]
+    # The same $1.25 is held out of the 70B's own open cap on A: $35 - $33.75 - $1.25 = $0.
+    start = M4Start(started_at=T0, fp8_smoke_runs=[run_on("s1", RELEASE, True)])
+    assert start.smoke_runs_left == 1
+    assert m4.open_cap_micros(33_750_000, smoke_runs_left=start.smoke_runs_left) == 0
+
+
+def test_the_70b_c0_on_release_b_refuses_a_pass_made_on_release_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The box runs RELEASE; the only pass was made on another commit.
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path, commit=B))]
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL"
+    assert any("recorded as passed on this release" in n for n in res.notes), res.notes
+    assert any(f"passed on other commits: smoke-run-7 on {B[:12]}" in n for n in res.notes)
+    assert not ctx.report.manual  # refused before the operator is asked
+
+
+def test_the_70b_c0_refuses_a_failed_run_on_the_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke_record = [str(smoke_record(tmp_path, passed=False))]
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL"
+    assert any("recorded as passed on this release" in n for n in res.notes), res.notes
+
+
+# --- the pass rule read from the bench's record (§3 step 3) --------------------------------
+
+
+def test_a_passing_record_passes_and_carries_its_commit(tmp_path: Path) -> None:
+    run = m4.smoke_record_run(smoke_record(tmp_path))
+    assert (run.run_id, run.usd, run.commit, run.passed) == (
+        "smoke-run-7",
+        Decimal("0.93"),
+        RELEASE,
+        True,
+    )
+    assert run.counted and run.failed_checks == ()
+
+
+def _without(kind: str, cell: str) -> list[dict[str, Any]]:
+    return [e for e in PASS_EVENTS if not (e["kind"] == kind and e["cell"] == cell)]
+
+
+@pytest.mark.parametrize(
+    ("events", "status", "why"),
+    [
+        (_without("engine_started", "vllm"), None, "no engine_started event for vllm"),
+        (_without("engine_started", "vllm-fp8"), None, "no engine_started event for vllm-fp8"),
+        (_without("quality", "vllm"), None, "no quality event for vllm"),
+        (_without("quality", "vllm-fp8"), None, "no quality event for vllm-fp8"),
+        (_without("gate", "vllm-fp8"), None, "no gate event for vllm-fp8"),
+        (
+            [
+                *PASS_EVENTS[:4],
+                {**PASS_EVENTS[4], "reasons": ["divergence: not measured: capture failed"]},
+            ],
+            None,
+            "no measured divergence",
+        ),
+        (
+            [*PASS_EVENTS, {"kind": "divergence_failed", "cell": "vllm-fp8"}],
+            None,
+            "divergence_failed for vllm-fp8",
+        ),
+        (
+            [*PASS_EVENTS, {"kind": "quality_failed", "cell": "vllm"}],
+            None,
+            "quality_failed for vllm",
+        ),
+        (PASS_EVENTS, "aborted", "status is 'aborted'"),
+    ],
+)
+def test_a_record_that_misses_a_pass_check_is_a_failed_run(
+    tmp_path: Path, events: list[dict[str, Any]], status: str | None, why: str
+) -> None:
+    run = m4.smoke_record_run(smoke_record(tmp_path, events=events, status=status or "completed"))
+    assert run.passed is False and run.counted
+    assert any(why in c for c in run.failed_checks), run.failed_checks
+
+
+def test_a_run_record_whose_cost_is_not_known_complete_is_refused(tmp_path: Path) -> None:
+    path = smoke_record(tmp_path)
+    doc = json.loads(path.read_text())
+    doc["unknown_creates"] = ["loom-bench-abcd1234-1700000000-a1b2c3"]
+    path.write_text(json.dumps(doc))
+    with pytest.raises(m4.UsageError, match="whether RunPod made a pod is not known"):
+        m4.smoke_record_run(path)
+    doc["unknown_creates"] = []
+    doc["refused_pods"] = [{"pod": "p1", "stage": "create", "reason": "misplaced"}]
+    path.write_text(json.dumps(doc))
+    with pytest.raises(m4.UsageError, match="not terminated"):
+        m4.smoke_record_run(path)
+
+
+@pytest.mark.parametrize(
+    ("over", "why"),
+    [
+        ({"kind": "loom-bench/refused-before-engine/1"}, "not a bench"),
+        ({"experiment": "runpod-smoke-lab-terms"}, "not runpod-smoke-fp8"),
+        ({"experiment_id": ""}, "no experiment_id"),
+        ({"spent_usd": "n/a"}, "not a number"),
+    ],
+)
+def test_a_run_record_that_is_not_the_smokes_is_refused(
+    tmp_path: Path, over: dict[str, Any], why: str
+) -> None:
+    path = smoke_record(tmp_path)
+    path.write_text(json.dumps({**json.loads(path.read_text()), **over}))
+    with pytest.raises(m4.UsageError, match=why):
+        m4.smoke_record_run(path)
+
+
+def test_the_record_kinds_are_the_benchs() -> None:
+    from loom_bench import refused_pods, run_record
+
+    assert m4.REFUSED_RECORD_KIND == refused_pods.RECORD_KIND
+    assert m4.RUN_RECORD_KIND == run_record.RUN_RECORD_KIND
+    assert m4.UNKNOWN_CREATE_REASON == refused_pods.UNKNOWN_REASON
+
+
+def test_the_driver_reads_a_refused_record_the_bench_wrote(tmp_path: Path) -> None:
+    import uuid
+
+    from loom_bench.refused_pods import write_record
+
+    pod = {
+        "kind": "pod_refused",
+        "pod": "fakepod000009",
+        "stage": "create",
+        "reason": "misplaced",
+        "error": "placed outside data_center_ids; terminated",
+        "terminated": True,
+        "accrued_micros": 4_200,
+    }
+    exp_id = uuid.uuid4()
+    path = write_record(
+        tmp_path,
+        experiment_id=exp_id,
+        experiment="runpod-smoke-fp8",
+        git_sha=RELEASE,
+        status="failed",
+        reason="PodMisplaced",
+        spent_micros=4_200,
+        refused=[pod],
+    )
+    run = m4.refused_smoke_run(path)
+    assert run.run_id == str(exp_id) and run.usd == Decimal("0.0042") and not run.counted
+    # The same record with a create whose pod is not known: refused, for the owner.
+    unknown = {
+        "kind": "pod_create_unknown",
+        "pod": "loom-bench-abcd1234-1700000000-a1b2c3",
+        "stage": "create",
+        "reason": "create_unknown",
+        "error": "the create got no usable answer and the search found no pod",
+        "terminated": None,
+        "accrued_micros": 0,
+    }
+    path = write_record(
+        tmp_path,
+        experiment_id=exp_id,
+        experiment="runpod-smoke-fp8",
+        git_sha=RELEASE,
+        status="failed",
+        reason="RunpodApiError",
+        spent_micros=4_200,
+        refused=[pod, unknown],
+    )
+    with pytest.raises(m4.UsageError, match="whether RunPod made a pod is not known"):
+        m4.refused_smoke_run(path)
+
+
+def test_box_release_reads_release_json(tmp_path: Path) -> None:
+    args = m4.parser().parse_args(["plan", "--phase", "70b", "--before-fp8-smoke"])
+    args.release_json, args.release = None, None
+    assert m4.box_release(args, tmp_path) == (None, None)
+    (tmp_path / "release.json").write_text(json.dumps({"release": B}))
+    assert m4.box_release(args, tmp_path) == (B, None)
+    args.release = RELEASE
+    rel, why = m4.box_release(args, tmp_path)
+    assert rel == B and why is not None and "is not --release" in why
 
 
 def test_plan_takes_the_before_fp8_smoke_flag(tmp_path: Path) -> None:

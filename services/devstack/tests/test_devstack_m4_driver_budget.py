@@ -116,7 +116,9 @@ def test_open_cap_holds_out_a_smoke_cap_per_run_still_allowed() -> None:
     [
         ([], False, 2),
         ([SmokeRun("r1", Decimal("1.19"))], False, 1),
-        ([SmokeRun("r1", Decimal("0.93"))], True, 0),
+        # A pass no longer sets r to 0: one more counted run may start for a new 70B
+        # release (§9 answer 21), so its $1.25 is still held out.
+        ([SmokeRun("r1", Decimal("0.93"))], True, 1),
         ([SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.93"))], False, 0),
     ],
 )
@@ -174,7 +176,8 @@ def test_require_budget_refuses_and_records(tmp_path: Path) -> None:
 
 def test_the_ratio_price_70b_stops_near_the_spec_point(tmp_path: Path) -> None:
     """§3: with the 70B up at $8.42/h the rule stops the run at cap − 1200 s x $8.42/h
-    less the step: at $35 and the smoke recorded, about $32.19 M4-to-date for a 0 s step."""
+    less the step: at $35, the smoke recorded and one counted run still held out ($1.25,
+    §9 answer 21), about $30.94 M4-to-date for a 0 s step."""
     start = M4Start(
         started_at=T0 - 10 * HOUR,
         fp8_smoke_runs=[SmokeRun("r1", Decimal("0.93"))],
@@ -182,7 +185,7 @@ def test_the_ratio_price_70b_stops_near_the_spec_point(tmp_path: Path) -> None:
     )
     ctx, k = make_ctx(tmp_path, phase="70b", start=start)
     k.platform.add_row("pod70", model="llama-3.3-70b-instruct-fp8", price=PRICE_70B, ready=True)
-    ok_spend = 35_000_000 - 930_000 - 2_806_667  # exactly fits
+    ok_spend = 35_000_000 - 930_000 - 1_250_000 - 2_806_667  # exactly fits
     k.platform.rows.append(row("old", ok_spend, T0 - 10 * HOUR, T0 - 9 * HOUR))
     ctx.require_budget("edge", 0)
     k.platform.rows[-1] = row("old", ok_spend + 1, T0 - 10 * HOUR, T0 - 9 * HOUR)
@@ -211,7 +214,10 @@ def test_plan_fits_both_sessions_from_a_clean_start() -> None:
     # The 70B's box and a lease (9300 s) are above the reaper's tail (9000 s): 9300 s at
     # $8.42/h, $21.7517.
     assert v70.estimate_micros == usd_micros("21.751666666666")
-    assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 0
+    # One counted run is still allowed (for a new 70B release, §9 answer 21): its $1.25
+    # stays held out, so the open cap is $35 - $0.93 - $1.25 = $32.82.
+    assert v70.to_date_micros == 930_000 and v70.smoke_runs_left == 1
+    assert v70.open_cap_micros == 32_820_000
     # A retried smoke: both runs count in M4-to-date.
     retried = m4.plan_verdict(
         "70b",
@@ -246,7 +252,7 @@ def test_plan_refuses_with_exit_3_when_m4_to_date_is_high() -> None:
     ("phase", "full", "short", "edge_full", "edge_short"),
     [
         ("8b", "3.422", "2.90", "29.078", "29.60"),
-        ("70b", "21.751666666666", "21.05", "12.318333", "13.02"),
+        ("70b", "21.751666666666", "21.05", "11.068333", "11.77"),
     ],
 )
 def test_the_plan_is_the_box_or_the_reaper_tail(
@@ -256,8 +262,9 @@ def test_the_plan_is_the_box_or_the_reaper_tail(
     # boxes and a lease (8B 10620 s, 70B 9300 s; §9 Q10's longer C10) are above the tail
     # (9000 s), so a full session costs more than a short one, which counts the tail. The
     # open cap at the edge: the 8B's $32.50 less the estimate; before the 70B the smoke
-    # passed at $0.93, so r is 0 and the pods' edge is $35 - $0.93 - the estimate
-    # ($12.3183 for the full session, $13.02 for a short one).
+    # passed at $0.93 and one counted run is still allowed for a new release (§9 answer
+    # 21), so r is 1 and the pods' edge is $35 - $0.93 - $1.25 - the estimate ($11.0683
+    # for the full session, $11.77 for a short one).
     smoke = [SmokeRun("r1", Decimal("0.93"))] if phase == "70b" else []
     start = M4Start(started_at=T0 - 5 * HOUR)
     for items, tail, edge in (
@@ -321,18 +328,24 @@ def test_start_file_round_trip(tmp_path: Path) -> None:
     assert got.smoke_micros == 2_120_000
     doc = json.loads(path.read_text())
     assert doc["fp8_smoke"] == [
-        {"run_id": "run-1", "usd": "1.19"},
-        {"run_id": "run-2", "usd": "0.93"},
+        {"run_id": "run-1", "usd": "1.19", "commit": None, "passed": None},
+        {"run_id": "run-2", "usd": "0.93", "commit": None, "passed": None},
     ]
-    # The first layout (one run, an object) still loads.
-    path.write_text(json.dumps({"started_at": T0.isoformat(), "fp8_smoke": doc["fp8_smoke"][1]}))
+    # A recorded run keeps its commit, its pass and the checks it failed.
+    recorded = [
+        SmokeRun("run-3", Decimal("1.1"), commit="b" * 40, passed=False, failed_checks=("x",)),
+        SmokeRun("run-4", Decimal("0.9"), commit="c" * 40, passed=True),
+    ]
+    M4Start(started_at=T0, fp8_smoke_runs=recorded).save(path)
+    assert M4Start.load(path).fp8_smoke_runs == recorded
+    # The first layout (one run, an object, no commit or pass) still loads.
+    first = {"run_id": "run-2", "usd": "0.93"}
+    path.write_text(json.dumps({"started_at": T0.isoformat(), "fp8_smoke": first}))
     assert M4Start.load(path).fp8_smoke_runs == runs[1:]
 
 
 def test_with_runs_replaces_a_run_given_again() -> None:
     start = M4Start(started_at=T0, fp8_smoke_runs=[SmokeRun("r1", Decimal("1.19"))])
-    again = start.with_runs(
-        [SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.9"))], passed=True
-    )
+    again = start.with_runs([SmokeRun("r1", Decimal("1.19")), SmokeRun("r2", Decimal("0.9"))])
     assert [r.run_id for r in again.fp8_smoke_runs] == ["r1", "r2"] and again.smoke_runs_left == 0
     assert start.fp8_smoke_runs == [SmokeRun("r1", Decimal("1.19"))]  # a copy

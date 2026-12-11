@@ -104,7 +104,8 @@ AfterRefusedOpt = Annotated[
     typer.Option(
         "--after-refused-pod",
         help=(
-            "The id of a pod the last RunPod run refused before its engine started. "
+            "The id of a pod the last RunPod run refused before its engine started (for a "
+            "create whose pod is not known, the pod's name). "
             "Give it only after the owner was told of that refusal: the owner's rule of "
             "2026-12-11, 'record it with its cost and tell me before creating another'. "
             "Without it, the next RunPod run is refused (exit 3). Once per refused pod."
@@ -338,10 +339,17 @@ def render_goodput(results: list[ConfigResult]) -> None:
 
 def render_refused(outcome: Outcome) -> None:
     """Each pod refused before its engine started, with what the owner asked for."""
-    from loom_bench.refused_pods import REFUSED_EVENT, excluded_note
+    from loom_bench.refused_pods import REFUSED_EVENT, UNKNOWN_EVENT, UNKNOWN_NOTE, excluded_note
 
     lines = []
     for e in outcome.events:
+        if e.get("kind") == UNKNOWN_EVENT:
+            lines.append(
+                f"pod name {e.get('pod')}: {e.get('error')}; recorded as $0 ({UNKNOWN_NOTE})."
+                " Check RunPod's pod list for a pod of that name and RunPod's billing for its"
+                " charge"
+            )
+            continue
         if e.get("kind") != REFUSED_EVENT:
             continue
         accrued = e.get("accrued_micros")
@@ -358,7 +366,8 @@ def render_refused(outcome: Outcome) -> None:
     if lines:
         lines.append(
             "Tell the owner before another pod is created (the owner's rule of 2026-12-11); "
-            "the next RunPod run needs --after-refused-pod <pod id> after that."
+            "the next RunPod run needs --after-refused-pod <pod id> (for a create whose pod "
+            "is not known: <pod name>) after that."
         )
         console.print(
             Panel(

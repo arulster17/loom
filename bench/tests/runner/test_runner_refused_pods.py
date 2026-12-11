@@ -23,6 +23,8 @@ from sqlalchemy import select
 from loom_bench.experiment import load_experiment
 from loom_bench.providers.base import Host, HostRequest
 from loom_bench.providers.mock import MockProvider
+from loom_bench.providers.runpod import unknown_create_facts
+from loom_bench.providers.runpod_api import RunpodApiError
 from loom_bench.refused_pods import (
     RECORD_FILE,
     RECORD_KIND,
@@ -31,6 +33,7 @@ from loom_bench.refused_pods import (
     refused_pod_refusals,
     write_record,
 )
+from loom_bench.run_record import RUN_RECORD_FILE, RUN_RECORD_KIND
 from loom_bench.runner import plan_experiment, run_experiment
 from loom_bench.store.db import session_scope
 from loom_bench.store.models import BenchExperiment, BenchSpend
@@ -347,3 +350,83 @@ def test_the_record_lists_what_its_spend_leaves_out(tmp_path: Path) -> None:
     assert record(refusal("p1") | {"reason": "misplaced"})["spent_excludes"] == []
     doc = record(volume_refusal("p1"), refusal("p2") | {"reason": "misplaced"})
     assert doc["spent_excludes"] == ["persistent volume charge"]
+
+
+# --- a failed create whose pod is not known (pod_create_unknown) ----------------------------
+
+
+class UnknownCreate(Refusing):
+    """The mock, as the runpod provider records a create that answered 503 when the search
+    by name then failed or found no pod: whether RunPod made a pod is not known. The
+    event's facts come from the provider's own `unknown_create_facts`."""
+
+    def __init__(self, name: str = "loom-bench-abcd1234-1700000000-a1b2c3", **kw: Any) -> None:
+        super().__init__(name)
+        self.search_error = kw.get("search_error")
+
+    async def provision(self, req: HostRequest) -> Host:
+        error = RunpodApiError("POST", "/pods", 503, "service unavailable")
+        facts = unknown_create_facts(self.pod, error, lived_s=2.0, search_error=self.search_error)
+        self.pending.append({"kind": "pod_create_unknown", **facts})
+        raise error
+
+
+def test_an_unknown_create_is_held_and_recorded_until_it_is_named(ctx) -> None:
+    # The create got a 503 and the search found no pod: $0 in the spend with the note,
+    # both records list it, and the next RunPod plan is refused until it is named.
+    exp = load_experiment(RUNPOD_SMOKE_FP8)
+    ctx.provider = UnknownCreate()
+    name = ctx.provider.pod
+    outcome = asyncio.run(run_experiment(exp, ctx))
+    assert outcome.status.value == "failed" and outcome.spent_micros == 0
+    (row,) = spend_rows(ctx.db_url, outcome.experiment_id)
+    assert (row.resource_id, row.amount_micros) == (name, 0)
+    assert row.basis["note"] == "unknown pod: RunPod's billing is the record"
+    assert row.basis["accrued_with_host"] is False
+    assert row.basis["refused_before_engine"]["reason"] == "create_unknown"
+    run_dir = ctx.out_dir / str(outcome.experiment_id)
+    refused = json.loads((run_dir / RECORD_FILE).read_text())
+    assert refused["unknown_creates"] == [name]
+    (pod,) = refused["pods"]
+    assert (pod["pod"], pod["reason"], pod["terminated"]) == (name, "create_unknown", None)
+    record = json.loads((run_dir / RUN_RECORD_FILE).read_text())
+    assert record["kind"] == RUN_RECORD_KIND and record["unknown_creates"] == [name]
+    ctx.provider = None
+    _, plan = plan_experiment(exp, ctx)
+    assert not plan.ok  # `bench plan` exits 3
+    (why,) = [r for r in plan.refusals if name in r]
+    assert "not known" in why and f"--after-refused-pod {name}" in why
+    assert "pod list" in why and "RunPod's billing" in why
+    told = dataclasses.replace(ctx, after_refused_pods=frozenset({name}))
+    _, after = plan_experiment(exp, told)
+    assert after.ok, after.refusals
+
+
+def test_an_unknown_create_whose_search_failed_is_held_the_same_way(ctx) -> None:
+    exp = load_experiment(RUNPOD_SMOKE_FP8)
+    ctx.provider = UnknownCreate(search_error="RunpodApiError: GET /pods: 403 forbidden")
+    name = ctx.provider.pod
+    outcome = asyncio.run(run_experiment(exp, ctx))
+    (row,) = spend_rows(ctx.db_url, outcome.experiment_id)
+    assert row.amount_micros == 0
+    assert "403" in row.basis["refused_before_engine"]["search_error"]
+    ctx.provider = None
+    _, plan = plan_experiment(exp, ctx)
+    assert not plan.ok and any(f"--after-refused-pod {name}" in r for r in plan.refusals)
+
+
+# --- every run's own record (run-record.json) ----------------------------------------------
+
+
+def test_every_run_writes_its_record_with_its_commit(ctx) -> None:
+    outcome = asyncio.run(run_experiment(mock_experiment(), ctx))
+    doc = json.loads((ctx.out_dir / str(outcome.experiment_id) / RUN_RECORD_FILE).read_text())
+    assert doc["kind"] == RUN_RECORD_KIND
+    assert doc["experiment_id"] == str(outcome.experiment_id)
+    assert doc["status"] == outcome.status.value
+    assert doc["spent_micros"] == outcome.spent_micros and doc["spent_is_estimate"] is True
+    with session_scope(ctx.db_url) as s:
+        row = s.get(BenchExperiment, outcome.experiment_id)
+        assert doc["git_sha"] == row.git_sha
+    assert "git_dirty" in doc and doc["unknown_creates"] == []
+    assert doc["engine_started_cells"]  # the mock's engines started

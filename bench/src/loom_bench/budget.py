@@ -251,7 +251,9 @@ class BudgetGuard:
         own rows count it until its teardown: its row holds 0 and only records the
         refusal (`accrued_micros` None), so nothing is counted twice. A refusal for a
         persistent volume carries `excludes`: the row's amount leaves the volume's own
-        charge out, and the basis says so. Every row carries
+        charge out, and the basis says so. A create whose pod is not known (a
+        `pod_create_unknown` event, `accrued_micros` 0) gives a row of $0 whose basis
+        says "unknown pod: RunPod's billing is the record". Every row carries
         the refusal under `refused_before_engine`, which `bench plan` reads before the
         next RunPod pod is created. Caps are checked as after any accrual: a refusal can
         take the run to or past its cap the way any pod's accrual can."""
@@ -274,6 +276,9 @@ class BudgetGuard:
                     # What the estimate is known to leave out (a persistent volume's
                     # charge, which bills apart); None when nothing is known to be left out.
                     "excludes": refusal.get("excludes"),
+                    # A create whose pod is not known (`pod_create_unknown`): $0 here, and
+                    # the note says RunPod's billing is the record.
+                    "note": refusal.get("money_note"),
                     "refused_before_engine": dict(refusal),
                 },
             )
