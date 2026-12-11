@@ -63,8 +63,12 @@ quality:
   subset: phase0-strict
   baseline_variant: vllm-tp2
   limit: 4
+# TTL 65 -> 61 min on 2026-12-11, cap unchanged: the user's answer of that day, "Shorter
+# time limits (Recommended)". At the listed $8.78/h the worst case to a 65 min TTL was
+# $9.52, over the $9 cap; to 61 min it is $8.94 (`bench plan`). The planned pod time,
+# 50.6 min, is 0.830 of the TTL (it was 0.779).
 budget:
   max_spend: "$9"
-  ttl_minutes: 65
+  ttl_minutes: 61
   accrual_interval_s: 15
 seed: 0

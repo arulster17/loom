@@ -20,6 +20,10 @@
 # Budget: `bench plan` (eval time calibrated on stored passes) puts the pod at 1.27 h,
 # $10.20 at $8.0156/h; the 150-minute TTL leaves room for a slow 141 GB download, and the
 # worst case (the pod living to its TTL) is $20.04, under the $22 cap.
+# TTL 150 -> 149 min on 2026-12-11, cap unchanged: the user's answer of that day,
+# "Shorter time limits (Recommended)". At the listed $8.78/h (`bench plan`: $11.22) the
+# worst case to 150 min was $22.04, over the $22 cap; to 149 min it is $21.89. The
+# planned pod time, 76.3 min, is 0.512 of the TTL.
 # 9f0853d7's timings (BF16 healthy after 16.5 min, suites of 7.3 and 4.7 min, the FP8
 # restart 7 min) put the likely cost near 45 minutes, ~$6. H100 SXM Secure stock was
 # "Low" on 2026-10-08: check it and run with LOOM_RUNPOD_CAPACITY_WAIT_S=7200.
@@ -61,6 +65,6 @@ quality:
   baseline_variant: vllm-tp2
 budget:
   max_spend: "$22"
-  ttl_minutes: 150
+  ttl_minutes: 149
   accrual_interval_s: 15
 seed: 0

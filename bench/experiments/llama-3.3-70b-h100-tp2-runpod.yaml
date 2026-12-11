@@ -96,8 +96,12 @@ quality:
 # lab.md; the TTL holds it with margin and max_spend holds the worst case to TTL. H100 SXM
 # Secure stock was "Low" on 2026-10-08: check it and run with
 # LOOM_RUNPOD_CAPACITY_WAIT_S=7200.
+# TTL 330 -> 306 min on 2026-12-11, cap unchanged: the user's answer of that day,
+# "Shorter time limits (Recommended)". At the listed $8.78/h the worst case to a 330 min
+# TTL was $48.49, over the $45 cap; to 306 min it is $44.96 (`bench plan`). The planned
+# pod time, 268.3 min, is 0.877 of the TTL (it was 0.813), so a slow run is cut sooner.
 budget:
   max_spend: "$45"
-  ttl_minutes: 330
+  ttl_minutes: 306
   accrual_interval_s: 15
 seed: 0
