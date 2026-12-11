@@ -1,0 +1,62 @@
+# Draw 2 of 4 of the Lab-terms check of the 8B row: the same check as
+# qwen3-8b-lab-terms-runpod.yaml (draw 1), on its own fresh RunPod 1x L40S pod, run at
+# the same time as draw 1. The terms are draw 1's, byte for byte: model, variant,
+# workload, load value, window, repetitions, SLO block, seed and container disk, so
+# the same config hash as the Lab row. Draw 1's header gives them field by field.
+# Only these differ: the name, the description, the datacenter, max_spend and the
+# TTL. bench/tests/runner/test_lab_terms_draws.py fails if anything else drifts.
+#
+# Datacenter: US-TX-4, the datacenter of the 2026-12-10 session's pod, as draw 1.
+# Draws 1 and 2 run in US-TX-4, draws 3 and 4 in US-TX-3.
+#
+# Approval and money. The owner's typed message, read at about 2026-12-11 00:01 UTC, which
+# changes their item 2 of 2026-12-10: "Change to item 2: don't wait for the first result.
+# Run the extra draws at the same time as the first bench Lab-terms run, up to 4 pods in
+# total, at least two datacenters, same terms, same total cap of $6 from the bench budget.
+# Read each by the note's bands and bring me all the numbers together." The caps, all from
+# the bench budget: 2.00 (draw 1) + 1.00 (its smoke, runpod-smoke-lab-terms.yaml) +
+# 3 x 1.00 (draws 2, 3 and 4) = 6.00 USD, the owner's cap. With their "Go ahead with the
+# bench Lab-terms run under the cap I approved." of 2026-12-10, this message is the
+# owner's go for the four runs (CLAUDE.md, "Spending money: ask first"). The smoke runs
+# first, on the same commit with a clean tree.
+#
+# TTL. `bench plan` accrues the pod at 1.100959 USD/h (prices.yaml's 1.09 USD/h plus the
+# 80 GB container disk). At prices.yaml's rate, 54 min x 1.100959 USD/h = 0.9909 USD,
+# under the 1.00 USD cap even if the pod lives to its TTL; 55 min would be 1.0092 USD,
+# over it. RunPod's price can be higher: the provider accepts a pod whose API price is up
+# to 1.25 x prices.yaml (`max_price_ratio`) and accrues the higher of the two. At that
+# most (1.373459 USD/h with the disk), 54 min is 1.2361 USD, over this cap if the runner
+# dies and the pod lives to its TTL (a live runner's guard still stops at max_spend). So
+# the operator reads RunPod's price before the pods start and keeps the five pods' worst
+# case at their TTLs within the owner's 6.00 USD. The plan puts the pod
+# at 30.8 min (about 0.57 USD), so the TTL leaves 23 min beyond the plan. Draw 1's 90 min
+# leaves more: a host slow enough (a slow weight download) can run out of this TTL where
+# draw 1's would not. Such a draw has no result: "not measured", never a band. All of
+# these are planner estimates, not measurements.
+name: qwen3-8b-lab-terms-runpod-d2
+description: Draw 2 of 4 of the Lab-terms check. The Lab's 8B row (7a8237d0 bf16, chat-sharegpt at 2.213 req/s, 3 reps) on one fresh RunPod 1x L40S in US-TX-4, on the Lab's terms.
+model: qwen3-8b
+provider:
+  kind: runpod
+  container_disk_gb: 80
+  data_center_ids: [US-TX-4]
+variants:
+  - name: bf16
+workloads:
+  - profile: chat-sharegpt
+    load:
+      mode: open_loop
+      values: [2.213363839400643]
+      duration_s: 255
+      warmup_s: 45
+      drain_timeout_s: 60
+repetitions: 3
+slo:
+  ttft_ms: {p95: 1000}
+  tpot_ms: {p95: 50}
+  max_error_rate: 0.01
+budget:
+  max_spend: "$1.00"
+  ttl_minutes: 54
+  accrual_interval_s: 15
+seed: 0
