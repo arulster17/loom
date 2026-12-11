@@ -19,6 +19,8 @@ log follow), and on the operator's laptop for C3's other-IP probe (`--external`)
     loom-m4-acceptance c18-look --phase 8b|70b|teardown [--kind look|late]
         # C18's later console look; `--kind late`: the teardown's late re-read (§9 Q17)
     loom-m4-acceptance verdict                   # M4's verdict from the reports (no spend)
+    loom-m4-acceptance probe [--cap-usd 2.50] [--time-box-min 90] [--rep 2] [--skip-...]
+        # one 8B pod, a diagnostic run with no verdict (m4_probe; mode m4-8b only)
     loom-m4-acceptance --external --c3-prepare --c3-dir <dir>
     loom-m4-acceptance --external --c3-dir <dir> --pod <ip>:<port> --server-name <pod id> \\
         --client-cert <base64>
@@ -65,6 +67,7 @@ import contextlib
 import datetime as dt
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -2029,6 +2032,37 @@ def _c18_look(args: argparse.Namespace, clock: Any) -> int:
     return code
 
 
+def cmd_probe(args: argparse.Namespace) -> int:
+    """`probe`: `m4_probe.cmd_probe` (imported here: it imports this module)."""
+    from loom_devstack import m4_probe
+
+    return m4_probe.cmd_probe(args)
+
+
+def _probe_cap(value: str) -> Decimal:
+    from loom_devstack.m4_probe import PROBE_CAP_USD
+
+    try:
+        d = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a dollar amount") from None
+    if not d.is_finite() or d <= 0 or d > PROBE_CAP_USD:
+        raise argparse.ArgumentTypeError(
+            f"{value}: outside (0, {PROBE_CAP_USD}] (the owner's cap for the probe)"
+        )
+    return d
+
+
+def _minutes(value: str) -> float:
+    try:
+        f = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number of minutes") from None
+    if not math.isfinite(f) or f <= 0:
+        raise argparse.ArgumentTypeError(f"{value}: not a positive number of minutes")
+    return f
+
+
 def _global_ip(value: str) -> str:
     try:
         ip = ipaddress.ip_address(value)
@@ -2181,6 +2215,29 @@ def parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     _box_options(vd)
+    pr = sub.add_parser(
+        "probe",
+        help="one 8B pod, a diagnostic run with no verdict (m4_probe; serving mode m4-8b only)",
+        allow_abbrev=False,
+    )
+    pr.add_argument(
+        "--cap-usd",
+        type=_probe_cap,
+        default=Decimal("2.50"),
+        help="the probe's own cap, at most 2.50 (the owner's, 2026-12-10); default 2.50",
+    )
+    pr.add_argument(
+        "--time-box-min",
+        type=_minutes,
+        default=90.0,
+        help="the time box from the first create, minutes (default 90)",
+    )
+    pr.add_argument("--rep", type=int, default=2, help="the 8B set's repetition (default 2)")
+    pr.add_argument("--skip-gateway-rep", action="store_true", help="skip (a)")
+    pr.add_argument("--skip-sweep", action="store_true", help="skip (b), the mixed sweep")
+    pr.add_argument("--skip-sampler-ab", action="store_true", help="skip (c), the sampler A/B")
+    pr.add_argument("--skip-pod-logs", action="store_true", help="skip (d), the pod-log copy")
+    _box_options(pr)
     return p
 
 
@@ -2197,6 +2254,37 @@ def external_parser() -> argparse.ArgumentParser:
     p.add_argument("--server-name", help="the pod id")
     p.add_argument("--client-cert", help="the certificate the box run printed (base64)")
     return p
+
+
+PROBE_REPORT = re.compile(r"^m4-probe-\d{8}T\d{6}Z\.json$")
+
+
+def probe_usage(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """`probe`'s usage errors (exit 2): what a paid run needs (`--elastic-ip`, `--domain`,
+    at most 300 s for a MANUAL step, the public URL), no `--only`, and a report named
+    `m4-probe-<UTC>.json` (never a session's or the verdict's report)."""
+    if args.only:
+        p.error("probe takes no --only: skip its steps with --skip-*")
+    if not args.elastic_ip:
+        p.error("probe needs --elastic-ip (or LOOM_ELASTIC_IP): its preflight checks [<EIP>/32]")
+    try:
+        _global_ip(args.elastic_ip)
+    except argparse.ArgumentTypeError as e:
+        p.error(f"--elastic-ip: {e}")
+    if not args.domain:
+        p.error("--domain (or LOOM_DOMAIN) is required")
+    if args.gateway_url:
+        p.error("--gateway-url is for a local rehearsal: the probe goes through the site")
+    if not 0 < args.manual_timeout_s <= MANUAL_TIMEOUT_S:
+        p.error(
+            f"--manual-timeout-s {args.manual_timeout_s:g}: a paid run waits at most"
+            f" {MANUAL_TIMEOUT_S:.0f} s"
+        )
+    if args.json and not PROBE_REPORT.match(Path(args.json).name):
+        p.error(
+            f"--json {args.json}: the probe writes only m4-probe-<UTC>.json, never a session's"
+            " or the verdict's report"
+        )
 
 
 def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
@@ -2222,6 +2310,9 @@ def main(argv: list[str] | None = None, table: ItemTable | None = None) -> None:
         sys.exit(cmd_verdict(args))
     if args.command == "c18-look":
         sys.exit(cmd_c18_look(args))
+    if args.command == "probe":
+        probe_usage(p, args)
+        sys.exit(cmd_probe(args))
     phase = "rehearse" if args.command == "rehearse" else args.phase
     try:
         selected = select_items(phase, args.only)

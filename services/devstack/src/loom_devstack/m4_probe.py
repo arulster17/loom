@@ -1,0 +1,1420 @@
+"""`loom-m4-acceptance probe`: one 8B pod for a diagnostic run, with no verdict.
+
+Why it exists. The paid 8B session of 2026-12-10 on release a0f7154 failed C10. That
+FAIL stands, and nothing here changes it. The owner's answer of 2026-12-10 (about
+23:34Z, in the question form) chose "Both runs (Recommended)". Its text says: "Bench run
+first (about $1-1.50 with its smoke, cap $3, bench budget), then the probe pod (about
+$1.10, cap $2.50, inside M4's $48)". The probe option's text adds: "Proves the freeze fix
+and measures the pod sampler's cost. Reverses your 2026-12-09 choice of no separate
+diagnostic pod; its numbers are never a verdict." The design is W2 of the scope study
+(a new subcommand, allowed in serving mode m4-8b only, reusing the driver's session
+context with its caps, stop rules, time box and exit-path stop, C7's wake, C10's
+repetition runner and the pod-log copy).
+
+    loom-m4-acceptance probe [--cap-usd 2.50] [--time-box-min 90] [--rep 2]
+        [--skip-gateway-rep] [--skip-sweep] [--skip-sampler-ab] [--skip-pod-logs]
+
+On the box it runs only through `loom-deploy acceptance --driver m4 -- probe ...`, which
+refuses it in any serving mode but m4-8b and names its report `m4-probe-<UTC>.json`.
+
+What it does, in order:
+
+1. Preflight (before any pod), the checks a paid run's C0 makes, for the 8B: the release
+   and serving mode (m4-8b), the poolmgr container's prerequisites, the serving file, the
+   gateway's metrics, the request set and the Lab files, the lease writer, no live pod
+   row, no hold, no other org's key, RunPod listing no pod, and this release's rehearsal
+   (`m4_acceptance.check_rehearsal`, as `run` does). Then the money (below). Then the
+   operator's MANUAL confirmation (`manual/probe-c0.json`, as C0's: the prompt says this
+   is a diagnostic probe and names its cap). Then the serving balance, read and settled
+   by the driver itself (`m4_c18.c0_balance`) against M4's baseline.
+2. C7's wake (`m4_acceptance.wake_and_wait`, with every stop rule of `SessionCtx`). The
+   pod's stages are recorded, with the seconds of each.
+3. Both paths' C10 preflight (`m4_items_load.c10_preflight`), once.
+4. (a) One C10-shaped gateway repetition (`m4_items_load.gateway_rep`) of one fixed
+   repetition of the 8B set (`--rep`, default 2), with the trickle running.
+5. (b) A mixed-batch sweep through the gateway: at each batch size of `SWEEP_SIZES` (1 to
+   80) that many requests at once, greedy, default-sampled, seeded and logprobs requests
+   mixed. Numbers only.
+6. (c) The pod sampler's on/off comparison on the direct path: `SAMPLER_ORDER` (on, off,
+   off, on, off, on, on, off), 8 direct repetitions of the same fixed repetition (the
+   same seed every time; `direct_rep` gives each a fresh cache_salt) at C10's rate and
+   window. Before each repetition the sampler is paused (SIGUSR1) or resumed (SIGUSR2)
+   over the manager's SSH, and its state is read back; after it, the state is read again.
+   Pairs are (0,1), (2,3), (4,5), (6,7); each holds one "on" and one "off".
+7. (d) The pod-log copy (`m4_items_pod.snapshot_pod_logs`, label `probe`), with the
+   compile guard's and the warm-up's files, and the reader `m4_probe_read` in the poolmgr
+   container: the pod fix's own `compiles_after` counts after ready, the plugin's lines,
+   the warm-up's results and the sampler's host facts.
+
+Each of steps 3-7 can be skipped by its flag; by default all run. A step that raises is
+recorded (its `error`) and the probe goes on; a stop (`SessionStop`) ends it.
+
+Money. Three bounds, all checked before the first create:
+- M4's own rule, unchanged: the driver's $35 cap (`M4_CAP_USD`) and M4's open cap
+  ($35 - M4 to date - $1.25 x the FP8 smoke runs still allowed). The probe's plan is
+  priced as `plan` prices a session: the 8B's price ceiling ($1.16/h) x max(time box +
+  lease_ttl_s, the reaper's tail of 2.5 h). `ctx.require_budget` runs before every step,
+  as in a session. The serving guard (`monthly_cap_usd` 32.5) is the manager's and is
+  untouched.
+- The probe's own cap (`--cap-usd`, default and highest $2.50: `PROBE_CAP_USD`). Who needs
+  it: the owner, who approved the probe at that cap. Where it comes from: the owner's
+  answer above ("cap $2.50, inside M4's $48"). It is never above M4's open cap. The plan
+  (the price ceiling x (time box + lease_ttl_s)) must fit it, and before every step the
+  pod spend since the probe started plus the step's need (live pods x (the step's planned
+  seconds + lease_ttl_s), a create at the price ceiling) must fit it too. The reaper's
+  tail (a lost manager) is not in the probe's own cap: it is M4's rule above, and the
+  owner's recorded answer of 2026-12-04 accepts that overrun up to the serving account's
+  $50 balance.
+- The pod's spend lands in `serving_pods`, as a session's does, so M4 to date (and every
+  later C0 and C18) counts it.
+
+The time box (`--time-box-min`, default 90 min, `PROBE_TIME_BOX_S`) runs from the first
+create, as a session's does (`SessionCtx.time_box_s`). Who needs it: the cap arithmetic
+above. Where it comes from: the scope study's W2 ("Worst case about 2.0 USD with a 90 min
+time box plus the 20 min lease tail"), copied. Every exit path (the end, an error, a
+stop rule, SIGINT, SIGTERM, SIGHUP) stops the model and waits for no live pod, with the
+same 630 s fallback terminate as a session (`SessionCtx.stop_and_wait`).
+
+The report, `m4-probe-<UTC>.json`, holds numbers and facts only. Its first field says it
+is diagnostic only. It never holds an item status or a verdict word (`neutral` rewrites
+any that an error text brings in), never reads or writes `m4-8b.json` (or any other
+session or verdict report), and never writes `m4-start.json`. It reads `m4-start.json`
+(M4's start and balance baseline, for the money rules above) and `m4-rehearse.json` (the
+rehearsal check `run` makes), both read-only. It also writes the repetitions'
+per-request client rows as `c10/c10-probe-<UTC>.json.gz` (`m4_items_load.write_records`,
+no prompt, key or token).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import datetime as dt
+import json
+import math
+import re
+import statistics
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from loom_devstack import m4_acceptance as drv
+from loom_devstack import m4_c10_judge as judge
+from loom_devstack import m4_c18
+from loom_devstack import m4_items_load as load
+from loom_devstack import m4_items_pod as pod
+from loom_devstack.acceptance import AcceptanceError, ItemResult, say
+from loom_devstack.m4_requests import RequestSetError, load_set
+from loom_devstack.m4_session import (
+    FALLBACK_SETTLE_S,
+    M4_CAP_USD,
+    PRICE_CEILING_USD_PER_H,
+    REAPER_TAIL_S,
+    SERVING_BALANCE_MAX_USD,
+    SIGNAL_SETTLE_S,
+    NotRun,
+    PodRow,
+    SessionCtx,
+    SessionStop,
+    billed_micros,
+    m4_to_date_micros,
+    open_cap_micros,
+    redact,
+    usd,
+    usd_micros,
+)
+
+# ---------------------------------------------------------------------------- constants
+
+PROBE_PHASE = "probe"
+PROBE_SET = "8b"  # the 8B's serving file, request set and checks
+DRIVER = "loom-m4-acceptance probe"  # never "loom-m4-acceptance": no session report reader
+REPORT_FORMAT = "loom-m4-probe/1"
+REPORT_NAME = drv.PROBE_REPORT  # m4-probe-<UTC>.json (deploy.M4Args.report)
+DIAGNOSTIC_ONLY = (
+    "Diagnostic only. This is loom-m4-acceptance probe: one 8B pod measured for the owner's"
+    " questions after the C10 result of 2026-12-10. Its numbers are never a verdict on any"
+    " M4 item, never an item's evidence, and change no report, record, limit or rule."
+)
+# The owner's answer of 2026-12-10 (about 23:34Z): "cap $2.50, inside M4's $48". The
+# probe's default and highest cap; a higher one needs a new answer from the owner.
+PROBE_CAP_USD = Decimal("2.50")
+# 90 min: the scope study's W2 ("a 90 min time box"), copied. With the 8B's price ceiling
+# and lease_ttl_s 1200 it prices at $2.1267, inside the cap (test_devstack_m4_probe.py).
+PROBE_TIME_BOX_S = 5400.0
+PROBE_REP = load.REHEARSAL_REP  # the 8B set's rep 2, the one the rehearsal sends
+# The sampler comparison's order (the scope study's: "4 pairs, ordered on-off-off-on, then
+# off-on-on-off: 8 reps"). Pairs are consecutive: (0,1), (2,3), (4,5), (6,7).
+SAMPLER_ORDER: tuple[str, ...] = ("on", "off", "off", "on", "off", "on", "on", "off")
+# The mixed-batch sweep's batch sizes: the pod fix's compile-probe sizes (PLAN.md §2.2 P,
+# design 2's list, which straddles every split-kernel edge at 142 SMs), copied.
+SWEEP_SIZES: tuple[int, ...] = (1, 2, 3, 4, 5, 8, 9, 16, 17, 18, 32, 35, 36, 48, 64, 65, 80)
+SWEEP_KINDS: tuple[str, ...] = ("greedy", "default", "seeded", "logprobs")
+SWEEP_MAX_TOKENS = 16
+SWEEP_SEED_BASE = 1234
+SWEEP_TOP_LOGPROBS: tuple[int, ...] = (1, 5, 20)  # vLLM's default max_logprobs is 20
+SWEEP_TIMEOUT_S = 120.0
+SWEEP_PROMPT = "Count from one to forty in words, one number per line."
+# vLLM's own histograms the probe reads at each window's edges (names as the 2026-12-10
+# pod listed them in its sampler's `vllm_names`).
+ENGINE_METRICS: dict[str, str] = {
+    "ttft": "vllm:time_to_first_token_seconds",
+    "e2e": "vllm:e2e_request_latency_seconds",
+    "prefill": "vllm:request_prefill_time_seconds",
+    "queue": "vllm:request_queue_time_seconds",
+    "tpot": "vllm:request_time_per_output_token_seconds",
+    "itl": "vllm:inter_token_latency_seconds",
+}
+
+# Planned seconds per step (the budget rules' `planned_s`), from the session's own numbers.
+REP_PLANNED_S = load.LAB_WINDOW[PROBE_SET][0] + load.LAB_WINDOW[PROBE_SET][2]  # 255 + 60
+WAKE_PLANNED_S = 420.0  # the 8B's C7 step (m4_acceptance.STEPS["8b"])
+PATHS_PREFLIGHT_S = 120.0  # both paths' 3 streams, the log join (an estimate)
+SWEEP_PLANNED_S = 300.0  # 443 requests of 16 tokens in 17 batches (an estimate)
+SWITCH_PLANNED_S = 30.0  # two SSH calls per repetition, 15 s each at most (SWITCH_WAIT_S)
+POD_LOGS_PLANNED_S = pod.POD_LOGS_TIMEOUT_S + pod.POD_LOGS_EXEC_EXTRA_S + 60.0
+SWITCH_WAIT_S = 15.0
+SWITCH_SSH_TIMEOUT_S = 60.0
+READ_TIMEOUT_S = 300.0
+
+# Words a report never holds (`neutral`): the item statuses and verdict words.
+VERDICT_WORDS = re.compile(
+    r"(?i)(?<![a-z])(pass(?:ed|es|ing)?|fail(?:ed|s|ing|ures?)?|verdicts?)(?![a-z])"
+)
+
+
+class ProbeRefused(AcceptanceError):
+    """The probe does not start: no pod is created."""
+
+
+# ---------------------------------------------------------------------------- the plan
+
+
+@dataclass(frozen=True)
+class ProbeStep:
+    name: str
+    planned_s: float
+    creates: bool = False
+
+
+@dataclass(frozen=True)
+class ProbePlan:
+    cap_micros: int = usd_micros(PROBE_CAP_USD)
+    time_box_s: float = PROBE_TIME_BOX_S
+    rep: int = PROBE_REP
+    gateway_rep: bool = True
+    sweep: bool = True
+    sampler_ab: bool = True
+    pod_logs: bool = True
+
+    def steps(self) -> list[ProbeStep]:
+        out = [ProbeStep("wake", WAKE_PLANNED_S, creates=True)]
+        if self.gateway_rep or self.sampler_ab:
+            out.append(ProbeStep("paths_preflight", PATHS_PREFLIGHT_S))
+        if self.gateway_rep:
+            out.append(ProbeStep("gateway_rep", REP_PLANNED_S + load.C10_REP_OVERHEAD_S))
+        if self.sweep:
+            out.append(ProbeStep("sweep", SWEEP_PLANNED_S))
+        if self.sampler_ab:
+            each = REP_PLANNED_S + load.C10_REP_OVERHEAD_S + load.DIRECT_START_LEAD_S
+            out.append(ProbeStep("sampler_ab", len(SAMPLER_ORDER) * (each + SWITCH_PLANNED_S)))
+        if self.pod_logs:
+            out.append(ProbeStep("pod_logs", POD_LOGS_PLANNED_S))
+        return out
+
+    @property
+    def planned_s(self) -> float:
+        return sum(s.planned_s for s in self.steps())
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "cap_usd": usd(self.cap_micros),
+            "time_box_s": self.time_box_s,
+            "rep": self.rep,
+            "steps": [
+                {"step": s.name, "planned_s": s.planned_s, "creates": s.creates}
+                for s in self.steps()
+            ],
+            "planned_s": self.planned_s,
+            "sampler_order": list(SAMPLER_ORDER),
+            "sweep_sizes": list(SWEEP_SIZES),
+        }
+
+
+def plan_of(args: argparse.Namespace) -> ProbePlan:
+    return ProbePlan(
+        cap_micros=usd_micros(args.cap_usd),
+        time_box_s=float(args.time_box_min) * 60.0,
+        rep=int(args.rep),
+        gateway_rep=not args.skip_gateway_rep,
+        sweep=not args.skip_sweep,
+        sampler_ab=not args.skip_sampler_ab,
+        pod_logs=not args.skip_pod_logs,
+    )
+
+
+# ---------------------------------------------------------------------------- money
+
+
+def _price_micros() -> int:
+    return usd_micros(PRICE_CEILING_USD_PER_H[PROBE_PHASE])
+
+
+def _ceil(value: Decimal) -> int:
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
+
+
+def probe_estimate_micros(time_box_s: float, lease_ttl_s: float) -> int:
+    """The probe's own worst case: the price ceiling for the time box and a lease."""
+    return _ceil(Decimal(_price_micros()) * Decimal(str(time_box_s + lease_ttl_s)) / 3600)
+
+
+def m4_estimate_micros(time_box_s: float, lease_ttl_s: float) -> int:
+    """The probe priced as `m4_acceptance.plan_verdict` prices a session: the time box and
+    a lease, but at least the reaper's tail (a manager lost before the container starts)."""
+    seconds = max(time_box_s + lease_ttl_s, REAPER_TAIL_S)
+    return _ceil(Decimal(_price_micros()) * Decimal(str(seconds)) / 3600)
+
+
+def money_check(
+    plan: ProbePlan,
+    rows: Sequence[PodRow],
+    start: Any,
+    now: dt.datetime,
+    lease_ttl_s: float,
+) -> tuple[dict[str, Any], list[str]]:
+    """The probe's money before any pod (module docstring, "Money"). Returns the record
+    and the problems (any problem refuses the probe)."""
+    problems: list[str] = []
+    to_date = m4_to_date_micros(
+        list(rows), started_at=start.started_at, smoke_micros=start.smoke_micros, now=now
+    )
+    left = start.smoke_runs_left
+    open_cap = open_cap_micros(to_date, smoke_runs_left=left)
+    probe_est = probe_estimate_micros(plan.time_box_s, lease_ttl_s)
+    m4_est = m4_estimate_micros(plan.time_box_s, lease_ttl_s)
+    if start.started_at is None:
+        problems.append(
+            "m4-start.json records no M4 start: M4 to date cannot be counted (the probe never"
+            " writes m4-start.json)"
+        )
+    if plan.cap_micros <= 0 or plan.cap_micros > usd_micros(PROBE_CAP_USD):
+        problems.append(
+            f"the probe's cap ${usd(plan.cap_micros)} is not in (0, ${PROBE_CAP_USD}] (the"
+            " owner's cap for the probe)"
+        )
+    if plan.cap_micros > open_cap:
+        problems.append(f"the probe's cap ${usd(plan.cap_micros)} > M4's open cap ${usd(open_cap)}")
+    if m4_est > open_cap:
+        problems.append(
+            f"the probe priced by M4's rule ${usd(m4_est)} > M4's open cap ${usd(open_cap)}"
+        )
+    if probe_est > plan.cap_micros:
+        problems.append(
+            f"the time box and a lease at the price ceiling, ${usd(probe_est)}, > the probe's"
+            f" cap ${usd(plan.cap_micros)}: a shorter --time-box-min"
+        )
+    if plan.planned_s > plan.time_box_s:
+        problems.append(
+            f"the steps' planned {plan.planned_s:.0f} s > the time box {plan.time_box_s:.0f} s:"
+            " skip a step or a longer --time-box-min"
+        )
+    record = {
+        "price_ceiling_usd_per_h": str(PRICE_CEILING_USD_PER_H[PROBE_PHASE]),
+        "lease_ttl_s": lease_ttl_s,
+        "m4_cap_usd": str(M4_CAP_USD),
+        "m4_to_date_usd": usd(to_date),
+        "fp8_smoke_runs_left": left,
+        "m4_open_cap_usd": usd(open_cap),
+        "m4_rule_estimate_usd": usd(m4_est),
+        "probe_cap_usd": usd(plan.cap_micros),
+        "probe_estimate_usd": usd(probe_est),
+        "planned_s": plan.planned_s,
+        "time_box_s": plan.time_box_s,
+        "problems": list(problems),
+    }
+    return record, problems
+
+
+def probe_spent_micros(rows: Sequence[PodRow], since: dt.datetime, now: dt.datetime) -> int:
+    """`serving_pods`' accrual since the probe started (the manager's price x seconds, not
+    RunPod's bill)."""
+    return sum(billed_micros(r, since=since, now=now) for r in rows)
+
+
+def probe_need_micros(rows: Sequence[PodRow], step: ProbeStep, lease_ttl_s: float) -> int:
+    """A step's need under the probe's own cap: every live pod for the step's planned
+    seconds and a lease, and a pod it creates at the price ceiling for as long."""
+    hours = Decimal(str(step.planned_s + lease_ttl_s)) / 3600
+    total = sum((Decimal(r.cost_per_hr_micros or 0) * hours for r in rows if r.live), Decimal(0))
+    if step.creates:
+        total += Decimal(_price_micros()) * hours
+    return _ceil(total)
+
+
+def require_probe_budget(
+    ctx: SessionCtx, plan: ProbePlan, step: ProbeStep, since: dt.datetime, log: list[Any]
+) -> None:
+    """Before each step, after M4's own rule (`ctx.require_budget`): the probe's spend so
+    far plus the step's need within the probe's cap, else `SessionStop('budget')`."""
+    rows = ctx.rows()
+    spent = probe_spent_micros(rows, since, ctx.clock.now())
+    need = probe_need_micros(rows, step, ctx.timing.lease_ttl_s)
+    ok = spent + need <= plan.cap_micros
+    log.append(
+        {
+            "step": step.name,
+            "ok": ok,
+            "spent_usd": usd(spent),
+            "need_usd": usd(need),
+            "probe_cap_usd": usd(plan.cap_micros),
+        }
+    )
+    if not ok:
+        raise SessionStop(
+            "budget",
+            f"probe {step.name}: spent ${usd(spent)} + need ${usd(need)} > the probe's cap"
+            f" ${usd(plan.cap_micros)}",
+        )
+
+
+# ---------------------------------------------------------------------------- preflight
+
+
+def probe_confirmation(ctx: SessionCtx, plan: ProbePlan, m4_est: int) -> dict[str, Any]:
+    """The operator's MANUAL confirmation before the wake (`manual/probe-c0.json`), as a
+    paid run's C0: the probe's cap and the serving account's three settings. Refused on a
+    timeout or a wrong answer (no pod is created)."""
+    need = ["probe_cap_usd", "auto_pay_off", "auto_reload_off", "no_top_up"]
+    cap = usd(plan.cap_micros)
+    prompt = (
+        f"a DIAGNOSTIC PROBE, not an acceptance session: one {ctx.model} pod on this release;"
+        " its numbers are never an item's evidence. Its own cap is"
+        f" ${cap} (the owner's answer of 2026-12-10: cap $2.50, inside M4's $48); M4's"
+        f" ${M4_CAP_USD} driver cap and the serving guard still apply. Confirm"
+        f" {', '.join(need)}: probe_cap_usd is this probe's cap (answer {cap}); the RunPod"
+        " serving account has auto-pay and auto-reload off and no top-up since its"
+        f" ${SERVING_BALANCE_MAX_USD} funding of 2026-12-04 (P5). The driver then reads the"
+        f" balance itself (it must settle, be at most ${SERVING_BALANCE_MAX_USD} and at least"
+        f" ${usd(m4_est)})"
+    )
+    try:
+        answer = ctx.manual("c0", prompt)
+    except NotRun as e:
+        raise ProbeRefused(f"probe refused: {e}") from None
+    missing = [k for k in need if k not in answer]
+    if missing:
+        raise ProbeRefused(f"probe refused: the confirmation lacks {missing}")
+    try:
+        given = Decimal(str(answer["probe_cap_usd"]))
+    except InvalidOperation:
+        raise ProbeRefused("probe refused: probe_cap_usd must be a number") from None
+    if not given.is_finite() or usd_micros(given) != plan.cap_micros:
+        raise ProbeRefused(
+            f"probe refused: probe_cap_usd is {answer['probe_cap_usd']!r}, not this probe's"
+            f" cap {cap}"
+        )
+    flags = [k for k in need if k != "probe_cap_usd" and answer[k] is not True]
+    if flags:
+        raise ProbeRefused(f"probe refused: not confirmed: {flags}")
+    return answer
+
+
+def probe_preflight(ctx: SessionCtx, plan: ProbePlan, report: dict[str, Any]) -> None:
+    """Every check a paid 8B run's C0 makes before its create (module docstring), then the
+    money, the operator's confirmation and the settled balance. Raises `ProbeRefused`."""
+    args = ctx.args
+    now = ctx.clock.now()
+    problems: list[str] = []
+    record: dict[str, Any] = {}
+    report["preflight"] = record
+    release_doc = drv.read_json(Path(args.release_json or ctx.acceptance_dir / "release.json"))
+    problems += drv.check_release(release_doc, args.release, PROBE_SET)
+    ctx.report.release = (release_doc or {}).get("release") or args.release
+    report["release"] = ctx.report.release
+    flags = json.loads(ctx.poolmgr.module("m4_pod_ops", "preflight"))
+    problems += drv.check_poolmgr_env(flags, PROBE_SET)
+    rows = ctx.rows()
+    if ctx.serving is not None:
+        problems += drv.check_serving(
+            ctx.serving,
+            PROBE_SET,
+            elastic_ip=args.elastic_ip,
+            earlier_months_micros=drv.earlier_months_micros(rows, ctx.start, now),
+        )
+    else:
+        problems.append("the serving file could not be read from the poolmgr container")
+    try:
+        problems += drv.check_gateway_metrics(drv.fetch_text(args.gateway_metrics))
+    except Exception as e:
+        problems.append(f"gateway metrics: {type(e).__name__}: {e}"[:300])
+    problems += drv.check_lab_files(Path(args.lab_root))
+    problems += drv.check_request_sets(Path(args.requests_dir), PROBE_SET, ctx.report.release)
+    problems += load.check_load_inputs(Path(args.requests_dir), PROBE_SET, load.lab_roots(args))
+    try:
+        reps = [r.rep for r in load_set(Path(args.requests_dir), PROBE_SET).reps]
+        if plan.rep not in reps:
+            problems.append(f"the request set has no repetition {plan.rep} (it has {reps})")
+    except (RequestSetError, OSError, ValueError, KeyError) as e:
+        problems.append(f"request set {PROBE_SET}: {type(e).__name__}"[:300])
+    try:
+        lease = json.loads(ctx.poolmgr.module("m4_pod_ops", "lease-check", timeout=120))
+        record["lease_writer"] = {"caller": lease.get("caller"), "steps": lease.get("steps")}
+        problems += drv.check_lease_writer(lease)
+    except Exception as e:
+        problems.append(f"lease writer check: {type(e).__name__}: {e}"[:300])
+    live = [r for r in rows if r.live]
+    if live:
+        problems.append(
+            f"{len(live)} live serving_pods row(s): {[r.pod_id or r.pod_name for r in live]}"
+        )
+    pool = ctx.platform.pool(ctx.model)
+    if pool.get("state") == "unavailable" and pool.get("reason") in drv.ADMIN_HOLDS:
+        problems.append(f"{ctx.model} is held ({pool.get('reason')}): loom-poolmgr reset first")
+    others = [
+        n for _, n in ctx.platform.orgs_with_live_keys() if not n.startswith(drv.TENANT_PREFIX)
+    ]
+    if others:
+        problems.append(f"{len(others)} other org(s) hold an unrevoked API key: revoke them first")
+    try:
+        pods = json.loads(ctx.poolmgr.module("m4_pod_ops", "list-pods"))
+        if pods:
+            problems.append(f"RunPod lists {len(pods)} pod(s): {[p.get('id') for p in pods]}")
+        record["runpod_pods"] = len(pods)
+    except Exception as e:
+        problems.append(f"RunPod's pod list: {type(e).__name__}: {e}"[:300])
+    # This release's rehearsal, as `run` requires it (read only).
+    problems += drv.check_rehearsal(
+        drv.read_json(ctx.acceptance_dir / "m4-rehearse.json"), ctx.report.release, args.domain
+    )
+    money, money_problems = money_check(plan, rows, ctx.start, now, ctx.timing.lease_ttl_s)
+    report["money"] = money
+    problems += money_problems
+    if problems:
+        record["problems"] = problems
+        raise ProbeRefused(f"probe refused: {len(problems)} problem(s): {'; '.join(problems)}")
+    m4_est = m4_estimate_micros(plan.time_box_s, ctx.timing.lease_ttl_s)
+    probe_confirmation(ctx, plan, m4_est)
+    record["confirmed"] = True
+    # The settled balance, against M4's baseline (read only: the probe never records one).
+    start = ctx.start
+    if start.balance_baseline_usd is None or start.balance_baseline_at is None:
+        raise ProbeRefused(
+            "probe refused: m4-start.json holds no balance baseline (a paid session's C0"
+            " records it; the probe never does)"
+        )
+    res = ItemResult("c0", "probe preflight")
+    try:
+        balance = m4_c18.c0_balance(
+            ctx, res, (start.balance_baseline_usd, start.balance_baseline_at)
+        )
+    except Exception as e:
+        record["balance_read"] = res.numbers.get("balance_read")
+        raise ProbeRefused(
+            f"probe refused: the serving balance: {type(e).__name__}: {e}"[:600]
+        ) from None
+    record["balance_read"] = res.numbers.get("balance_read")
+    record["balance_usd"] = str(balance)
+    priced = drv.PlanVerdict(
+        PROBE_PHASE,
+        plan.time_box_s,
+        m4_est,
+        usd_micros(money["m4_to_date_usd"]),
+        usd_micros(money["m4_open_cap_usd"]),
+        start.smoke_runs_left,
+    )
+    try:
+        drv.check_balance(balance, priced, at_start=None)
+    except AcceptanceError as e:
+        raise ProbeRefused(str(e).replace("preflight refused", "probe refused")) from None
+
+
+# ---------------------------------------------------------------------------- figures
+
+
+def stage_seconds(stages: dict[str, float]) -> list[dict[str, Any]]:
+    """Each bootstrap stage's offset from the create and its seconds since the stage
+    before it (in the order the offsets give)."""
+    out: list[dict[str, Any]] = []
+    prev = 0.0
+    for name, at in sorted(stages.items(), key=lambda kv: kv[1]):
+        out.append({"stage": name, "at_s": round(at, 1), "since_previous_s": round(at - prev, 1)})
+        prev = at
+    return out
+
+
+def engine_figures(page: dict[str, Any] | None) -> dict[str, Any]:
+    """vLLM's own histograms over a repetition's measured window (the deltas between the
+    pages read at its edges): per histogram n, the exact mean, and p50/p95/p99
+    interpolated inside their buckets."""
+    if not page or not page.get("start") or not page.get("end"):
+        return {"not_measured": "no engine page at a window edge"}
+    out: dict[str, Any] = {"quantiles": "interpolated inside histogram buckets; means exact"}
+    for label, metric in ENGINE_METRICS.items():
+        h = load.merged(
+            list(
+                load.hist_deltas(
+                    load.parse_histograms(str(page["end"]), metric),
+                    load.parse_histograms(str(page["start"]), metric),
+                ).values()
+            )
+        )
+        out[label] = h.summary_ms()
+    return out
+
+
+def _last_page(ctx: SessionCtx, path: str) -> dict[str, Any] | None:
+    pages = ctx.shared.get(load.ENGINE_PAGES_KEY) or []
+    for p in reversed(pages):
+        if p.get("path") == path:
+            page: dict[str, Any] = p
+            return page
+    return None
+
+
+def rtt_figures(raw: Sequence[float] | None, hist: Any = None) -> dict[str, Any]:
+    """The repetition's RTT: exact percentiles of raw TCP_INFO min_rtt samples (ms), else
+    the gateway's histogram interpolated."""
+    if raw:
+        e = judge.exact(raw)
+        return {"n": e["n"], "p50_ms": e["p50"], "p95_ms": e["p95"], "source": "raw, exact"}
+    if hist is not None and getattr(hist, "count", 0) > 0:
+        p50, p95 = hist.quantile(0.5), hist.quantile(0.95)
+        return {
+            "n": int(hist.count),
+            "p50_ms": None if p50 is None else round(p50 * 1000, 3),
+            "p95_ms": None if p95 is None else round(p95 * 1000, 3),
+            "source": "the gateway's histogram, interpolated",
+        }
+    return {"n": 0, "p50_ms": None, "p95_ms": None, "source": "none"}
+
+
+def rep_figures(
+    doc: dict[str, Any], page: dict[str, Any] | None, rtt: dict[str, Any]
+) -> dict[str, Any]:
+    """A repetition's numbers: the client's TTFT and TPOT, vLLM's own, the RTT, and the
+    measurement problems C10's code found (a test client that fell behind, a missing
+    sample; recorded, never judged here)."""
+    problems = [
+        *(doc.get("invalid") or []),
+        *(doc.get("invalid_new") or []),
+        *(doc.get("product") or []),
+    ]
+    return {
+        "rep": doc.get("rep"),
+        "seed": doc.get("seed"),
+        "path": doc.get("path"),
+        "window": doc.get("window"),
+        "requests_in_window": (doc.get("connections") or {}).get("requests_in_window"),
+        "counts": doc.get("counts"),
+        "error_rate": doc.get("error_rate"),
+        "client": {
+            "ttft_p95_ms": doc.get("ttft_p95_ms"),
+            "ttft_mean_ms": doc.get("ttft_mean_ms"),
+            "tpot_p95_ms": doc.get("tpot_p95_ms"),
+            "output_tok_s": doc.get("output_tok_s"),
+        },
+        "engine": engine_figures(page),
+        "rtt": rtt,
+        "cached_prompt_fraction": doc.get("cached_prompt_fraction"),
+        "send_lag_p99_ms": doc.get("send_lag_p99_ms"),
+        "measurement_problems": [str(p) for p in problems],
+    }
+
+
+# The paired comparison's figures: (name, path into a repetition record).
+PAIR_METRICS: dict[str, tuple[str, ...]] = {
+    "engine_ttft_mean_ms": ("engine", "ttft", "mean_ms"),
+    "engine_ttft_p95_ms": ("engine", "ttft", "p95_ms"),
+    "engine_prefill_mean_ms": ("engine", "prefill", "mean_ms"),
+    "engine_queue_mean_ms": ("engine", "queue", "mean_ms"),
+    "engine_tpot_mean_ms": ("engine", "tpot", "mean_ms"),
+    "client_ttft_p95_ms": ("client", "ttft_p95_ms"),
+    "client_tpot_p95_ms": ("client", "tpot_p95_ms"),
+    "rtt_p95_ms": ("rtt", "p95_ms"),
+}
+
+
+def pairs_of(order: Sequence[str]) -> list[tuple[int, int]]:
+    """Consecutive pairs of the order; each must hold one "on" and one "off"."""
+    out = []
+    for i in range(0, len(order) - 1, 2):
+        if sorted((order[i], order[i + 1])) != ["off", "on"]:
+            raise ValueError(f"pair {i},{i + 1} of {list(order)} is not one on and one off")
+        out.append((i, i + 1))
+    return out
+
+
+def _at(rec: dict[str, Any], path: tuple[str, ...]) -> float | None:
+    v: Any = rec
+    for k in path:
+        v = v.get(k) if isinstance(v, dict) else None
+    return float(v) if isinstance(v, int | float) and not isinstance(v, bool) else None
+
+
+def paired_differences(reps: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """On minus off per pair (`pairs_of(SAMPLER_ORDER)`), for each of `PAIR_METRICS`, over
+    the pairs whose two repetitions both count (`counted`): the differences, their mean
+    and its standard error (the differences' sample standard deviation over sqrt(k); None
+    with fewer than 2 pairs), and each arm's mean over those pairs."""
+    pairs: list[dict[str, Any]] = []
+    used: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for a, b in pairs_of(SAMPLER_ORDER):
+        if b >= len(reps):
+            break
+        on, off = (reps[a], reps[b]) if reps[a].get("arm") == "on" else (reps[b], reps[a])
+        counted = bool(on.get("counted")) and bool(off.get("counted"))
+        pairs.append({"indices": [a, b], "counted": counted})
+        if counted:
+            used.append((on, off))
+    metrics: dict[str, Any] = {}
+    for name, path in PAIR_METRICS.items():
+        diffs: list[float] = []
+        ons: list[float] = []
+        offs: list[float] = []
+        for on, off in used:
+            x, y = _at(on, path), _at(off, path)
+            if x is None or y is None:
+                continue
+            diffs.append(x - y)
+            ons.append(x)
+            offs.append(y)
+        k = len(diffs)
+        metrics[name] = {
+            "k": k,
+            "diffs_ms": [round(d, 3) for d in diffs],
+            "mean_ms": round(statistics.fmean(diffs), 3) if k else None,
+            "se_ms": round(statistics.stdev(diffs) / math.sqrt(k), 3) if k >= 2 else None,
+            "on_mean_ms": round(statistics.fmean(ons), 3) if k else None,
+            "off_mean_ms": round(statistics.fmean(offs), 3) if k else None,
+        }
+    return {
+        "difference": "on minus off, per pair",
+        "se": "sample standard deviation of the pair differences / sqrt(k)",
+        "pairs": pairs,
+        "metrics": metrics,
+    }
+
+
+# ---------------------------------------------------------------------------- the sampler switch
+
+# Runs on the pod as root (`bash -s`, `m4_items_pod.pod_sh`): pause (SIGUSR1) or resume
+# (SIGUSR2) the pod sampler, or only read its state, and print one `loom-sampler <json>`
+# line. The pid comes from serve_engine's root-owned `sampler.pid`, and is signalled only
+# when its command line is the sampler's (`--engine-pid` and its `--out` directory):
+# SIGUSR1 kills a process with no handler for it. The state is read back from the
+# sampler's own lines (regular files only, never through a link): "off" once its last
+# `pause` line says paused; "on" once an `s` line came after the signal (a check: within
+# the last 3 s) with no pause in force.
+SAMPLER_SWITCH_PY = r"""import json, os, signal, stat, sys, time
+
+want, mode, wait_s, LOG = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+OUT = LOG + "/podstats/podstats.jsonl"
+TAIL = 262144
+
+
+def say(**kw):
+    print("loom-sampler " + json.dumps(kw, separators=(",", ":")))
+    sys.exit(0)
+
+
+def tail(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        os.lseek(fd, max(0, st.st_size - TAIL), 0)
+        data = os.read(fd, TAIL)
+    finally:
+        os.close(fd)
+    out = []
+    for line in data.decode("ascii", "replace").splitlines():
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def state():
+    paused, last_s = None, None
+    for r in tail(OUT + ".1") + tail(OUT):
+        k = r.get("kind")
+        if k == "pause":
+            paused, last_s = bool(r.get("paused")), None
+        elif k == "start":
+            paused, last_s = None, None
+        elif k == "s" and isinstance(r.get("t"), (int, float)):
+            last_s = float(r["t"])
+    return paused, last_s
+
+
+try:
+    with open(LOG + "/sampler.pid") as f:
+        pid = int(f.read().strip())
+except (OSError, ValueError):
+    say(confirmed=False, why="no sampler pid file")
+try:
+    with open("/proc/%d/cmdline" % pid, "rb") as f:
+        argv = f.read().split(b"\0")
+except OSError:
+    say(confirmed=False, why="the sampler is not running", pid=pid)
+if b"--engine-pid" not in argv or (LOG + "/podstats").encode() not in argv:
+    say(confirmed=False, why="the pid file does not name the sampler", pid=pid)
+t_sig = time.time()
+if mode == "set":
+    os.kill(pid, signal.SIGUSR1 if want == "off" else signal.SIGUSR2)
+since = t_sig if mode == "set" else t_sig - 3.0
+deadline = t_sig + wait_s
+while True:
+    paused, last_s = state()
+    if want == "off" and paused is True:
+        say(confirmed=True, state="off", pid=pid, after_s=round(time.time() - t_sig, 3))
+    if want == "on" and paused is not True and last_s is not None and last_s > since:
+        say(confirmed=True, state="on", pid=pid, after_s=round(time.time() - t_sig, 3))
+    if time.time() >= deadline:
+        say(confirmed=False, why="the state did not show", pid=pid, paused=paused,
+            last_s_age=None if last_s is None else round(time.time() - last_s, 3))
+    time.sleep(0.25)
+"""
+# The pod's log directory (bootstrap's LOG_DIR), where serve_engine writes `sampler.pid`
+# and the sampler its `podstats/` lines.
+POD_LOG_DIR = "/var/log/loom"
+SAMPLER_SWITCH = (
+    "set -u\n"
+    "py=$(command -v python3 || true)\n"
+    'if [ -z "$py" ]; then\n'
+    '  echo \'loom-sampler {"confirmed":false,"why":"no python3 on the pod"}\'\n'
+    "  exit 0\n"
+    "fi\n"
+    '"$py" -I - @WANT@ @MODE@ @WAIT@ '
+    + POD_LOG_DIR
+    + " <<'LOOM_SAMPLER_PY'\n"
+    + SAMPLER_SWITCH_PY
+    + "LOOM_SAMPLER_PY\n"
+)
+
+
+def sampler_script(want: str, mode: str, wait_s: float = SWITCH_WAIT_S) -> str:
+    """`SAMPLER_SWITCH` for `want` ("on" or "off") and `mode` ("set": signal, then read
+    back; "check": read only)."""
+    if want not in ("on", "off") or mode not in ("set", "check"):
+        raise ValueError(f"sampler_script: {want!r} {mode!r}")
+    return (
+        SAMPLER_SWITCH.replace("@WANT@", want)
+        .replace("@MODE@", mode)
+        .replace("@WAIT@", f"{float(wait_s):g}")
+    )
+
+
+def parse_switch(stdout: str) -> dict[str, Any]:
+    for line in reversed(stdout.splitlines()):
+        head, _, rest = line.strip().partition(" ")
+        if head == "loom-sampler":
+            try:
+                doc = json.loads(rest)
+            except ValueError:
+                break
+            if isinstance(doc, dict):
+                return doc
+    return {"confirmed": False, "why": "no loom-sampler line"}
+
+
+def sampler_switch(ctx: SessionCtx, row: PodRow, want: str, mode: str) -> dict[str, Any]:
+    """The pod sampler set to (or read as) `want` over the manager's SSH. Never raises but
+    for a stop: a failed call is `{"confirmed": false, "why": ...}`."""
+    try:
+        out = pod.pod_sh(ctx, row, sampler_script(want, mode), timeout_s=SWITCH_SSH_TIMEOUT_S)
+    except SessionStop:
+        raise
+    except Exception as e:
+        return {"confirmed": False, "why": f"{type(e).__name__}: {e}"[:300]}
+    doc = parse_switch(out)
+    doc["want"] = want
+    doc["mode"] = mode
+    return doc
+
+
+# ---------------------------------------------------------------------------- the sweep
+
+
+def sweep_body(kind: str, i: int, model: str, text: str) -> dict[str, Any]:
+    """One sweep request: chat, `SWEEP_MAX_TOKENS` tokens with `ignore_eos`; greedy
+    (temperature 0), default-sampled (no sampling field: the model's own), seeded, or
+    with logprobs."""
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": text}],
+        "max_tokens": SWEEP_MAX_TOKENS,
+        "ignore_eos": True,
+    }
+    if kind == "greedy":
+        body["temperature"] = 0
+    elif kind == "seeded":
+        body["seed"] = SWEEP_SEED_BASE + i
+    elif kind == "logprobs":
+        body["logprobs"] = True
+        body["top_logprobs"] = SWEEP_TOP_LOGPROBS[i % len(SWEEP_TOP_LOGPROBS)]
+    elif kind != "default":
+        raise ValueError(f"sweep kind {kind!r}")
+    return body
+
+
+def sweep_kinds(b: int) -> list[str]:
+    return [SWEEP_KINDS[i % len(SWEEP_KINDS)] for i in range(b)]
+
+
+async def sweep_batch(
+    url: str,
+    key: str,
+    model: str,
+    b: int,
+    text: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """`b` requests at once (`sweep_kinds(b)`) through the gateway: their statuses, the
+    latency of the answered ones (exact), the tokens, the batch's wall time."""
+    kinds = sweep_kinds(b)
+    async with httpx.AsyncClient(
+        base_url=url,
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=SWEEP_TIMEOUT_S,
+        limits=httpx.Limits(max_connections=b, max_keepalive_connections=b),
+        transport=transport,
+        trust_env=False,
+    ) as client:
+
+        async def one(i: int, kind: str) -> tuple[str, str, float, int | None]:
+            t = time.perf_counter()
+            tokens: int | None = None
+            try:
+                r = await client.post("/chat/completions", json=sweep_body(kind, i, model, text))
+                status = str(r.status_code)
+                if r.status_code == 200:
+                    with contextlib.suppress(ValueError, AttributeError, TypeError):
+                        n = (r.json().get("usage") or {}).get("completion_tokens")
+                        tokens = n if isinstance(n, int) and not isinstance(n, bool) else None
+            except httpx.HTTPError as e:
+                status = type(e).__name__
+            return kind, status, (time.perf_counter() - t) * 1000, tokens
+
+        t0 = time.perf_counter()
+        got = await asyncio.gather(*(one(i, k) for i, k in enumerate(kinds)))
+        wall = (time.perf_counter() - t0) * 1000
+    ok = [ms for _, s, ms, _ in got if s == "200"]
+    return {
+        "b": b,
+        "kinds": dict(Counter(kinds)),
+        "status": dict(Counter(s for _, s, _, _ in got)),
+        "status_by_kind": {
+            k: dict(Counter(s for kk, s, _, _ in got if kk == k)) for k in sorted(set(kinds))
+        },
+        "latency_ms": judge.exact(ok),
+        "completion_tokens": sum(t for *_, t in got if t is not None),
+        "wall_ms": round(wall, 3),
+    }
+
+
+# ---------------------------------------------------------------------------- the steps
+
+StepFn = Callable[[SessionCtx, ProbePlan, dict[str, Any], dict[str, Any]], None]
+
+
+def _rep_plan(ctx: SessionCtx, plan: ProbePlan) -> load.RepPlan:
+    got = ctx.shared.get("probe_rep_plan")
+    if isinstance(got, load.RepPlan):
+        return got
+    try:
+        rset = load_set(Path(ctx.args.requests_dir), PROBE_SET)
+    except RequestSetError as e:
+        raise AcceptanceError(f"request set {PROBE_SET} (P13): {e}") from None
+    for rp in load.plan_reps(rset, rehearsal=False):
+        if rp.rep == plan.rep:
+            ctx.shared["probe_rep_plan"] = rp
+            return rp
+    raise AcceptanceError(f"the request set has no repetition {plan.rep}")
+
+
+def _gpus(ctx: SessionCtx) -> int:
+    with contextlib.suppress(Exception):
+        n = ctx.ready_pod().gpu_count
+        if n:
+            return int(n)
+    return load.LAB[PROBE_SET].gpus
+
+
+def step_wake(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any) -> None:
+    """C7's wake (`m4_acceptance.wake_and_wait`, every stop rule of `wait_ready`), then the
+    pod's cold start: its row's stages and the seconds of each."""
+    res = ItemResult("c7", "probe wake")
+    drv.wake_and_wait(ctx, res)
+    out["ready_after_s"] = res.numbers.get("ready_after_s")
+    out["wake"] = ctx.shared.get("wake")
+    row = ctx.ready_pod()
+    out["cold_start"] = pod.cold_start_numbers(row)
+    out["stage_seconds"] = stage_seconds(row.stages)
+    with contextlib.suppress(AttributeError, KeyError, TypeError):
+        out["cold_start_estimate_s"] = int(ctx.serving.models[ctx.model].cold_start_estimate_s)
+    ctx.shared["probe_ready_at"] = row.ready_at
+
+
+def step_paths_preflight(
+    ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any
+) -> None:
+    """Both paths' C10 preflight (3 streams each), once, as C10 runs it."""
+    assert ctx.tenant is not None
+    out.update(load.c10_preflight(ctx, _rep_plan(ctx, plan), ctx.tenant.key))
+
+
+def step_gateway_rep(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any) -> None:
+    """(a) One C10-shaped gateway repetition, the trickle running."""
+    assert ctx.tenant is not None
+    rp = _rep_plan(ctx, plan)
+    rep = ctx.ready_replica()
+    _, doc, rtt = load.gateway_rep(ctx, rp, ctx.tenant.key, rep, _gpus(ctx))
+    raw = (ctx.shared.get("c10_gateway_rtt_raw") or [None])[-1]
+    out.update(
+        rep_figures(
+            doc, _last_page(ctx, "gateway"), rtt_figures(raw, load.merged(list(rtt.values())))
+        )
+    )
+
+
+def step_sweep(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any) -> None:
+    """(b) The mixed-batch sweep through the gateway, one batch size after another."""
+    assert ctx.tenant is not None
+    text = f"{ctx.canary()} {SWEEP_PROMPT}"
+    batches: list[dict[str, Any]] = []
+    out["batches"] = batches
+    for b in SWEEP_SIZES:
+        ctx.checkpoint()
+        batches.append(
+            asyncio.run(sweep_batch(load.load_url(ctx), ctx.tenant.key, ctx.model, b, text))
+        )
+    out["requests"] = sum(x["b"] for x in batches)
+    total: Counter[str] = Counter()
+    for x in batches:
+        total.update(x["status"])
+    out["status"] = dict(total)
+
+
+def ab_rep_record(
+    i: int,
+    arm: str,
+    switch: dict[str, Any],
+    held: dict[str, Any],
+    summary: Any,
+    doc: dict[str, Any],
+    raw: dict[str, list[float]],
+    page: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """One sampler-comparison repetition: its arm, the switch before it and the check
+    after it, its figures, and whether it counts in the pairs (and why not)."""
+    fig = rep_figures(doc, page, rtt_figures(raw.get("per_request")))
+    why: list[str] = []
+    if summary is None:
+        why.append("the repetition has no summary")
+    if fig["measurement_problems"]:
+        why.append("measurement problems")
+    if not switch.get("confirmed"):
+        why.append(f"the sampler was not confirmed {arm} before it")
+    if not held.get("confirmed"):
+        why.append(f"the sampler was not confirmed {arm} after it")
+    return {
+        "index": i,
+        "arm": arm,
+        "switch": switch,
+        "held": held,
+        **fig,
+        "counted": not why,
+        "not_counted_because": why,
+    }
+
+
+def step_sampler_ab(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any) -> None:
+    """(c) The paired sampler comparison on the direct path (`SAMPLER_ORDER`), then the
+    sampler resumed (the pod-log copy and the guard's lines need it)."""
+    rp = _rep_plan(ctx, plan)
+    row = ctx.ready_pod()
+    gpus = _gpus(ctx)
+    reps: list[dict[str, Any]] = []
+    out.update(order=list(SAMPLER_ORDER), reps=reps)
+    stopped = False
+    try:
+        for i, arm in enumerate(SAMPLER_ORDER):
+            ctx.checkpoint()
+            switch = sampler_switch(ctx, row, arm, "set")
+            summary, doc, raw = load.direct_rep(ctx, rp, ctx.ready_replica(), gpus)
+            held = sampler_switch(ctx, row, arm, "check")
+            reps.append(
+                ab_rep_record(i, arm, switch, held, summary, doc, raw, _last_page(ctx, "direct"))
+            )
+    except SessionStop:
+        stopped = True
+        raise
+    finally:
+        out["paired"] = paired_differences(reps)
+        if not stopped:
+            out["resumed"] = sampler_switch(ctx, row, "on", "set")
+
+
+def step_pod_logs(
+    ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: dict[str, Any]
+) -> None:
+    """(d) The pod's clock against the box's, the pod-log copy (label `probe`), and the
+    reader in the poolmgr container (`m4_probe_read`); its findings go to the report's
+    `cause_a`, `records`, `plugin`, `warmup` and `host`."""
+    row = ctx.ready_pod()
+    theta: float | None = None
+    try:
+        clock = pod.probe(ctx, "pod-clock", pod.target(row), timeout=120)
+        out["pod_clock"] = clock
+        if clock.get("measured"):
+            theta = (float(clock["theta_lo"]) + float(clock["theta_hi"])) / 2
+    except SessionStop:
+        raise
+    except Exception as e:
+        out["pod_clock"] = {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}
+    snap = pod.snapshot_pod_logs(ctx, row, "probe")
+    out["copy"] = snap
+    if not snap.get("fetched"):
+        return
+    ready_at = ctx.shared.get("probe_ready_at") or row.ready_at
+    if ready_at is None:
+        raise AcceptanceError("the pod has no ready_at: the counts after ready cannot be read")
+    data = {
+        "files": [f.get("name") for f in snap.get("files") or []],
+        "ready_at": ready_at.timestamp(),
+        "theta_s": theta,
+        "windows": list(ctx.shared.get("probe_windows") or []),
+        "until": ctx.clock.now().timestamp(),
+    }
+    lines = [
+        ln
+        for ln in ctx.poolmgr.module("m4_probe_read", "read", data=data, timeout=READ_TIMEOUT_S)
+        .strip()
+        .splitlines()
+        if ln.strip()
+    ]
+    if not lines:
+        raise AcceptanceError("m4_probe_read: no output")
+    got = json.loads(lines[-1])
+    out["read"] = {
+        k: got.get(k) for k in ("files", "problems", "clock_shift_s", "clock_shift_measured")
+    }
+    for key in ("cause_a", "records", "plugin", "warmup", "host"):
+        report[key] = got.get(key)
+
+
+STEPS: dict[str, StepFn] = {
+    "wake": step_wake,
+    "paths_preflight": step_paths_preflight,
+    "gateway_rep": step_gateway_rep,
+    "sweep": step_sweep,
+    "sampler_ab": step_sampler_ab,
+    "pod_logs": step_pod_logs,
+}
+
+
+# ---------------------------------------------------------------------------- the run
+
+
+@dataclass
+class ProbeTable:
+    """Where each part's code lives; tests pass fakes."""
+
+    preflight: Callable[[SessionCtx, ProbePlan, dict[str, Any]], None] = probe_preflight
+    setup: Callable[[SessionCtx], None] = drv.box_setup
+    finish: Callable[[SessionCtx], None] = drv.box_finish
+    steps: dict[str, StepFn] = field(default_factory=lambda: dict(STEPS))
+
+
+def new_report(ctx: SessionCtx, plan: ProbePlan) -> dict[str, Any]:
+    """The report's fields, `diagnostic_only` first."""
+    return {
+        "diagnostic_only": DIAGNOSTIC_ONLY,
+        "driver": DRIVER,
+        "command": "probe",
+        "format": REPORT_FORMAT,
+        "model": ctx.model,
+        "release": None,
+        "started_at": None,
+        "ended_at": None,
+        "plan": plan.to_json(),
+        "money": None,
+        "preflight": None,
+        "manual": [],
+        "budget": [],
+        "probe_budget": [],
+        "windows": [],
+        "steps": {},
+        "cause_a": None,
+        "records": None,
+        "plugin": None,
+        "warmup": None,
+        "host": None,
+        "records_file": None,
+        "spend": None,
+        "stop": None,
+        "stopping": None,
+        "session": {},
+        "words_rewritten": 0,
+    }
+
+
+def neutral(doc: Any) -> tuple[Any, int]:
+    """`doc` with every verdict word (`VERDICT_WORDS`) in its keys and strings rewritten
+    (pass... -> ok, fail... -> error, verdict -> outcome), and how many were: the report
+    never says pass or fail, even when an error's text did."""
+    n = 0
+
+    def word(m: re.Match[str]) -> str:
+        nonlocal n
+        n += 1
+        w = m.group(1).lower()
+        if w.startswith("pass"):
+            return "ok"
+        if w.startswith("fail"):
+            return "error"
+        return "outcome"
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, str):
+            return VERDICT_WORDS.sub(word, x)
+        if isinstance(x, dict):
+            return {walk(str(k)): walk(v) for k, v in x.items()}
+        if isinstance(x, list | tuple):
+            return [walk(v) for v in x]
+        return x
+
+    out = walk(json.loads(json.dumps(doc, default=str)))
+    return out, n
+
+
+def write_report(report: dict[str, Any], path: Path) -> None:
+    """The report as it stands (after every step), verdict words rewritten (`neutral`)."""
+    doc, n = neutral(report)
+    doc["words_rewritten"] = n
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, indent=2) + "\n")
+        tmp.replace(path)
+    except OSError as e:
+        say(f"report not written to {path}: {e}")
+
+
+def _sync(ctx: SessionCtx, report: dict[str, Any]) -> None:
+    report["manual"] = list(ctx.report.manual)
+    report["budget"] = list(ctx.report.budget)
+    report["session"] = dict(ctx.report.session)
+
+
+def run_step(
+    ctx: SessionCtx, plan: ProbePlan, step: ProbeStep, fn: StepFn, report: dict[str, Any]
+) -> None:
+    """One step: timed, its window recorded (for the counts per step), an error recorded
+    and the probe going on; a stop goes through."""
+    out: dict[str, Any] = report["steps"].setdefault(step.name, {})
+    say(f"\n== probe {step.name}")
+    start = ctx.clock.now()
+    t0 = ctx.clock.monotonic()
+    try:
+        fn(ctx, plan, out, report)
+    except SessionStop as e:
+        out["stopped"] = redact(str(e))[:500]
+        raise
+    except Exception as e:
+        out["error"] = redact(f"{type(e).__name__}: {e}")[:1000]
+        say(f"   error: {out['error']}")
+    finally:
+        end = ctx.clock.now()
+        out["seconds"] = round(ctx.clock.monotonic() - t0, 1)
+        report["windows"].append(
+            {"step": step.name, "from": start.isoformat(), "to": end.isoformat()}
+        )
+        ctx.shared.setdefault("probe_windows", []).append(
+            [step.name, start.timestamp(), end.timestamp()]
+        )
+    if step.name == "wake" and ctx.ready_replica() is None:
+        raise SessionStop("error", f"the wake ended and {ctx.model} is not ready")
+
+
+def probe_records(ctx: SessionCtx) -> dict[str, Any] | None:
+    """The repetitions' per-request rows (`write_records`), when a repetition ran."""
+    if not ctx.shared.get("c10_requests"):
+        return None
+    timeline = load.timeline_of(ctx) or load.StatsTimeline()
+    return load.write_records(ctx, timeline)
+
+
+def run_probe(
+    ctx: SessionCtx,
+    plan: ProbePlan,
+    table: ProbeTable,
+    report: dict[str, Any],
+    *,
+    save: Callable[[], None] = lambda: None,
+) -> str:
+    """The preflight, then the steps with both budget rules before each, then (every exit
+    path) the stop and the wait for no live pod, as `m4_acceptance.run_session` does it.
+    Returns the reason it ended: "end", or a stop's reason."""
+    reason = "end"
+    since = ctx.clock.now()
+    report["started_at"] = since.isoformat()
+    ctx.shared[load.ENGINE_KEEP_KEY] = list(ENGINE_METRICS.values())
+    ctx.shared[load.ENGINE_PAGES_KEY] = []
+    ctx.shared["c10_timeline"] = load.StatsTimeline()
+    ctx.shared.update(
+        c10_requests=[],
+        c10_attempt_no=0,
+        c10_windows=[],
+        c10_rtt=[],
+        c10_direct_rtt=[],
+        c10_gateway_rtt_raw=[],
+        c10_oop_values={"gateway": [], "direct": []},
+    )
+    try:
+        try:
+            table.preflight(ctx, plan, report)
+        except SessionStop:
+            raise
+        except Exception as e:  # no pod is created
+            raise SessionStop("preflight", redact(f"{e}")[:1500]) from None
+        _sync(ctx, report)
+        save()
+        table.setup(ctx)
+        for step in plan.steps():
+            ctx.checkpoint()
+            ctx.require_budget(f"probe {step.name}", step.planned_s, creates=step.creates)
+            require_probe_budget(ctx, plan, step, since, report["probe_budget"])
+            ctx.woke = True
+            run_step(ctx, plan, step, table.steps[step.name], report)
+            if step.name == "wake" and ctx.trickle is not None and not ctx.trickle.stopped:
+                ctx.trickle.start()
+            _sync(ctx, report)
+            save()
+    except SessionStop as e:
+        reason = e.reason
+        report["stop"] = {
+            "reason": e.reason,
+            "detail": redact(e.detail),
+            "at": ctx.clock.now().isoformat(),
+        }
+        say(f"\n== probe STOP ({e.reason}): {redact(e.detail)}")
+    except Exception as e:  # a driver error: still stop the model
+        reason = "error"
+        detail = redact(f"{type(e).__name__}: {e}")
+        report["stop"] = {
+            "reason": "error",
+            "detail": detail[:1000],
+            "at": ctx.clock.now().isoformat(),
+        }
+        say(f"\n== probe STOP (driver error): {detail}")
+    finally:
+        ctx.stopping = True
+        if ctx.woke:
+            settle = SIGNAL_SETTLE_S if reason == "signal" else FALLBACK_SETTLE_S
+            report["stopping"] = ctx.stop_and_wait(reason, settle_s=settle)
+        else:
+            if ctx.trickle is not None:
+                ctx.trickle.stop()
+            report["stopping"] = {
+                "reason": reason,
+                "skipped": "the probe woke no model: nothing of its own to stop",
+            }
+        _sync(ctx, report)
+        save()
+        with contextlib.suppress(Exception):
+            report["records_file"] = probe_records(ctx)
+        try:
+            table.finish(ctx)
+        except Exception as e:
+            report["finish_error"] = redact(f"{type(e).__name__}: {e}")[:300]
+        now = ctx.clock.now()
+        try:
+            rows = ctx.rows()
+            report["spend"] = {
+                "probe_accrual_usd": usd(probe_spent_micros(rows, since, now)),
+                "source": "serving_pods: the manager's price x seconds, not RunPod's bill",
+                "m4_to_date_usd": usd(
+                    m4_to_date_micros(
+                        rows,
+                        started_at=ctx.start.started_at,
+                        smoke_micros=ctx.start.smoke_micros,
+                        now=now,
+                    )
+                ),
+            }
+        except Exception as e:
+            report["spend"] = {"error": f"{type(e).__name__}"}
+        report["ended_at"] = now.isoformat()
+        report["exit_reason"] = reason
+        _sync(ctx, report)
+        save()
+    return reason
+
+
+# ---------------------------------------------------------------------------- the command
+
+
+def report_path(args: argparse.Namespace, now: dt.datetime) -> Path:
+    """`--json` (loom-deploy's `m4-probe-<UTC>.json`), else that name in the acceptance
+    directory."""
+    if args.json:
+        return Path(args.json)
+    return Path(args.acceptance_dir) / f"m4-probe-{now.astimezone(dt.UTC):%Y%m%dT%H%M%SZ}.json"
+
+
+def cmd_probe(args: argparse.Namespace, table: ProbeTable | None = None) -> int:
+    """Exit 0: the probe ran every step it was asked to (a step's error is in its record);
+    1: it stopped (refused before the wake, a stop rule, a signal, a driver error); 3: its
+    money does not fit (before the preflight). Never a verdict."""
+    try:
+        with drv.session_lock(Path(args.acceptance_dir)):
+            return _probe(args, table)
+    except drv.SessionLocked as e:
+        say(f"refused: {e}")
+        return 1
+
+
+def _probe(args: argparse.Namespace, table: ProbeTable | None) -> int:
+    plan = plan_of(args)
+    ctx = drv.box_ctx(args, PROBE_PHASE)
+    ctx.time_box_s = plan.time_box_s
+    path = report_path(args, ctx.clock.now())
+    report = new_report(ctx, plan)
+    money, problems = money_check(
+        plan, ctx.rows(), ctx.start, ctx.clock.now(), ctx.timing.lease_ttl_s
+    )
+    report["money"] = money
+    say(json.dumps(money, indent=2))
+    if problems:
+        report["stop"] = {"reason": "plan", "detail": "; ".join(problems)}
+        write_report(report, path)
+        say("refused: the probe's money does not fit (exit 3)")
+        return 3
+    restore = drv.install_signals(ctx)
+    try:
+        reason = run_probe(
+            ctx, plan, table or ProbeTable(), report, save=lambda: write_report(report, path)
+        )
+    finally:
+        restore()
+    say(f"probe ended: {reason} (report {path})")
+    return 0 if reason == "end" else 1
