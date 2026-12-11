@@ -23,7 +23,8 @@ MAIN = load_experiment(MAIN_PATH)
 SMOKE = load_experiment(EXPERIMENTS_DIR / "runpod-smoke-lab-terms.yaml")
 # Each draw and its planned datacenter: draw 2 where draw 1 runs (the 2026-12-10
 # session's), draws 3 and 4 in US-NC-1, moved from US-TX-3 (the 2026-12-09 session's),
-# which listed no L40S on 2026-12-11 (owner's message of about 2026-12-11 03:12 UTC).
+# which listed no L40S on 2026-12-11 (the owner's answer "A", read at about 2026-12-11
+# 04:07:55Z; the d3 and d4 headers quote the question and the answer).
 PLANNED = {
     "qwen3-8b-lab-terms-runpod-d2": "US-TX-4",
     "qwen3-8b-lab-terms-runpod-d3": "US-NC-1",
