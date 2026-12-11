@@ -900,11 +900,16 @@ was told, with `--after-refused-pod <pod id>`. The run records that flag in its 
 
 Before each FP8 smoke run in M4 (M4 spec §3, stop rules): a refused run is not one of the
 two runs, so its cost is not held out of M4's open cap ahead of time. Check first, on the
-box, with the record of every smoke run not yet given to the driver (each run's
-`run-record.json`, which the bench writes in the run's directory at the end of every run,
-a run the planner refused too, with `--fp8-smoke-record`; each refused run's
-`refused-before-engine.json` with `--fp8-smoke-refused`). The driver keeps each run given
-in `m4-start.json`, so a record is given once:
+box, with the record of every smoke run not yet given to the driver, one record per run,
+chosen by what the run's directory holds:
+- a `refused-before-engine.json` there (the bench writes it only for a run whose pods were
+  all refused before any engine started): give that file with `--fp8-smoke-refused`, and
+  not the same run's `run-record.json` (the driver refuses that record for such a run, so
+  the run is never counted as one of the two);
+- otherwise: give the run's `run-record.json` (the bench writes it in the run's directory
+  at the end of every run, a run the planner refused too) with `--fp8-smoke-record`.
+
+The driver keeps each run given in `m4-start.json`, so a record is given once:
 
 ```sh
 loom-m4-acceptance plan --phase 70b --before-fp8-smoke \

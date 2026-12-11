@@ -231,7 +231,10 @@ shows no live pod.
    of the two either, but it is recorded with its cost: the bench writes its
    `refused-before-engine.json` only when the run's own events show a `pod_refused` and no
    `engine_started`, the 70B's C0 takes that file as `--fp8-smoke-refused <path>`, and its
-   cost counts in M4-to-date. A run without that file counts: it is given as the bench's
+   cost counts in M4-to-date. Such a run is given only by that file: the driver refuses
+   the same run's `run-record.json` (its `refused_pods` or `unknown_creates` set and no
+   `engine_started_cells`), so which record comes first never decides whether it counts.
+   A run without that file counts: it is given as the bench's
    own `run-record.json` (`--fp8-smoke-record`), or, only when the bench wrote no record,
    as `--fp8-smoke <run id> --fp8-smoke-usd <usd>`. After such a run the bench starts no other RunPod pod until the operator, once
    the owner was told, names each refused pod (`bench run ... --after-refused-pod <pod
@@ -1122,7 +1125,9 @@ start the check allowed, so C0 refuses until the owner decides; it never replace
 already kept from a bench record. `--fp8-smoke-refused` takes the bench's
 `refused-before-engine.json` of a run whose pods were all refused before any engine
 started, once per such run: its cost counts in M4-to-date, and it is not one of the two
-(§9 answer 20). A record that is not the bench's, not of `runpod-smoke-fp8`, or does not
+(§9 answer 20). Such a run is given only by that file: its `run-record.json` given with
+`--fp8-smoke-record` is a usage error, so the order the two records come in cannot make it
+counted. A record that is not the bench's, not of `runpod-smoke-fp8`, or does not
 say that no engine started is a usage error.
 
 **Exit codes** (§9 Q11). 0: every item of the phase PASS (C15 on the 70B is the one
@@ -2157,7 +2162,13 @@ answer recorded in 19 (2026-12-10: the probe pod).
       again whose id is already kept is refused, and the kept run stays, unless it is the
       same entry or a bench record that replaces a typed `--fp8-smoke` entry at a cost at
       least as high (added after the review of d884ea4, where a typed cost of $0 had
-      replaced a recorded $1.20). What
+      replaced a recorded $1.20). A run whose pods were all refused before any engine
+      started has two bench records with one id (`refused-before-engine.json` and
+      `run-record.json`); the driver takes it only by the first, and refuses the
+      `run-record.json` of such a run (`refused_pods` or `unknown_creates` set, no
+      `engine_started_cells`), so the order the two are given in cannot make it one of
+      the two runs (added after the review of 0a79936, where the run-record given first
+      made it a counted, failed run). What
       this still depends on, plainly: the driver sees only the runs
       whose records are given to it. If the operator starts a run without the check and
       then never gives that run's record, the driver cannot see it. Starting a run

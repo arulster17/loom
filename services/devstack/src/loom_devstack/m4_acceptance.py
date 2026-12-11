@@ -694,8 +694,10 @@ def smoke_record_run(path: str | Path) -> SmokeRun:
     The commit is taken only when the bench recorded a 40-hex sha and a clean tree
     (`git_dirty` false); otherwise it is None, and a pass without a commit cannot count
     as this release's smoke nor let a second counted run start (§9 answer 21). Raises
-    UsageError when the file is not such a record of `runpod-smoke-fp8`, or when its cost
-    is known to be too low or not known to be complete (`check_cost_complete`)."""
+    UsageError when the file is not such a record of `runpod-smoke-fp8`, when its cost
+    is known to be too low or not known to be complete (`check_cost_complete`), or when
+    it is the record of a run whose pods were all refused before any engine started
+    (that run is given only by its `refused-before-engine.json`, `refused_smoke_run`)."""
     where = f"--fp8-smoke-record {path}"
     doc = _record_doc(path, where, RUN_RECORD_KIND)
     cost = _record_cost(doc, where)
@@ -704,6 +706,20 @@ def smoke_record_run(path: str | Path) -> SmokeRun:
         {"pod": n, "reason": UNKNOWN_CREATE_REASON} for n in doc.get("unknown_creates") or ()
     ]
     check_cost_complete(where, cost, [*pods, *unknown], ())
+    if (doc.get("refused_pods") or doc.get("unknown_creates")) and not doc.get(
+        "engine_started_cells"
+    ):
+        # The bench wrote this run's `refused-before-engine.json` too (runner.py
+        # `_write_run_records`: a `pod_refused` or `pod_create_unknown` event and no
+        # `engine_started`), and such a run is not one of the two (§9 answer 20). Taken
+        # here it would count, so which of its two records came first would decide
+        # whether it uses a run: only the refused record is taken for it.
+        raise UsageError(
+            f"{where}: the run's pods were all refused before any engine started, so it is"
+            " not one of the two FP8 smoke runs (§9 answer 20); give that run's"
+            " refused-before-engine.json (in the same run directory) with"
+            " --fp8-smoke-refused instead"
+        )
     sha = doc.get("git_sha")
     clean = doc.get("git_dirty") is False
     commit = sha if isinstance(sha, str) and SHA.fullmatch(sha) and clean else None
@@ -800,8 +816,10 @@ REFUSED_HELP = (
     " the two runs, §9 answer 20); once per such run"
 )
 RECORD_HELP = (
-    "the bench's run-record.json of a counted FP8 smoke run (its id, cost, commit and"
-    " whether it passed are read from it; §3 step 3, §9 answer 21); once per such run"
+    "the bench's run-record.json of an FP8 smoke run (its id, cost, commit and whether it"
+    " passed are read from it; §3 step 3, §9 answer 21); once per such run; not for a run"
+    " whose pods were all refused before any engine started (give its"
+    " refused-before-engine.json with --fp8-smoke-refused)"
 )
 
 

@@ -2523,3 +2523,117 @@ def test_a_run_after_a_refused_run_needs_its_own_check(tmp_path: Path) -> None:
     kept = saved(ctx2).with_runs([m4.smoke_record_run(x)])
     assert kept.start_problems() == [] and kept.order_problems() == []
     assert kept.release_pass(RELEASE) is not None
+
+
+# --- the review of 0a79936: a refused run's two records give the same answer ---------------
+
+
+def refused_run_both_records(tmp_path: Path, run_id: str) -> tuple[Path, Path]:
+    """A run whose one pod was refused at create before any engine started, and the two
+    records the bench writes for it (runner.py `_write_run_records`), by the bench's own
+    writers: its `run-record.json` and its `refused-before-engine.json`, one experiment id."""
+    import uuid
+
+    from loom_bench.refused_pods import refused_before_engine, write_record
+    from loom_bench.run_record import write_run_record
+
+    run_dir = tmp_path / f"bench-{run_id}"
+    run_dir.mkdir(parents=True)
+    events: list[dict[str, Any]] = [
+        {"kind": "pod_create_answer", "pod": "fakepod000021"},
+        {
+            "kind": "pod_refused",
+            "pod": "fakepod000021",
+            "stage": "create",
+            "reason": "misplaced",
+            "error": "placed outside data_center_ids; terminated",
+            "terminated": True,
+            "accrued_micros": 4_200,
+        },
+    ]
+    refused = refused_before_engine(events)
+    assert refused is not None  # the bench writes both records for this run
+    started = T0 + dt.timedelta(minutes=2)
+    common: dict[str, Any] = {
+        "experiment_id": uuid.uuid5(uuid.NAMESPACE_URL, run_id),
+        "experiment": "runpod-smoke-fp8",
+        "git_sha": RELEASE,
+        "status": "failed",
+        "reason": "PodMisplaced",
+        "spent_micros": 4_200,
+        "started_at": started,
+        "ended_at": started + dt.timedelta(minutes=3),
+    }
+    ref = write_record(run_dir, refused=refused, **common)
+    rec = write_run_record(run_dir, git_dirty=False, events=events, **common)
+    return rec, ref
+
+
+REFUSED_RUN_RECORD = "give that run's refused-before-engine.json"
+
+
+def test_a_refused_runs_run_record_is_refused_so_the_order_does_not_count_it(
+    tmp_path: Path,
+) -> None:
+    # The review of 0a79936: given as --fp8-smoke-record first, the run-record of a run
+    # refused before its engine was a counted, failed run, and its refused record was then
+    # refused as a conflict; given the other way, it was not counted. Now only the refused
+    # record is taken for such a run, so both orders keep one run that is not counted.
+    rec, ref = refused_run_both_records(tmp_path, "r2")
+    with pytest.raises(m4.UsageError, match=REFUSED_RUN_RECORD):
+        m4.smoke_record_run(rec)
+    assert not m4.refused_smoke_run(ref).counted
+    ends = []
+    for first in ("run-record", "refused"):
+        ctx, k = check_ctx(tmp_path / first, RELEASE)
+        assert check(ctx)[1] == 0
+        k.clock.sleep(3600)
+        if first == "run-record":
+            with pytest.raises(m4.UsageError, match=REFUSED_RUN_RECORD):
+                check(ctx, rec)
+            assert saved(ctx).fp8_smoke_runs == []  # nothing kept from the refused call
+            doc, code = check(ctx, refused=(ref,))
+        else:
+            doc, code = check(ctx, refused=(ref,))
+            with pytest.raises(m4.UsageError, match=REFUSED_RUN_RECORD):
+                check(ctx, rec)
+        assert code == 0 and doc["fp8_smoke_runs_left"] == 2, doc
+        kept = saved(ctx)
+        run_id = m4.refused_smoke_run(ref).run_id
+        assert [(r.run_id, r.counted) for r in kept.fp8_smoke_runs] == [(run_id, False)]
+        ends.append(smoke_state(kept))
+    assert ends[0] == ends[1]
+    # Both in one call: refused too (the run-record, not a "given twice").
+    ctx, k = check_ctx(tmp_path / "both", RELEASE)
+    assert check(ctx)[1] == 0
+    k.clock.sleep(3600)
+    with pytest.raises(m4.UsageError, match=REFUSED_RUN_RECORD):
+        check(ctx, rec, refused=(ref,))
+
+
+def test_a_refused_runs_run_record_at_the_70bs_c0_is_refused_in_either_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Allowed starts on A at T0 and T0 + 1 h. Run R (both records) is refused before its
+    # engine at T0 + 2 min; run S1 on A passes at T0 + 1 h 1 min. At the 70B's C0, R's
+    # run-record is refused whichever order the records come in, and R is never counted.
+    rec, ref = refused_run_both_records(tmp_path, "r3")
+    s1 = smoke_record(tmp_path, "s1", started=T0 + dt.timedelta(hours=1, minutes=1))
+    ends = []
+    for first in ("run-record", "refused"):
+        start = allowed(0, 1)
+        if first == "run-record":
+            res, start = c0_70b(tmp_path / "a1", monkeypatch, start, s1, rec)
+            assert res.status == "FAIL"
+            assert any(REFUSED_RUN_RECORD in n for n in res.notes), res.notes
+            res, start = c0_70b(tmp_path / "a2", monkeypatch, start, s1, refused=(ref,))
+            assert res.status == "PASS", res.notes
+        else:
+            res, start = c0_70b(tmp_path / "b1", monkeypatch, start, s1, refused=(ref,))
+            assert res.status == "PASS", res.notes
+            res, start = c0_70b(tmp_path / "b2", monkeypatch, start, s1, rec)
+            assert res.status == "FAIL"
+            assert any(REFUSED_RUN_RECORD in n for n in res.notes), res.notes
+        assert [r.run_id for r in start.counted_smoke_runs] == ["s1"]
+        ends.append(sorted((r.run_id, r.counted, str(r.usd)) for r in start.fp8_smoke_runs))
+    assert ends[0] == ends[1]
