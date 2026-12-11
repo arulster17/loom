@@ -661,7 +661,8 @@ reads them). On a release with them, a paid session leaves in
 engine log, proxy log and sampler files as `<UTC time>Z-<pod id>-m4-c9-*` (copied when
 C10's windows end) and `-m4-c12-*` (just before C6 terminates that pod), and the files of
 any pod the manager itself terminated while it could reach it, as `<UTC time>Z-<pod
-id>-{engine,proxy,sampler,kernel}.log` and `-podstats.jsonl`. C9's and C12's report entries
+id>-{engine,proxy,sampler,kernel}.log` and `-podstats.jsonl` (on a release with the
+compile guard, also `-compile-guard.jsonl` and, with the traffic warm-up, `-warmup.jsonl`). C9's and C12's report entries
 (`pod_logs`) list each copy's names, sizes and sha256: copy the files off the box the
 same day (the archive keeps per kind the newest 200 files within 256 MiB) and check them
 against those hashes. The gateway logs one `event loop lag` line every 10 s (`docker logs`
