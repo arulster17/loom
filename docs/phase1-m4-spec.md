@@ -2382,7 +2382,14 @@ answer recorded in 19 (2026-12-10: the probe pod).
     as given. Note by the operator, not the user's words, recorded with the answers: as
     PR #145 was built, no FP8 smoke may start once one has passed, so the "one 70B retry
     on a new release" in the description needed a further rule change, which the user
-    was asked next (outside this record).
+    was asked next. The user's answer is answer 21 ("One more after a pass
+    (Recommended)"), built and merged with PR #145. How it works at $52.50 (the operator's
+    check, from the driver's formulas): the second run's $1.25 stays held out after a
+    pass (r = 1), so before the first 70B the driver needs M4-to-date + $1.25 + the 70B's
+    plan $23.87 ≤ $52.50, that is M4-to-date ≤ $27.38 (≤ $28.63 had r been 0); the 70B
+    retry runs at r = 0 either way, so its check (M4-to-date ≤ $52.50 − $23.87 = $28.63)
+    is the same as without the hold. The $1.25 held earlier is the money the second run
+    then spends, so the hold takes nothing from the list the cap was chosen to cover.
 24. **Decided 2026-12-11: the serving guard, $29.50, checked by C0.** The same form. The
     question, exact: "The pool manager's monthly spend guard (today 32.5). It is the only
     code that stops pods the manager creates on its own. Which value?" The option chosen:
