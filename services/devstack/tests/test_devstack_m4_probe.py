@@ -31,6 +31,7 @@ from loom_devstack.m4_session import (
     SessionCtx,
     SessionStop,
     StopRequested,
+    Tenant,
     usd_micros,
 )
 
@@ -143,9 +144,9 @@ def test_a_time_box_the_cap_cannot_hold_refuses() -> None:
 
 
 def test_steps_longer_than_the_time_box_refuse() -> None:
-    problems = _money(probe.ProbePlan(time_box_s=1800))
-    assert any("planned" in p and "> the time box 1800 s" in p for p in problems)
-    assert _money(probe.ProbePlan(time_box_s=1800, sampler_ab=False)) == []
+    problems = _money(probe.ProbePlan(time_box_s=2400))
+    assert any("planned" in p and "> the time box 2400 s" in p for p in problems)
+    assert _money(probe.ProbePlan(time_box_s=2400, sampler_ab=False)) == []
 
 
 def test_the_probe_budget_counts_its_spend_and_the_steps_need(tmp_path: Path) -> None:
@@ -321,6 +322,129 @@ def test_a_comparison_repetition_counts_only_when_measured_and_its_arm_confirmed
     ]
 
 
+# -- the comparison step: the switch, the repetitions and the resume
+
+
+def _ttft_page(n: int) -> str:
+    return "\n".join(
+        [
+            f'vllm:time_to_first_token_seconds_bucket{{le="0.5"}} {n}',
+            f'vllm:time_to_first_token_seconds_bucket{{le="+Inf"}} {n}',
+            f"vllm:time_to_first_token_seconds_count {n}",
+            f"vllm:time_to_first_token_seconds_sum {n * 0.1}",
+        ]
+    )
+
+
+class AB:
+    """`step_sampler_ab` on fakes: the switch and `run_direct` record their calls in one
+    list; `direct_rep` is the real one (so `cache_salt` and the engine pages are its own),
+    its result then replaced by a clean repetition. `bad_check` is the repetition whose
+    check after it is not confirmed; `stop_at` the one whose run raises a stop."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        bad_check: int | None = None,
+        stop_at: int | None = None,
+    ) -> None:
+        self.ctx, self.k = probe_ctx(tmp_path)
+        self.k.platform.add_row("pod1", ready=True)
+        self.k.platform.pools[M8]["replicas"][0]["token"] = "tok"
+        self.rp = load.RepPlan(2, 7, [0.5, 1.5], [], 255, 45, 60, 600, 4096, 2.2)
+        self.ctx.shared["probe_rep_plan"] = self.rp
+        self.ctx.shared[load.ENGINE_PAGES_KEY] = []
+        self.calls: list[tuple[str, Any]] = []
+        self.sent: list[tuple[Any, dict[str, Any]]] = []
+        self.bad_check, self.stop_at = bad_check, stop_at
+        real_direct = load.direct_rep
+
+        def direct(ctx: SessionCtx, rp: Any, rep: Any, gpus: int) -> Any:
+            real_direct(ctx, rp, rep, gpus)
+            doc = {"rep": rp.rep, "seed": rp.seed, "path": "direct", "invalid": []}
+            return object(), {**doc, "invalid_new": []}, {"per_request": [20.0]}
+
+        monkeypatch.setattr(probe, "sampler_switch", self.switch)
+        monkeypatch.setattr(load, "run_direct", self.run_direct)
+        monkeypatch.setattr(load, "direct_rep", direct)
+
+    def reps_run(self) -> int:
+        return sum(1 for c in self.calls if c[0] == "rep")
+
+    def switch(self, ctx: SessionCtx, row: Any, want: str, mode: str) -> dict[str, Any]:
+        self.calls.append((mode, want))
+        ok = not (mode == "check" and self.reps_run() - 1 == self.bad_check)
+        return {"confirmed": ok, "state": want, "want": want, "mode": mode}
+
+    def run_direct(self, ctx: SessionCtx, rp: Any, rep: Any, data: Any, run_id: str) -> Any:
+        i = self.reps_run()
+        self.calls.append(("rep", i))
+        if i == self.stop_at:
+            raise SessionStop("time_box", "x")
+        self.sent.append((rp, data))
+        obs = load.Observation(start={"engine": _ttft_page(0)}, end={"engine": _ttft_page(i + 1)})
+        return "error", "not run", obs
+
+
+def test_the_comparison_switches_before_each_repetition_and_checks_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ab = AB(tmp_path, monkeypatch)
+    out: dict[str, Any] = {}
+    probe.step_sampler_ab(ab.ctx, probe.ProbePlan(), out, {})
+    want: list[tuple[str, Any]] = []
+    for i, arm in enumerate(probe.SAMPLER_ORDER):
+        want += [("set", arm), ("rep", i), ("check", arm)]
+    assert ab.calls == [*want, ("set", "on")]  # resumed at the end
+    assert out["resumed"]["confirmed"] and out["resumed"]["state"] == "on"
+    # The same repetition every time: one plan, the same requests, arrivals and seed.
+    assert len(ab.sent) == len(probe.SAMPLER_ORDER)
+    assert all(rp is ab.rp for rp, _ in ab.sent)
+    assert len({json.dumps(d["arrivals"]) + json.dumps(d["requests"]) for _, d in ab.sent}) == 1
+    # A fresh cache_salt each time.
+    salts = [d["cache_salt"] for _, d in ab.sent]
+    assert len(set(salts)) == len(salts) and all(salts)
+    # Each record: its arm and its own repetition's engine page.
+    reps = out["reps"]
+    assert [r["arm"] for r in reps] == list(probe.SAMPLER_ORDER)
+    assert [r["engine"]["ttft"]["n"] for r in reps] == list(range(1, 9))
+    assert all(r["engine"]["ttft"]["mean_ms"] == 100.0 for r in reps)
+    assert all(r["counted"] for r in reps) and all(r["seed"] == 7 for r in reps)
+    assert [p["counted"] for p in out["paired"]["pairs"]] == [True] * 4
+
+
+def test_an_unconfirmed_check_drops_its_repetition_and_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ab = AB(tmp_path, monkeypatch, bad_check=2)
+    out: dict[str, Any] = {}
+    probe.step_sampler_ab(ab.ctx, probe.ProbePlan(), out, {})
+    reps = out["reps"]
+    assert not reps[2]["counted"]
+    assert reps[2]["not_counted_because"] == [
+        f"the sampler was not confirmed {probe.SAMPLER_ORDER[2]} after it"
+    ]
+    assert [r["counted"] for r in reps] == [True, True, False, True, True, True, True, True]
+    assert [p["counted"] for p in out["paired"]["pairs"]] == [True, False, True, True]
+    assert out["paired"]["metrics"]["engine_ttft_mean_ms"]["k"] == 3
+    assert ab.calls[-1] == ("set", "on")
+
+
+def test_a_stop_in_the_comparison_leaves_the_sampler_and_keeps_the_pairs_so_far(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ab = AB(tmp_path, monkeypatch, stop_at=3)
+    out: dict[str, Any] = {}
+    with pytest.raises(SessionStop):
+        probe.step_sampler_ab(ab.ctx, probe.ProbePlan(), out, {})
+    assert ab.calls[-1] == ("rep", 3)  # no check after it and no resume
+    assert ("set", "on") not in ab.calls[ab.calls.index(("rep", 3)) :]
+    assert "resumed" not in out and len(out["reps"]) == 3
+    assert [p["counted"] for p in out["paired"]["pairs"]] == [True]
+
+
 # -- the figures
 
 
@@ -401,10 +525,11 @@ def test_the_engine_metrics_script_keeps_what_it_is_given() -> None:
 # -- the sweep
 
 
-def test_the_sweep_mixes_greedy_sampled_seeded_and_logprobs_requests() -> None:
+def test_a_sweep_batch_is_a_greedy_row_and_the_customer_mix_in_turn() -> None:
     import asyncio
 
     seen: list[dict[str, Any]] = []
+    n_kinds = len(probe.SWEEP_KINDS)
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -414,22 +539,150 @@ def test_the_sweep_mixes_greedy_sampled_seeded_and_logprobs_requests() -> None:
             return httpx.Response(429, json={"error": {}})
         return httpx.Response(200, json={"usage": {"completion_tokens": 16}})
 
+    b = n_kinds + 1  # a greedy row 0, then every kind of the mix once
     got = asyncio.run(
         probe.sweep_batch(
-            "http://gateway:8080/v1", "key", M8, 8, "c x", transport=httpx.MockTransport(handler)
+            "http://gateway:8080/v1", "key", M8, b, "c x", transport=httpx.MockTransport(handler)
         )
     )
-    assert got["b"] == 8 and got["kinds"] == {"greedy": 2, "default": 2, "seeded": 2, "logprobs": 2}
-    assert got["status"] == {"200": 7, "429": 1}
-    assert got["status_by_kind"]["seeded"] == {"200": 1, "429": 1}
-    assert got["completion_tokens"] == 7 * 16 and got["latency_ms"]["n"] == 7
-    assert all(b["max_tokens"] == 16 and b["ignore_eos"] is True for b in seen)
+    want = {k: 1 for k in probe.SWEEP_KINDS}
+    want["greedy"] = 2
+    assert got["b"] == b and got["start"] == 0 and got["kinds"] == want
+    assert got["status"] == {"200": b - 1, "429": 1}
+    assert got["status_by_kind"]["seeded"] == {"429": 1}
+    assert got["completion_tokens"] == (b - 1) * 16 and got["latency_ms"]["n"] == b - 1
+    assert got["logprob_classes"] == [probe.SWEEP_LOGPROB_CLASSES[0]]
+    assert len(seen) == b
+    # The next batch goes on from where this one stopped.
+    assert probe.sweep_rows(3, b - 1) == [
+        ("greedy", -1),
+        (probe.SWEEP_KINDS[(b - 1) % n_kinds], b - 1),
+        (probe.SWEEP_KINDS[b % n_kinds], b),
+    ]
+    assert probe.sweep_rows(1, 5) == [("greedy", -1)]
+
+
+def test_the_sweep_bodies_carry_each_kinds_fields() -> None:
+    n_kinds = len(probe.SWEEP_KINDS)
+    for kind in probe.SWEEP_KINDS:
+        body = probe.sweep_body(kind, 0, M8, "t")
+        assert body["model"] == M8 and body["messages"] == [{"role": "user", "content": "t"}]
+        for name, value in probe.SWEEP_FIELDS[kind].items():
+            assert body[name] == value
+        if kind in probe.SWEEP_GUIDED:  # the grammar must be able to end
+            assert "ignore_eos" not in body and body["max_tokens"] == 128
+        else:
+            assert body["ignore_eos"] is True and body["max_tokens"] == 16
     assert probe.sweep_body("greedy", 0, M8, "t")["temperature"] == 0
     assert "temperature" not in probe.sweep_body("default", 1, M8, "t")
     assert probe.sweep_body("seeded", 2, M8, "t")["seed"] == probe.SWEEP_SEED_BASE + 2
-    lp = probe.sweep_body("logprobs", 3, M8, "t")
-    assert lp["logprobs"] is True and lp["top_logprobs"] in probe.SWEEP_TOP_LOGPROBS
+    assert probe.sweep_body("p_only", 0, M8, "t") == {
+        **probe.sweep_body("default", 0, M8, "t"),
+        "top_k": -1,
+        "top_p": 0.9,
+    }
+    assert probe.sweep_body("tools_required", 0, M8, "t")["tool_choice"] == "required"
+    assert probe.sweep_body("n16", 0, M8, "t")["n"] == 16
+    # The n-th logprobs row takes the n-th class, in turn.
+    lp = [
+        probe.sweep_body("logprobs", n * n_kinds + probe.SWEEP_KINDS.index("logprobs"), M8, "t")
+        for n in range(len(probe.SWEEP_LOGPROB_CLASSES) + 1)
+    ]
+    assert all(x["logprobs"] is True for x in lp)
+    assert [x["top_logprobs"] for x in lp] == [
+        *probe.SWEEP_LOGPROB_CLASSES,
+        probe.SWEEP_LOGPROB_CLASSES[0],
+    ]
+    with pytest.raises(ValueError):
+        probe.sweep_body("beam", 0, M8, "t")
+    # The plan's kinds are all there (PLAN.md §4, load (2)).
+    for kind in (
+        "greedy", "default", "seeded", "p_only", "k_only", "min_p", "frequency_penalty",
+        "presence_penalty", "repetition_penalty", "logit_bias", "n4", "n16", "json_schema",
+        "tools_required", "logprobs",
+    ):  # fmt: skip
+        assert kind in probe.SWEEP_KINDS
     assert probe.SWEEP_SIZES[0] == 1 and max(probe.SWEEP_SIZES) > 64
+
+
+def test_the_sweeps_values_are_the_pod_warm_ups() -> None:
+    pw = pytest.importorskip("loom_poolmgr.scripts.pod_warmup")
+    assert probe.SWEEP_LOGPROB_CLASSES == pw.LOGPROB_CLASSES
+    assert probe.SWEEP_GUIDED_MAX_TOKENS == pw.TOOLS_MAX_TOKENS
+    items = {i.name: i.fields for i in (*pw.W1_ITEMS, *pw.W3_ITEMS)}
+    pairs = {
+        "default": "w1_default",
+        "temp07": "w1_temp07",
+        "p_only": "w1_p_only",
+        "k_only": "w1_k_only",
+        "greedy_presence": "w1_greedy_presence",
+        "min_p": "w3_min_p",
+        "frequency_penalty": "w3_frequency_penalty",
+        "presence_penalty": "w3_presence_penalty",
+        "repetition_penalty": "w3_repetition_penalty",
+        "logit_bias": "w3_logit_bias",
+        "n4": "w3_n4",
+        "n16": "w3_n16",
+        "json_schema": "w3_json_schema",
+        "tools_required": "w3_tools_required",
+    }
+    for kind, item in pairs.items():
+        assert probe.SWEEP_FIELDS[kind] == items[item], kind
+    assert probe.SWEEP_FIELDS["greedy"] == pw.GREEDY
+
+
+def test_the_sweep_step_sends_a_full_pass_then_goes_on_until_its_load_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = probe_ctx(tmp_path)
+    ctx.tenant = Tenant("org-1", "key")
+    sizes: list[int] = []
+    starts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url).startswith(load.GATEWAY_INTERNAL)
+        return httpx.Response(200, json={"usage": {"completion_tokens": 16}})
+
+    real = probe.sweep_batch
+
+    async def batch(*a: Any, **kw: Any) -> dict[str, Any]:
+        got = await real(*a, transport=httpx.MockTransport(handler), **kw)
+        sizes.append(got["b"])
+        starts.append(got["start"])
+        k.clock.sleep(30)  # each batch takes 30 s of the fake clock
+        return got
+
+    monkeypatch.setattr(probe, "sweep_batch", batch)
+    out: dict[str, Any] = {}
+    probe.step_sweep(ctx, probe.ProbePlan(), out, {})
+    # One full pass (17 batches, 510 s), then on in turn until 600 s: three more.
+    n = len(probe.SWEEP_SIZES)
+    assert sizes == [*probe.SWEEP_SIZES, *probe.SWEEP_SIZES[:3]]
+    assert starts == [sum(b - 1 for b in sizes[:i]) for i in range(len(sizes))]
+    assert out["load_s"] == 600.0 and out["full_passes"] == 1 and len(out["batches"]) == n + 3
+    assert out["requests"] == sum(sizes) and out["status"] == {"200": sum(sizes)}
+    assert out["kinds_not_sent"] == []
+    assert out["logprob_classes"] == list(probe.SWEEP_LOGPROB_CLASSES)  # all, in one pass
+    assert set(out["kinds"]) == set(probe.SWEEP_KINDS)
+    assert out["kinds"]["greedy"] >= len(sizes)  # row 0 of every batch
+
+
+def test_the_sweep_step_always_sends_a_full_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, k = probe_ctx(tmp_path)
+    ctx.tenant = Tenant("org-1", "key")
+    sizes: list[int] = []
+
+    async def batch(url: str, key: str, model: str, b: int, text: str, **kw: Any) -> Any:
+        sizes.append(b)
+        k.clock.sleep(probe.SWEEP_LOAD_S)  # one slow batch takes the whole load time
+        return {"b": b, "kinds": {}, "status": {}, "status_by_kind": {}, "logprob_classes": []}
+
+    monkeypatch.setattr(probe, "sweep_batch", batch)
+    out: dict[str, Any] = {}
+    probe.step_sweep(ctx, probe.ProbePlan(), out, {})
+    assert sizes == list(probe.SWEEP_SIZES) and out["full_passes"] == 1
 
 
 # -- the sampler switch's parsing (its pod script: test_devstack_m4_probe_sampler.py)

@@ -32,9 +32,13 @@ What it does, in order:
 3. Both paths' C10 preflight (`m4_items_load.c10_preflight`), once.
 4. (a) One C10-shaped gateway repetition (`m4_items_load.gateway_rep`) of one fixed
    repetition of the 8B set (`--rep`, default 2), with the trickle running.
-5. (b) A mixed-batch sweep through the gateway: at each batch size of `SWEEP_SIZES` (1 to
-   80) that many requests at once, greedy, default-sampled, seeded and logprobs requests
-   mixed. Numbers only.
+5. (b) The customer-mix sweep through the gateway, PLAN.md §4's load (2): at each batch
+   size of `SWEEP_SIZES` (1 to 80) that many requests at once, one full pass, then on in
+   turn until `SWEEP_LOAD_S` (600 s, the plan's "about 10 min") has gone by. Row 0 of
+   each batch is greedy; the others take the kinds of `SWEEP_FIELDS` in turn (default-
+   sampled, seeded, temperature only, p-only, k-only, greedy with a presence penalty,
+   min_p, each penalty, logit_bias, n 4 and 16, json_schema, tools with tool_choice
+   required, and logprobs at each class of `SWEEP_LOGPROB_CLASSES`). Numbers only.
 6. (c) The pod sampler's on/off comparison on the direct path: `SAMPLER_ORDER` (on, off,
    off, on, off, on, on, off), 8 direct repetitions of the same fixed repetition (the
    same seed every time; `direct_rep` gives each a fresh cache_salt) at C10's rate and
@@ -61,10 +65,17 @@ Money. Three bounds, all checked before the first create:
   answer above ("cap $2.50, inside M4's $48"). It is never above M4's open cap. The plan
   (the price ceiling x (time box + lease_ttl_s)) must fit it, and before every step the
   pod spend since the probe started plus the step's need (live pods x (the step's planned
-  seconds + lease_ttl_s), a create at the price ceiling) must fit it too. The reaper's
-  tail (a lost manager) is not in the probe's own cap: it is M4's rule above, and the
-  owner's recorded answer of 2026-12-04 accepts that overrun up to the serving account's
-  $50 balance.
+  seconds + lease_ttl_s), a create at the price ceiling) must fit it too.
+  The $2.50 holds only while the pool manager lives. If the manager or the box is lost,
+  nothing stops the probe's pod but the reaper, up to 2.5 h from its create
+  (`REAPER_TAIL_S`): about $2.90 at the price ceiling (an estimate, not measured), above
+  the owner's $2.50. M4's rule above counts that case; the probe's own cap does not. The
+  owner's answer of 2026-12-04 (an overrun accepted up to the serving account's $50
+  balance) does NOT cover it: that answer is for a pod the manager creates on its own
+  (a second create after a failed bootstrap, or a replacement), and the probe's pod is
+  the driver's own wake create. The owner decides that case before the run; no answer
+  on record covers it. (If only the driver dies and the manager lives, the manager's
+  idle stop ends the pod; not measured.)
 - The pod's spend lands in `serving_pods`, as a session's does, so M4 to date (and every
   later C0 and C18) counts it.
 
@@ -156,10 +167,69 @@ SAMPLER_ORDER: tuple[str, ...] = ("on", "off", "off", "on", "off", "on", "on", "
 # The mixed-batch sweep's batch sizes: the pod fix's compile-probe sizes (PLAN.md §2.2 P,
 # design 2's list, which straddles every split-kernel edge at 142 SMs), copied.
 SWEEP_SIZES: tuple[int, ...] = (1, 2, 3, 4, 5, 8, 9, 16, 17, 18, 32, 35, 36, 48, 64, 65, 80)
-SWEEP_KINDS: tuple[str, ...] = ("greedy", "default", "seeded", "logprobs")
+# The sweep's load: PLAN.md §4 ("Only a paid pod proves the fix", load (2)): "about 10 min
+# of customer-mix load through the gateway: greedy, default-sampled, seeded, p-only,
+# k-only, logprobs at each class up to 20, min_p, penalties, logit_bias, n up to 16,
+# json_schema, tools with tool_choice required, concurrency stepped over the probe's
+# sizes". Who needs it: the owner, reading the probe's compile counts after ready against
+# that load. 600 s is the plan's "about 10 min", copied. The sweep always sends one full
+# pass over `SWEEP_SIZES`, then goes on batch by batch until the 600 s are over.
+SWEEP_LOAD_S = 600.0
 SWEEP_MAX_TOKENS = 16
 SWEEP_SEED_BASE = 1234
-SWEEP_TOP_LOGPROBS: tuple[int, ...] = (1, 5, 20)  # vLLM's default max_logprobs is 20
+# Every logprobs class up to vLLM's max_logprobs 20: `pod_warmup.LOGPROB_CLASSES`, copied
+# (test_devstack_m4_probe.py checks they stay equal).
+SWEEP_LOGPROB_CLASSES: tuple[int, ...] = (0, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20)
+# The two guided kinds run without `ignore_eos` (the grammar must be able to end) and
+# with `pod_warmup.TOOLS_MAX_TOKENS`, copied: a required tool call shorter than this
+# completes, so vLLM's parse of it does not fail on truncated JSON (INFERRED there).
+SWEEP_GUIDED_MAX_TOKENS = 128
+_SWEEP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+# The mix's kinds and their fields (the values are `pod_warmup`'s W1 and W3 items', copied;
+# the test checks they stay equal). "seeded" gets its seed and "logprobs" its
+# `top_logprobs` class per row (`sweep_body`).
+SWEEP_FIELDS: dict[str, dict[str, Any]] = {
+    "greedy": {"temperature": 0},
+    "default": {},  # the model's own sampling (generation_config)
+    "seeded": {},
+    "temp07": {"temperature": 0.7, "top_p": 1, "top_k": -1},
+    "p_only": {"top_k": -1, "top_p": 0.9},
+    "k_only": {"top_k": 20, "top_p": 1},
+    "greedy_presence": {"temperature": 0, "presence_penalty": 0.5},
+    "min_p": {"min_p": 0.1},
+    "frequency_penalty": {"frequency_penalty": 0.5},
+    "presence_penalty": {"presence_penalty": 0.5},
+    "repetition_penalty": {"repetition_penalty": 1.1},
+    "logit_bias": {"logit_bias": {"0": -1}},
+    "n4": {"n": 4},
+    "n16": {"n": 16},
+    "json_schema": {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": _SWEEP_SCHEMA},
+        }
+    },
+    "tools_required": {
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "The weather in a city.",
+                    "parameters": _SWEEP_SCHEMA,
+                },
+            }
+        ],
+        "tool_choice": "required",
+    },
+    "logprobs": {"logprobs": True},
+}
+SWEEP_KINDS: tuple[str, ...] = tuple(SWEEP_FIELDS)
+SWEEP_GUIDED = frozenset({"json_schema", "tools_required"})
 SWEEP_TIMEOUT_S = 120.0
 SWEEP_PROMPT = "Count from one to forty in words, one number per line."
 # vLLM's own histograms the probe reads at each window's edges (names as the 2026-12-10
@@ -177,7 +247,8 @@ ENGINE_METRICS: dict[str, str] = {
 REP_PLANNED_S = load.LAB_WINDOW[PROBE_SET][0] + load.LAB_WINDOW[PROBE_SET][2]  # 255 + 60
 WAKE_PLANNED_S = 420.0  # the 8B's C7 step (m4_acceptance.STEPS["8b"])
 PATHS_PREFLIGHT_S = 120.0  # both paths' 3 streams, the log join (an estimate)
-SWEEP_PLANNED_S = 300.0  # 443 requests of 16 tokens in 17 batches (an estimate)
+# The sweep's load and one batch begun at its end (a batch waits at most its timeout).
+SWEEP_PLANNED_S = SWEEP_LOAD_S + SWEEP_TIMEOUT_S
 SWITCH_PLANNED_S = 30.0  # two SSH calls per repetition, 15 s each at most (SWITCH_WAIT_S)
 POD_LOGS_PLANNED_S = pod.POD_LOGS_TIMEOUT_S + pod.POD_LOGS_EXEC_EXTRA_S + 60.0
 SWITCH_WAIT_S = 15.0
@@ -245,6 +316,9 @@ class ProbePlan:
             "planned_s": self.planned_s,
             "sampler_order": list(SAMPLER_ORDER),
             "sweep_sizes": list(SWEEP_SIZES),
+            "sweep_load_s": SWEEP_LOAD_S,
+            "sweep_kinds": list(SWEEP_KINDS),
+            "sweep_logprob_classes": list(SWEEP_LOGPROB_CLASSES),
         }
 
 
@@ -852,30 +926,40 @@ def sampler_switch(ctx: SessionCtx, row: PodRow, want: str, mode: str) -> dict[s
 # ---------------------------------------------------------------------------- the sweep
 
 
-def sweep_body(kind: str, i: int, model: str, text: str) -> dict[str, Any]:
-    """One sweep request: chat, `SWEEP_MAX_TOKENS` tokens with `ignore_eos`; greedy
-    (temperature 0), default-sampled (no sampling field: the model's own), seeded, or
-    with logprobs."""
+def sweep_body(kind: str, g: int, model: str, text: str) -> dict[str, Any]:
+    """One sweep request (chat): `SWEEP_FIELDS[kind]`, `SWEEP_MAX_TOKENS` tokens with
+    `ignore_eos` (the guided kinds: `SWEEP_GUIDED_MAX_TOKENS`, no `ignore_eos`). `g` is
+    the row's place in the sweep's mix: "seeded" takes seed `SWEEP_SEED_BASE + g`, and
+    the n-th "logprobs" row (n = g // len(SWEEP_KINDS)) the n-th class of
+    `SWEEP_LOGPROB_CLASSES`, in turn."""
+    if kind not in SWEEP_FIELDS:
+        raise ValueError(f"sweep kind {kind!r}")
+    guided = kind in SWEEP_GUIDED
     body: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": text}],
-        "max_tokens": SWEEP_MAX_TOKENS,
-        "ignore_eos": True,
+        "max_tokens": SWEEP_GUIDED_MAX_TOKENS if guided else SWEEP_MAX_TOKENS,
     }
-    if kind == "greedy":
-        body["temperature"] = 0
-    elif kind == "seeded":
-        body["seed"] = SWEEP_SEED_BASE + i
+    if not guided:
+        body["ignore_eos"] = True
+    body.update(json.loads(json.dumps(SWEEP_FIELDS[kind])))
+    if kind == "seeded":
+        body["seed"] = SWEEP_SEED_BASE + g
     elif kind == "logprobs":
-        body["logprobs"] = True
-        body["top_logprobs"] = SWEEP_TOP_LOGPROBS[i % len(SWEEP_TOP_LOGPROBS)]
-    elif kind != "default":
-        raise ValueError(f"sweep kind {kind!r}")
+        n = g // len(SWEEP_KINDS)
+        body["top_logprobs"] = SWEEP_LOGPROB_CLASSES[n % len(SWEEP_LOGPROB_CLASSES)]
     return body
 
 
-def sweep_kinds(b: int) -> list[str]:
-    return [SWEEP_KINDS[i % len(SWEEP_KINDS)] for i in range(b)]
+def sweep_rows(b: int, start: int) -> list[tuple[str, int]]:
+    """A batch of `b` rows as (kind, g): row 0 greedy, so every sampled row shares its
+    batch with a greedy one (the freeze's trigger, DIAGNOSIS.md); rows 1.. the mix's kinds
+    in turn from the sweep's running place `start` (g = start, start + 1, ...). The
+    caller's next `start` is `start + b - 1`."""
+    rows = [("greedy", -1)]
+    for g in range(start, start + b - 1):
+        rows.append((SWEEP_KINDS[g % len(SWEEP_KINDS)], g))
+    return rows
 
 
 async def sweep_batch(
@@ -885,11 +969,16 @@ async def sweep_batch(
     b: int,
     text: str,
     *,
+    start: int = 0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """`b` requests at once (`sweep_kinds(b)`) through the gateway: their statuses, the
-    latency of the answered ones (exact), the tokens, the batch's wall time."""
-    kinds = sweep_kinds(b)
+    """`b` requests at once (`sweep_rows(b, start)`) through the gateway: their statuses,
+    the latency of the answered ones (exact), the tokens, the batch's wall time."""
+    rows = sweep_rows(b, start)
+    kinds = [k for k, _ in rows]
+    logprob_classes = sorted(
+        {sweep_body(k, g, model, "")["top_logprobs"] for k, g in rows if k == "logprobs"}
+    )
     async with httpx.AsyncClient(
         base_url=url,
         headers={"Authorization": f"Bearer {key}"},
@@ -899,11 +988,11 @@ async def sweep_batch(
         trust_env=False,
     ) as client:
 
-        async def one(i: int, kind: str) -> tuple[str, str, float, int | None]:
+        async def one(kind: str, g: int) -> tuple[str, str, float, int | None]:
             t = time.perf_counter()
             tokens: int | None = None
             try:
-                r = await client.post("/chat/completions", json=sweep_body(kind, i, model, text))
+                r = await client.post("/chat/completions", json=sweep_body(kind, g, model, text))
                 status = str(r.status_code)
                 if r.status_code == 200:
                     with contextlib.suppress(ValueError, AttributeError, TypeError):
@@ -914,12 +1003,14 @@ async def sweep_batch(
             return kind, status, (time.perf_counter() - t) * 1000, tokens
 
         t0 = time.perf_counter()
-        got = await asyncio.gather(*(one(i, k) for i, k in enumerate(kinds)))
+        got = await asyncio.gather(*(one(k, g) for k, g in rows))
         wall = (time.perf_counter() - t0) * 1000
     ok = [ms for _, s, ms, _ in got if s == "200"]
     return {
         "b": b,
+        "start": start,
         "kinds": dict(Counter(kinds)),
+        "logprob_classes": logprob_classes,
         "status": dict(Counter(s for _, s, _, _ in got)),
         "status_by_kind": {
             k: dict(Counter(s for kk, s, _, _ in got if kk == k)) for k in sorted(set(kinds))
@@ -996,21 +1087,43 @@ def step_gateway_rep(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], repo
 
 
 def step_sweep(ctx: SessionCtx, plan: ProbePlan, out: dict[str, Any], report: Any) -> None:
-    """(b) The mixed-batch sweep through the gateway, one batch size after another."""
+    """(b) The customer-mix sweep through the gateway: the batch sizes of `SWEEP_SIZES` one
+    after another, once in full, then on in turn until `SWEEP_LOAD_S` has gone by since
+    the first batch (a batch begun before then runs to its end)."""
     assert ctx.tenant is not None
     text = f"{ctx.canary()} {SWEEP_PROMPT}"
     batches: list[dict[str, Any]] = []
     out["batches"] = batches
-    for b in SWEEP_SIZES:
+    t0 = ctx.clock.monotonic()
+    i = g = 0
+    while i < len(SWEEP_SIZES) or ctx.clock.monotonic() - t0 < SWEEP_LOAD_S:
+        b = SWEEP_SIZES[i % len(SWEEP_SIZES)]
         ctx.checkpoint()
         batches.append(
-            asyncio.run(sweep_batch(load.load_url(ctx), ctx.tenant.key, ctx.model, b, text))
+            asyncio.run(
+                sweep_batch(load.load_url(ctx), ctx.tenant.key, ctx.model, b, text, start=g)
+            )
         )
+        i += 1
+        g += b - 1
+    out["load_s"] = round(ctx.clock.monotonic() - t0, 1)
+    out["full_passes"] = i // len(SWEEP_SIZES)
     out["requests"] = sum(x["b"] for x in batches)
     total: Counter[str] = Counter()
+    kinds: Counter[str] = Counter()
+    by_kind: dict[str, Counter[str]] = {}
+    classes: set[int] = set()
     for x in batches:
         total.update(x["status"])
+        kinds.update(x["kinds"])
+        for k, st in x["status_by_kind"].items():
+            by_kind.setdefault(k, Counter()).update(st)
+        classes.update(x["logprob_classes"])
     out["status"] = dict(total)
+    out["kinds"] = dict(kinds)
+    out["status_by_kind"] = {k: dict(v) for k, v in sorted(by_kind.items())}
+    out["logprob_classes"] = sorted(classes)
+    out["kinds_not_sent"] = [k for k in SWEEP_KINDS if k not in kinds]
 
 
 def ab_rep_record(
