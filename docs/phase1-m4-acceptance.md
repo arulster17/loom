@@ -871,7 +871,10 @@ option chosen:
    bench budget), then the probe pod (about $1.10, cap $2.50, inside M4's $48). Recommended
    because the bench run is the only one that separates a slow host from what our pod
    adds, and the probe is the only one that proves the freeze fix before a gate
-   session.").
+   session."). The probe pod in it changes the user's 2026-12-09 choice of "no separate
+   diagnostic pod run" ([phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 13), as the
+   form's text for the option "Only the probe pod" said: "Reverses your 2026-12-09 choice
+   of no separate diagnostic pod".
 3. To "The box is still in serving mode m4-8b from the failed session (0 pods, 0 API
    keys). Switch it back to m3 now?": "Yes, switch to m3 now (Recommended)". It was done at
    23:34:21Z to 23:34:58Z (above).
@@ -912,9 +915,13 @@ the 2026-12-09 teardown: $2.47 (`loom-poolmgr status`, 2026-12-09T09:38:49Z); on
 2026-12-10, "$3.63 of the $32.50 cap" at 22:34:35Z (mode m4-8b) and "$3.63 of the $100.00
 cap (4%)" after the switch to mode m3 (23:34:58Z). The serving balance as read on
 2026-12-09: $47.5586753462; the bench balance read on 2026-12-09 (09:37:42Z):
-$139.1086478533 (no smoke ran). On 2026-12-10: no balance read is recorded before the 8B
-session's C0 (the rehearsals' C18 has no money half); the serving balance was
-$47.5586753462 at C0 (20:10:16Z) and $46.4086456406 settled (22:20:37Z); its drop since
+$139.1086478533 (no smoke ran). On 2026-12-10 (the rehearsals' C18 has no money half),
+before the 8B session's C0: the console's Billing page read "Account balance $47.56"
+(the operator's look at about 17:37:30Z-17:39:00Z,
+`m4ops/m4-24324b4/evidence/teardown-1/console-global-volumes-reread.txt`), and an API read
+at 20:02:40Z gave clientBalance 47.5586753462 (`m4ops/m4-a0f7154/evidence/8b-2/
+balance-0.txt`; its check against the per-pod bill, `balance-precheck.txt`: "RESULT:
+consistent"); the serving balance was $47.5586753462 at C0 (20:10:16Z) and $46.4086456406 settled (22:20:37Z); its drop since
 the $50 baseline, $3.5913543594, and RunPod's per-pod bill since the baseline,
 $3.5913543375 (9 rows, 7 pods; `balance-end.txt`), differ by less than $0.0000001. No bench
 balance read is in this record's 2026-12-10 evidence.
@@ -1049,13 +1056,19 @@ needs the user's own yes); its own rehearsal; new operator files for that releas
 pod CA made later than 2026-12-10 UTC (the CA in use is `Loom pod CA 2026-12-10`); the
 user's go for the paid session; M4 within $48 and the driver's $35; no FP8 smoke and no
 70B until an 8B session passes every item. Named on 2026-12-10 for the next run, for
-the engine stops of the diagnosis: a pull request titled "pod: compile the sampler
-kernels before ready" (branch `pod-freeze-fix`; not merged, not in a release, not
-measured when this was written; [phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 19).
+the engine stops of the diagnosis: the work on branch `pod-freeze-fix`, planned as a pull
+request titled "pod: compile the sampler kernels before ready" (when this was written no
+pull request had been opened for it; not merged, not in a release, not measured;
+[phase1-m4-spec.md](phase1-m4-spec.md) §9 answer 19).
 For rule (a)'s miss without a stop, no product fix is known. The user approved two paid
 measurements before another full 8B session (answer 2 above: a bench Lab-terms run, cap
 $3 from the bench budget, then a probe pod, cap $2.50 inside M4's $48). Also owed, not
 made: C18's console look for the a0f7154 session (step L); the session log scan's prompt
-and completion fragment search. The Global Volumes re-read on the RunPod billing page was
-not made as of about 17:35Z (above); whether it was made later that day is not in this
-record's evidence.
+and completion fragment search. The Global Volumes re-read on the RunPod billing page,
+not made as of about 17:35Z (above), was made at about 17:37:30Z-17:39:00Z on 2026-12-10
+(the operator's read-only look in the user's Chrome;
+`m4ops/m4-24324b4/evidence/teardown-1/console-global-volumes-reread.txt`): the Summary's
+"Global volumes" column was $0 on every day from Dec 1 to Dec 10, and the Global Volumes
+tab had no rows for Dec 1 to 10 or for Dec 9 alone (Daily; its Hourly view was not read,
+the tab offering only Daily, Weekly and Monthly; "IOPS billed separately", in the tab's
+note, was not looked for).
