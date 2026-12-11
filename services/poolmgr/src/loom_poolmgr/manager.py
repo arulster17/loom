@@ -73,7 +73,11 @@ or datacenter mismatch fails the pod (counted toward `crash_loop`). A row's rate
 `max(RunPod's cost, the listed price) + disk`, and a pod of 2 or more GPUs whose cost x GPUs
 is under 1.5 x the listed per-pod price is refused `price_too_high` (the cost reads per GPU).
 An ambiguous create (no answer, a 5xx, or a 2xx Loom cannot use) whose pod is found by name
-and terminated gets that pod's id and a cost floor (listed + disk) on the row; a 2xx Loom
+and terminated gets that pod's id and a cost floor (listed + disk) on the row, whether the
+create's own cleanup found it, a later listing did (`_settle_by_name`), or a restarted
+manager's listing did (`_adopt_all`, a live row with no pod id: such a failed row, or one
+that was `creating` when the manager stopped). Still not costed: a pod a restarted
+manager's listing shows by name as already gone (its billed life is not known). A 2xx Loom
 cannot use repeats on every attempt, so it fails as `create_unusable` (counted toward
 `crash_loop`), while a timeout or 5xx stays `create_failed` (backoff only).
 
@@ -902,16 +906,36 @@ class PoolManager:
 
     async def _settle_by_name(self, pod: _Pod, info: PodInfo | None, now: float) -> None:
         """A row without a pod id, against a listing requested after it went `failed`:
-        no pod by its name means none exists; one found is terminated."""
+        no pod by its name means none exists; one found is terminated. The one found was
+        billed since its create: like the pod an ambiguous create's own cleanup finds, its
+        row gets its id and the same cost floor (listed + disk) before the terminate, so
+        its spend counts."""
         if info is None:
             log.info("no pod named %s exists: its row is closed", pod.row.pod_name)
             pod.no_pod = True
         else:
             log.warning("terminating pod %s, found by the name %s", info.pod_id, pod.row.pod_name)
             pod.known_id = info.pod_id
+            floor = self._cost_floor(pod.model)
+            if floor:
+                await self._update(pod, pod_id=info.pod_id, **floor)
         pod.pending_name = False
         await self._terminate(pod, by=pod.terminate_by)
         await self._publish(pod.model, now)
+
+    def _cost_floor(self, model: str) -> dict[str, Any]:
+        """The row fields of a pod found only by its name (its create's answer never gave
+        a price): GPU type and count, and the cost floor listed + disk. Empty for a model
+        no longer configured (its row stays uncosted, as before)."""
+        dep = self.deployments.get(model)
+        if dep is None:
+            return {}
+        floor = (dep.listed_price_per_hr_micros or 0) + dep.disk_per_hr_micros
+        return {
+            "cost_per_hr_micros": floor or None,
+            "gpu_type_id": dep.gpu_type_id,
+            "gpu_count": dep.gpu_count,
+        }
 
     async def _terminate_orphan(self, info: PodInfo) -> None:
         log.error(
@@ -1623,6 +1647,24 @@ class PoolManager:
         served_model = bootstrap.engine_launch(dep).served_model
         await health.probe(self.http, replica, served_model, timeout_s=PROBE_TIMEOUT_S)
         await check()
+        # A full lease at ready. The one renewal above (at ssh_online) may be more than
+        # lease_ttl_s - 2 x lease_renew_every_s old by now (a long engine start), and a
+        # ready pod whose lease ends that soon fails on its first failed renewal. A refusal
+        # fails the bootstrap only by the rule ticks use (the lease ends within 2 renewal
+        # periods); otherwise the pod goes ready and the next tick retries (`last_lease`
+        # is still the ssh_online renewal's).
+        renew_at = self.clock()
+        try:
+            await self._renew_lease(pod, renew_at, strict=True)
+        except (RemoteCommandError, OSError) as e:
+            lc = self.config.lifecycle
+            if pod.lease_until is None or pod.lease_until - renew_at <= 2 * lc.lease_renew_every_s:
+                raise
+            log.warning(
+                "lease renewal of pod %s at ready failed (retried next tick): %s",
+                pod_id,
+                _describe(e),
+            )
         now = self.clock()
         stages = dict(sorted(stages.items(), key=lambda kv: kv[1]))
         await self._update(pod, state="ready", ready_at=_dt(now), stages=stages)
@@ -1920,7 +1962,10 @@ class PoolManager:
                 await self._terminate(pod, by="runpod")
                 continue
             if row.pod_id is None:
-                await self._update(pod, pod_id=info.pod_id)
+                # Found by name: an ambiguous create's `failed` row, or one `creating` when
+                # the manager stopped. RunPod billed it since its create, so it gets the
+                # same cost floor as in `_settle_by_name` before it is failed and terminated.
+                await self._update(pod, pod_id=info.pod_id, **self._cost_floor(row.model_id))
             if pod.adopting:
                 adopt.append((pod, info))
             elif row.state == "draining":
