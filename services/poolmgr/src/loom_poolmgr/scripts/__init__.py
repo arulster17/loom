@@ -6,7 +6,10 @@
   uids, the proxy's files, the proxy;
 - `serve_engine`: over SSH, detached (`run_detached`), no secrets: weights, engine,
   the pod's 1 s sampler (`pod_sampler.py`, its source in `SAMPLER_B64`: `sampler_b64()`),
-  isolation checks;
+  the vLLM sampler warm-up plugin (`vllm_plugin/`, a gzip'd tar in `PLUGIN_B64`),
+  isolation checks, then the traffic warm-up and compile probe (`pod_warmup.py`, its
+  source in `WARMUP_B64`: `warmup_b64()`), then the compile guard (`pod_compile_guard.py`,
+  its source in `GUARD_B64`: `guard_b64()`);
 - `serve_lease`: over SSH (`bash -s`): an atomic write of the lease file.
 
 `render(name, **values)` has the bench's `render_script` contract
@@ -20,8 +23,11 @@ carries a secret: secrets reach a pod only on SSH stdin (`loom_poolmgr.bootstrap
 from __future__ import annotations
 
 import base64
+import gzip
+import io
 import re
 import shlex
+import tarfile
 from collections.abc import Sequence
 from importlib.resources import files
 
@@ -50,6 +56,68 @@ def sampler_b64() -> str:
     """serve_engine's `SAMPLER_B64`: `sampler_source()` as one line of base64, so the
     rendered script keeps one line per variable (`script_var` reads them that way)."""
     return base64.b64encode(sampler_source().encode()).decode()
+
+
+# Pod fix part 1: the vLLM general plugin serve_engine unpacks into the engine's
+# PYTHONPATH (`vllm_plugin/loom_vllm_warmup/__init__.py` says what it does). Its files,
+# relative to `vllm_plugin/`: the package and the `.dist-info` whose `entry_points.txt`
+# vLLM finds. Listed, not walked, so no cache file a test run leaves there travels.
+PLUGIN_FILES = (
+    "loom_vllm_warmup/__init__.py",
+    "loom_vllm_warmup-1.0.dist-info/METADATA",
+    "loom_vllm_warmup-1.0.dist-info/entry_points.txt",
+)
+
+
+def plugin_tar() -> bytes:
+    """`PLUGIN_FILES` as an uncompressed tar (ustar): their directories (0755) then the
+    files (0644), owner 0, mtime 0, LF line ends, so the same tree gives the same bytes."""
+    root = files("loom_poolmgr.scripts") / "vllm_plugin"
+    dirs = sorted({name.rsplit("/", 1)[0] for name in PLUGIN_FILES})
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for d in dirs:
+            info = tarfile.TarInfo(d)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(info)
+        for name in PLUGIN_FILES:
+            data = root.joinpath(*name.split("/")).read_bytes().replace(b"\r\n", b"\n")
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def plugin_b64() -> str:
+    """serve_engine's `PLUGIN_B64`: `plugin_tar()` gzip'd (mtime 0, so the same tree
+    gives the same bytes) as one line of base64. Gzip'd because a plain tar's zero padding
+    encodes as long runs of `A`, which match any other tar's base64, the secrets payload's
+    included (test_poolmgr_mgr_create's search for it in the rendered scripts)."""
+    return base64.b64encode(gzip.compress(plugin_tar(), compresslevel=9, mtime=0)).decode()
+
+
+# Part 2 of the Cause A fix (C10 FAIL, 2026-12-10): the traffic warm-up and compile probe.
+def warmup_source() -> str:
+    """`pod_warmup.py`'s source (serve_engine runs it with `python3 -I -c`)."""
+    text = (files("loom_poolmgr.scripts") / "pod_warmup.py").read_text()
+    return text.replace("\r\n", "\n")
+
+
+def warmup_b64() -> str:
+    """serve_engine's `WARMUP_B64`: `warmup_source()` as one line of base64."""
+    return base64.b64encode(warmup_source().encode()).decode()
+
+
+# Part 3 of the pod fix (C10 FAIL of 2026-12-10, Cause A): the compile guard's source.
+def guard_source() -> str:
+    """`pod_compile_guard.py`'s source (serve_engine runs it with `python3 -I -c`)."""
+    text = (files("loom_poolmgr.scripts") / "pod_compile_guard.py").read_text()
+    return text.replace("\r\n", "\n")
+
+
+def guard_b64() -> str:
+    """serve_engine's `GUARD_B64`: `guard_source()` as one line of base64."""
+    return base64.b64encode(guard_source().encode()).decode()
 
 
 def required_vars(name: str) -> frozenset[str]:

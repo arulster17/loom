@@ -31,7 +31,16 @@ with a stand-in pod-scoped key in its environment, then, as a pod sees them:
    rows of a long-running nvidia-smi loop (a stand-in), the engine's /metrics and its
    cgroup's cpu.stat into a loomengine directory; the pod-log fetch the manager and the
    driver run (`loom_poolmgr.podlogs.FETCH_SCRIPT`, as root) brings back the engine log,
-   the proxy log and those lines; the sampler exits when the engine dies.
+   the proxy log and those lines; the sampler exits when the engine dies;
+9. the traffic warm-up and compile probe (`pod_warmup.py`, part 2 of the Cause A fix),
+   run for real by serve_engine against the stand-in engine as loomengine, its records
+   in root's /var/log/loom/warmup.jsonl.
+10. (part 3 of the pod fix for the C10 FAIL of 2026-12-10) the compile guard, started by
+    serve_engine once the pod is ready, from the clean probe's mark: it runs as loomengine
+    at nice 19, writes a `sign` line when the engine uid writes a file under its home
+    after ready (and a `known` line for vLLM's usage_stats.json), the pod-log fetch
+    brings its file and the traffic warm-up's record back, and it exits when the engine
+    dies. The sampler's start line carries PID 1's allowed RunPod variables, never its key.
 
 Marker `podroot` (deselected by default; CI job `pod-scripts`, and the PR flake check
 when this file changes): needs Docker and, the first time, the image pull. About a
@@ -140,6 +149,8 @@ def main():
 PYTHON3_STUB = """#!/bin/bash
 # The pod's sampler (`python3 -I -c <source> ...`, M4 D2) runs on the image's real Python.
 if [ "${1:-}" = "-I" ]; then exec /usr/local/bin/python3 "$@"; fi
+# Pod fix part 1: so does the engine uid's plugin entry-point check (`python3 -s -c ...`).
+if [ "${1:-}" = "-s" ]; then exec /usr/local/bin/python3 "$@"; fi
 umask 077
 echo "python3-stub cwd=$(pwd) safepath=${PYTHONSAFEPATH:-unset}"
 shift 2
@@ -217,7 +228,7 @@ except OSError:
 # --host H --port P). pathlib raises PermissionError on a relative path under a cwd the
 # uid cannot search.
 ENGINE_STANDIN = """#!/usr/local/bin/python3
-import http.server, json, os, pathlib, sys
+import http.server, json, os, pathlib, sys, threading, time
 repo, host, port = sys.argv[2], sys.argv[4], int(sys.argv[6])
 os.stat(".")
 pathlib.Path(repo).exists()
@@ -227,32 +238,100 @@ cache = pathlib.Path(os.environ["HOME"]) / ".cache"
 cache.mkdir(exist_ok=True)
 (cache / "probe").write_text("x")
 print("engine-standin ok uid=%d cwd=%s" % (os.getuid(), os.getcwd()), flush=True)
+# Pod fix part 1: what vLLM does with its general plugins, short of calling one (no vLLM
+# here): find the entry point through PYTHONPATH and import it as this uid. Then the
+# lines the plugin writes in a vLLM engine process, prefixed as vLLM prefixes them.
+from importlib.metadata import entry_points
+[ep] = [e for e in entry_points(group="vllm.general_plugins") if e.name == "loom_sampler_warmup"]
+register = ep.load()
+print("engine-standin plugin %s %s" % (ep.value, sys.modules[register.__module__].__file__))
+pre = "(EngineCore pid=%d) loom-sampler-warmup " % os.getpid()
+print(pre + "plugin loaded pid=%d vllm=0.30.0" % os.getpid())
+print(pre + "registered pid=%d kernels=4 keys=120 per_kernel=_topk_topp:20,"
+      "_topp_split_stats:33,_topp_split_step:60,_topp_split_mask:7 num_sm=142 "
+      "max_num_seqs=256 vllm=0.30.0 cuda_initialized=1" % os.getpid())
+print(pre + "done pid=%d keys=120 seconds=1.00" % os.getpid(), flush=True)
+
+
+# Part 2 of the Cause A fix: threaded, so the traffic warm-up (pod_warmup.py, run for
+# real) finds what it checks: /metrics counts the requests in flight; a greedy stream
+# (temperature 0, max_tokens 4096) sends a chunk every 10 ms until dropped; any other
+# stream holds after its first chunk until the warm-up's next /metrics read came in, so
+# W1's co-scheduling checks hold on any machine.
+cond = threading.Condition()
+state = {"running": 0, "reads": 0}
 
 
 class H(http.server.BaseHTTPRequestHandler):
-    def _ok(self, body):
+    def _ok(self, body, ctype="application/json"):
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         if self.path == "/metrics":
-            self._ok(b'vllm:num_requests_running{model_name="qwen3-8b"} 0.0\\n'
-                     b'vllm:kv_cache_usage_perc{model_name="qwen3-8b"} 0.0\\n')
+            with cond:
+                # Only the warm-up's reads release a held stream (not the sampler's).
+                if self.headers.get("User-Agent", "").startswith("loom-pod-warmup/"):
+                    state["reads"] += 1
+                running = state["running"]
+                cond.notify_all()
+            self._ok(('vllm:num_requests_running{model_name="qwen3-8b"} %d.0\\n'
+                      'vllm:num_requests_waiting{model_name="qwen3-8b"} 0.0\\n'
+                      'vllm:num_preemptions_total{model_name="qwen3-8b"} 0.0\\n'
+                      'vllm:kv_cache_usage_perc{model_name="qwen3-8b"} 0.0\\n' % running).encode())
             return
         self._ok(b"{}")
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self._ok(json.dumps({"choices": [{"text": "hi"}]}).encode())
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        with cond:
+            state["running"] += 1
+            reads = state["reads"]
+        try:
+            if data.get("stream"):
+                self._stream(data, reads)
+            else:
+                n = int(data.get("n", 1))
+                self._ok(json.dumps({"choices": [{"text": "hi"}] * n,
+                                     "usage": {"completion_tokens": n}}).encode())
+        except OSError:
+            pass
+        finally:
+            with cond:
+                state["running"] -= 1
+
+    def _stream(self, data, reads):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        event = b'data: {"choices": [{"text": "hi"}]}\\n\\n'
+        if data.get("temperature") == 0 and data.get("max_tokens") == 4096:
+            while True:
+                self.wfile.write(event)
+                self.wfile.flush()
+                time.sleep(0.01)
+        self.wfile.write(event)
+        self.wfile.flush()
+        with cond:
+            cond.wait_for(lambda: state["reads"] > reads, timeout=60)
+        for _ in range(int(data.get("max_tokens", 1)) - 1):
+            self.wfile.write(event)
+        self.wfile.write(b"data: [DONE]\\n\\n")
+        self.wfile.flush()
 
     def log_message(self, *a):
         pass
 
 
-http.server.HTTPServer((host, port), H).serve_forever()
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+
+Server((host, port), H).serve_forever()
 """
 
 # Run as root after the engine started: modes, owners, listeners, and what each uid can
@@ -291,6 +370,9 @@ awk 'NR > 1 && $4 == "0A" { print "listen", $2, $8 }' /proc/net/tcp
 sed 's/^/proxylog /' /opt/loom/proxy-venv.log
 sed 's/^/enginelog /' /var/log/loom/engine.log
 sed 's/^/weightslog /' /var/log/loom/weights.log
+# Part 2 of the Cause A fix: the warm-up's two files and its records.
+stat -c 'warmupmode %n %a %U' /var/log/loom/warmup.jsonl /var/log/loom/warmup.log
+sed 's/^/warmuprec /' /var/log/loom/warmup.jsonl
 """
 
 
@@ -379,16 +461,54 @@ def engine_script() -> bytes:
         ENGINE_UID=bootstrap.ENGINE_UID,
         PROXY_DIR=bootstrap.PROXY_DIR,
         SAMPLER_B64=scripts.sampler_b64(),
+        PLUGIN_B64=scripts.plugin_b64(),
+        JIT_WARMUP_RANKS=1,
+        WARMUP_B64=scripts.warmup_b64(),  # part 2 of the Cause A fix
+        GUARD_B64=scripts.guard_b64(),  # part 3 (pod fix)
     ).encode()
 
 
+# Pod fix part 1: the vLLM sampler warm-up plugin's directory, as root and as loomengine.
+PLUGIN_SCRIPT = r"""set -u
+d=/opt/loom/vllm-plugin
+find "$d" -printf 'mode %p %m %u\n'
+ls -A "$d/loom_vllm_warmup" | sed 's/^/pkgentry /'
+as() {
+  local what=$1
+  shift
+  if setpriv --reuid=10003 --regid=10003 --clear-groups --no-new-privs \
+    env -i PATH=/usr/bin:/bin "$@" >/dev/null 2>&1; then
+    echo "access $what yes"
+  else
+    echo "access $what no"
+  fi
+}
+as read_package cat "$d/loom_vllm_warmup/__init__.py"
+as read_entry_points cat "$d/loom_vllm_warmup-1.0.dist-info/entry_points.txt"
+as write_dir touch "$d/written"
+as write_package_dir touch "$d/loom_vllm_warmup/written"
+as write_dist_info touch "$d/loom_vllm_warmup-1.0.dist-info/written"
+as write_file sh -c "echo x >>$d/loom_vllm_warmup/__init__.py"
+"""
+
+
 # The sampler on the running pod (M4 D2): its process (uid, nice), its directory and file,
-# and its lines once three of them carry the GPU rows and the engine's metrics.
+# and its lines once three of them carry the GPU rows and the engine's metrics, the last
+# of them written more than 2 s after @SINCE@ (serve_engine's last stage: the traffic
+# warm-up's requests, part 2, end before it, and the sampler scrapes once a second, so a
+# row that late reads the engine as the pod left it).
 SAMPLER_SCRIPT = r"""set -u
 f=/var/log/loom/podstats/podstats.jsonl
 for i in $(seq 1 240); do
-  n=$(grep '"gpu":\[{' "$f" 2>/dev/null | grep -c '"vllm":{' || true)
-  [ "${n:-0}" -ge 3 ] && break
+  /usr/local/bin/python3 - "$f" @SINCE@ <<'PY' && break
+import json, sys
+try:
+    rows = [json.loads(x) for x in open(sys.argv[1]) if x.endswith("\n")]
+except (OSError, ValueError):
+    sys.exit(1)
+full = [r for r in rows if r.get("kind") == "s" and r.get("gpu") and r.get("vllm")]
+sys.exit(0 if len(full) >= 3 and full[-1]["t"] > float(sys.argv[2]) + 2 else 1)
+PY
   sleep 0.25
 done
 pid=@PID@
@@ -397,6 +517,29 @@ echo "sampler_nice $(cut -d' ' -f19 /proc/$pid/stat)"
 stat -c 'mode %n %a %U' /var/log/loom/podstats "$f"
 sed 's/^/line /' "$f"
 sed 's/^/samplerlog /' /var/log/loom/sampler.log
+"""
+
+
+# part 3 (pod fix): the compile guard on the running pod: its process (uid, nice), a file
+# the engine uid writes under its home after ready, its directory and lines.
+GUARD_SCRIPT = r"""set -u
+f=/var/log/loom/compile-guard/compile-guard.jsonl
+for i in $(seq 1 240); do grep -q '"kind":"start"' "$f" 2>/dev/null && break; sleep 0.25; done
+pid=@PID@
+echo "guard_uid $(awk '/^Uid:/ {print $2}' /proc/$pid/status)"
+echo "guard_nice $(cut -d' ' -f19 /proc/$pid/stat)"
+h=/var/lib/loom/engine-home
+setpriv --reuid=10003 --regid=10003 --clear-groups --no-new-privs sh -c "
+mkdir -p $h/.cache/triton/AB $h/.config/vllm
+printf x >$h/.cache/triton/AB/_standin_kernel.cubin
+printf '{}' >$h/.config/vllm/usage_stats.json"
+for i in $(seq 1 240); do
+  grep -q '_standin_kernel.cubin' "$f" && grep -q '"kind":"known"' "$f" && break
+  sleep 0.25
+done
+stat -c 'mode %n %a %U' /var/log/loom/compile-guard "$f"
+sed 's/^/line /' "$f"
+sed 's/^/guardlog /' /var/log/loom/compile-guard.log
 """
 
 
@@ -423,8 +566,11 @@ class Pod:
     boot_denied: Run
     engine_denied: Run
     sampler: dict[str, list[str]] = field(default_factory=dict)
+    plugin: dict[str, list[str]] = field(default_factory=dict)  # pod fix part 1
     fetched: Run | None = None
     stopped: Run | None = None
+    guard: dict[str, list[str]] = field(default_factory=dict)  # part 3 (pod fix)
+    guard_stopped: Run | None = None  # part 3 (pod fix)
     outputs: list[str] = field(default_factory=list)
 
     def one(self, tag: str) -> str:
@@ -550,14 +696,30 @@ def pod() -> Iterator[Pod]:
         c.sh(b"chmod 700 /opt/loom\n")
         engine = c.sh(engine_script(), path=POD_PATH)
         check = c.sh(CHECK_SCRIPT.encode(), cwd="/")
-        # The sampler (M4 D2): its pid from serve_engine's own line.
+        plugin = c.sh(PLUGIN_SCRIPT.encode(), cwd="/")  # pod fix part 1
+        # The sampler (M4 D2): its pid from serve_engine's own line, and the time of
+        # serve_engine's last stage.
         started = re.search(r"^loom-sys sampler started (\d+)$", engine.out, re.M)
         pid = started.group(1) if started else "0"
-        sampler = c.sh(SAMPLER_SCRIPT.replace("@PID@", pid).encode(), cwd="/")
+        last = re.findall(r"^loom-stage \S+ ([0-9.]+)$", engine.out, re.M)
+        since = last[-1] if last else "0"
+        script = SAMPLER_SCRIPT.replace("@PID@", pid).replace("@SINCE@", since)
+        sampler = c.sh(script.encode(), cwd="/")
+        # part 3 (pod fix): the compile guard, its pid from serve_engine's own line.
+        started = re.search(r"^loom-sys compile_guard started (\d+)$", engine.out, re.M)
+        guard_pid = started.group(1) if started else "0"
+        guard = c.sh(GUARD_SCRIPT.replace("@PID@", guard_pid).encode(), cwd="/")
         fetched = c.sh(podlogs.FETCH_SCRIPT.encode(), cwd="/")
         c.sh(b"kill -KILL -- -$(cat /var/lib/loom/engine.pid)\n", cwd="/")
         stopped = c.sh(
             b"f=/var/log/loom/podstats/podstats.jsonl\n"
+            b'for i in $(seq 1 120); do grep -q \'"kind":"stop"\' $f && break; sleep 0.25; done\n'
+            b"tail -n 1 $f\n",
+            cwd="/",
+        )
+        # part 3 (pod fix): the guard exits too, with its own stop line.
+        guard_stopped = c.sh(
+            b"f=/var/log/loom/compile-guard/compile-guard.jsonl\n"
             b'for i in $(seq 1 120); do grep -q \'"kind":"stop"\' $f && break; sleep 0.25; done\n'
             b"tail -n 1 $f\n",
             cwd="/",
@@ -579,7 +741,7 @@ def pod() -> Iterator[Pod]:
         c.sh(b"chmod 700 /opt/loom/hf\n")
         engine_denied = c.sh(engine_script(), path=POD_PATH)
         runs = [boot1, boot2, engine, check, boot3, repaired, boot_denied, engine_denied]
-        runs += [sampler, fetched, stopped]
+        runs += [sampler, fetched, stopped, plugin, guard, guard_stopped]
         yield Pod(
             boot1=boot1,
             boot2=boot2,
@@ -590,8 +752,11 @@ def pod() -> Iterator[Pod]:
             boot_denied=boot_denied,
             engine_denied=engine_denied,
             sampler=_tagged(sampler.out),
+            plugin=_tagged(plugin.out),
             fetched=fetched,
             stopped=stopped,
+            guard=_tagged(guard.out),
+            guard_stopped=guard_stopped,
             outputs=[r.out + r.err for r in runs],
         )
     finally:
@@ -709,7 +874,14 @@ def test_the_sampler_runs_as_loomengine_niced_and_writes_a_line_a_second(pod: Po
     assert len(full) >= 3, (lines, pod.sampler.get("samplerlog"))
     row = full[-1]
     assert row["gpu"][0]["i"] == 0 and row["gpu"][0]["reasons"] == "0x0000000000000001"
-    assert row["vllm"] == {"num_requests_running": 0.0, "kv_cache_usage_perc": 0.0}
+    # (The stand-in's /metrics also has the waiting and preemption counters the traffic
+    # warm-up reads, part 2.)
+    assert row["vllm"] == {
+        "num_requests_running": 0.0,
+        "num_requests_waiting": 0.0,
+        "num_preemptions_total": 0.0,
+        "kv_cache_usage_perc": 0.0,
+    }, row["vllm"]
     assert row["cg_cpu"] is not None and "nr_throttled" in row["cg_cpu"], row
     assert [p[1] for p in row["procs"]] == ["engine-standin"], row["procs"]
     # The sampler's own cost, apart from the engine's (its session is not the engine's).
@@ -731,7 +903,146 @@ def test_the_log_fetch_brings_back_the_engine_proxy_and_sampler_files(pod: Pod) 
     assert not any(k.problems for k in kinds.values())
 
 
+def test_the_warm_up_and_the_probe_run_as_loomengine_before_the_start_ends(pod: Pod) -> None:
+    """Part 2 of the Cause A fix: pod_warmup.py runs for real against the stand-in, after
+    the isolation checks, as loomengine; its records land in root's files."""
+    out = pod.engine.out
+    assert pod.engine.rc == 0, pod.engine.err
+    assert (
+        out.index("loom-sys engine_isolation ok")
+        < out.index("loom-stage traffic_warm ")
+        < out.index("loom-stage compile_probe ")
+    ), out
+    assert re.search(r"^loom-sys traffic_warm ok items=\d+ refused=0 ", out, re.M), out
+    assert re.search(r"^loom-sys compile_probe clean rounds=28 seconds=", out, re.M), out
+    modes = {v.rsplit(" ", 2)[0]: v.rsplit(" ", 2)[1:] for v in pod.check.get("warmupmode", [])}
+    assert modes == {
+        "/var/log/loom/warmup.jsonl": ["644", "root"],
+        "/var/log/loom/warmup.log": ["644", "root"],
+    }, modes
+    records = [json.loads(x) for x in pod.check.get("warmuprec", [])]
+    starts = [r for r in records if r["kind"] == "start"]
+    assert [r["phase"] for r in starts] == ["warm", "probe"], records[:3]
+    assert {r["uid"] for r in starts} == {bootstrap.ENGINE_UID}
+    results = [r for r in records if r["kind"] == "result"]
+    assert [(r["phase"], r["exit"]) for r in results] == [("warm", 0), ("probe", 0)], results
+    [files] = [r for r in records if r["kind"] == "files" and r["phase"] == "probe"]
+    assert files["offending"] == [] and files["compilers"] == [], files
+
+
 def test_the_sampler_stops_when_the_engine_dies(pod: Pod) -> None:
     assert pod.stopped is not None
     last = json.loads(pod.stopped.out.strip().splitlines()[-1])
     assert last["kind"] == "stop" and last["why"] == "the engine is gone", last
+
+
+# ---------------------------------------------------------------------------- pod fix part 1
+
+
+def test_the_plugin_is_root_owned_readable_and_unwritable_by_loomengine(pod: Pod) -> None:
+    d = "/opt/loom/vllm-plugin"
+    assert pod.modes(pod.plugin) == {
+        d: "755 root",
+        f"{d}/loom_vllm_warmup": "755 root",
+        f"{d}/loom_vllm_warmup/__init__.py": "644 root",
+        f"{d}/loom_vllm_warmup-1.0.dist-info": "755 root",
+        f"{d}/loom_vllm_warmup-1.0.dist-info/METADATA": "644 root",
+        f"{d}/loom_vllm_warmup-1.0.dist-info/entry_points.txt": "644 root",
+    }, pod.plugin
+    access = dict(v.split() for v in pod.plugin.get("access", []))
+    assert access == {
+        "read_package": "yes",
+        "read_entry_points": "yes",
+        "write_dir": "no",
+        "write_package_dir": "no",
+        "write_dist_info": "no",
+        "write_file": "no",
+    }
+    # The engine imported the package as loomengine, which could leave no bytecode there.
+    assert pod.plugin.get("pkgentry") == ["__init__.py"], pod.plugin
+
+
+def test_the_engine_finds_the_plugin_and_its_check_passes(pod: Pod) -> None:
+    out = pod.engine.out.splitlines()
+    assert "loom-sys engine_pythonpath /opt/loom/vllm-plugin" in out, pod.engine.out
+    assert "loom-sys vllm_plugins loom_sampler_warmup" in out, pod.engine.out
+    assert "loom-sys jit_warmup keys=120 seconds=1.00 num_sm=142 max_num_seqs=256 ranks=1" in out, (
+        pod.engine.out
+    )
+    assert re.search(r"^loom-stage jit_warmup_checked ", pod.engine.out, re.M)
+    plugin = "/opt/loom/vllm-plugin/loom_vllm_warmup/__init__.py"
+    assert f"engine-standin plugin loom_vllm_warmup:register {plugin}" in pod.check["enginelog"], (
+        pod.check.get("enginelog")
+    )
+
+
+# ---------------------------------------------------------------------------- part 3
+
+
+def test_the_compile_guard_runs_as_loomengine_niced_and_names_a_new_file(pod: Pod) -> None:
+    assert re.search(r"^loom-sys compile_guard started \d+$", pod.engine.out, re.M), pod.engine.out
+    assert pod.guard.get("guard_uid") == [str(bootstrap.ENGINE_UID)], pod.guard
+    assert pod.guard.get("guard_nice") == ["19"], pod.guard
+    assert pod.modes(pod.guard) == {
+        "/var/log/loom/compile-guard": "755 loomengine",
+        "/var/log/loom/compile-guard/compile-guard.jsonl": "644 loomengine",
+    }
+    lines = [json.loads(x) for x in pod.guard.get("line", [])]
+    assert lines and lines[0]["kind"] == "start", (lines, pod.guard.get("guardlog"))
+    assert lines[0]["uid"] == bootstrap.ENGINE_UID and lines[0]["nice"] == 19
+    assert lines[0]["watch"] == ["/var/lib/loom/engine-home", "/tmp"]
+    # The engine home's (another process may write under /tmp in the container).
+    files = [
+        x
+        for x in lines
+        if x["kind"] == "sign"
+        and x["sign"] == "file"
+        and x["path"].startswith("/var/lib/loom/engine-home/")
+    ]
+    # (A walk that met the file half-written names it again once written: a set.)
+    assert {x["path"] for x in files} == {
+        "/var/lib/loom/engine-home/.cache/triton/AB/_standin_kernel.cubin"
+    }, lines
+    assert files[0]["class"] == "binary" and files[0]["kernel"] == "_standin_kernel"
+    known = {x["path"] for x in lines if x["kind"] == "known"}
+    assert known == {"/var/lib/loom/engine-home/.config/vllm/usage_stats.json"}, lines
+    # Started after the engine's own cache probe file: that one is never a sign.
+    assert not [x for x in lines if "probe" in json.dumps(x)]
+    # Its baseline is the clean probe's mark: files since just before the probe's first
+    # look, engine.log from the probe's end, so nothing falls between the two.
+    records = [json.loads(x) for x in pod.check.get("warmuprec", [])]
+    [probe] = [r for r in records if r["kind"] == "files" and r["phase"] == "probe"]
+    assert lines[0]["since"] == pytest.approx(probe["guard_since"], abs=0.001), (lines[0], probe)
+    assert lines[0]["log_offset"] == probe["log_end"], (lines[0], probe)
+
+
+def test_the_log_fetch_brings_back_the_guards_file(pod: Pod) -> None:
+    assert pod.fetched is not None and pod.fetched.rc == 0, pod.fetched
+    kinds, ended = podlogs.parse_fetch(pod.fetched.out)
+    assert ended
+    guard = kinds["compile_guard"]
+    assert guard.files[0] == ("/var/log/loom/compile-guard/compile-guard.jsonl.1", None)
+    assert b"_standin_kernel.cubin" in guard.data
+    assert json.loads(guard.data.decode().splitlines()[0])["kind"] == "start"
+    # The traffic warm-up's record (part 2), root's file, comes back too.
+    [(path, size)] = kinds["warmup"].files
+    assert path == "/var/log/loom/warmup.jsonl" and size, kinds["warmup"].files
+    records = [json.loads(x) for x in kinds["warmup"].data.decode().splitlines()]
+    starts = [r["phase"] for r in records if r["kind"] == "start"]
+    assert starts == ["warm", "probe"], records[:3]
+    assert not any(k.problems for k in kinds.values())
+
+
+def test_the_compile_guard_stops_when_the_engine_dies(pod: Pod) -> None:
+    assert pod.guard_stopped is not None
+    last = json.loads(pod.guard_stopped.out.strip().splitlines()[-1])
+    assert last["kind"] == "stop" and last["why"] == "the engine is gone", last
+    assert last["signs"] >= 1
+
+
+def test_the_samplers_start_line_has_the_allowed_runpod_facts_only(pod: Pod) -> None:
+    lines = [json.loads(x) for x in pod.sampler.get("line", [])]
+    assert lines and lines[0]["kind"] == "start"
+    # The container's PID 1 has RUNPOD_POD_ID and RUNPOD_API_KEY.
+    assert lines[0]["pod_env"] == {"RUNPOD_POD_ID": "podrootpod0001"}
+    assert POD_KEY not in json.dumps(lines)

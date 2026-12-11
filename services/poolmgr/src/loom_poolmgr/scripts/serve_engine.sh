@@ -1,4 +1,4 @@
-# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON SCAN_DIRS ENGINE_UID PROXY_DIR SAMPLER_B64
+# requires: WARM FETCH_WEIGHTS CACHED_WEIGHTS WEIGHTS_DIR PORT SERVED_MODEL READY_TIMEOUT_S ENGINE_STALL_S WEIGHTS_STALL_S WEIGHTS_MIN_PROGRESS_BYTES WEIGHTS_RESTARTS WEIGHTS_EXPECTED_BYTES WEIGHTS_ENGINE_ALLOWANCE_S WEIGHTS_MIN_BYTES_PER_S START_TIMEOUT_S SMI_TIMEOUT_S LOG_DIR STAGE_FILE ENGINE_ENV ENGINE_CMD ENGINE_PIDFILE PROC1_ENVIRON SCAN_DIRS ENGINE_UID PROXY_DIR SAMPLER_B64 PLUGIN_B64 JIT_WARMUP_RANKS WARMUP_B64 GUARD_B64
 # The bench's start_engine for a serving pod: download the weights at their pinned
 # revisions, start the engine bound to loopback as the unprivileged ENGINE_UID (made by
 # serve_bootstrap), wait until it serves one token, and prove that uid can read neither
@@ -8,6 +8,11 @@
 # FETCH_WEIGHTS / CACHED_WEIGHTS: flat repo revision pairs, as in the bench.
 # SAMPLER_B64: pod_sampler.py's source in base64, the pod's 1 s sampler (GPU, the engine's
 # metrics, its cgroup), started next to the engine (start_sampler); it never fails the start.
+# WARMUP_B64 (part 2 of the Cause A fix): pod_warmup.py's source in base64, the traffic
+# warm-up and compile probe run after the isolation checks (stages traffic_warm and
+# compile_probe); a probe that sees a compile fails the start.
+# GUARD_B64 (part 3 of the pod fix): pod_compile_guard.py's source in base64, the compile
+# guard started once the pod is ready (start_compile_guard); it never fails the start.
 # Nothing before the first token may wait forever (bench smoke bb8c6d53; PR #62 gives the
 # bench's start_engine the same guards): a weights step that stays stalled (under
 # WEIGHTS_MIN_PROGRESS_BYTES in WEIGHTS_STALL_S) through WEIGHTS_RESTARTS restarts, an
@@ -19,6 +24,10 @@
 # before START_TIMEOUT_S (WEIGHTS_EXPECTED_BYTES, its size, is known) fails early, after
 # one restart on the other transport (wait_weights); WEIGHTS_MIN_BYTES_PER_S is the
 # bench's floor for that check, 0 here: the start's deadline is the bootstrap's.
+# Pod fix part 1: PLUGIN_B64 is the vLLM sampler warm-up plugin (scripts/vllm_plugin/, a
+# gzip'd tar in base64), unpacked root-owned into PLUGIN_DIR and put first on the engine's
+# PYTHONPATH; JIT_WARMUP_RANKS is how many engine ranks must report it in engine.log
+# (tensor x pipeline parallel size), 0 for an engine that is not vLLM (no plugin).
 
 DOWNLOAD_PY='import os, sys, traceback
 from importlib.metadata import PackageNotFoundError, version
@@ -403,6 +412,34 @@ setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups --no-new-priv
   </dev/null >/dev/null 2>&1 \
   || fail "the engine uid cannot run ${ENGINE_CMD[0]} or its interpreter (on PID 1's PATH)"
 
+# --- pod fix part 1: the vLLM sampler warm-up plugin (loom_vllm_warmup), installed
+# before the paid download: root-owned (the uid running this script), directories 0755,
+# files 0644, so the engine uid can read it and write nothing in it. A directory the
+# engine uid can create a file in fails the start (each is probed as that uid).
+PLUGIN_DIR="$(dirname "$WEIGHTS_DIR")/vllm-plugin"
+if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
+  rm -rf "$PLUGIN_DIR"
+  install -d -m 0755 -o root -g root "$PLUGIN_DIR"
+  printf '%s' "$PLUGIN_B64" | base64 -d 2>/dev/null \
+    | tar -xz -C "$PLUGIN_DIR" --no-same-owner --no-same-permissions 2>/dev/null \
+    || fail "the sampler warm-up plugin (PLUGIN_B64) does not unpack"
+  find "$PLUGIN_DIR" -type d -exec chmod 0755 {} + && find "$PLUGIN_DIR" -type f -exec chmod 0644 {} + \
+    || fail "cannot set the modes of $PLUGIN_DIR"
+  [ -f "$PLUGIN_DIR/loom_vllm_warmup/__init__.py" ] \
+    && [ -f "$PLUGIN_DIR/loom_vllm_warmup-1.0.dist-info/entry_points.txt" ] \
+    || fail "the sampler warm-up plugin (PLUGIN_B64) lacks its package or entry point"
+  odd="$(find "$PLUGIN_DIR" \( \( ! -type d ! -type f \) -o ! -user "$(id -u)" \) -print -quit)"
+  [ -z "$odd" ] || fail "$odd in $PLUGIN_DIR is not a plain file or directory owned by $(id -u)"
+  as_engine test -r "$PLUGIN_DIR/loom_vllm_warmup/__init__.py" \
+    || fail "the engine uid cannot read $PLUGIN_DIR (check its parents' modes)"
+  while IFS= read -r d; do
+    if as_engine touch "$d/.loom-write-probe" 2>/dev/null; then
+      rm -f "$d/.loom-write-probe"
+      fail "the engine uid can write $d"
+    fi
+  done < <(find "$PLUGIN_DIR" -type d)
+fi
+
 # The weights step's launchers (wait_weights). The offline check of CACHED_WEIGHTS
 # ignores the attempt: it is never restarted. Root runs the image's Python here with its
 # cwd at / (set above) and PYTHONSAFEPATH=1 (Python 3.11+; older ones ignore it), so
@@ -449,17 +486,48 @@ while IFS= read -r -d '' kv; do
   case "$name" in
     HOME | HF_TOKEN | HUGGING_FACE_HUB_TOKEN | PUBLIC_KEY | RUNPOD_* | LOOM_* | AWS_*) continue ;;
   esac
+  # Pod fix part 1: PID 1's PYTHONPATH goes after the plugin's directory (below).
+  [ "$JIT_WARMUP_RANKS" -eq 0 ] || [ "$name" != PYTHONPATH ] || continue
   if printf '%s' "$name" | grep -Eq "$SECRET_NAME_RE"; then
     continue
   fi
   engine_env+=("$kv")
 done <"$PROC1_ENVIRON"
 engine_env+=("HOME=$ENGINE_HOME" "HF_HOME=$WEIGHTS_DIR" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1)
+# Pod fix part 1: the plugin's directory first on the engine's PYTHONPATH, then PID 1's.
+if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
+  proc1_pythonpath="$(proc1_value PYTHONPATH)"
+  engine_env+=("PYTHONPATH=$PLUGIN_DIR${proc1_pythonpath:+:$proc1_pythonpath}")
+  sysinfo engine_pythonpath "$PLUGIN_DIR${proc1_pythonpath:+:$proc1_pythonpath}"
+fi
 engine_env+=(${ENGINE_ENV[@]+"${ENGINE_ENV[@]}"})
 
 if [ -f "$ENGINE_PIDFILE" ] && kill -0 "$(cat "$ENGINE_PIDFILE")" 2>/dev/null; then
   fail "an engine is already running (pid $(cat "$ENGINE_PIDFILE"))"
 fi
+# Pod fix part 1: as the engine uid, with the engine's environment, vLLM's entry point
+# group must hold ours, resolving to PLUGIN_DIR (the names found are information). `-s`:
+# no user site, as the engine has none under ENGINE_HOME.
+PLUGIN_CHECK_PY='import importlib.util, os, sys
+from importlib.metadata import entry_points
+eps = entry_points(group="vllm.general_plugins")
+print(",".join(sorted({e.name for e in eps})) or "none", flush=True)
+ours = sorted(e.value for e in eps if e.name == "loom_sampler_warmup")
+if ours != ["loom_vllm_warmup:register"]:
+    sys.exit("entry point loom_sampler_warmup: found %r, wanted loom_vllm_warmup:register" % ours)
+first = os.environ.get("PYTHONPATH", "").split(os.pathsep)[0]
+spec = importlib.util.find_spec("loom_vllm_warmup")
+origin = spec.origin if spec is not None else None
+if origin is None or os.path.realpath(os.path.dirname(os.path.dirname(origin))) != os.path.realpath(first):
+    sys.exit("loom_vllm_warmup resolves to %s, not under %s" % (origin, first))'
+if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
+  plugin_names="$(engine_exec "$image_python" -s -c "$PLUGIN_CHECK_PY" 2>"$LOG_DIR/plugin-check.log" </dev/null)" \
+    || fail_log "the engine cannot see the sampler warm-up plugin" "$LOG_DIR/plugin-check.log"
+  sysinfo vllm_plugins "$plugin_names"
+fi
+# Where this start's engine output begins in engine.log (appended across starts).
+: >>"$LOG_DIR/engine.log"
+engine_log_offset="$(wc -c <"$LOG_DIR/engine.log" | tr -d ' ')"
 # Its own session and process group, so the whole tree can be signalled; its cwd is
 # ENGINE_HOME, entered as the engine uid (`env -C`), root's stays /.
 setsid setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups --no-new-privs \
@@ -497,11 +565,21 @@ start_sampler() {
     return 0
   fi
   if command -v ionice >/dev/null 2>&1; then prio+=(ionice -c 3 -t); fi
+  # part 3 (pod fix): PID 1's RunPod facts for the sampler's start line, by an allow-list
+  # of names that carry no secret (pod_sampler.POD_ENV_ALLOW; never RUNPOD_API_KEY).
+  local pod_env=() name value
+  for name in RUNPOD_DC_ID RUNPOD_POD_ID RUNPOD_POD_HOSTNAME RUNPOD_GPU_COUNT RUNPOD_CPU_COUNT; do
+    value="$(proc1_value "$name")"
+    [ -z "$value" ] || pod_env+=("$name=$value")
+  done
   setsid "${prio[@]}" setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups \
-    --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$src" \
+    --no-new-privs env -i -C / PATH=/usr/bin:/bin ${pod_env[@]+"${pod_env[@]}"} \
+    "$image_python" -I -c "$src" \
     --engine-pid "$engine_pid" --port "$PORT" --out "$dir" --watch "$ENGINE_HOME,/tmp" \
     >>"$LOG_DIR/sampler.log" 2>&1 </dev/null &
   sampler_pid=$!
+  # part 3 (pod fix): the sampler's pid for SIGUSR1 (pause) and SIGUSR2 (resume); root's file.
+  echo "$sampler_pid" >"$LOG_DIR/sampler.pid" 2>/dev/null || true
   sysinfo sampler "started $sampler_pid"
 }
 start_sampler || true
@@ -536,6 +614,65 @@ until curl -fs --max-time 10 -o /dev/null "http://127.0.0.1:$PORT/health"; do
   sleep 2
 done
 stage engine_healthy
+
+# --- pod fix part 1: the sampler warm-up plugin ran. vLLM puts `(EngineCore pid=N) ` or
+# `(Worker_TP0 pid=N) ` before each engine line, so the markers match anywhere in a line.
+# Since this start, engine.log must hold a `plugin loaded` line, and from
+# JIT_WARMUP_RANKS distinct pids a `registered kernels=4` line with every per-kernel
+# count and num_sm over 0, each followed by a `done` line with keys over 0. The plugin
+# writes them before the engine serves (kernel_warmup runs in its start-up).
+JIT_CHECK_AWK='function val(rest, name,    n, i, f) {
+  n = split(rest, f, " ")
+  for (i = 1; i <= n; i++) if (index(f[i], name "=") == 1) return substr(f[i], length(name) + 2)
+  return ""
+}
+function pos(v) { return v ~ /^[0-9]+$/ && v + 0 > 0 }
+function after(line, marker) { return substr(line, index(line, marker) + length(marker)) }
+index($0, "loom-sampler-warmup plugin loaded ") { loaded++ }
+index($0, "loom-sampler-warmup registered ") {
+  rest = after($0, "loom-sampler-warmup registered ")
+  pid = val(rest, "pid")
+  ok = pos(pid) && val(rest, "kernels") == "4" && pos(val(rest, "keys")) && pos(val(rest, "num_sm"))
+  n = split(val(rest, "per_kernel"), kv, ",")
+  if (n != 4) ok = 0
+  for (j = 1; j <= n; j++) if (split(kv[j], p, ":") != 2 || !pos(p[2])) ok = 0
+  if (!ok) { bad = $0; next }
+  reg[pid] = 1; sm[pid] = val(rest, "num_sm"); seqs[pid] = val(rest, "max_num_seqs")
+}
+index($0, "loom-sampler-warmup done ") {
+  rest = after($0, "loom-sampler-warmup done ")
+  pid = val(rest, "pid")
+  if (pos(pid) && pos(val(rest, "keys")) && val(rest, "seconds") ~ /^[0-9]+(\.[0-9]+)?$/) {
+    keys[pid] = val(rest, "keys"); secs[pid] = val(rest, "seconds")
+  }
+}
+END {
+  if (!loaded) { print "fail no \"loom-sampler-warmup plugin loaded\" line"; exit }
+  if (bad != "") { print "fail a \"loom-sampler-warmup registered\" line without kernels=4 and counts over 0"; exit }
+  n = 0
+  for (q in reg) n++
+  if (n < ranks) { printf "fail %d of %d ranks wrote a \"loom-sampler-warmup registered kernels=4\" line\n", n, ranks; exit }
+  first = ""
+  for (q in reg) {
+    if (!(q in keys)) { printf "fail no \"loom-sampler-warmup done\" line with keys over 0 from pid %s\n", q; exit }
+    if (first == "" || q + 0 < first + 0) first = q
+  }
+  print "ok", keys[first], secs[first], sm[first], (seqs[first] == "" ? "unknown" : seqs[first])
+}'
+if [ "$JIT_WARMUP_RANKS" -gt 0 ]; then
+  jit="$(tail -c +"$((${engine_log_offset:-0} + 1))" "$LOG_DIR/engine.log" \
+    | awk -v ranks="$JIT_WARMUP_RANKS" "$JIT_CHECK_AWK")" || jit="fail cannot read $LOG_DIR/engine.log"
+  case "$jit" in
+    "ok "*) ;;
+    *) engine_fail "sampler warm-up plugin did not run: ${jit#fail }" ;;
+  esac
+  # Kept for later steps (the traffic warm-up's batch edges use the engine's SM count).
+  read -r _ jit_keys jit_seconds jit_num_sm jit_max_num_seqs <<<"$jit"
+  sysinfo jit_warmup "keys=$jit_keys seconds=$jit_seconds num_sm=$jit_num_sm max_num_seqs=$jit_max_num_seqs ranks=$JIT_WARMUP_RANKS"
+  stage jit_warmup_checked
+else
+  sysinfo jit_warmup "none: not a vLLM engine"
+fi
 
 # The first completion gets ENGINE_STALL_S, or what is left of the start when that is
 # shorter: an engine healthy just before the deadline that then never answers fails at
@@ -598,3 +735,107 @@ if [ -n "$sampler_pid" ]; then
     sysinfo sampler_alive "no: exited (see $LOG_DIR/sampler.log)"
   fi
 fi
+
+# ---- part 2 of the Cause A fix (C10 FAIL of 2026-12-10): traffic warm-up, compile probe.
+# pod_warmup.py (WARMUP_B64), as the engine uid, `python3 -I`, straight to the engine on
+# loopback, after the isolation checks (a pod that fails them never spends the warm-up):
+#   1. `warm`: the Gumbel mix beside a greedy stream (W1, each item's co-scheduling shown
+#      or the start fails), the logprobs classes (W2), the other sampling fields the
+#      gateway lets through (W3); it may compile; then stage traffic_warm;
+#   2. `probe`: rounds of customer-like requests that must compile nothing (no new file
+#      under ENGINE_HOME or /tmp but usage_stats.json, no compiler process in the
+#      engine's session, no "during inference" JIT monitor line); then stage
+#      compile_probe. Never retried: a compile in it fills the pod's cache, so a second
+#      probe would pass by construction and hide the missed key.
+# Its JSON records go to $LOG_DIR/warmup.jsonl (root's file: root appends the warm-up's
+# stdout), its progress and errors to $LOG_DIR/warmup.log. Only its `loom-sys
+# traffic_warm|compile_probe` lines reach this script's stdout. Both runs end by the
+# start's deadline: the warm-up bounds itself by it, and `timeout` stops it there (TERM,
+# then KILL 5 s later, inside the 15 s bootstrap.ENGINE_SCRIPT_OVERRUN_S allows).
+# Exit codes: 2 a compile in the probe, 3 co-scheduling not shown, 4 an engine error,
+# 5 the deadline, 6 the probe could not check, 124/137 stopped by `timeout`.
+warmup_src="$(printf '%s' "$WARMUP_B64" | base64 -d 2>/dev/null)" || warmup_src=""
+[ -n "$warmup_src" ] || fail "WARMUP_B64 does not decode"
+: >>"$LOG_DIR/warmup.jsonl"
+: >>"$LOG_DIR/warmup.log"
+warmup_rc=0
+warmup_reason=""
+warmup_out="$LOG_DIR/warmup.err"
+# Run pod_warmup.py's phase $1 (warm or probe); sets warmup_rc and warmup_reason.
+run_warmup() {
+  local left
+  left=$((start_deadline - $(date +%s)))
+  [ "$left" -ge 1 ] || engine_fail "traffic warm-up not done within the start's ${START_TIMEOUT_S}s"
+  warmup_rc=0
+  timeout -k 5 "$left" setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups \
+    --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$warmup_src" "$1" \
+    --port "$PORT" --model "$SERVED_MODEL" --engine-pid "$engine_pid" \
+    --engine-log "$LOG_DIR/engine.log" --watch "$ENGINE_HOME,/tmp" \
+    --deadline "$start_deadline" --stall-s "$ENGINE_STALL_S" \
+    >>"$LOG_DIR/warmup.jsonl" 2>"$warmup_out" </dev/null || warmup_rc=$?
+  cat "$warmup_out" >>"$LOG_DIR/warmup.log" 2>/dev/null || true
+  grep -E "^loom-sys (traffic_warm|compile_probe) " "$warmup_out" || true
+  warmup_reason="$(sed -n 's/^loom-warmup-error //p' "$warmup_out" | tail -n 1)"
+  [ -n "$warmup_reason" ] || warmup_reason="no reason given (see $LOG_DIR/warmup.log)"
+}
+# Fail the start for phase $1's non-zero exit, with warmup.log's tail and engine.log's.
+warmup_fail() {
+  local what="traffic warm-up"
+  [ "$1" = warm ] || what="compile probe"
+  tail -n 20 "$LOG_DIR/warmup.log" >&2 || true
+  case "$warmup_rc" in
+    2) engine_fail "compile after warm-up: $warmup_reason" ;;
+    3) engine_fail "$what could not show co-scheduling: $warmup_reason" ;;
+    4) engine_fail "$what engine error: $warmup_reason" ;;
+    5 | 124 | 137) engine_fail "$what not done within the start's ${START_TIMEOUT_S}s" ;;
+    6) engine_fail "compile probe could not check: $warmup_reason" ;;
+    *) engine_fail "$what failed (exit $warmup_rc): $warmup_reason" ;;
+  esac
+}
+run_warmup warm
+[ "$warmup_rc" -eq 0 ] || warmup_fail warm
+stage traffic_warm
+run_warmup probe
+[ "$warmup_rc" -eq 0 ] || warmup_fail probe
+grep -q '^loom-sys compile_probe clean ' "$warmup_out" \
+  || engine_fail "compile probe exited 0 without a clean result"
+stage compile_probe
+# The compile guard's baseline, from the clean probe's own `loom-warmup-mark` line: files
+# written since just before the probe's first look (the probe saw none but
+# usage_stats.json) and engine.log from the probe's end, so nothing falls between the
+# probe and the guard. Without the line the guard starts from its own start (its start
+# record says which: `since`, `log_offset`).
+guard_from=()
+guard_mark="$(sed -n 's/^loom-warmup-mark since=\([0-9][0-9]*\.[0-9][0-9]*\) log_offset=\([0-9][0-9]*\)$/--since \1 --log-offset \2/p' "$warmup_out" | tail -n 1)"
+[ -z "$guard_mark" ] || read -ra guard_from <<<"$guard_mark"
+# ---- end of part 2.
+# part 3 (pod fix, C10 FAIL of 2026-12-10, Cause A): the compile guard
+# (pod_compile_guard.py; measurement only). Once the pod is ready (with part 2, after
+# `stage compile_probe`: this block stays last), it watches for a compile after ready: a
+# new file under the engine's home or /tmp, a compiler process in the engine's session, a
+# JIT-monitor line in engine.log, a running engine with a flat token counter and every GPU
+# at 0%. As the engine uid, niced, in its own session; it writes
+# $LOG_DIR/compile-guard/compile-guard.jsonl (bounded: about 2 x 4 MiB) and exits when the
+# engine does. Its stderr goes to compile-guard.log, root's. Nothing here may fail or hold
+# the start (the line `loom-sys compile_guard` says what happened).
+guard_pid=""
+start_compile_guard() {
+  local dir="$LOG_DIR/compile-guard" prio=(nice -n 19) src
+  install -d -m 0755 -o "$ENGINE_UID" -g "$ENGINE_UID" "$dir" 2>/dev/null || {
+    sysinfo compile_guard "none: cannot make $dir"
+    return 0
+  }
+  if ! src="$(printf '%s' "$GUARD_B64" | base64 -d 2>/dev/null)" || [ -z "$src" ]; then
+    sysinfo compile_guard "none: GUARD_B64 does not decode"
+    return 0
+  fi
+  if command -v ionice >/dev/null 2>&1; then prio+=(ionice -c 3 -t); fi
+  setsid "${prio[@]}" setpriv --reuid="$ENGINE_UID" --regid="$ENGINE_UID" --clear-groups \
+    --no-new-privs env -i -C / PATH=/usr/bin:/bin "$image_python" -I -c "$src" \
+    --log "$LOG_DIR/engine.log" --engine-pid "$engine_pid" --port "$PORT" --out "$dir" \
+    --watch "$ENGINE_HOME,/tmp" ${guard_from[@]+"${guard_from[@]}"} \
+    >>"$LOG_DIR/compile-guard.log" 2>&1 </dev/null &
+  guard_pid=$!
+  sysinfo compile_guard "started $guard_pid"
+}
+start_compile_guard || true

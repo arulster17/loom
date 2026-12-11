@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: loom-vllm-warmup
+Version: 1.0
+Summary: Loom serving pods: registers vLLM 0.30.0 sampler JIT warm-ups (pod fix part 1)

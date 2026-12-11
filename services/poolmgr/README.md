@@ -125,6 +125,33 @@ late it woke and how long the line took). Past 32 MiB the file becomes
 a second over loopback, which vLLM answers on its API server's event loop; what that
 costs the engine is not measured.
 
+**The traffic warm-up and compile probe** (`scripts/pod_warmup.py`; part 2 of the fix for
+the C10 FAIL of 2026-12-10, where vLLM 0.30.0 stopped to compile sampling kernels the first
+time a sampled request ran beside a greedy one). After the isolation checks, serve_engine
+runs it twice as `loomengine`, straight to the engine on loopback, before the pod can be
+ready. `warm` sends the sampled mix beside a running greedy stream (each item must be shown
+to share the engine's batch with it), every logprobs class, and each other sampling field
+the gateway lets through; then stage `traffic_warm`. `probe` sends rounds of customer-like
+requests and must compile nothing: no file under the engine's home or `/tmp` new or changed
+(but vLLM's `usage_stats.json`), no compiler process in the engine's session, no "during
+inference" JIT monitor line; then stage `compile_probe`. It is never retried. A failure
+fails the start (`loom-error compile after warm-up: ...`, `... could not show
+co-scheduling: ...`, `... engine error: ...`). Its records go to
+`/var/log/loom/warmup.jsonl` and its progress to `/var/log/loom/warmup.log` (root's files);
+it never writes a prompt or a completion's text. The local backend's mock engine compiles
+nothing: it reports both as `not measured: mock engine`, never as passed.
+
+**The compile guard** (`scripts/pod_compile_guard.py`; part 3 of the same fix; measurement
+only, it never fails the start). Started last, once the probe is clean, as `loomengine` at
+nice 19, from the probe's own mark (files since just before the probe's first look, the
+engine log from the probe's end). It writes a `sign` line to
+`/var/log/loom/compile-guard/compile-guard.jsonl` for a new file under the engine's home or
+`/tmp`, a compiler process in the engine's session, a JIT monitor or Triton autotuning line,
+or a running engine whose token counter stays flat while every GPU is at 0%. The pod-log
+fetch brings that file and `warmup.jsonl` back (`-compile-guard.jsonl`, `-warmup.jsonl`).
+The pod sampler pauses on SIGUSR1 and resumes on SIGUSR2; its pid is in
+`/var/log/loom/sampler.pid`.
+
 ## CLI
 
 Admin commands act on the running manager's Postgres and Redis; `drain`, `stop`, `reset`,

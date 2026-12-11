@@ -1,0 +1,2 @@
+[vllm.general_plugins]
+loom_sampler_warmup = loom_vllm_warmup:register

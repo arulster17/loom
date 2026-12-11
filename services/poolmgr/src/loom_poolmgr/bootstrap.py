@@ -40,10 +40,21 @@ The kinds of call (a fake must answer each; the order is at the end):
    stderr-tail and collect calls exactly as the bench's `FakePodExec` answers them (the
    rendered script is the body of the launch call's `<<'LOOM_RUN_EOF'` heredoc). No
    secrets. Success: rc 0; stdout carries `loom-stage <name> <epoch>` lines
-   (`weights_ready`, `engine_started`, `engine_healthy`, `first_token`, plus
+   (`weights_ready`, `engine_started`, `engine_healthy`, `jit_warmup_checked` (vLLM
+   only: the sampler warm-up plugin ran in every rank), `first_token`, plus
    serve_start's `image_pulled`, `sshd_ready` replayed) and `loom-sys engine_isolation ok`
    (and `loom-sys sampler started <pid>` or `loom-sys sampler none: <why>`, then
-   `loom-sys sampler_alive yes` or `no: <why>`: information).
+   `loom-sys sampler_alive yes` or `no: <why>`; `loom-sys vllm_plugins <names>`,
+   `loom-sys engine_pythonpath <path>`, and `loom-sys jit_warmup keys=K seconds=S
+   num_sm=N max_num_seqs=M ranks=R` or `loom-sys jit_warmup none: not a vLLM engine`:
+   information), then, after the isolation checks, the traffic warm-up's stage
+   `traffic_warm` (with `loom-sys traffic_warm ok ...`) and the compile probe's stage
+   `compile_probe` (with `loom-sys compile_probe clean rounds=<n> seconds=<s>`;
+   `scripts/pod_warmup.py`), then `loom-sys compile_guard started <pid>` or
+   `loom-sys compile_guard none: <why>` (information); the local backend prints
+   `loom-sys jit_warmup not measured: mock engine`, `loom-sys traffic_warm not
+   measured: mock engine` and `loom-sys compile_probe not measured: mock engine`
+   instead, and none of those stages.
    Failure: rc 1, stderr a log tail and then `loom-error <reason>` (`EngineStartFailed`).
    The script ends by `START_TIMEOUT_S`, `ENGINE_SCRIPT_MARGIN_S` before the manager's
    bootstrap deadline.
@@ -112,6 +123,11 @@ BOOTSTRAP_CALL_TIMEOUT_S = 600.0
 LEASE_CALL_TIMEOUT_S = 60.0
 PROBE_CALL_TIMEOUT_S = 30.0
 PROMPT_TOKENS_DETAILS = "--enable-prompt-tokens-details"
+# Pod fix part 1: vLLM logs each JIT compile after its warm-up with the kernel and its
+# constants (`vllm/utils/jit_monitor.py`), so a compile in traffic names what the warm-up
+# missed. It only logs; `--jit-monitor-mode` stays at its default, `warn` (`error` would
+# raise inside the engine).
+JIT_MONITOR_VERBOSE = "--jit-monitor-verbose"
 # Each SSH call `run_detached` makes for serve_engine (its launch, polls and reads) may
 # take this long; one that does not finish counts as a connection failure and is retried
 # after a poll.
@@ -369,13 +385,24 @@ def engine_script(
     model: Deployment, *, stall_s: int, ready_timeout_s: int, start_timeout_s: int
 ) -> str:
     """The rendered serve_engine for `model` (no secrets): the bench's launch, bound to
-    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), and the pod's 1 s
-    sampler (`scripts/pod_sampler.py`). The script ends by `start_timeout_s` (the manager
-    sets it before its own bootstrap deadline)."""
+    loopback, plus `--enable-prompt-tokens-details` for vLLM (plan §9), the pod's 1 s
+    sampler (`scripts/pod_sampler.py`), the traffic warm-up and compile probe before
+    ready (`scripts/pod_warmup.py`), and the compile guard after ready
+    (`scripts/pod_compile_guard.py`). For vLLM also the sampler warm-up plugin
+    (`scripts/vllm_plugin/`, checked in each of the tp x pp ranks) and
+    `--jit-monitor-verbose` (pod fix part 1). The script ends by `start_timeout_s` (the
+    manager sets it before its own bootstrap deadline)."""
     launch = engine_launch(model)
     argv = engine_process_argv(launch, host="127.0.0.1")
     if launch.engine == "vllm" and PROMPT_TOKENS_DETAILS not in argv:
         argv.append(PROMPT_TOKENS_DETAILS)
+    # Pod fix part 1: the vLLM-only flag and the ranks serve_engine expects the plugin's
+    # lines from (0: not vLLM, no plugin).
+    jit_warmup_ranks = 0
+    if launch.engine == "vllm":
+        if JIT_MONITOR_VERBOSE not in argv:
+            argv.append(JIT_MONITOR_VERBOSE)
+        jit_warmup_ranks = model.spec.parallelism.tp * model.spec.parallelism.pp
     fetch = launch_weights(launch)
     return scripts.render(
         "serve_engine",
@@ -407,6 +434,12 @@ def engine_script(
         ENGINE_UID=ENGINE_UID,
         PROXY_DIR=PROXY_DIR,
         SAMPLER_B64=scripts.sampler_b64(),
+        PLUGIN_B64=scripts.plugin_b64(),
+        JIT_WARMUP_RANKS=jit_warmup_ranks,
+        # Part 2 of the Cause A fix: the traffic warm-up and compile probe before ready.
+        WARMUP_B64=scripts.warmup_b64(),
+        # Part 3 of the pod fix: the compile guard after ready (`scripts/pod_compile_guard.py`).
+        GUARD_B64=scripts.guard_b64(),
     )
 
 
