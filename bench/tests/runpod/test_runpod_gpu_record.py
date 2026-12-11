@@ -5,6 +5,7 @@ reads from its output. The whole RunPod job with it: test_runpod_scripts.py."""
 
 import shutil
 import subprocess
+import sys
 from importlib.resources import files
 from pathlib import Path
 
@@ -21,7 +22,11 @@ from loom_bench.metrics.gpu import (
 from .gpu_smi_stub import NVIDIA_SMI_STUB
 
 BASH = shutil.which("bash")
-pytestmark = pytest.mark.skipif(BASH is None, reason="bash not installed")
+# Never on native Windows: there `bash` can be the WSL launcher (the owner's PC runs no
+# WSL); CI runs these on Linux.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32" or BASH is None, reason="needs bash on a POSIX host"
+)
 TEMPLATE_DIRS = ("aws_scripts", "runpod_scripts")
 START, END = "# >>> GPU record", "# <<< GPU record"
 
@@ -92,37 +97,45 @@ def test_a_current_driver_gets_every_column_in_one_query(template_dir: str, tmp_
         350,
     )
     assert info.max_sm_clock_mhz == 2520 and info.uuid is not None
+    assert (info.max_mem_clock_mhz, info.applications_mem_clock_mhz) == (9001, 9001)
+    assert (info.applications_graphics_clock_mhz, info.ecc_mode) == (2235, "Disabled")
     m = summarize_gpu_record(record)
     assert m.gpus[0].power_cap_share == 1
     assert m.gpus[0].sm_clock_mean_mhz == 2520
+    assert m.gpus[0].mem_clock_mean_mhz == 9001
 
 
 @pytest.mark.parametrize("template_dir", TEMPLATE_DIRS)
 def test_a_refused_field_costs_only_its_own_column(template_dir: str, tmp_path: Path) -> None:
-    # The reasons under their old names only, no current SM clock under its first name,
-    # and two fields refused under every name.
+    # The reasons under their old names only, no current SM or memory clock under its
+    # first name, and three fields refused under every name.
     refuse = (
         "clocks_event_reasons.active clocks_event_reasons.sw_power_cap clocks.current.sm"
-        " temperature.gpu clocks.max.sm clocks.max.streaming_multiprocessor"
+        " clocks.current.memory temperature.gpu clocks.max.sm"
+        " clocks.max.streaming_multiprocessor ecc.mode.current"
     )
     out = run(template_dir, RECORD, tmp_path, STUB_SMI_LOOP_S="0", STUB_SMI_REFUSE=refuse)
     assert "# sampler-rc 0" in out
     record = parse_gpu_record(out)
     assert sorted(record.rejected) == [
         "clocks.max.sm|clocks.max.streaming_multiprocessor",
+        "ecc.mode.current",
         "temperature.gpu",
     ]
     assert record.sample_fields == [
         *NVIDIA_SMI_FIELDS,
         "clocks.sm",
+        "clocks.mem",
         "clocks_throttle_reasons.active",
         "clocks_throttle_reasons.sw_power_cap",
     ]
     (sample,) = record.samples
     assert (sample.power_w, sample.sm_clock_mhz, sample.temperature_c) == (300.5, 2520, None)
+    assert sample.mem_clock_mhz == 9001
     assert (sample.clock_reasons, sample.sw_power_cap) == (0x4, True)
     assert record.info[0].power_limit_w == 350
-    assert record.info[0].max_sm_clock_mhz is None
+    assert record.info[0].max_sm_clock_mhz is None and record.info[0].ecc_mode is None
+    assert record.info[0].max_mem_clock_mhz == 9001
 
 
 @pytest.mark.parametrize("template_dir", TEMPLATE_DIRS)

@@ -81,19 +81,21 @@ fi
 # test compares the two). With SAMPLE_GPU=1 the job's gpu.csv is, in this order: the
 # host's facts (gpu-host.csv: CPU model; on RunPod also the pod's allow-listed
 # variables), the GPU record taken once at the job's start (gpu-info.csv: ids, power
-# limits, max SM clock, CUDA version) and the samples every 1000 ms (gpu-samples.csv);
+# limits, max SM and memory clocks, application clocks, ECC mode, CUDA version) and the samples every 1000 ms (gpu-samples.csv);
 # loom_bench.metrics.gpu reads it. The record and the sampler run in the background, so
 # the job starts when it did before they existed. nvidia-smi refuses a whole query for
 # one field it does not know, so each column is queried under the first of its names
 # this driver accepts, or left out and named on a "# loom-gpu-rejected" line: a refused
 # field never costs the other columns.
 GPU_SAMPLE_COLUMNS=(timestamp index utilization.gpu memory.used memory.total power.draw
-  "clocks.current.sm clocks.sm" temperature.gpu
+  "clocks.current.sm clocks.sm" "clocks.current.memory clocks.mem" temperature.gpu
   "clocks_event_reasons.active clocks_throttle_reasons.active"
   "clocks_event_reasons.sw_power_cap clocks_throttle_reasons.sw_power_cap")
 GPU_INFO_COLUMNS=(index uuid pci.bus_id name driver_version power.limit enforced.power.limit
   power.default_limit power.min_limit power.max_limit
-  "clocks.max.sm clocks.max.streaming_multiprocessor")
+  "clocks.max.sm clocks.max.streaming_multiprocessor" "clocks.max.memory clocks.max.mem"
+  "clocks.applications.graphics clocks.applications.gr"
+  "clocks.applications.memory clocks.applications.mem" ecc.mode.current)
 
 smi_accepts() {
   nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits >/dev/null 2>&1 </dev/null

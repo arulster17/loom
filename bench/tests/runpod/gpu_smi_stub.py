@@ -31,6 +31,7 @@ val() {
     memory.total) echo 46068 ;;
     power.draw) echo 300.5 ;;
     clocks.current.sm | clocks.sm) echo 2520 ;;
+    clocks.current.memory | clocks.mem) echo 9001 ;;
     temperature.gpu) echo 61 ;;
     clocks_event_reasons.active | clocks_throttle_reasons.active) echo 0x0000000000000004 ;;
     clocks_event_reasons.sw_power_cap | clocks_throttle_reasons.sw_power_cap) echo Active ;;
@@ -41,6 +42,10 @@ val() {
     power.limit | enforced.power.limit | power.default_limit | power.max_limit) echo 350.00 ;;
     power.min_limit) echo 100.00 ;;
     clocks.max.sm | clocks.max.streaming_multiprocessor) echo 2520 ;;
+    clocks.max.memory | clocks.max.mem | clocks.applications.memory | clocks.applications.mem)
+      echo 9001 ;;
+    clocks.applications.graphics | clocks.applications.gr) echo 2235 ;;
+    ecc.mode.current) echo Disabled ;;
     *) echo "[N/A]" ;;
   esac
 }

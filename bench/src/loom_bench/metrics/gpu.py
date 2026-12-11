@@ -44,6 +44,7 @@ NVIDIA_SMI_ARGS = (
 # reasons). A column nvidia-smi accepts under none of its names is left out.
 SAMPLE_EXTRA_COLUMNS: tuple[tuple[str, ...], ...] = (
     ("clocks.current.sm", "clocks.sm"),
+    ("clocks.current.memory", "clocks.mem"),
     ("temperature.gpu",),
     ("clocks_event_reasons.active", "clocks_throttle_reasons.active"),
     ("clocks_event_reasons.sw_power_cap", "clocks_throttle_reasons.sw_power_cap"),
@@ -60,6 +61,10 @@ INFO_COLUMNS: tuple[tuple[str, ...], ...] = (
     ("power.min_limit",),
     ("power.max_limit",),
     ("clocks.max.sm", "clocks.max.streaming_multiprocessor"),
+    ("clocks.max.memory", "clocks.max.mem"),
+    ("clocks.applications.graphics", "clocks.applications.gr"),
+    ("clocks.applications.memory", "clocks.applications.mem"),
+    ("ecc.mode.current",),
 )
 
 # Bits of the clock-lowering reasons mask (NVML's nvmlClocksEventReason* constants): the
@@ -87,6 +92,7 @@ class GpuSample:
     memory_total_mib: float | None
     power_w: float | None
     sm_clock_mhz: float | None = None
+    mem_clock_mhz: float | None = None
     temperature_c: float | None = None
     clock_reasons: int | None = None  # the active reasons' bit mask
     sw_power_cap: bool | None = None
@@ -106,6 +112,12 @@ class GpuInfo(BaseModel):
     min_power_limit_w: float | None = None
     max_power_limit_w: float | None = None
     max_sm_clock_mhz: float | None = None
+    max_mem_clock_mhz: float | None = None
+    # The application clocks the driver targets (a lowered setting caps the clocks).
+    applications_graphics_clock_mhz: float | None = None
+    applications_mem_clock_mhz: float | None = None
+    # "Enabled" or "Disabled": ECC on a GDDR board costs memory bandwidth.
+    ecc_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +185,7 @@ _SAMPLE_PARSERS: dict[str, tuple[str, Callable[[str], object]]] = {
     "memory.total": ("memory_total_mib", _num),
     "power.draw": ("power_w", _num),
     "clocks.current.sm": ("sm_clock_mhz", _num),
+    "clocks.current.memory": ("mem_clock_mhz", _num),
     "temperature.gpu": ("temperature_c", _num),
     "clocks_event_reasons.active": ("clock_reasons", _hex),
     "clocks_event_reasons.sw_power_cap": ("sw_power_cap", _active),
@@ -190,6 +203,10 @@ _INFO_PARSERS: dict[str, tuple[str, Callable[[str], object]]] = {
     "power.min_limit": ("min_power_limit_w", _num),
     "power.max_limit": ("max_power_limit_w", _num),
     "clocks.max.sm": ("max_sm_clock_mhz", _num),
+    "clocks.max.memory": ("max_mem_clock_mhz", _num),
+    "clocks.applications.graphics": ("applications_graphics_clock_mhz", _num),
+    "clocks.applications.memory": ("applications_mem_clock_mhz", _num),
+    "ecc.mode.current": ("ecc_mode", _text),
 }
 
 
@@ -333,6 +350,8 @@ class GpuStats(BaseModel):
     slowdown_share: float | None = None
     sm_clock_mean_mhz: float | None = None
     sm_clock_p10_mhz: float | None = None
+    # The memory clock over the busy samples (decode is mostly bound by memory bandwidth).
+    mem_clock_mean_mhz: float | None = None
     temperature_max_c: float | None = None
     power_max_w: float | None = None
 
@@ -378,6 +397,7 @@ def _stats(samples: Sequence[GpuSample]) -> dict[str, float | int | None]:
     power = [s.power_w for s in samples if s.power_w is not None]
     busy = [s for s in samples if s.utilization_pct is not None and s.utilization_pct > 0]
     clock = [s.sm_clock_mhz for s in busy if s.sm_clock_mhz is not None]
+    mem_clock = [s.mem_clock_mhz for s in busy if s.mem_clock_mhz is not None]
     temp = [s.temperature_c for s in samples if s.temperature_c is not None]
     return {
         "n_samples": len(samples),
@@ -391,6 +411,7 @@ def _stats(samples: Sequence[GpuSample]) -> dict[str, float | int | None]:
         "slowdown_share": _share([_slowed(s) for s in busy]),
         "sm_clock_mean_mhz": math.fsum(clock) / len(clock) if clock else None,
         "sm_clock_p10_mhz": float(np.percentile(clock, 10)) if clock else None,
+        "mem_clock_mean_mhz": math.fsum(mem_clock) / len(mem_clock) if mem_clock else None,
         "temperature_max_c": max(temp) if temp else None,
         "power_max_w": max(power) if power else None,
     }

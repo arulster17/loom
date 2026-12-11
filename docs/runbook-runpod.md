@@ -181,13 +181,15 @@ The GPU record (each load run, AWS and RunPod alike; `run_job.sh`, read by
 `loom_bench/metrics/gpu.py`): the run's `gpu.csv` starts with the host's CPU model, the
 CUDA version, the pod's datacenter and host variables (an allow-list), and one line per
 GPU taken at the job's start (uuid, PCI bus id, name, driver, the power limit, the
-enforced and default limits, and the max SM clock); then the samples every 1000 ms, now
-also with the SM clock, the temperature and the active clock-lowering reasons. A field
-the driver does not know is left out and named (`# loom-gpu-rejected`), never failing
-the job. The stored summary's `gpu.gpus[i]` then holds `info.power_limit_w`,
+enforced and default limits, the max SM and memory clocks, the application clocks and
+the ECC mode); then the samples every 1000 ms, now also with the SM and memory clocks,
+the temperature and the active clock-lowering reasons. A field the driver does not know
+is left out and named (`# loom-gpu-rejected`), never failing the job. The stored
+summary's `gpu.gpus[i]` then holds `info.power_limit_w`, `info.ecc_mode`,
 `power_cap_share` (the share of the busy seconds, utilization above 0, with the software
-power cap active), `slowdown_share` (heat or hardware slowdown), `sm_clock_mean_mhz` and
-`sm_clock_p10_mhz` (busy seconds only), `temperature_max_c` and `power_max_w`;
+power cap active), `slowdown_share` (heat or hardware slowdown), `sm_clock_mean_mhz`,
+`sm_clock_p10_mhz` and `mem_clock_mean_mhz` (busy seconds only), `temperature_max_c` and
+`power_max_w`;
 `gpu.host` the host facts, `gpu.rejected_fields` the refused fields and
 `gpu.record_problems` any value that could not be read. Runs stored before 2026-12-10
 have none of these (None or empty).

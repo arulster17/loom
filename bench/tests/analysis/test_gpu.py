@@ -158,6 +158,29 @@ def test_summarize_the_power_cap_and_the_clock():
     assert m.host["RUNPOD_DC_ID"] == "EU-RO-1" and m.rejected_fields == ["temperature.gpu"]
 
 
+def test_memory_clock_application_clocks_and_ecc():
+    text = (
+        "# loom-gpu-info-fields index,clocks.max.mem,clocks.applications.gr,"
+        "clocks.applications.mem,ecc.mode.current\n"
+        "# loom-gpu-info 0, 9001, 2235, 9001, Enabled\n"
+        "# loom-gpu-sample-fields timestamp,index,utilization.gpu,memory.used,memory.total,"
+        "power.draw,clocks.mem\n"
+        "t0, 0, 0, 1, 2, 80, 405\n"
+        "t1, 0, 100, 1, 2, 300, 9001\n"
+        "t2, 0, 100, 1, 2, 300, 8001\n"
+        "t3, 0, 100, 1, 2, 300, [N/A]\n"
+    )
+    record = parse_gpu_record(text)
+    assert record.problems == []
+    info = record.info[0]
+    assert (info.max_mem_clock_mhz, info.ecc_mode) == (9001, "Enabled")
+    assert (info.applications_graphics_clock_mhz, info.applications_mem_clock_mhz) == (2235, 9001)
+    m = summarize_gpu_record(record)
+    # The busy samples only (the idle 405 MHz is left out), [N/A] not counted.
+    assert m.gpus[0].mem_clock_mean_mhz == pytest.approx(8501)
+    assert m.gpus[0].info is not None and m.gpus[0].info.ecc_mode == "Enabled"
+
+
 def test_sw_power_cap_column_stands_in_for_a_missing_mask():
     text = (
         "# loom-gpu-sample-fields timestamp,index,utilization.gpu,memory.used,memory.total,"
