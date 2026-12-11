@@ -895,10 +895,21 @@ C10 and C11 missed, §9 Q10), M4's worst case is **$30.08** ($31.33 with a smoke
 $4.92 under the $35 cap the driver enforces (`M4_CAP_USD`; $3.67 with the retry), and above
 the ~$25 plan. From 2026-12-11, at the 70B's $9.24/h ceiling: the 70B's box $20.79
 (8100 s), two failed 70B bootstraps $6.16 ($3.08 each), so $3.04 + $20.79 + $6.16 +
-$1.25 = **$31.24** ($32.49 with a smoke retry); with the same $1.22 spent, **$32.46**
-($33.71), $2.54 under the $35 cap ($1.29 with the retry). This sum does not count the
-8B sessions of 2026-12-09 and 2026-12-10 (M4 to date was $3.6251 by the driver after
-them). Until
+$1.25 = **$31.24** ($32.49 with a smoke retry); with only the $1.22 of 2026-12-05 spent,
+**$32.46** ($33.71). That is not the money actually spent: it leaves out the 8B sessions
+of 2026-12-09 and 2026-12-10. With M4 to date as it is, $3.6251 by the driver after
+those sessions, the worst case is $3.6251 + $3.04 + $20.79 + $6.16 + $1.25 = **$34.87**,
+$0.13 under the $35 cap. With a smoke retry it is $34.87 + $1.25 = **$36.12**, $1.12
+over the $35 cap: that case no longer fits the cap the driver enforces. The probe pod
+(cap $2.50, inside M4's $48, §9 answer 19) is also left out of both sums; its spend
+lands in M4 to date (`m4_probe`), so with it at its cap the sums are $37.37 and $38.62.
+The driver refuses to start a step whose plan would take M4 to date past $35 (C0 and
+M4's open cap, §3); it does not stop money already being spent (§6, "Lost manager").
+So with M4 to date at $3.6251, the 8B's and the 70B's worst cases leave room inside the
+driver's $35 for one smoke run ($0.13 to spare), but not for a smoke retry or the probe. The caps are not changed here. The user asked on 2026-12-11
+(read at about 06:12:43Z) for one proposal for M4's money as a whole ("the driver's cap,
+the monthly guard and my M4 total"); that proposal is separate from this price change.
+Until
 §9 Q10 it was $23.22 ($24.47): the two-path C10 and C11's epochs moved the boxes by 37 and
 35 min (+$0.72 and +$4.92). Before the 2026-12-01 decisions it was $19.17 under $20. C19 on
 the 70B and C5b moved the 70B's box by 20 min (+$2.81), and the smoke adds $1.25. The $5
