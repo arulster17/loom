@@ -216,6 +216,38 @@ def test_an_unreadable_new_value_is_none_and_named_not_a_failed_run():
     assert summarize_gpu_record(record).record_problems == record.problems
 
 
+def test_an_unreadable_index_skips_the_gpu_record_line_not_the_run():
+    text = (
+        "# loom-gpu-info-fields index,power.limit\n"
+        "# loom-gpu-info [N/A], 300\n"
+        "# loom-gpu-info 1, 350\n"
+        "# loom-gpu-sample-fields timestamp,index,utilization.gpu,memory.used,memory.total,"
+        "power.draw\n"
+        "t0, 1, 100, 1, 2, 300\n"
+    )
+    record = parse_gpu_record(text)
+    assert list(record.info) == [1] and record.info[1].power_limit_w == 350
+    assert record.problems == ["GPU record with an unreadable index"]
+    assert len(record.samples) == 1
+
+
+def test_samples_without_index_or_timestamp_are_skipped_not_a_failed_run():
+    text = (
+        "# loom-gpu-info-fields index,power.limit\n"
+        "# loom-gpu-info 0, 300\n"
+        "# loom-gpu-sample-fields utilization.gpu,memory.used,memory.total,power.draw\n"
+        "100, 1, 2, 300\n"
+        "100, 1, 2, 300\n"
+    )
+    record = parse_gpu_record(text)
+    assert record.samples == [] and record.info[0].power_limit_w == 300
+    assert record.problems == ["samples without timestamp and index: skipped"]
+    m = summarize_gpu_record(record)
+    assert m.gpus[0].n_samples == 0 and m.record_problems == record.problems
+    no_index = "# loom-gpu-sample-fields timestamp,utilization.gpu\nt0, 100\n"
+    assert parse_gpu_record(no_index).problems == ["samples without index: skipped"]
+
+
 def test_original_columns_stay_strict_in_the_new_layout():
     header = (
         "# loom-gpu-sample-fields timestamp,index,utilization.gpu,memory.used,memory.total,"

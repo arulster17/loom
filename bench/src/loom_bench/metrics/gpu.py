@@ -266,7 +266,11 @@ def _info_line(text: str, info_fields: list[str] | None, problems: list[str]) ->
     if len(parts) != len(info_fields):
         _problem(problems, f"GPU record with {len(parts)} fields, not {len(info_fields)}")
         return None
-    values = _convert(parts, info_fields, _INFO_PARSERS, _INFO_ALIASES, problems)
+    try:
+        values = _convert(parts, info_fields, _INFO_PARSERS, _INFO_ALIASES, problems)
+    except ValueError:  # only `index` is strict here
+        _problem(problems, "GPU record with an unreadable index")
+        return None
     if values.get("index") is None:
         _problem(problems, "GPU record without an index")
         return None
@@ -279,7 +283,9 @@ def parse_gpu_record(text: str) -> GpuRecord:
     Fields nvidia-smi reports as unavailable become None. A sample line with the wrong
     number of fields, or with a value in an original column that is not a number,
     raises ValueError (as before the GPU record existed); see _STRICT_COLUMNS for the
-    rest. A comment line of another kind is skipped.
+    rest. Sample lines under a field line without timestamp or index, and a GPU record
+    line with an unreadable index, are skipped and named in problems. A comment line of
+    another kind is skipped.
     """
     sample_fields: list[str] | None = None
     info_fields: list[str] | None = None
@@ -303,6 +309,13 @@ def parse_gpu_record(text: str) -> GpuRecord:
             record.rejected.append(line.removeprefix(_REJECTED_PREFIX).strip())
         elif not line.startswith("#"):
             columns = list(NVIDIA_SMI_FIELDS) if sample_fields is None else sample_fields
+            missing = [c for c in ("timestamp", "index") if c not in columns]
+            if missing:
+                # The sampler's field line left out a column every sample needs (its
+                # per-field probe failed on it): the samples cannot be read, and the
+                # record must not cost the run's other results.
+                _problem(record.problems, f"samples without {' and '.join(missing)}: skipped")
+                continue
             parts = _split(line)
             if len(parts) != len(columns):
                 raise ValueError(f"expected {len(columns)} fields: {raw!r}")
