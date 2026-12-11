@@ -11,6 +11,12 @@
 # instance names (l40s-x1, ...) are Loom's names for a GPU type x count. RunPod picks
 # the datacenter; the provider accrues at max(the pod's API `cost`, this price).
 
+# The book's date below is the newest date of any entry (test_prices requires that no
+# entry's last_checked is later than it). It is not a date on which every price was read.
+# On 2026-12-11 one RunPod API query (2026-12-11T06:05:17Z) read two of the rows below:
+# h100-sxm-x2 (changed, $7.98/h to $8.78/h) and l40s-x1 ($1.09/h, the same as its entry;
+# that entry's own last_checked was left at 2026-10-06). The same query also gave a 1x
+# H100 SXM price, which no row here uses. Every other row keeps its own last_checked.
 last_checked: 2026-12-11
 
 clouds:
