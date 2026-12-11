@@ -8,12 +8,15 @@ periods. (serve_lease itself, run under bash, is test_poolmgr_scripts_lease.py.)
 Timings: lease_ttl_s 600, lease_renew_every_s 60 (due at `>=`, §11), so "near lease end"
 is the last 120 s. The wake key is gone after bring-up, so no replacement is made.
 
-A bootstrap renews the lease twice, both strict (a refusal fails the bootstrap): at
-ssh_online, and again right before the pod goes ready. Without the second one, a pod whose
-engine start took longer than lease_ttl_s - 2 x lease_renew_every_s after ssh_online went
-ready with less than 2 renewal periods left, so one failed renewal at its first tick failed
-a healthy pod. With M4's 70B settings (deploy/serving.m4-70b.yaml: lease_ttl_s 1200,
-lease_renew_every_s 300) that is any pod ready more than 600 s after ssh_online.
+A bootstrap renews the lease twice: at ssh_online (strict: a refusal fails the bootstrap),
+and again right before the pod goes ready. Without the second one, a pod whose engine start
+took longer than lease_ttl_s - 2 x lease_renew_every_s after ssh_online went ready with less
+than 2 renewal periods left, so one failed renewal at its first tick failed a healthy pod.
+With M4's 70B settings (deploy/serving.m4-70b.yaml: lease_ttl_s 1200, lease_renew_every_s
+300) that is any pod ready more than 600 s after ssh_online. A refusal of the one at ready
+follows the ticks' rule: it fails the bootstrap only when the lease from ssh_online ends
+within 2 renewal periods (a long start: the same outcome as the old first tick after
+ready); after a short start the pod goes ready and the next tick renews it.
 """
 
 from __future__ import annotations
@@ -238,12 +241,13 @@ async def test_a_long_bootstrap_renews_the_lease_right_before_ready(env: FakeSer
     assert env.runpod.has(pod.pod_id)
 
 
-@pytest.mark.parametrize("where", ["ssh_online", "ready"])
+@pytest.mark.parametrize("where", ["ssh_online", "ready_after_a_long_start"])
 async def test_a_refused_renewal_in_the_bootstrap_fails_it(env: FakeServing, where: str) -> None:
-    """The pod refuses serve_lease at ssh_online (the path there was before) or at the
-    renewal right before ready (the new one): the same outcome either way. The bootstrap
-    fails with the same failure, the pod is terminated and never routed, and the failure
-    counts toward `crash_loop`."""
+    """The pod refuses serve_lease at ssh_online, or at the renewal right before ready
+    after a long start (LONG_START_S: the lease from ssh_online ends within 2 renewal
+    periods, where the old first tick after ready also failed the pod on one refusal): the
+    same outcome either way. The bootstrap fails with the same failure, the pod is
+    terminated and never routed, and the failure counts toward `crash_loop`."""
     model = unique_model_id()
     manager = env.manager(serving_config([model], lifecycle=LIFECYCLE))
     await manager.start()
@@ -255,8 +259,10 @@ async def test_a_refused_renewal_in_the_bootstrap_fails_it(env: FakeServing, whe
         accepted = 0
     else:
         pod = await held_at_engine_start(env, manager, model)
+        ssh_online_at, _ = pod.leases[0]
         pod.behaviour.fail_lease = True
         env.pods.release_engine(pod.pod_id, mode="ok")
+        env.clock.set(ssh_online_at + LONG_START_S)
         await settle(manager, env.clock)
         accepted = 1  # the renewal at ssh_online
     assert len(pod.leases) == accepted, pod.leases
@@ -268,3 +274,43 @@ async def test_a_refused_renewal_in_the_bootstrap_fails_it(env: FakeServing, whe
     assert not env.runpod.has(pod.pod_id)
     assert (await env.pool(model)).replicas == ()
     assert replacements(manager, model, "bootstrap") == 1
+
+
+async def test_a_refused_renewal_at_ready_after_a_short_start_goes_ready(
+    env: FakeServing,
+) -> None:
+    """The engine start ends at once after ssh_online, so the lease renewed there still has
+    more than 2 renewal periods left, and the pod refuses the renewal right before ready:
+    the pod still goes ready and routed (a refusal fails it only by the ticks' rule), and
+    the next tick, one period after the ssh_online renewal, renews it."""
+    model = unique_model_id()
+    manager = env.manager(serving_config([model], lifecycle=LIFECYCLE))
+    await manager.start()
+    pod = await held_at_engine_start(env, manager, model)
+    assert len(pod.leases) == 1, pod.leases  # the renewal at ssh_online
+    ssh_online_at, first_epoch = pod.leases[0]
+    pod.behaviour.fail_lease = True
+    env.pods.release_engine(pod.pod_id, mode="ok")
+    await settle(manager, env.clock)
+    row = await row_of(env, pod)
+    assert row["state"] == "ready", row
+    assert row["failure"] is None, row
+    assert first_epoch - row["ready_at"].timestamp() > 2 * 60  # a short start
+    assert len(pod.lease_attempts) == 2, pod.lease_attempts  # ssh_online, then ready
+    assert len(pod.leases) == 1, pod.leases
+    assert [r.id for r in (await env.pool(model)).replicas] == [pod.pod_id]
+    assert replacements(manager, model, "bootstrap") == 0
+
+    await env.redis.delete(wake_key(model))
+    pod.behaviour.fail_lease = False
+    env.clock.set(max(env.clock(), ssh_online_at + 60))
+    await tick(manager, env.clock)
+    assert len(pod.lease_attempts) == 3, pod.lease_attempts
+    assert len(pod.leases) == 2, pod.leases
+    at, epoch = pod.leases[-1]
+    assert abs(epoch - (at + 600)) <= 1
+    row = await row_of(env, pod)
+    assert row["state"] == "ready", row
+    assert abs(row["lease_until"].timestamp() - epoch) <= 1
+    assert [r.id for r in (await env.pool(model)).replicas] == [pod.pod_id]
+    assert env.runpod.has(pod.pod_id)

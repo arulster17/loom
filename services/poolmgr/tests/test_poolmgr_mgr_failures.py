@@ -228,17 +228,25 @@ async def test_a_pod_found_only_by_name_gets_the_cost_floor(
     assert len(env.runpod.creates()) == 1
     row = await row_named(env, model, first.name)
     assert row["state"] == "terminated", row
+    await billed_at_the_floor(env, manager, model, row, first.pod_id)
+
+
+async def billed_at_the_floor(
+    env: FakeServing, manager: PoolManager, model: str, row: dict[str, Any], pod_id: str
+) -> None:
+    """`row` (terminated) carries `pod_id`, the model's GPU type and count and the cost
+    floor listed + disk, and the month's spend counts its life, created_at to
+    terminated_at, at that rate."""
     dep = manager.deployments[model]
     assert dep.listed_price_per_hr_micros == 1_000_000
     floor = dep.listed_price_per_hr_micros + dep.disk_per_hr_micros
-    assert (row["pod_id"], row["cost_per_hr_micros"]) == (first.pod_id, floor), row
+    assert (row["pod_id"], row["cost_per_hr_micros"]) == (pod_id, floor), row
     assert (row["gpu_type_id"], row["gpu_count"]) == (dep.gpu_type_id, dep.gpu_count), row
-    # The month's spend counts its life, created_at to terminated_at, at that rate.
     now = dt.datetime.fromtimestamp(env.clock(), dt.UTC)
     async with await psycopg.AsyncConnection.connect(
         libpq_url(env.database_url), autocommit=True
     ) as conn:
-        stored = await store.by_pod_id(conn, first.pod_id)
+        stored = await store.by_pod_id(conn, pod_id)
         month = await spend.month_to_date_micros(conn, now)
     assert stored is not None
     lived = Decimal((row["terminated_at"] - row["created_at"]).total_seconds())
@@ -249,6 +257,43 @@ async def test_a_pod_found_only_by_name_gets_the_cost_floor(
         expected = (floor * lived / 3600).to_integral_value(rounding=ROUND_CEILING)
         assert billed == int(expected) > 0, (billed, expected)
     assert month >= billed
+
+
+@pytest.mark.parametrize("answer", [503, "timeout"])
+async def test_a_pod_a_restarted_manager_finds_by_name_gets_the_cost_floor(
+    env: FakeServing, answer: int | str
+) -> None:
+    """As above, but the manager stops before any later listing of its own: the restarted
+    manager's listing (`_adopt_all`) finds the pod by name for the `failed` row with no pod
+    id. It is terminated, and its row gets the same id, GPU type and count and cost floor,
+    so its life counts toward the month's spend (before, it counted $0)."""
+    model = unique_model_id()
+    config = serving_config([model])
+    first_manager = env.manager(config, listed_usd_per_hr=1.0)
+    await first_manager.start()
+    faults = RunpodFaults(env.runpod)
+    faults.lag = 1
+    env.runpod.ambiguous = [answer]
+    await env.wake(model)
+    await tick(first_manager, env.clock)
+    (first,) = env.pods.snapshot()
+    assert env.runpod.has(first.pod_id)
+    row = await row_named(env, model, first.name)
+    assert row["state"] == "failed" and row["pod_id"] is None, row
+    await env.redis.delete(wake_key(model))
+    await first_manager.stop()
+    assert env.runpod.has(first.pod_id), "stop() must leave pods running"
+
+    faults.hidden.pop(first.pod_id, None)  # the next listing shows it
+    env.clock.advance(5)
+    second = env.manager(config, listed_usd_per_hr=1.0)
+    await second.start()
+    assert not env.runpod.has(first.pod_id), "the pod found by name was left running"
+    assert env.runpod.terminate_requests(first.pod_id) >= 1
+    assert len(env.runpod.creates()) == 1
+    row = await row_named(env, model, first.name)
+    assert row["state"] == "terminated", row
+    await billed_at_the_floor(env, second, model, row, first.pod_id)
 
 
 # ----------------------------------------------------------------- unexpected exceptions

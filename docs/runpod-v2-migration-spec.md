@@ -470,9 +470,12 @@ silently be off.
   `NOT_REPLACEMENTS` prefix, so it counts toward `crash_loop` live and in `_load_holds`
   whether or not a pod was cleaned up; otherwise every few minutes would make and end a
   pod outside the hold. A timeout or 5xx stays `create_failed` (backoff only, not counted):
-  it is transient. A pod that only a later `_settle_by_name` finds gets the same id,
-  GPU type and count and listed + disk floor before its terminate (added 2026-12-10;
-  until then it was not costed).
+  it is transient. A pod that only a later listing finds by name gets the same id, GPU
+  type and count and listed + disk floor before its terminate (added 2026-12-10; until
+  then it was not costed): a later listing of the same manager (`_settle_by_name`), or a
+  restarted manager's (`_adopt_all`, for a live row with no pod id: such a `failed` row,
+  or one `creating` when the manager stopped). Still not costed: a pod a restarted
+  manager's listing shows by name as already gone (its billed life is not known).
 
 Scale. "Same scale as v1 `costPerHr`" (per pod, all GPUs) is unverified: the paid smoke's
 1× L40S cannot tell per pod from per GPU, so it stays X for multi-GPU pods until M4's first
@@ -1563,7 +1566,9 @@ Added after the review of the built branch (2026-12-03):
     is ambiguous in both clients (name-lookup cleanup) and counted in poolmgr as
     `create_unusable`; a cleaned-up pod's row gets its id and a listed + disk cost floor
     (D2, D10, item 7). Left: a pod that only a later `_settle_by_name` finds is not
-    costed (closed 2026-12-10: it gets the same floor).
+    costed (closed 2026-12-10: it gets the same floor, and so does one a restarted
+    manager's `_adopt_all` finds live by name; one that listing shows as already gone
+    stays uncosted).
     (b) `bench reap` no longer reads a failed terminate as "gone": `ReapFailed`,
     `terminate failed`, exit 1, row left live (D8). Left: a recorded pod that is listed but
     not acted on (unmanaged, or its own TTL not reached) is still reported `gone`. (c) The
