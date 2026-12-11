@@ -578,16 +578,21 @@ FAST_GUARD: dict[str, Any] = {
 
 def attempts_python(bin_dir: Path, logs: Path, bodies: dict[int, str], default: str) -> None:
     """A python3 for the weights step that counts its attempts. Attempt n (from 1) appends
-    `attempt <n> HF_HUB_DISABLE_XET=<value|unset>` to logs/attempts, saves its environment
-    and argv as logs/env.<n> and logs/args.<n>, logs a line to weights.log (its stdout),
-    makes the blobs directory ($blobs), then runs bodies[n] (else `default`)."""
+    `HF_HUB_DISABLE_XET=<value|unset>` to logs/attempts (its n-th line), saves its
+    environment and argv as logs/env.<n> and logs/args.<n>, logs a line to weights.log (its
+    stdout), makes the blobs directory ($blobs), then runs bodies[n] (else `default`).
+
+    The append is the stub's first command and one write, and n is counted from it: the
+    stall guard can kill an attempt at any point, and a count kept apart from the record
+    (a counter file, then the line) let a stalled attempt that was killed between the two
+    take its number and leave no line (flake-check, PR #139, 1 run in 20 under load)."""
     cases = "".join(f"  {n}) {body}\n  ;;\n" for n, body in bodies.items())
-    count, at = shlex.quote(str(logs / "count")), shlex.quote(str(logs))
+    at = shlex.quote(str(logs))
     stub(
         bin_dir,
         "python3",
-        f'n=$(( $(cat {count} 2>/dev/null || echo 0) + 1 )); echo "$n" >{count}\n'
-        f'echo "attempt $n HF_HUB_DISABLE_XET=${{HF_HUB_DISABLE_XET:-unset}}" >>{at}/attempts\n'
+        f'echo "HF_HUB_DISABLE_XET=${{HF_HUB_DISABLE_XET:-unset}}" >>{at}/attempts\n'
+        f"n=$(( $(wc -l <{at}/attempts) ))\n"
         f'env >{at}/env."$n"\n'
         f'echo "$*" >{at}/args."$n"\n'
         'echo "Fetching 5 files for $3"\n'
@@ -600,8 +605,10 @@ def attempts_python(bin_dir: Path, logs: Path, bodies: dict[int, str], default: 
 
 
 def attempts(logs: Path) -> list[str]:
+    """`attempt <n> HF_HUB_DISABLE_XET=<value|unset>` for each attempt, in order."""
     path = logs / "attempts"
-    return path.read_text().splitlines() if path.exists() else []
+    lines = path.read_text().splitlines() if path.exists() else []
+    return [f"attempt {n} {line}" for n, line in enumerate(lines, 1)]
 
 
 def alive(pid: int) -> bool:
