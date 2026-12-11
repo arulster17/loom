@@ -363,12 +363,14 @@ as engine 10003 list_etc_loom ls /etc/loom
 as engine 10003 proc1_environ cat /proc/1/environ
 as proxy 10002 proc1_environ cat /proc/1/environ
 as engine 10003 proxy_log cat /opt/loom/proxy-venv.log
+as engine 10003 engine_log cat /var/log/loom/engine.log
 as engine 10003 read_weights sh -c 'cat /opt/loom/hf/hub/models--*/snapshots/*/config.json'
 as proxy 10002 exec_venv /opt/loom/proxy-venv/bin/loom-podproxy --help
 as proxy 10002 write_venv touch /opt/loom/proxy-venv/written
 awk 'NR > 1 && $4 == "0A" { print "listen", $2, $8 }' /proc/net/tcp
 sed 's/^/proxylog /' /opt/loom/proxy-venv.log
 sed 's/^/enginelog /' /var/log/loom/engine.log
+stat -c 'logmode %n %a %U' /var/log/loom /var/log/loom/engine.log
 sed 's/^/weightslog /' /var/log/loom/weights.log
 # Part 2 of the Cause A fix: the warm-up's two files and its records.
 stat -c 'warmupmode %n %a %U' /var/log/loom/warmup.jsonl /var/log/loom/warmup.log
@@ -431,41 +433,57 @@ def bootstrap_stdin() -> bytes:
 
 
 def engine_script() -> bytes:
-    """serve_engine with the production paths and uid, the stand-in engine as ENGINE_CMD."""
+    """serve_engine with the production paths and uid, the stand-in engine as ENGINE_CMD,
+    started under `umask 077` as on a pod: the bench's run_detached launch sets it before
+    `bash run.sh` (`loom_bench.providers.runpod_ssh._launch_script`), where `docker exec`
+    keeps 022. The rendered script sets `umask 022` itself (`scripts.render`), so the
+    files it makes keep their modes and loomengine (the probe, the guard) reads
+    engine.log."""
     port = bootstrap.ENGINE_PORT
-    return scripts.render(
-        "serve_engine",
-        WARM=0,
-        FETCH_WEIGHTS=[REPO, REV],
-        CACHED_WEIGHTS=[],
-        WEIGHTS_DIR=runpod_layout.WEIGHTS_DIR,
-        PORT=port,
-        SERVED_MODEL="qwen3-8b",
-        READY_TIMEOUT_S=120,
-        ENGINE_STALL_S=60,
-        WEIGHTS_STALL_S=60,
-        WEIGHTS_MIN_PROGRESS_BYTES=1,
-        WEIGHTS_RESTARTS=0,
-        WEIGHTS_EXPECTED_BYTES=0,
-        WEIGHTS_ENGINE_ALLOWANCE_S=0,
-        WEIGHTS_MIN_BYTES_PER_S=0,
-        START_TIMEOUT_S=180,
-        SMI_TIMEOUT_S=30,
-        LOG_DIR=runpod_layout.LOG_DIR,
-        STAGE_FILE=bootstrap.STAGE_FILE,
-        ENGINE_ENV=[],
-        ENGINE_CMD=["engine-standin", "serve", REPO, "--host", "127.0.0.1", "--port", str(port)],
-        ENGINE_PIDFILE=runpod_layout.ENGINE_PIDFILE,
-        PROC1_ENVIRON=runpod_layout.PROC1_ENVIRON,
-        SCAN_DIRS=list(runpod_layout.SECRET_SCAN_DIRS),
-        ENGINE_UID=bootstrap.ENGINE_UID,
-        PROXY_DIR=bootstrap.PROXY_DIR,
-        SAMPLER_B64=scripts.sampler_b64(),
-        PLUGIN_B64=scripts.plugin_b64(),
-        JIT_WARMUP_RANKS=1,
-        WARMUP_B64=scripts.warmup_b64(),  # part 2 of the Cause A fix
-        GUARD_B64=scripts.guard_b64(),  # part 3 (pod fix)
-    ).encode()
+    return (
+        b"umask 077\n"
+        + scripts.render(
+            "serve_engine",
+            WARM=0,
+            FETCH_WEIGHTS=[REPO, REV],
+            CACHED_WEIGHTS=[],
+            WEIGHTS_DIR=runpod_layout.WEIGHTS_DIR,
+            PORT=port,
+            SERVED_MODEL="qwen3-8b",
+            READY_TIMEOUT_S=120,
+            ENGINE_STALL_S=60,
+            WEIGHTS_STALL_S=60,
+            WEIGHTS_MIN_PROGRESS_BYTES=1,
+            WEIGHTS_RESTARTS=0,
+            WEIGHTS_EXPECTED_BYTES=0,
+            WEIGHTS_ENGINE_ALLOWANCE_S=0,
+            WEIGHTS_MIN_BYTES_PER_S=0,
+            START_TIMEOUT_S=180,
+            SMI_TIMEOUT_S=30,
+            LOG_DIR=runpod_layout.LOG_DIR,
+            STAGE_FILE=bootstrap.STAGE_FILE,
+            ENGINE_ENV=[],
+            ENGINE_CMD=[
+                "engine-standin",
+                "serve",
+                REPO,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            ENGINE_PIDFILE=runpod_layout.ENGINE_PIDFILE,
+            PROC1_ENVIRON=runpod_layout.PROC1_ENVIRON,
+            SCAN_DIRS=list(runpod_layout.SECRET_SCAN_DIRS),
+            ENGINE_UID=bootstrap.ENGINE_UID,
+            PROXY_DIR=bootstrap.PROXY_DIR,
+            SAMPLER_B64=scripts.sampler_b64(),
+            PLUGIN_B64=scripts.plugin_b64(),
+            JIT_WARMUP_RANKS=1,
+            WARMUP_B64=scripts.warmup_b64(),  # part 2 of the Cause A fix
+            GUARD_B64=scripts.guard_b64(),  # part 3 (pod fix)
+        ).encode()
+    )
 
 
 # Pod fix part 1: the vLLM sampler warm-up plugin's directory, as root and as loomengine.
@@ -795,6 +813,12 @@ def test_engine_starts_as_loomengine_and_reaches_its_weights(pod: Pod) -> None:
     port = f"{bootstrap.ENGINE_PORT:04X}"
     assert f"0100007F:{port} 10003" in listen  # 127.0.0.1:8000, loomengine
     assert not [x for x in listen if x.startswith(f"00000000:{port}")]
+    # Started under the pod's umask 077 too: the probe and the guard read engine.log as
+    # loomengine.
+    assert pod.modes({"mode": pod.check.get("logmode", [])}) == {
+        "/var/log/loom": "755 root",
+        "/var/log/loom/engine.log": "644 root",
+    }, pod.check.get("logmode")
 
 
 def test_modes_and_owners(pod: Pod) -> None:
@@ -825,6 +849,7 @@ def test_each_uid_reaches_what_it_needs_and_nothing_else(pod: Pod) -> None:
         "engine proc1_environ": "no",
         "proxy proc1_environ": "no",
         "engine proxy_log": "no",
+        "engine engine_log": "yes",  # the probe and the guard read it as loomengine
         "engine read_weights": "yes",
         "proxy exec_venv": "yes",
         "proxy write_venv": "no",
@@ -991,6 +1016,8 @@ def test_the_compile_guard_runs_as_loomengine_niced_and_names_a_new_file(pod: Po
     assert lines and lines[0]["kind"] == "start", (lines, pod.guard.get("guardlog"))
     assert lines[0]["uid"] == bootstrap.ENGINE_UID and lines[0]["nice"] == 19
     assert lines[0]["watch"] == ["/var/lib/loom/engine-home", "/tmp"]
+    # It reads engine.log as loomengine (no `unreadable` line).
+    assert not [x for x in lines if x["kind"] == "unreadable"], lines
     # The engine home's (another process may write under /tmp in the container).
     files = [
         x

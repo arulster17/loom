@@ -1,8 +1,8 @@
 # Phase 1 M4: serving smoke on RunPod (spec)
 
-Results (2026-12-09, and release a0f7154 on 2026-12-10 up to about 17:35Z): M4 had not
+Results (2026-12-09, and release a0f7154 on 2026-12-10): M4 had not
 passed; record of
-release 24324b4 in [phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run:
+releases 24324b4 and a0f7154 in [phase1-m4-acceptance.md](phase1-m4-acceptance.md). Releases run:
 076e3db (2026-12-05: the first 8B session stopped at C7 with $0 on a 401 from GraphQL; a
 later pod failed its
 bootstrap on directory permissions, fixed by PR #71), 9cf1e8d (2026-12-05: the 8B session
@@ -12,8 +12,8 @@ FAIL, C19 PASS by the driver and partly in the record; the teardown's C18 PASS b
 driver and partly in the record (the lease prefix not read at the teardown), and NOT RUN
 under C18's rule merged since with PR #109 (§9 Q17);
 `loom-m4-acceptance verdict` exited 1, "M4 FAILED"). No FP8 smoke and no 70B session has
-run. M4 to date $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the driver's cap
-$35). The FAIL stands for 24324b4; the next 8B session needs a new release that changes the
+run. M4 to date after the 24324b4 session $2.4662 by the driver ($2.4413 settled by RunPod) of $48 (the driver's cap
+$35). The FAIL stands for 24324b4; the 8B session after it needed a new release that changes the
 product for the measured cause, named before the run (the user's decisions of 2026-12-09:
 [PLAN.md](PLAN.md), Decisions, "After the failed 8B on 24324b4 (2026-12-09)"), and a new
 pod CA no earlier than 2026-12-10 UTC. The user's decisions of 2026-12-09 that change this
@@ -26,8 +26,12 @@ poolmgr local backend's ports) was deployed in mode m3; its free rehearsal passe
 driver, but its (b) and c2 forms were 14.502 and 16.163 ms, over C10's paid 10 ms limit,
 and the NO-GO at 17:27:07Z names both, and the pair not like-for-like, as its reason. As of about 17:35Z that day no paid
 8B had run on it, no 8B gate result existed for a0f7154 and there was no M4 spend that day
-([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). The
-status paragraph below is as of 2026-12-08.
+([phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154 (2026-12-10)"). Later
+that day the box moved to c8g.large and the paid 8B session on a0f7154 (20:09:42Z to
+22:20:37Z) FAILED C10 (driver exit 1, 20 PASS, C18 PENDING; M4 to date $3.6251 by the
+driver); the FAIL stands for a0f7154, and what the next 8B session needs is in §9
+answer 19 and [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "Release a0f7154
+(2026-12-10)". The status paragraph below is as of 2026-12-08.
 
 Status: draft, 2026-12-01. The user's decisions on §9's questions were recorded 2026-12-01
 and §1-§8 follow them (cap $35, raised from $25 the same day; C19 on both models, C3 with
@@ -640,8 +644,9 @@ change the pinned pod proxy bundle).
 
 The gateway path's generator runs in the `acceptance` container against
 `http://gateway:8080/v1`, so the Caddy hop (m3-d measures it) stays out of the gated
-figure; since §9 Q14 as a child process of the driver, not inside it. It shares the t4g.medium's 2
-vCPUs and 4 GiB with every service. A run where the client fell behind
+figure; since §9 Q14 as a child process of the driver, not inside it. It shares the box's 2
+vCPUs with every service (a t4g.medium, 4 GiB, up to 2026-12-10; a c8g.large since, §9
+answer 19). A run where the client fell behind
 (`client_saturated_count` > 0, or send lag p99 above 50 ms) or the `acceptance` container
 sat at its CPU limit is invalid, not failed; the gateway at its CPU limit is a miss (§9
 Q11). The driver records per-container CPU (`docker stats`, every 5 s) and the gateway's
@@ -961,9 +966,11 @@ started) is outside that answer: stop and report to the user.
 writer's key): $1.20 a month; the lease writer IAM user (free); the site keys and the
 reaper's Lambda runs (free tier). The reaper and P1 alarms stay live after M4 (Q1). This
 is AWS spend under Q1's yes and the $75 monthly budget alarm, not under M4's $35, which
-covers RunPod. Per use: the t4g.medium runs in unlimited mode
+covers RunPod. Per use, up to 2026-12-10: the t4g.medium runs in unlimited mode
 (no `credit_specification`, `ec2.tf`), so C10's sustained CPU may bill surplus credits at
-$0.04 per vCPU-hour, under $0.10 for M4; box egress to the pods (request bodies), cents.
+$0.04 per vCPU-hour, under $0.10 for M4. Since 2026-12-10 the box is a c8g.large (§9
+answer 19), at about $33.69 a month more by list price (an estimate). Box egress to the
+pods (request bodies): cents.
 The operator records `CPUCreditBalance` and the box's `NetworkOut` at C0 and after C10.
 
 ## 7. Driver: `loom-m4-acceptance`
@@ -1241,12 +1248,13 @@ Lab CSVs at their repository paths under `/app` in the image; the request sets (
 
 **Answered by the user, 2026-12-01** (1-7), with a decision (8) and answers (9) of
 2026-12-04, decisions (10, 11) of 2026-12-05, a decision (12) of 2026-12-06 and
-decisions (13 to 17) of 2026-12-09 and a record (18) of 2026-12-10 added, and applied
+decisions (13 to 17) of 2026-12-09 and records (18, 19) of 2026-12-10 added, and applied
 to §1-§8 above. The answers are the record; the questions as first asked follow them (8,
 10 and 11 were the user's own decisions, not questions; 12 was asked in
 [m4-1-ca-rollover-spec.md](m4-1-ca-rollover-spec.md) and 13 to 17 in the question form,
-so they are not in that list; 18 is a record, not a question). Answer 3 was changed by
-decision 11.
+so they are not in that list; 18 and 19 are records, not questions). Answer 3 was changed
+by decision 11. Answer 13's "no separate diagnostic pod run" was changed by the user's
+answer recorded in 19 (2026-12-10: the probe pod).
 
 1. Yes: one yes for M4's `terraform apply` and `images` dispatch; the reaper and P1
    alarms stay live after M4.
@@ -1532,7 +1540,9 @@ decision 11.
     the gateway's event-loop lag line, and C9's samples stamped after their SSH call as
     well as before. They change no pass rule, no limit and no item's verdict, and they
     do nothing to the stored data of the 24324b4 session (its FAIL of C10 and C18
-    stands). The gateway fix itself is a separate change.
+    stands). The gateway fix itself is a separate change. Changed on 2026-12-10 by the
+    user's answer recorded in 19: its "no separate diagnostic pod run" no longer holds
+    (the probe pod, cap $2.50 inside M4's $48).
 14. **Decided 2026-12-09 (about 09:25Z), after the 8B session on release 24324b4 failed
     C10: C10's test (D3).** Chosen by the user in the question form, at the same time as
     D2 (answer 13); the option label as given.
@@ -1834,6 +1844,55 @@ decision 11.
       after 24324b4). The box numbers that exist for 24324b4 come from other setups (the
       paid 8B on a real pod, and the 2026-12-08 rehearsal's older shape), so they are not
       comparable with a0f7154's rehearsal.
+19. **Recorded 2026-12-10: after the 8B session on a0f7154 failed C10.** A record of the
+    user's answers and of the fix named before the next run; it changes no pass rule and
+    no limit. Results: [phase1-m4-acceptance.md](phase1-m4-acceptance.md), "The box-type
+    trial (2026-12-10, free)" and "The 8B session on a0f7154 (2026-12-10, paid)".
+    - **What happened.** The user's words of about 18:15Z, typed: "i want you to try m8g
+      medium and if that doesnt work then c8g large. i approve whatever terraform stuff."
+      The box moved from t4g.medium to m8g.medium and then to c8g.large in a free trial
+      (18:42:41Z to 19:52:11Z). The user's words of about 19:44:46Z, typed: "yes on keeping
+      c8g large for now. and yes on the paid run. C0 confirmation still holds, no auto pay
+      or auto reload or top up as of this moment. is that all thats needed?" The paid 8B
+      session on a0f7154 (20:09:42Z to 22:20:37Z, on c8g.large) FAILED: driver exit 1, 20
+      items PASS, C10 FAIL, C18 PENDING (its console look not made). C10: (c) gateway TTFT
+      p95 727.787 > 402.058 ms and TPOT p95 45.277 > 42.681 ms; (a) direct TTFT p95
+      408.818 > 391.954 ms; (b) 727.787 > 418.818 ms; c2 9.528 <= 11.743 ms and (r) held;
+      C11 4.454 ms. The FAIL stands for a0f7154.
+    - **The measured causes, from the read-only diagnosis** (`m4ops/m4-a0f7154/evidence/
+      8b-2/diag/DIAGNOSIS.md`; not a verdict). The engine stopped five times in C10, about
+      2.5 to 6.8 s each, while it compiled vLLM 0.30.0's Triton sampling kernels
+      (`_topk_topp_kernel`, the three `_topp_sb_*` split kernels, `_gumbel_sample_kernel`),
+      each stop starting when the driver's once-a-minute sampled trickle request reached
+      the pod during greedy load; `_topk_log_softmax_kernel` compiled earlier, at 20:22:13Z
+      on C5b's logprobs request, outside the stops; vLLM 0.30.0's V2 model runner registers
+      no warm-up for these kernels ("JIT kernel warmup finished in 0.00s"), and, read from
+      code (not seen on a second pod), every pod starts with an empty compile cache. With
+      no stop in any direct repetition, rule (a) still missed by 16.9 ms; no product fix
+      for that part is known.
+    - **The user's answers** (question form, read at about 23:34:04Z;
+      `m4ops/m4-a0f7154/evidence/8b-2/user.txt`, its last section), exact: (1) "Build all
+      of it now (Recommended)", for the fix of the engine stops (three pod changes: a
+      pre-compile plugin, a warm-up and a must-be-clean probe before ready, a compile guard
+      after ready; and more host records in the pod sampler); (2) "Both runs
+      (Recommended)", for paid measurements before another full 8B session (option text:
+      "Bench run first (about $1-1.50 with its smoke, cap $3, bench budget), then the probe
+      pod (about $1.10, cap $2.50, inside M4's $48). Recommended because the bench run is
+      the only one that separates a slow host from what our pod adds, and the probe is the
+      only one that proves the freeze fix before a gate session."; the probe pod in it
+      changes answer 13's "no separate diagnostic pod run", as the form's text for the
+      option "Only the probe pod" said: "Reverses your 2026-12-09 choice of no separate
+      diagnostic pod"); (3) "Yes, switch to m3
+      now (Recommended)" (the box is in mode m3 since its poolmgr start at
+      23:34:46.029Z); (4) "Write now, merge when green (Recommended)", for this record.
+    - **The fix named before the next run.** For the engine stops: the work on branch
+      `pod-freeze-fix`, PR #141 ("pod: compile the sampler kernels before ready (vLLM
+      plugin, warm-up and probe, compile guard)"), opened on 2026-12-11 at 00:18:35Z. When
+      this was written it was open, not merged, not in a release and not measured. For
+      rule (a)'s miss without a stop, no fix is named.
+    - **The box.** The decision the box's move changes: M3 spec §15 D3, "Instance
+      architecture": "Keep `t4g.medium` (arm64), as plan §3." §5's and §6's statements
+      about the t4g.medium hold up to 2026-12-10, as marked there.
 
 The questions as first asked:
 

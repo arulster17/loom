@@ -552,7 +552,7 @@ def test_the_compile_guard_starts_last_as_the_engine_uid_niced(w: World) -> None
     [guard] = [x for x in _calls(calls, 2) if x.startswith("args --log")]
     # Its baseline is the probe's mark (`loom-warmup-mark`): no gap after the probe.
     assert guard == (
-        f"args --log {w.log_dir}/engine.log --engine-pid {engine_pid} --port 8000 "
+        f"args --log {w.log_dir}/engine.log --engine-pid {engine_pid} "
         f"--out {out} --watch {home},/tmp --since {MARK_SINCE} --log-offset {MARK_OFFSET} "
         f"nice 19 uid {os.getuid()} env "
     )

@@ -5,35 +5,30 @@ traffic). Measurement only: no gate reads it.
 
 - Its parsers: vLLM's JIT-monitor lines as the 2026-12-10 engine log has them (prefixed by
   the engine process, so never anchored at the start of the line), Triton's autotuning
-  print, the engine's two counters, nvidia-smi's utilisation lines, a new file's class and
-  kernel name.
+  print, a new file's class and kernel name.
 - The engine log is read from where it was, whole lines only, and again from the start
-  when it shrank.
+  when it shrank; a log it cannot read is counted and named, never silently empty.
 - serve_engine gets exactly this file's source (`GUARD_B64`).
 - On Linux, as a process (`python -I -c <source>`, as serve_engine runs it) against a
-  stand-in engine (a session with a `ptxas` in it), a stand-in `/metrics` and a stand-in
-  nvidia-smi: a `sign` line for a new file under a watched directory, for the compiler, for
-  a monitor line, for a running engine whose token counter stays flat with every GPU at
-  0%; `usage_stats.json` is `known`, never a sign; a flat counter with a busy GPU is a
-  `flat` line, never a sign; a `stop` line when the engine is gone. As root with the real
-  uids: the podroot test.
+  stand-in engine (a session with a `ptxas` in it): a `sign` line for a new file under a
+  watched directory, for the compiler, for a monitor line; `usage_stats.json` is `known`,
+  never a sign; one `unreadable` line when the engine log cannot be read; a `stop` line
+  when the engine is gone. It never asks the engine anything (no port, no nvidia-smi). As
+  root with the real uids: the podroot test.
 """
 
 from __future__ import annotations
 
 import base64
-import http.server
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
 
@@ -88,22 +83,6 @@ def test_monitor_lines_are_signs_wherever_they_start() -> None:
     assert len(cg.monitor_sign("x during inference: " + "y" * 9000)["text"]) == cg.TEXT_MAX  # type: ignore[index]
 
 
-def test_the_engines_two_counters() -> None:
-    text = (
-        "# HELP vllm:num_requests_running running\n"
-        'vllm:num_requests_running{engine="0"} 2.0\n'
-        'vllm:num_requests_running{engine="1"} 1.0\n'
-        'vllm:generation_tokens_total{model_name="qwen3-8b"} 13920.0\n'
-        "vllm:prompt_tokens_total 1.0\n"
-    )
-    assert cg.engine_counters(text) == (3.0, 13920.0)
-    assert cg.engine_counters("vllm:num_requests_running 1.0\n") is None
-
-
-def test_gpu_utilisation_lines() -> None:
-    assert cg.gpu_utils("0\n100\n[N/A]\n\n") == [0, 100, None]
-
-
 def test_a_new_files_class_and_kernel() -> None:
     triton = (
         "/var/lib/loom/engine-home/.cache/vllm/torch_compile_cache/x/inductor_cache/triton/0/AB"
@@ -134,7 +113,14 @@ def test_the_log_is_read_from_where_it_was_whole_lines_only(tmp_path: Path) -> N
     assert tail.lines() == ["two, unfinished"]
     log.write_bytes(b"new\n")  # shrank (a new file): read from its start
     assert tail.lines() == ["new"]
-    assert cg.LogTail(str(tmp_path / "absent.log"), 0).lines() == []
+    assert tail.error is None and tail.failed == 0
+    # A log it cannot read: no lines, and the error kept and counted (never silent).
+    absent = cg.LogTail(str(tmp_path / "absent.log"), 0)
+    assert absent.lines() == [] and absent.lines() == []
+    assert absent.failed == 2 and absent.error is not None
+    assert absent.error.startswith("FileNotFoundError: ")
+    (tmp_path / "absent.log").write_bytes(b"now\n")
+    assert absent.lines() == ["now"] and absent.error is None and absent.failed == 2
 
 
 def test_the_walk_finds_files_after_the_mark(tmp_path: Path) -> None:
@@ -166,7 +152,6 @@ def test_the_numbers_copied_from_the_sampler_stay_the_samplers() -> None:
 
     assert cg.WALK_EVERY_S == ps.WATCH_EVERY_S
     assert cg.WALK_MAX_ENTRIES == ps.WATCH_MAX_ENTRIES
-    assert cg.SCRAPE_TIMEOUT_S == ps.SCRAPE_TIMEOUT_S
     assert cg.LOOK_EVERY_S == ps.EVERY_S
     from loom_poolmgr import podlogs
 
@@ -176,11 +161,6 @@ def test_the_numbers_copied_from_the_sampler_stay_the_samplers() -> None:
 
 # ---------------------------------------------------------------------------- as a process
 
-# nvidia-smi reporting the utilisation in the file next to it (one line per GPU).
-FAKE_SMI = """#!/bin/bash
-cat "$(dirname "$0")/util"
-"""
-
 # The engine: a session (its leader is this script) with a compiler in it.
 FAKE_ENGINE = """#!/bin/bash
 "$(dirname "$0")/ptxas" &
@@ -189,41 +169,6 @@ wait
 FAKE_PTXAS = """#!/bin/bash
 while :; do sleep 0.2; done
 """
-
-
-class _Metrics(http.server.BaseHTTPRequestHandler):
-    # The counters the stand-in engine reports (a test sets them).
-    counters: ClassVar[dict[str, float]] = {"running": 0.0, "generated": 0.0}
-
-    def do_GET(self) -> None:
-        c = self.counters
-        body = (
-            f'vllm:num_requests_running{{model_name="qwen3-8b"}} {c["running"]}\n'
-            f'vllm:generation_tokens_total{{model_name="qwen3-8b"}} {c["generated"]}\n'
-        ).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a: object) -> None:
-        pass
-
-
-@pytest.fixture
-def engine_http() -> Iterator[tuple[int, dict[str, float]]]:
-    """A stand-in engine's /metrics; the server holds its port while the test runs."""
-    counters = {"running": 0.0, "generated": 100.0}
-    handler = type("Metrics", (_Metrics,), {"counters": counters})
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield int(server.server_address[1]), counters
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def _lines(path: Path) -> list[dict[str, Any]]:
@@ -244,16 +189,12 @@ def _wait_for(what: str, check: Any, deadline: float, path: Path) -> Any:
 
 
 @pytest.mark.skipif(not LINUX or BASH is None, reason="Linux: /proc, sessions, signals")
-def test_the_guard_names_each_sign_and_stops_with_the_engine(
-    tmp_path: Path, engine_http: tuple[int, dict[str, float]]
-) -> None:
-    port, counters = engine_http
+def test_the_guard_names_each_sign_and_stops_with_the_engine(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("nvidia-smi", FAKE_SMI), ("engine", FAKE_ENGINE), ("ptxas", FAKE_PTXAS)):
+    for name, body in (("engine", FAKE_ENGINE), ("ptxas", FAKE_PTXAS)):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    (bin_dir / "util").write_text("0\n")
     home = tmp_path / "engine-home"
     home.mkdir()
     log = tmp_path / "engine.log"
@@ -262,9 +203,8 @@ def test_the_guard_names_each_sign_and_stops_with_the_engine(
     out.mkdir()
     engine = subprocess.Popen([str(bin_dir / "engine")], start_new_session=True)
     argv = [sys.executable, "-I", "-c", scripts.guard_source()]
-    argv += ["--log", str(log), "--engine-pid", str(engine.pid), "--port", str(port)]
+    argv += ["--log", str(log), "--engine-pid", str(engine.pid)]
     argv += ["--out", str(out), "--watch", f"{home},{tmp_path / 'absent'}"]
-    argv += ["--smi", str(bin_dir / "nvidia-smi")]
     guard = subprocess.Popen(argv, stderr=subprocess.PIPE, text=True)
     path = out / cg.FILE_NAME
     deadline = time.monotonic() + WAIT_S
@@ -302,19 +242,6 @@ def test_the_guard_names_each_sign_and_stops_with_the_engine(
             deadline,
             path,
         )
-        # Requests running, the token counter flat, the GPU at 0%: a stall.
-        counters["running"] = 2.0
-        stall = _wait_for("a stall", lambda: signs("stall"), deadline, path)[0]
-        assert stall["util"] == [0] and stall["running"] == 2.0 and stall["generated"] == 100.0
-        # The same with the GPU busy (a long prefill): a `flat` line, never a sign.
-        (bin_dir / "util").write_text("87\n")
-        flat = _wait_for(
-            "a flat line with the GPU busy",
-            lambda: [x for x in _lines(path) if x.get("kind") == "flat"],
-            deadline,
-            path,
-        )
-        assert flat[-1]["util"] == [87] and flat[-1]["note"] == "GPU busy"
         assert guard.poll() is None
     finally:
         os.killpg(engine.pid, signal.SIGKILL)
@@ -325,6 +252,9 @@ def test_the_guard_names_each_sign_and_stops_with_the_engine(
     assert start["kind"] == "start" and start["version"] == cg.VERSION
     assert start["log_offset"] == len(MONITOR_C5B) + 1 and start["uid"] == os.getuid()
     assert start["watch"] == [str(home), str(tmp_path / "absent")]
+    assert "port" not in start
+    assert not [x for x in lines if x.get("kind") == "unreadable"]
+    assert stop["log_reads_failed"] == 0
     assert stop["kind"] == "stop" and stop["why"] == "the engine is gone"
     signed = [x for x in lines if x.get("kind") == "sign"]
     assert stop["signs"] == len(signed)
@@ -335,3 +265,38 @@ def test_the_guard_names_each_sign_and_stops_with_the_engine(
     assert len([x for x in signed if x["sign"] == "monitor"]) == 1
     assert len([x for x in signed if x["sign"] == "file"]) == 1  # named once, not per walk
     assert len([x for x in signed if x["sign"] == "compiler"]) == 1  # once per process
+
+
+@pytest.mark.skipif(not LINUX or BASH is None, reason="Linux: /proc, sessions, signals")
+def test_an_unreadable_engine_log_is_named_once_and_counted(tmp_path: Path) -> None:
+    """On a pod the engine log was root's 0600 (run_detached's umask 077) while the guard
+    runs as the engine uid: its monitor signs were blind and nothing said so."""
+    engine = subprocess.Popen([BASH, "-c", "sleep 600"], start_new_session=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    log = tmp_path / "absent" / "engine.log"  # never there: every read fails
+    argv = [sys.executable, "-I", "-c", scripts.guard_source()]
+    argv += ["--log", str(log), "--engine-pid", str(engine.pid), "--out", str(out)]
+    guard = subprocess.Popen(argv, stderr=subprocess.PIPE, text=True)
+    path = out / cg.FILE_NAME
+    deadline = time.monotonic() + WAIT_S
+    try:
+        [bad] = _wait_for(
+            "the unreadable line",
+            lambda: [x for x in _lines(path) if x.get("kind") == "unreadable"],
+            deadline,
+            path,
+        )
+        assert bad["log"] == str(log) and bad["error"].startswith("FileNotFoundError: ")
+        assert guard.poll() is None
+    finally:
+        os.killpg(engine.pid, signal.SIGKILL)
+        engine.wait(10)
+    assert guard.wait(WAIT_S) == 0
+    _, err = guard.communicate()
+    lines = _lines(path)
+    stop = lines[-1]
+    assert stop["kind"] == "stop" and stop["log_reads_failed"] >= 1
+    # Named once, however many looks failed.
+    assert len([x for x in lines if x.get("kind") == "unreadable"]) == 1
+    assert err.count("pod_compile_guard log: FileNotFoundError") == 1, err
