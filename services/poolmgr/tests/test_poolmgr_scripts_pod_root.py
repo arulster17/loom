@@ -493,12 +493,22 @@ as write_file sh -c "echo x >>$d/loom_vllm_warmup/__init__.py"
 
 
 # The sampler on the running pod (M4 D2): its process (uid, nice), its directory and file,
-# and its lines once three of them carry the GPU rows and the engine's metrics.
+# and its lines once three of them carry the GPU rows and the engine's metrics, the last
+# of them written more than 2 s after @SINCE@ (serve_engine's last stage: the traffic
+# warm-up's requests, part 2, end before it, and the sampler scrapes once a second, so a
+# row that late reads the engine as the pod left it).
 SAMPLER_SCRIPT = r"""set -u
 f=/var/log/loom/podstats/podstats.jsonl
 for i in $(seq 1 240); do
-  n=$(grep '"gpu":\[{' "$f" 2>/dev/null | grep -c '"vllm":{' || true)
-  [ "${n:-0}" -ge 3 ] && break
+  /usr/local/bin/python3 - "$f" @SINCE@ <<'PY' && break
+import json, sys
+try:
+    rows = [json.loads(x) for x in open(sys.argv[1]) if x.endswith("\n")]
+except (OSError, ValueError):
+    sys.exit(1)
+full = [r for r in rows if r.get("kind") == "s" and r.get("gpu") and r.get("vllm")]
+sys.exit(0 if len(full) >= 3 and full[-1]["t"] > float(sys.argv[2]) + 2 else 1)
+PY
   sleep 0.25
 done
 pid=@PID@
@@ -687,10 +697,14 @@ def pod() -> Iterator[Pod]:
         engine = c.sh(engine_script(), path=POD_PATH)
         check = c.sh(CHECK_SCRIPT.encode(), cwd="/")
         plugin = c.sh(PLUGIN_SCRIPT.encode(), cwd="/")  # pod fix part 1
-        # The sampler (M4 D2): its pid from serve_engine's own line.
+        # The sampler (M4 D2): its pid from serve_engine's own line, and the time of
+        # serve_engine's last stage.
         started = re.search(r"^loom-sys sampler started (\d+)$", engine.out, re.M)
         pid = started.group(1) if started else "0"
-        sampler = c.sh(SAMPLER_SCRIPT.replace("@PID@", pid).encode(), cwd="/")
+        last = re.findall(r"^loom-stage \S+ ([0-9.]+)$", engine.out, re.M)
+        since = last[-1] if last else "0"
+        script = SAMPLER_SCRIPT.replace("@PID@", pid).replace("@SINCE@", since)
+        sampler = c.sh(script.encode(), cwd="/")
         # part 3 (pod fix): the compile guard, its pid from serve_engine's own line.
         started = re.search(r"^loom-sys compile_guard started (\d+)$", engine.out, re.M)
         guard_pid = started.group(1) if started else "0"
