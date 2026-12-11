@@ -687,13 +687,41 @@ class M4Start:
         that run's record is given (or the owner decides). A run given by id and cost
         alone has no recorded start time, so it never matches. The two times come from
         two machines (the box and the bench's host), both on AWS's clock service; the
-        run begins after the operator has read the check's answer."""
+        run begins after the operator has read the check's answer.
+
+        A counted run that began at or after the allowed start must have run on the
+        release the start was allowed for (`SmokePending.release`, the box's release then):
+        its recorded commit must be that release. If it is not (the smoke ran from a
+        checkout at another commit, or a tree with changes), the start is kept and a
+        problem is returned every time, until the owner decides. Otherwise a pass on
+        another commit would look like a pass on an older release, and the after-a-pass
+        rule (§9 answer 21) would allow a second counted run on the same release (the
+        review of 9d6cca0)."""
         pending = self.fp8_smoke_pending
         if pending is None:
             return self, None
-        if any(
-            r.started_at is not None and r.started_at >= pending.at for r in self.fp8_smoke_runs
-        ):
+        after = [
+            r
+            for r in self.fp8_smoke_runs
+            if r.started_at is not None and r.started_at >= pending.at
+        ]
+        wrong = [r for r in after if r.counted and r.commit != pending.release]
+        if wrong:
+            return self, "; ".join(
+                f"FP8 smoke run {r.run_id} ran on "
+                + (
+                    f"commit {r.commit[:12]}"
+                    if r.commit
+                    else "no recorded clean commit (the bench recorded none, or a tree with"
+                    " changes)"
+                )
+                + f", not on the box's release {str(pending.release)[:12]} that the check"
+                f" before it allowed at {pending.at.isoformat()}: the smoke must run from a"
+                " clean checkout of the box's release commit (§3 step 3, §9 answer 21);"
+                " go to the owner"
+                for r in wrong
+            )
+        if after:
             return self.with_pending(None), None
         return self, (
             f"the check before an FP8 smoke run allowed a start at {pending.at.isoformat()}"

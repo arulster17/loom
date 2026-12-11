@@ -2104,6 +2104,79 @@ def test_a_record_of_a_run_that_began_before_the_allowed_start_does_not_answer_i
     assert code == 3 and "no run record that began after it" in doc["refused"], doc
 
 
+C = "c" * 40  # a commit that is not the box's release
+
+
+def test_a_run_from_another_commit_does_not_answer_the_box_releases_start(
+    tmp_path: Path,
+) -> None:
+    # The review of 9d6cca0: the box is on release A and the check allows a start (pending:
+    # A). The smoke runs from a checkout at another commit C and passes. Without this rule,
+    # the next check on A would see a pass on C (not A) and allow a second counted run on
+    # the same release A.
+    ctx, k = check_ctx(tmp_path, RELEASE)
+    assert check(ctx)[1] == 0
+    k.clock.sleep(4000)
+    run1 = smoke_record(tmp_path, "s1", commit=C, started=T0 + dt.timedelta(minutes=1))
+    doc, code = check(ctx, run1)
+    assert code == 3 and not doc["ok"], doc
+    assert "ran on commit cccccccccccc, not on the box's release aaaaaaaaaaaa" in doc["refused"]
+    assert "go to the owner" in doc["refused"] and "pending_start" not in doc
+    kept = saved(ctx)
+    # Run 1 is kept and counted; the start stays pending, so every later check refuses.
+    assert [r.run_id for r in kept.counted_smoke_runs] == ["s1"]
+    assert kept.fp8_smoke_pending is not None and kept.fp8_smoke_pending.release == RELEASE
+    k.clock.sleep(600)
+    doc, code = check(ctx)
+    assert code == 3 and "not on the box's release" in doc["refused"], doc
+    # Run 2 on A anyway (started without the check): still refused, at the check too.
+    run2 = smoke_record(tmp_path, "s2", started=T0 + dt.timedelta(hours=3))
+    doc, code = check(ctx, run2)
+    assert code == 3 and "FP8 smoke run s1 ran on commit cccccccccccc" in doc["refused"], doc
+
+
+def test_a_run_from_another_commit_stops_the_70b_c0_and_the_verdict_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The review's full sequence: run 1 passed on C (answering the start allowed on A),
+    # run 2 passed on A. Both runs are used and A has a pass, but the 70B's C0 on A fails.
+    pend = m4.SmokePending(RELEASE, T0)
+    ctx, k = make_ctx(tmp_path, phase="70b", start=M4Start(started_at=T0, fp8_smoke_pending=pend))
+    box_ready(tmp_path, ctx, k, "70b", monkeypatch)
+    ctx.args.fp8_smoke_record = [
+        str(smoke_record(tmp_path, "s1", commit=C, started=T0 + dt.timedelta(minutes=1))),
+        str(smoke_record(tmp_path, "s2", started=T0 + dt.timedelta(hours=3))),
+    ]
+    answer_manual(ctx, k.clock, "c0", CONFIRM_70B, at=5)
+    res = m4.run_item(ctx, "c0", m4.c0)
+    assert res.status == "FAIL"
+    assert any("s1 ran on commit cccccccccccc" in n for n in res.notes), res.notes
+    kept = M4Start.load(ctx.acceptance_dir / START_FILE)
+    assert kept.fp8_smoke_pending == pend and len(kept.counted_smoke_runs) == 2
+    _, why = kept.settle_pending()
+    assert why is not None and "not on the box's release aaaaaaaaaaaa" in why
+
+
+def test_a_counted_run_with_no_clean_commit_does_not_answer_the_start(tmp_path: Path) -> None:
+    # A failed run from a tree with changes: no recorded clean commit, so it cannot be
+    # shown to have run on the box's release (the stricter reading).
+    ctx, k = check_ctx(tmp_path, RELEASE)
+    assert check(ctx)[1] == 0
+    k.clock.sleep(4000)
+    run1 = smoke_record(
+        tmp_path, "d1", passed=False, dirty=True, started=T0 + dt.timedelta(minutes=1)
+    )
+    doc, code = check(ctx, run1)
+    assert code == 3 and "ran on no recorded clean commit" in doc["refused"], doc
+    # A run on the release's own commit answers it (the default record: commit A, failed).
+    ok_ctx, ok_k = check_ctx(tmp_path / "ok", RELEASE)
+    assert check(ok_ctx)[1] == 0
+    ok_k.clock.sleep(4000)
+    run = smoke_record(tmp_path / "ok", "f1", passed=False, started=T0 + dt.timedelta(minutes=1))
+    doc, code = check(ok_ctx, run)
+    assert code == 0 and doc["fp8_smoke_runs_left"] == 1, doc
+
+
 def test_the_check_refuses_a_typed_release_with_no_release_json(tmp_path: Path) -> None:
     # The review of ad11717: a pass on A, no release.json, --release B: exit 3.
     run1 = m4.smoke_record_run(smoke_record(tmp_path, "s1", started=T0 + dt.timedelta(minutes=1)))

@@ -369,7 +369,11 @@ playground.
   smoke run not yet given to it (`--fp8-smoke-record`, `--fp8-smoke-refused`); exit 3 =
   stop (`before_smoke_check`). It keeps every run given in `m4-start.json`, and on exit 0
   saves a pending start; the next check refuses until the record of the run that began
-  after it is given (a run that got no pod answers it too and is not counted).
+  after it is given (a run that got no pod answers it too and is not counted). A counted
+  run that answers the pending start must have run on the release saved with it (its
+  recorded clean commit); one that ran on another commit stops the smoke and the 70B's
+  C0 until the owner decides. So the smoke runs from a clean checkout of the box's
+  release commit.
   Example of the money after a pass on an older release: run 1 passed on release A at
   $0.93 with $32.82 of serving spend, so M4-to-date is $33.75; + $1.25 x 1 = $35.00: the
   run on release B may start; one cent more of serving spend and it may not.
@@ -2095,7 +2099,13 @@ answer recorded in 19 (2026-12-10: the probe pod).
       refused it, for which the bench now also writes a record) answers the pending start
       and is not one of the two. C0, the check and `verdict` also refuse a counted run on
       the commit of a passed run that began after that pass (or when either start time is
-      not recorded). What this still depends on, plainly: the driver sees only the runs
+      not recorded). A counted run that began at or after the pending start must have run
+      on the release saved with it: its recorded clean commit must be that release (added
+      after the review of 9d6cca0). Otherwise a smoke run from a checkout at another
+      commit C, while the box stays on release A, would read as a pass on an older release
+      and allow a second counted run on A. Such a run keeps the pending start, and the
+      next check, the 70B's C0 and `verdict` are refused until the owner decides. What
+      this still depends on, plainly: the driver sees only the runs
       whose records are given to it. If the operator starts a run without the check and
       then never gives that run's record, the driver cannot see it. Starting a run
       without the check is against the runbook; giving every record is the operator's

@@ -915,8 +915,11 @@ the release on the box (`release.json`) differs from the commit the passed run w
 when M4-to-date (the serving pods since M4's start and every smoke run given, refused ones
 too) + $1.25 x the counted runs not yet used is at most $35. Exit 3: do not start the
 smoke; stop and report to the owner. $1.25 is the smoke's cap and $35 M4's cap (both M4
-spec §3); the check adds no new number. Run the FP8 smoke with a clean tree: the driver
-takes a run's commit only from a record whose `git_dirty` is false.
+spec §3); the check adds no new number. Run the FP8 smoke from a clean checkout of the
+box's release commit (the `release` in the box's `release.json`): the driver takes a
+run's commit only from a record whose `git_dirty` is false, and a counted run that
+answers a pending start on another commit (or with no clean commit) is refused, with the
+next check, the 70B's C0 and `verdict`, until the owner decides.
 
 The release on the box is read only from the acceptance directory's `release.json`; with
 that file missing or unreadable the check exits 3 (a typed `--release` never stands in
