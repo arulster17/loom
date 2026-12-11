@@ -133,10 +133,11 @@ def test_start_script_never_holds_a_token_value() -> None:
 
 def test_job_script_gpu_sampling_and_isolation() -> None:
     script = render_script("run_job", **{**JOB_VARS, "SAMPLE_GPU": 1, "GPU_CSV_URL": "https://g"})
+    # The sampling interval stays 1000 ms; the columns: test_gpu_record_script.py.
     assert (
-        "nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total,"
-        "power.draw \\\n    --format=csv,noheader,nounits -lms 1000"
+        'exec nvidia-smi --query-gpu="$SMI_QUERY" --format=csv,noheader,nounits -lms 1000'
     ) in script
+    assert 'gpu_sampler >"$WORK_DIR/gpu-samples.csv" 2>>"$WORK_DIR/gpu.err" &' in script
     assert '--network host --user "$CLIENT_UID:$CLIENT_UID"' in script
     assert '/env/bin/bench "${BENCH_CMD[@]}" --in /work/job.json --out /work/result.json' in script
     assert "BENCH_CMD=(job run)" in script

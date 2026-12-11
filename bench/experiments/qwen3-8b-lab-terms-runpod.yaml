@@ -1,0 +1,127 @@
+# The Lab's 8B row on a fresh RunPod host, on the Lab's own terms: one Secure 1x L40S pod
+# serves Qwen3-8B BF16 with vLLM v0.30.0 and runs the Lab's own load on its own loopback,
+# at the one load point M4's C10 compares against. Nothing else runs on the pod.
+#
+# Why. M4's 8B session of 2026-12-10 (release a0f7154, pod in US-TX-4) failed C10. Rule
+# (a) compares the pod's direct-path TTFT p95 with the Lab's October row (experiment
+# 7a8237d0, cell bf16, chat-sharegpt at 2.213 req/s; reports/8b-config-sweep-v1/
+# leaderboard.csv: TTFT p95 338.9468 ms [318.3695, 360.854], TPOT p95 40.7526 ms
+# [38.9117, 42.6806], output tok/s 718.1456 [627.5736, 821.7889], each a geometric mean
+# with its 95% interval over 3 repetitions on one pod). The direct path missed by 16.9 ms
+# even in windows with no engine stop. This run asks one question: does a fresh RunPod
+# host, given the Lab's exact config and load with none of Loom's pod additions (pod
+# proxy, TLS, the pod sampler, usage on every chunk, the sampled trickle, the network to
+# the box), land inside the Lab's October number? One pod is one host draw: it cannot say
+# what every host does. It says nothing about the engine stops (Cause A): its load is
+# greedy only, as the Lab's was.
+#
+# Approval and money. The owner, 2026-12-10 about 23:33Z, chose "Both runs (Recommended)":
+# a bench Lab-terms run with a cap of 3 USD for the smoke and the run together, from the
+# bench budget (not M4's 48 USD), plus a probe pod. This spec has max_spend 2.00 USD and
+# its smoke twin, runpod-smoke-lab-terms.yaml, has 1.00 USD: 3.00 USD together, the
+# owner's cap of 2026-12-10. Each run still needs the owner's go (CLAUDE.md, "Spending
+# money: ask first"); the smoke runs first, on the same commit with a clean tree.
+# bench/tests/runner/test_lab_terms_8b.py fails if this spec stops matching the Lab
+# row or its smoke, or if the two caps stop summing to 3.00 USD.
+# Since the owner's message of about 2026-12-11 00:01 UTC, three more draws on the same
+# terms run at the same time as this one (qwen3-8b-lab-terms-runpod-d2.yaml in US-TX-4,
+# -d3 and -d4 in US-TX-3, 1.00 USD each), and the owner's cap is 6.00 USD for all of
+# them: 2.00 + 1.00 + 3 x 1.00 = 6.00. Their headers quote the message;
+# bench/tests/runner/test_lab_terms_draws.py checks them against this spec.
+#
+# Field by field, against bench/experiments/qwen3-8b-config-sweep-runpod.yaml (the Lab
+# spec, run as 7a8237d0 at commit 8a4bdb15):
+# - model qwen3-8b, variant `bf16` with no overrides: IDENTICAL. The registry row gives
+#   the same image (vllm/vllm-openai@sha256:8a69ffad...), engine args ({}: vLLM's
+#   defaults), model revision (b968826d...), dtype BF16, KV cache auto, TP1, and
+#   enable_thinking false. The cell's config hash is the Lab row's,
+#   7a203a3ffaccb1820fd23e6da9fab1d00c4cb51c427ce1572c56b08a8036107a, as given in
+#   reports/8b-config-sweep-v1/leaderboard.csv (the test checks it). The Lab's runs are in
+#   no results DB (the Phase 0 results DB is lost, bench/budget.yaml), so `bench compare`
+#   cannot pair them with this run: the comparison is made by hand against that CSV's
+#   figures.
+# - provider: kind runpod, Secure, l40s-x1, container_disk_gb 80, allowed CUDA 13.0 (the
+#   default floor): IDENTICAL, and all of it is in the config hash. data_center_ids:
+#   DIFFERENT, and so is the country. The Lab's pod was not pinned; it ran in Sweden. The
+#   leaderboard records its place as "location SE (datacenter not reported)": at 8a4bdb15
+#   the provider wrote RunPod's machine.location there, a country code, when RunPod gave
+#   no datacenter id (docs/phase0-acceptance.md also records the 8B Lab's place as
+#   "location SE"). This run is pinned to US-TX-4, in Texas: another country and another
+#   datacenter than the Lab's. US-TX-4 is the datacenter of the 2026-12-10 session's pod,
+#   so the draw is from the same place as the failed session (not the same host), not
+#   from the Lab's. The datacenter is not part of the config hash. To run in US-TX-3 (the 2026-12-09 session's
+#   datacenter) instead, change `data_center_ids: [US-TX-4]` to `[US-TX-3]` here, in
+#   runpod-smoke-lab-terms.yaml and in the test's pinned value, in one new commit (the
+#   test requires the two specs to match), merge it, and run the smoke again on that
+#   commit before this spec: the smoke rule is per commit. The config hash does not move.
+#   No weights_min_bytes_per_s: on a pod alone with this run, even a slow download (about
+#   5 MB/s for the weights and the dataset, from the plan's own step times) still fits the
+#   TTL, so a floor would only turn a slow host into a failed run.
+# - workload chat-sharegpt, the same profile file with no overrides: IDENTICAL (the
+#   profile hash the Lab's runs recorded, 334a4848..., is checked by the test, as
+#   loom-m4-requests checks it). Open loop, Poisson arrivals: IDENTICAL.
+# - load value: IDENTICAL, 2.213363839400643 req/s, the row's goodput_load to the last
+#   digit. The Lab reached it by a rate search; this spec lists it as the one fixed value.
+#   The per-repetition seed is derive_seed(seed, workload, value, rep), so with the same
+#   seed (0), workload name and value the three repetitions send the Lab's own three
+#   request sets at the Lab's own arrival times (the same sets C10 sends).
+# - window: IDENTICAL. duration_s 255 with warmup_s 45 inside it (210 s measured),
+#   drain_timeout_s 60, request_timeout_s 600, max_inflight 4096, /metrics scraped every
+#   1.0 s, nvidia-smi sampled every 1.0 s. 3 repetitions. The same SLO block (it does not
+#   steer a fixed-value run; kept so reports read the same).
+# - client placement: IDENTICAL in place. The bench's load job runs on the pod and sends
+#   plain HTTP to the engine on 127.0.0.1, as the Lab's did. The client code is not the
+#   Lab's: since 8a4bdb15 the bench client keeps connections alive (4 s idle expiry) and
+#   reads each stream to its end after [DONE]; the Lab's client opened a new loopback
+#   connection per request. That cannot be switched back without a bench change, which
+#   this PR does not make. Its effect on TTFT is a loopback TCP connect per request; it was
+#   not measured (inferred to be well under 1 ms).
+# - what ran on the engine before: DIFFERENT. In the Lab the C10 point was the fifth and
+#   last chat point of a rate search on the same engine (4.5, 3.0, 2.0, 2.449, then 2.213
+#   req/s; inferred from the search settings and the row's peak 4.5 and first failure
+#   2.449), so about 12 earlier load runs, two of them overloaded, came first. Here the
+#   engine serves only the runner's start check before repetition 0. The bench's evals ran
+#   after the load in the Lab (the runner's order), so they did not touch the C10 point.
+# - quality section: none here (the Lab gated bf16-kv8 against bf16 after the load; not
+#   part of the config hash). Profiler: none, as in the Lab (qwen3-8b-profile-runpod.yaml
+#   adds --profiler-config, which changes the hash; this spec does not).
+# - other cells and workloads (bf16-kv8, fp8*, fixed-1k-1k): left out; in the Lab they ran
+#   after this point or on other pods.
+# - bench code: this PR's merge commit, not 8a4bdb15. The engine's argv and environment
+#   are in the config hash, so they match; the pod scripts changed since (REST v2, the
+#   weight download's guards), and the bench records the host's driver, CUDA, kernel,
+#   datacenter and GPU name for this run (the Lab: CUDA 13.0, driver 580.126.09).
+# - budget: max_spend 2.00 USD; TTL 90 min. `bench plan` (prices.yaml 1.09 USD/h plus the
+#   80 GB disk) puts the pod at about 31 min, an estimate of about 0.57 USD; the worst
+#   case, the pod living to its TTL, is about 1.65 USD, under the cap. Both are estimates
+#   from the planner's step times, not measurements. The test checks that the plan is
+#   accepted, that its worst case stays under the cap and that the planned pod time is
+#   under half the TTL. The pod deletes itself at its TTL if the runner dies (its
+#   watchdog), and the bench reaper and `bench reap` back that up.
+name: qwen3-8b-lab-terms-runpod
+description: The Lab's 8B row (7a8237d0 bf16, chat-sharegpt at 2.213 req/s, 3 reps) again on one fresh RunPod 1x L40S in US-TX-4, on the Lab's terms.
+model: qwen3-8b
+provider:
+  kind: runpod
+  container_disk_gb: 80
+  data_center_ids: [US-TX-4]
+variants:
+  - name: bf16
+workloads:
+  - profile: chat-sharegpt
+    load:
+      mode: open_loop
+      values: [2.213363839400643]
+      duration_s: 255
+      warmup_s: 45
+      drain_timeout_s: 60
+repetitions: 3
+slo:
+  ttft_ms: {p95: 1000}
+  tpot_ms: {p95: 50}
+  max_error_rate: 0.01
+budget:
+  max_spend: "$2.00"
+  ttl_minutes: 90
+  accrual_interval_s: 15
+seed: 0
