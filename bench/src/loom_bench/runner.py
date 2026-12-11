@@ -433,6 +433,16 @@ class _Executor:
         with (self.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
             f.write(canonical_json(entry) + "\n")
 
+    def _provider_events(self) -> None:
+        """Write the events a provider recorded about its hosts (`take_events`, optional:
+        the runpod provider's create and terminate answers and refused placements)."""
+        take = getattr(self.provider, "take_events", None)
+        if take is None:
+            return
+        for entry in take():
+            data = dict(entry)
+            self.event(str(data.pop("kind")), **data)
+
     # --- hosts -----------------------------------------------------------------
 
     async def _provision(self, cell: Cell) -> Host:
@@ -442,7 +452,10 @@ class _Executor:
             what=f"provisioning {cell.host_key}",
         )
         # Not cancellable: a half-created host must come back so it can be torn down.
-        host = await self.provider.provision(_host_request(self.exp, cell, self.experiment_id))
+        try:
+            host = await self.provider.provision(_host_request(self.exp, cell, self.experiment_id))
+        finally:
+            self._provider_events()
         self.live[host.host_id] = host
         self.guard.add_host(host)
         if host.provider in RESOURCE_TYPES:  # local endpoints are not ours to reap
@@ -473,6 +486,7 @@ class _Executor:
         finally:
             self.guard.remove_host(host, at=_now())
             self.live.pop(host.host_id, None)
+            self._provider_events()
         if host.host_id in self.recorded:
             with session_scope(self.ctx.db_url) as s:
                 repo.mark_terminated(

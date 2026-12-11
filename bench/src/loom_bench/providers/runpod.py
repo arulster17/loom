@@ -10,8 +10,13 @@ Safety rails, in the order they act:
    `cost` (RunPod REST v2) and the prices.yaml on-demand price, plus its container disk.
    A pod is terminated before any work when its API price is missing, above prices.yaml
    x `max_price_ratio`, or looks per GPU on a multi-GPU pod; when the create answer's
-   GPU type, GPU count or cloud is not what was asked for; or when it was placed outside
-   the spec's `data_center_ids`;
+   GPU type, GPU count or cloud is not what was asked for; when it carries a persistent
+   volume (`mounts.persistent`, billed apart from `cost`); or when it was placed outside
+   the spec's `data_center_ids` (then, like a stock refusal, another pod is created when
+   an allowed datacenter shows stock, within `capacity_wait_s`). A pinned pod whose API
+   `dataCenterId` is still null when it runs is placed by the datacenter RunPod injects
+   into it (`RUNPOD_DC_ID`, read over SSH before any weight download): outside the list,
+   or not readable, it is terminated;
 2. the pod's start command arms a TTL watchdog first, at an absolute epoch (a container
    restart cannot extend it), which terminates the pod with the pod-scoped key RunPod
    injects;
@@ -19,6 +24,14 @@ Safety rails, in the order they act:
    deployed) and `bench reap` terminate managed pods past their TTL; both read the TTL
    back from the name `pod_name` builds and the `LOOM_*` env `pod_env` sets.
 Pods are only ever terminated, never stopped: a stopped pod keeps billing for its disk.
+
+What a run records about its pods (docs/runpod-v2-migration-spec.md §9 step 7), as
+provider events the runner writes to `events.jsonl` (`take_events`): each create
+answer's `id`, `status`, `cost`, `gpu`, `cloud`, `dataCenterId` and `mounts` exactly as
+RunPod sent them (`pod_create_answer`; also in `Host.info` and the price basis of every
+run on the pod); each terminate's answer (`pod_terminated`: the DELETE's status, and
+whether a 404 `pod not found` was taken as already gone); and each pod refused for its
+placement (`pod_misplaced`: where it was placed, how long it lived, its API price).
 
 Secrets: the pod env carries the HF token only as the RunPod secret reference
 `{{ RUNPOD_SECRET_<hf_secret_name> }}`, plus `LOOM_*` values and the runner's SSH
@@ -32,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import copy
 import hashlib
 import logging
 import math
@@ -46,7 +60,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import boto3  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
@@ -54,7 +68,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from loom_bench.engines import engine_process_argv, metrics_path
 from loom_bench.experiment import RUNPOD_GPU_TYPE_IDS, RunpodProviderSpec
 from loom_bench.jobs import EvalJob, EvalJobResult, LoadJob, LoadJobResult, TokenizerSpec
-from loom_bench.money import Micros
+from loom_bench.money import Micros, cost_for_seconds
 from loom_bench.prices import HOURS_PER_MONTH, PriceBook, load_prices
 from loom_bench.provenance import PriceBasis
 from loom_bench.providers import export_requirements, runpod_layout, runpod_reaper
@@ -73,6 +87,7 @@ from loom_bench.providers.runpod_api import (
     REST_URL,
     RunpodApi,
     RunpodApiError,
+    TerminateAnswer,
     check_rest_url,
     cuda_floor,
     public_ssh,
@@ -186,6 +201,14 @@ POD_NAME_MAX = 191  # RunPod's documented limit on `name`
 # A multi-GPU pod whose API cost x GPU count is under this x the listed per-pod price looks
 # priced per GPU, not per pod (D10: v2's scale is unverified for multi-GPU pods).
 PER_GPU_COST_FACTOR = Fraction(3, 2)
+# The create answer's keys a run records, exactly as answered: what closing the v2
+# migration needs seen (docs/runpod-v2-migration-spec.md §9 step 7). Never `env` (it
+# holds Loom's own values and the HF secret's reference) or anything else.
+CREATE_ANSWER_KEYS = ("id", "status", "cost", "gpu", "cloud", "dataCenterId", "mounts")
+# How long the pod-side placement read (`read_placement`: one file read over SSH) may
+# take. Copied from SMI_TIMEOUT_S, the start's limit on one quick pod-side call; a read
+# that does not finish leaves the placement unknown, and the pod is terminated.
+PLACEMENT_READ_TIMEOUT_S = SMI_TIMEOUT_S
 
 log = logging.getLogger(__name__)
 
@@ -339,6 +362,29 @@ def _answer_mismatch(pod: Mapping[str, Any], body: Mapping[str, Any]) -> str | N
     return None
 
 
+def _create_answer(pod: Mapping[str, Any]) -> dict[str, Any]:
+    """The create answer's `CREATE_ANSWER_KEYS`, each value a copy of what RunPod sent
+    (null stays null, a key left out stays out)."""
+    return {k: copy.deepcopy(pod[k]) for k in CREATE_ANSWER_KEYS if k in pod}
+
+
+def _persistent_volume(pod: Mapping[str, Any]) -> Any:
+    """The create answer's `mounts.persistent` when it names one (not None), else None.
+    Loom asks for no volume; a persistent one would bill apart from `cost` (D5)."""
+    mounts = pod.get("mounts")
+    return mounts.get("persistent") if isinstance(mounts, Mapping) else None
+
+
+class PodMisplaced(RuntimeError):
+    """A pod placed outside the spec's `data_center_ids`, or whose placement could not be
+    read (`data_center` None). The pod is terminated before this is raised."""
+
+    def __init__(self, message: str, *, pod_id: str, data_center: str | None) -> None:
+        super().__init__(message)
+        self.pod_id = pod_id
+        self.data_center = data_center
+
+
 def _rm_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
@@ -385,6 +431,58 @@ class RunpodProvider:
         # ready pod's GET can lack a public 22/tcp for a while (D4, "Runtime gaps").
         self._ssh_addr: dict[str, tuple[str, int]] = {}
         self._runtime_gap: set[str] = set()
+        # What the runner writes to the run's events (`take_events`), oldest first.
+        self._events: list[dict[str, Any]] = []
+
+    # -- events ---------------------------------------------------------------------
+
+    def take_events(self) -> list[dict[str, Any]]:
+        """The events recorded since the last call, each `{"kind": ..., **data}`, and
+        forget them. The runner writes them to the run's `events.jsonl`."""
+        out, self._events = self._events, []
+        return out
+
+    def _event(self, kind: str, **data: Any) -> None:
+        self._events.append({"kind": kind, "observed_at": self.clock().isoformat(), **data})
+
+    def _terminate(self, pod_id: str, reason: str) -> TerminateAnswer:
+        """Terminate `pod_id` and record what the terminate got back (`pod_terminated`).
+        A terminate that raises is recorded as failed and re-raised."""
+        try:
+            answer = self.api.terminate_pod_answer(pod_id)
+        except Exception as e:
+            self._event("pod_terminate_failed", pod=pod_id, reason=reason, error=str(e)[:500])
+            raise
+        self._event("pod_terminated", pod=pod_id, reason=reason, **answer.record())
+        return answer
+
+    def _misplaced(
+        self,
+        pod_id: str,
+        *,
+        data_center: str | None,
+        source: str,
+        launched_at: datetime,
+        cost: Any,
+    ) -> None:
+        """Record a pod refused for its placement (`pod_misplaced`): where it was placed
+        (None: not readable), what said so, how long it lived (create to terminated),
+        its API price as answered, and that price over its life (an estimate: RunPod's
+        billing is the record of what it charged)."""
+        lived_s = max((self.clock() - launched_at).total_seconds(), 0.0)
+        positive = _positive_cost(cost)
+        self._event(
+            "pod_misplaced",
+            pod=pod_id,
+            data_center=data_center,
+            allowed=list(self.spec.data_center_ids or []),
+            source=source,
+            lived_s=round(lived_s, 3),
+            cost=cost,
+            est_cost_micros=(
+                cost_for_seconds(usd_to_micros(positive), lived_s) if positive is not None else None
+            ),
+        )
 
     # -- SSH identity -----------------------------------------------------------
 
@@ -593,7 +691,7 @@ class RunpodProvider:
         except RunpodApiError as e:
             if e.status is None or e.status >= 500 or 200 <= e.status < 300:
                 for pod in self.api.find_pods_by_name(str(body["name"])):
-                    self.api.terminate_pod(str(pod["id"]))
+                    self._terminate(str(pod["id"]), "create failed; found by name")
             raise
 
     def _provision(self, req: HostRequest, data_centers: Sequence[str] | None = None) -> Host:
@@ -619,10 +717,23 @@ class RunpodProvider:
         pod = self._create(body)
         pod_id = str(pod["id"])
         created_s = (self.clock() - now).total_seconds()
+        answer = _create_answer(pod)
+        log.info("RunPod create answer for %s: %s", pod_id, answer)
+        self._event("pod_create_answer", pod=pod_id, answer=answer)
         try:
             observed, cost, pod = self._check_created(req, body, pod, listed, data_centers)
+        except PodMisplaced as e:
+            self._terminate(pod_id, "placed outside data_center_ids")
+            self._misplaced(
+                pod_id,
+                data_center=e.data_center,
+                source="create_answer",
+                launched_at=now,
+                cost=answer.get("cost"),
+            )
+            raise
         except BaseException:
-            self.api.terminate_pod(pod_id)
+            self._terminate(pod_id, "refused at create")
             raise
         data_center = _data_center(pod)
         as_run = self.prices.with_storage(
@@ -634,6 +745,7 @@ class RunpodProvider:
             observed_at=now,
             availability_zone=data_center,
             storage_gb=req.disk_gb,
+            create_answer=answer,
         )
         instance = max(observed, listed)
         tags = {**req.tags, POD_NAME_TAG: name}
@@ -652,6 +764,7 @@ class RunpodProvider:
                 "instance_type": req.instance_type,
                 "gpu_type_id": body["gpu"]["id"],
                 "data_center": data_center,
+                "create_answer": copy.deepcopy(answer),
                 "pod_created_s": round(created_s, 3),
                 "accrual_basis": {
                     "api_cost_per_hr": str(cost),
@@ -677,14 +790,24 @@ class RunpodProvider:
         - no positive `cost` in the answer nor in one follow-up GET, or that GET fails
           (D10: the price guard would be off);
         - the price is above prices.yaml x `max_price_ratio`;
+        - the answer's `mounts.persistent` names a volume: Loom asks for none, and it would
+          bill apart from `cost` (D5; docs/runpod-v2-migration-spec.md §9 step 7, "stop
+          and decide");
         - a multi-GPU pod whose cost x GPUs is under 1.5 x the listed per-pod price: it
           looks priced per GPU (D10);
-        - a datacenter outside the spec's `data_center_ids` (D9). Outside a stock-steered
-          list only warns: steering aims, the spec restricts."""
+        - a datacenter outside the spec's `data_center_ids` (D9): `PodMisplaced`, which
+          `provision` handles like a stock refusal. Outside a stock-steered list only
+          warns: steering aims, the spec restricts."""
         pod_id = str(pod["id"])
         mismatch = _answer_mismatch(pod, body)
         if mismatch is not None:
             raise RuntimeError(f"pod {pod_id} is not the pod asked for: {mismatch}; terminated")
+        persistent = _persistent_volume(pod)
+        if persistent is not None:
+            raise RuntimeError(
+                f"pod {pod_id}'s create answer has a persistent volume ({persistent!r}), which "
+                "Loom never asks for and which bills apart from its cost; terminated"
+            )
         cost = _positive_cost(pod.get("cost"))
         if cost is None:
             try:
@@ -719,9 +842,11 @@ class RunpodProvider:
         data_center = _data_center(pod)
         allowed = self.spec.data_center_ids
         if data_center is not None and allowed and data_center not in allowed:
-            raise RuntimeError(
+            raise PodMisplaced(
                 f"pod {pod_id} was placed in {data_center}, outside the spec's "
-                f"data_center_ids {', '.join(allowed)}; terminated"
+                f"data_center_ids {', '.join(allowed)}; terminated",
+                pod_id=pod_id,
+                data_center=data_center,
             )
         if data_center is not None and data_centers and data_center not in data_centers:
             log.warning(
@@ -744,6 +869,12 @@ class RunpodProvider:
         out the backoff (`base.CAPACITY_BACKOFF_S`) before the next; a datacenter newly showing
         stock is tried at once. If the availability query fails, the wait falls back to
         blind creates on the backoff schedule: a broken signal never blocks a run.
+
+        A pod RunPod places outside the spec's `data_center_ids` (v2 calls the create's
+        list "preferred") is handled the same way: it is terminated at once (`_provision`,
+        recorded as `pod_misplaced`), and the next create waits for stock in an allowed
+        datacenter, aimed there, on the same backoff and the same `capacity_wait_s`.
+        Each such pod is billed for its seconds of life; the run's events count them.
         """
         start = self.clock()
         deadline = start + timedelta(seconds=self.settings.capacity_wait_s)
@@ -765,6 +896,24 @@ class RunpodProvider:
                     "RunPod refused a %s create for lack of stock%s (waited %.0f s, %.0f s left)",
                     req.instance_type,
                     f" in {', '.join(refused)}" if refused else "",
+                    (self.clock() - start).total_seconds(),
+                    left,
+                )
+            except PodMisplaced as e:
+                left = (deadline - self.clock()).total_seconds()
+                if left <= 0:
+                    raise
+                # Aimed at these and placed elsewhere: none of them is retried before the
+                # backoff, a datacenter newly showing stock is.
+                refused = list(target or self.spec.data_center_ids or [])
+                retry_at = self.clock() + timedelta(seconds=min(next(backoff), left))
+                log.warning(
+                    "RunPod placed %s create %s in %s, outside the spec's data_center_ids; "
+                    "terminated, waiting for stock in an allowed datacenter (waited %.0f s, "
+                    "%.0f s left)",
+                    req.instance_type,
+                    e.pod_id,
+                    e.data_center,
                     (self.clock() - start).total_seconds(),
                     left,
                 )
@@ -837,8 +986,9 @@ class RunpodProvider:
 
     async def _wait_for_ssh_address(self, host: Host) -> dict[str, Any]:
         """The pod once it is RUNNING with a public SSH address (v2 `runtime.ports`, read
-        by id). With the spec's `data_center_ids`, a RUNNING pod outside them fails (the
-        run's teardown terminates it), and a null `dataCenterId` keeps waiting (D9)."""
+        by id). With the spec's `data_center_ids`, a RUNNING pod the API places outside
+        them is terminated and fails; one whose `dataCenterId` is still null is returned,
+        and `start_engine` reads its placement in the pod before anything else (D9)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.settings.pod_ready_timeout_s
         allowed = self.spec.data_center_ids
@@ -847,12 +997,14 @@ class RunpodProvider:
             running = pod.get("status") == "RUNNING"
             data_center = _data_center(pod)
             if running and allowed and data_center is not None and data_center not in allowed:
-                raise RuntimeError(
-                    f"{host.host_id} runs in {data_center}, outside the spec's "
-                    f"data_center_ids {', '.join(allowed)}"
+                await self._refuse_placement(
+                    host,
+                    data_center=data_center,
+                    source="api_running",
+                    why=f"runs in {data_center}, outside the spec's data_center_ids "
+                    f"{', '.join(allowed)}",
                 )
-            placed = not allowed or data_center is not None
-            if running and placed and public_ssh(pod) is not None:
+            if running and public_ssh(pod) is not None:
                 return pod
             if loop.time() > deadline:
                 raise TimeoutError(
@@ -876,6 +1028,72 @@ class RunpodProvider:
                     f"{host.host_id}: SSH not reachable after {self.settings.ssh_online_timeout_s}s"
                 )
             await self.sleep(self.settings.poll_interval_s)
+
+    async def _refuse_placement(
+        self, host: Host, *, data_center: str | None, source: str, why: str
+    ) -> NoReturn:
+        """Terminate a pod whose placement is outside the spec's `data_center_ids` or
+        unknown, record it (`pod_misplaced`), and raise `PodMisplaced`. The run's
+        teardown then finds it already gone."""
+        reason = "placed outside data_center_ids" if data_center else "placement unknown"
+        await asyncio.to_thread(self._terminate, host.host_id, reason)
+        answer = host.info.get("create_answer")
+        self._misplaced(
+            host.host_id,
+            data_center=data_center,
+            source=source,
+            launched_at=host.launched_at,
+            cost=answer.get("cost") if isinstance(answer, Mapping) else None,
+        )
+        raise PodMisplaced(
+            f"{host.host_id} {why}; terminated", pod_id=host.host_id, data_center=data_center
+        )
+
+    async def _check_placement_in_pod(self, host: Host) -> str:
+        """The pod's own datacenter, read in the pod before any weight download, when the
+        spec pins `data_center_ids` and the API's `dataCenterId` is still null at
+        RUNNING (seen on 2026-12-04, run 2: null while RUNNING with 22/tcp mapped).
+        RunPod injects it into the container as `RUNPOD_DC_ID`. Inside the list it is
+        returned; outside, unset, or not readable, the pod is terminated and
+        `PodMisplaced` raised: an unknown placement never counts as inside the list."""
+        allowed = self.spec.data_center_ids or []
+        script = render_script(
+            "read_placement", template_dir=TEMPLATE_DIR, PROC1_ENVIRON=runpod_layout.PROC1_ENVIRON
+        )
+        try:
+            stdout = await self._run(
+                host, script, timeout_s=PLACEMENT_READ_TIMEOUT_S, what="read placement"
+            )
+        except RemoteCommandError as e:
+            await self._refuse_placement(
+                host,
+                data_center=None,
+                source="pod_side",
+                why=f"has a null dataCenterId and its own datacenter could not be read ({e})",
+            )
+        _, system = parse_markers(stdout)
+        data_center = system.get("data_center") or None
+        if "loom-placement-done" not in stdout or data_center is None:
+            await self._refuse_placement(
+                host,
+                data_center=None,
+                source="pod_side",
+                why="has a null dataCenterId and no RUNPOD_DC_ID in the pod",
+            )
+        if data_center not in allowed:
+            await self._refuse_placement(
+                host,
+                data_center=data_center,
+                source="pod_side",
+                why=f"runs in {data_center} (RUNPOD_DC_ID in the pod; dataCenterId null), "
+                f"outside the spec's data_center_ids {', '.join(allowed)}",
+            )
+        log.info(
+            "%s: dataCenterId null at RUNNING; the pod says %s, inside the spec's list",
+            host.host_id,
+            data_center,
+        )
+        return data_center
 
     async def _run(self, host: Host, script: str, *, timeout_s: float, what: str) -> str:
         pod = await self.check_host(host)
@@ -956,12 +1174,15 @@ class RunpodProvider:
         t0 = host.launched_at if not warm else self.clock()
         controller: dict[str, float] = {}
         pod: dict[str, Any] | None = None
+        pod_placement: str | None = None  # read in the pod (`_check_placement_in_pod`)
         if not warm:
             controller["pod_created"] = float(host.info.get("pod_created_s", 0.0))
             pod = await self._wait_for_ssh_address(host)
             controller["pod_running"] = (self.clock() - t0).total_seconds()
             await self._wait_for_ssh(host, self._target(host, pod))
             controller["ssh_online"] = (self.clock() - t0).total_seconds()
+            if self.spec.data_center_ids and _data_center(pod) is None:
+                pod_placement = await self._check_placement_in_pod(host)
         # Every checkpoint the engine loads must be on the pod before it starts offline:
         # a warm restart onto a checkpoint no earlier start downloaded fetches it too.
         weights = self.weights.plan(host.host_id, launch, warm=warm)
@@ -1022,7 +1243,10 @@ class RunpodProvider:
             "data_center": host.info.get("data_center") or system.get("data_center"),
         }
         if pod is not None:
-            info["data_center"] = _data_center(pod) or info["data_center"]
+            info["data_center"] = _data_center(pod) or pod_placement or info["data_center"]
+        if pod_placement is not None:
+            # The pin was checked on the pod's own RUNPOD_DC_ID, the API's being null.
+            info["data_center_checked_in_pod"] = pod_placement
         if "gpus" in info:
             info["gpus"] = [g.strip() for g in str(info["gpus"]).split(",") if g.strip()]
         if "gpu_count" in info:
@@ -1252,8 +1476,9 @@ class RunpodProvider:
     # -- teardown -------------------------------------------------------------------
 
     async def teardown(self, host: Host) -> None:
-        """Terminate (never stop) the pod; a pod that is already gone is fine."""
-        await asyncio.to_thread(self.api.terminate_pod, host.host_id)
+        """Terminate (never stop) the pod; a pod that is already gone is fine. What the
+        terminate got back is recorded (`pod_terminated`)."""
+        await asyncio.to_thread(self._terminate, host.host_id, "teardown")
         self.weights.forget(host.host_id)
         self._ssh_addr.pop(host.host_id, None)
         self._runtime_gap.discard(host.host_id)

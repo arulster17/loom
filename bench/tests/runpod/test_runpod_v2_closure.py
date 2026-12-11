@@ -1,0 +1,427 @@
+"""What closing the RunPod REST v2 migration needs from the bench, and a pinned pod's
+placement (docs/runpod-v2-migration-spec.md §9 step 7; the M4 70B preflight's free
+items F1-F3, 2026-12-10), against FakeRunpod and FakePodExec.
+
+F1: every create answer's `id`, `status`, `cost`, `gpu`, `cloud`, `dataCenterId` and
+`mounts` are recorded exactly as answered (`Host.info`, the price basis every run's
+provenance carries, and a `pod_create_answer` event), and every terminate's answer (the
+DELETE's status, a 404 `pod not found` taken as already gone, a GraphQL fallback).
+F2: a pinned pod whose API `dataCenterId` is null at RUNNING is placed by its own
+`RUNPOD_DC_ID`, read before any weight download; outside the list or unknown, it is
+terminated. F3: a pod placed outside the list is terminated and replaced like a stock
+refusal, within `capacity_wait_s`, and each one is an event with its life and price."""
+
+import copy
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import boto3
+import pytest
+
+from loom_bench.experiment import RunpodProviderSpec
+from loom_bench.money import cost_for_seconds
+from loom_bench.provenance import PriceBasis, Provenance, to_jsonable
+from loom_bench.providers.aws_ssm import render_script
+from loom_bench.providers.runpod import CREATE_ANSWER_KEYS, TEMPLATE_DIR, PodMisplaced
+from loom_bench.records import Market
+
+from .conftest import BUCKET, REGION
+from .fakes import FakePodExec, FakeRunpod, ok, placement_stdout, rest_path
+from .test_runpod_provider import DROP, FakeTime, provider, request, settings, vllm_launch
+
+PINNED = RunpodProviderSpec(kind="runpod", data_center_ids=["EUR-IS-2", "EU-NL-1"])
+STORED_RUNS = Path(__file__).parent / "fixtures" / "reproduce_7a8237d0" / "runs.json"
+
+
+@pytest.fixture
+def s3(moto_aws: None) -> Any:
+    client = boto3.client("s3", region_name=REGION)
+    client.create_bucket(Bucket=BUCKET)
+    return client
+
+
+@pytest.fixture
+def fake() -> FakeRunpod:
+    return FakeRunpod(gets_before_ssh=0)
+
+
+def kinds(events: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    return [e for e in events if e["kind"] == kind]
+
+
+def capture_answers(fake: FakeRunpod, *edits: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each 201 answer as sent, after the n-th create's `edits[n]` (the last repeats);
+    a value of DROP removes the key."""
+    sent: list[dict[str, Any]] = []
+
+    def edit(answer: dict[str, Any]) -> dict[str, Any]:
+        for k, v in (edits[min(len(sent), len(edits) - 1)] if edits else {}).items():
+            if v is DROP:
+                answer.pop(k, None)
+            else:
+                answer[k] = v
+        sent.append(copy.deepcopy(answer))
+        return answer
+
+    fake.edit_create_answer = edit
+    return sent
+
+
+# --- F1: the create answer ---------------------------------------------------------------
+
+
+async def test_the_create_answer_is_recorded_exactly_as_answered(fake, s3, tmp_path) -> None:
+    sent = capture_answers(fake)
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    (answer,) = sent
+    expected = {k: answer[k] for k in CREATE_ANSWER_KEYS}
+    assert host.info["create_answer"] == expected
+    assert host.price_basis is not None and host.price_basis.create_answer == expected
+    # Not rewritten: the answer said PROVISIONING, although the pod has run since.
+    assert expected["status"] == "PROVISIONING" and fake.pods[host.host_id]["status"] == "RUNNING"
+    assert expected["mounts"] == {} and expected["cost"] == 1.09
+    (event,) = kinds(p.take_events(), "pod_create_answer")
+    assert event["pod"] == host.host_id and event["answer"] == expected
+    assert "env" not in event["answer"]  # Loom's own values and the secret's reference
+    assert p.take_events() == []  # taken once
+
+
+async def test_a_null_or_missing_key_stays_as_answered(fake, s3, tmp_path) -> None:
+    fake.check_responses = False  # a create answer without mounts breaks v2's schema
+    capture_answers(fake, {"dataCenterId": None, "mounts": DROP})
+    host = await provider(fake, s3, tmp_path).provision(request())
+    answer = host.info["create_answer"]
+    assert answer["dataCenterId"] is None
+    assert "mounts" not in answer
+
+
+async def test_a_cost_read_on_a_second_get_is_not_written_into_the_answer(
+    fake, s3, tmp_path
+) -> None:
+    fake.check_responses = False
+    capture_answers(fake, {"cost": DROP})
+    host = await provider(fake, s3, tmp_path).provision(request())
+    assert "cost" not in host.info["create_answer"]  # the GET's price is not the answer's
+    assert host.info["accrual_basis"]["api_cost_per_hr"] == "1.09"
+
+
+@pytest.mark.parametrize(
+    "persistent", [{"size": 20, "mountPath": "/workspace"}, "fakevol000001", 20]
+)
+async def test_a_persistent_volume_in_the_answer_is_refused(fake, s3, tmp_path, persistent) -> None:
+    # Loom asks for no volume; one would bill apart from `cost` (spec §9 step 7, "stop and
+    # decide"). The pod is terminated before any use, and the provision fails.
+    fake.check_responses = False
+    capture_answers(fake, {"mounts": {"persistent": persistent}})
+    p = provider(fake, s3, tmp_path, settings=settings(capacity_wait_s=0))
+    with pytest.raises(RuntimeError, match="persistent volume"):
+        await p.provision(request())
+    assert fake.pods == {}
+    events = p.take_events()
+    (created,) = kinds(events, "pod_create_answer")
+    assert created["answer"]["mounts"] == {"persistent": persistent}
+    (terminated,) = kinds(events, "pod_terminated")
+    assert terminated["reason"] == "refused at create" and terminated["delete_status"] == 204
+
+
+async def test_mounts_without_a_persistent_volume_are_kept(fake, s3, tmp_path) -> None:
+    fake.check_responses = False
+    capture_answers(fake, {"mounts": {"persistent": None}})
+    host = await provider(fake, s3, tmp_path).provision(request())
+    assert host.host_id in fake.pods
+    assert host.info["create_answer"]["mounts"] == {"persistent": None}
+
+
+# --- F1: the terminate answer ------------------------------------------------------------
+
+
+async def test_teardown_records_the_deletes_status_and_an_already_gone_404(
+    fake, s3, tmp_path
+) -> None:
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    p.take_events()
+    await p.teardown(host)
+    await p.teardown(host)
+    first, second = kinds(p.take_events(), "pod_terminated")
+    assert first == {
+        "kind": "pod_terminated",
+        "observed_at": first["observed_at"],
+        "pod": host.host_id,
+        "reason": "teardown",
+        "delete_status": 204,
+        "already_gone": False,
+        "graphql_fallback": False,
+    }
+    assert (second["delete_status"], second["already_gone"]) == (404, True)
+
+
+async def test_a_graphql_fallback_is_recorded_with_the_rest_refusal(fake, s3, tmp_path) -> None:
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    fake.rest_delete_status = 403
+    p.take_events()
+    await p.teardown(host)
+    (event,) = kinds(p.take_events(), "pod_terminated")
+    assert (event["delete_status"], event["already_gone"], event["graphql_fallback"]) == (
+        403,
+        False,
+        True,
+    )
+    assert fake.pods == {}
+
+
+async def test_a_terminate_that_fails_is_recorded_and_raised(fake, s3, tmp_path) -> None:
+    p = provider(fake, s3, tmp_path)
+    host = await p.provision(request())
+    fake.rest_delete_status = 500
+    p.take_events()
+    with pytest.raises(Exception, match="500"):
+        await p.teardown(host)
+    (event,) = kinds(p.take_events(), "pod_terminate_failed")
+    assert event["pod"] == host.host_id and "500" in event["error"]
+
+
+def test_the_deletes_status_is_logged(fake, caplog) -> None:
+    pod = fake.add_pod()
+    with fake.api() as api, caplog.at_level(logging.INFO, "loom_bench.providers.runpod_api"):
+        assert api.delete_pod_status(pod["id"]) == 204
+        answer = api.terminate_pod_answer(pod["id"])
+    assert (answer.delete_status, answer.already_gone) == (404, True)
+    assert f"DELETE /pods/{pod['id']} answered 204" in caplog.text
+    assert "answered 404 'pod not found': taken as already gone" in caplog.text
+
+
+# --- F1: stored results ------------------------------------------------------------------
+
+
+def test_stored_results_without_the_answer_load_and_keep_their_shape() -> None:
+    # Real stored provenance (the 7a8237d0 sweep, Secure L40S, 2026-10-09): it loads, has
+    # no answer, and dumps back to the same record (so its digest does not move).
+    runs = json.loads(STORED_RUNS.read_text(encoding="utf-8"))
+    assert runs
+    for run in runs:
+        stored = run["provenance"]
+        prov = Provenance.model_validate(stored)
+        assert prov.price_basis is not None and prov.price_basis.create_answer is None
+        assert to_jsonable(prov.price_basis) == stored["price_basis"]
+        assert "create_answer" not in to_jsonable(prov)["price_basis"]
+
+
+def test_a_record_with_the_answer_round_trips() -> None:
+    answer = {"id": "fakepod000001", "status": "PROVISIONING", "dataCenterId": None, "mounts": {}}
+    basis = PriceBasis(market=Market.ON_DEMAND, source="observed_api", create_answer=answer)
+    dumped = to_jsonable(basis)
+    assert dumped["create_answer"] == answer
+    assert PriceBasis.model_validate(dumped) == basis
+    assert "create_answer" not in to_jsonable(PriceBasis(market=Market.LOCAL, source="experiment"))
+
+
+# --- F3: a pod placed outside the list is replaced like a stock refusal --------------------
+
+
+async def test_a_misplaced_pod_is_terminated_and_replaced_in_an_allowed_datacenter(
+    fake, s3, tmp_path
+) -> None:
+    t = FakeTime()
+    delete = fake._delete_pod
+
+    def delete_after_12_s(pod_id: str) -> Any:
+        t.now += timedelta(seconds=12)  # the pod lived 12 s
+        return delete(pod_id)
+
+    fake._delete_pod = delete_after_12_s  # type: ignore[method-assign]
+    fake.stock = [["EU-NL-1"]]
+    sent = capture_answers(fake, {"dataCenterId": "US-TX-3"}, {"dataCenterId": "EU-NL-1"})
+    p = provider(fake, s3, tmp_path, spec=PINNED, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request())
+
+    bodies = fake.bodies("POST", rest_path("/pods"))
+    assert [b["dataCenterIds"] for b in bodies] == [["EUR-IS-2", "EU-NL-1"], ["EU-NL-1"]]
+    assert t.slept == [30.0]  # the first backoff, with stock listed in EU-NL-1
+    assert host.host_id == sent[1]["id"] and host.info["data_center"] == "EU-NL-1"
+    assert sent[0]["id"] not in fake.pods and set(fake.pods) == {host.host_id}
+    events = p.take_events()
+    assert [e["pod"] for e in kinds(events, "pod_create_answer")] == [s["id"] for s in sent]
+    (terminated,) = kinds(events, "pod_terminated")
+    assert (terminated["pod"], terminated["reason"]) == (
+        sent[0]["id"],
+        "placed outside data_center_ids",
+    )
+    (misplaced,) = kinds(events, "pod_misplaced")
+    assert misplaced == {
+        "kind": "pod_misplaced",
+        "observed_at": misplaced["observed_at"],
+        "pod": sent[0]["id"],
+        "data_center": "US-TX-3",
+        "allowed": ["EUR-IS-2", "EU-NL-1"],
+        "source": "create_answer",
+        "lived_s": 12.0,
+        "cost": 1.09,
+        "est_cost_micros": cost_for_seconds(1_090_000, 12),
+    }
+
+
+async def test_misplaced_pods_stop_at_capacity_wait_s(fake, s3, tmp_path) -> None:
+    t = FakeTime()
+    fake.stock = [["EUR-IS-2"]]
+    capture_answers(fake, {"dataCenterId": "US-TX-3"})  # every pod, every time
+    p = provider(
+        fake,
+        s3,
+        tmp_path,
+        spec=PINNED,
+        clock=t.clock,
+        sleep=t.sleep,
+        settings=settings(capacity_wait_s=100),
+    )
+    with pytest.raises(PodMisplaced, match="US-TX-3"):
+        await p.provision(request())
+    assert sum(t.slept) == 100.0  # the existing wait, no longer
+    creates = len(fake.bodies("POST", rest_path("/pods")))
+    events = p.take_events()
+    assert (
+        creates == 4 == len(kinds(events, "pod_misplaced")) == len(kinds(events, "pod_terminated"))
+    )
+    assert fake.pods == {}  # every one terminated: none ran a job
+
+
+async def test_a_stock_refusal_and_a_misplacement_share_one_wait(fake, s3, tmp_path) -> None:
+    t = FakeTime()
+    fake.fail[("POST", rest_path("/pods"))] = [(400, "There are no instances currently available")]
+    fake.stock = [["EUR-IS-2"]]
+    capture_answers(fake, {"dataCenterId": "US-TX-3"}, {"dataCenterId": "EUR-IS-2"})
+    p = provider(fake, s3, tmp_path, spec=PINNED, clock=t.clock, sleep=t.sleep)
+    host = await p.provision(request())
+    assert host.info["data_center"] == "EUR-IS-2"
+    assert len(fake.bodies("POST", rest_path("/pods"))) == 3
+    assert len(kinds(p.take_events(), "pod_misplaced")) == 1
+
+
+# --- F2: a null dataCenterId at RUNNING ----------------------------------------------------
+
+
+async def test_a_pod_side_datacenter_outside_the_list_is_terminated_before_any_download(
+    fake, s3, tmp_path
+) -> None:
+    ssh = FakePodExec({"read_placement": lambda t, s: ok(placement_stdout("US-TX-3"))})
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    p.take_events()
+    with pytest.raises(PodMisplaced, match="US-TX-3"):
+        await p.start_engine(host, vllm_launch(), warm=False)
+    assert [name for _, name, _ in ssh.launched] == ["read_placement"]  # no start, no weights
+    assert host.host_id not in fake.pods
+    events = p.take_events()
+    (misplaced,) = kinds(events, "pod_misplaced")
+    assert (misplaced["data_center"], misplaced["source"]) == ("US-TX-3", "pod_side")
+    assert misplaced["cost"] == 1.09
+    (terminated,) = kinds(events, "pod_terminated")
+    assert terminated["reason"] == "placed outside data_center_ids"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        (1, "", "loom-error /proc/1/environ: Permission denied"),  # the read failed
+        (0, "loom-sys data_center EU-NL-1\n", ""),  # no done marker: not a whole read
+        (0, placement_stdout(None), ""),  # RUNPOD_DC_ID not set
+    ],
+)
+async def test_a_placement_that_cannot_be_read_is_never_inside_the_list(
+    fake, s3, tmp_path, result
+) -> None:
+    ssh = FakePodExec({"read_placement": lambda t, s: result})
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    p.take_events()
+    with pytest.raises(PodMisplaced):
+        await p.start_engine(host, vllm_launch(), warm=False)
+    assert host.host_id not in fake.pods
+    (misplaced,) = kinds(p.take_events(), "pod_misplaced")
+    assert misplaced["data_center"] is None and misplaced["source"] == "pod_side"
+
+
+@pytest.mark.parametrize(
+    ("spec", "dc"),
+    [(RunpodProviderSpec(kind="runpod"), None), (PINNED, "EUR-IS-2")],
+    ids=["unpinned-null", "pinned-known"],
+)
+async def test_the_pod_is_read_only_when_the_pin_needs_it(fake, s3, tmp_path, spec, dc) -> None:
+    # Unpinned with a null dataCenterId, and pinned with the API's own: no pod-side read.
+    ssh = FakePodExec()
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=spec)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = dc
+    ep = await p.start_engine(host, vllm_launch(), warm=False)
+    assert [name for _, name, _ in ssh.launched] == ["start_engine"]
+    assert "data_center_checked_in_pod" not in ep.system
+
+
+async def test_a_warm_restart_does_not_read_the_placement_again(fake, s3, tmp_path) -> None:
+    ssh = FakePodExec({"read_placement": lambda t, s: ok(placement_stdout("EUR-IS-2"))})
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
+    host = await p.provision(request())
+    fake.pods[host.host_id]["dataCenterId"] = None
+    await p.start_engine(host, vllm_launch(), warm=False)
+    await p.stop_engine(host)
+    await p.start_engine(host, vllm_launch(), warm=True)
+    names = [name for _, name, _ in ssh.launched]
+    assert names == ["read_placement", "start_engine", "stop_engine", "start_engine"]
+
+
+# --- the pod-side script itself (Linux: it reads a NUL-separated environ file) -------------
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None, reason="needs Linux bash"
+)
+@pytest.mark.parametrize(
+    ("dc", "line"),
+    [
+        ("US-NC-1", "loom-sys data_center US-NC-1\n"),
+        (None, ""),
+        ("US NC;touch x", ""),  # not a plain id: unknown
+        ("", ""),
+    ],
+)
+def test_read_placement_prints_only_runpod_dc_id(tmp_path, dc, line) -> None:
+    env = [b"PATH=/usr/bin", b"HF_TOKEN=hf_secretsecret", b"RUNPOD_API_KEY=rpa_secret"]
+    if dc is not None:
+        env.insert(1, b"RUNPOD_DC_ID=" + dc.encode())
+    environ = tmp_path / "environ"
+    environ.write_bytes(b"\0".join(env) + b"\0")
+    script = render_script("read_placement", template_dir=TEMPLATE_DIR, PROC1_ENVIRON=str(environ))
+    out = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    assert out.stdout == line + "loom-placement-done\n"
+    assert "secret" not in out.stdout + out.stderr
+    assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None, reason="needs Linux bash"
+)
+def test_read_placement_fails_when_the_environ_cannot_be_read(tmp_path) -> None:
+    script = render_script(
+        "read_placement", template_dir=TEMPLATE_DIR, PROC1_ENVIRON=str(tmp_path / "missing")
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode != 0 and "loom-placement-done" not in out.stdout

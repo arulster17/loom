@@ -57,6 +57,7 @@ from .fakes import (
     Problem,
     engine_stdout,
     ok,
+    placement_stdout,
     rest_path,
     script_array,
     script_pairs,
@@ -792,10 +793,13 @@ PINNED = RunpodProviderSpec(kind="runpod", data_center_ids=["EUR-IS-2", "EU-NL-1
 
 
 async def test_a_pod_placed_outside_the_specs_data_centers_is_refused(fake, s3, tmp_path) -> None:
-    """D9: v2's dataCenterIds may be only a preference; the spec's own list restricts."""
+    """D9: v2's dataCenterIds may be only a preference; the spec's own list restricts.
+    With no stock wait left (`capacity_wait_s` 0), the refusal ends the provision; with
+    one, another pod is tried (test_runpod_v2_closure.py)."""
     edit_answer(fake, dataCenterId="US-TX-3")
+    p = provider(fake, s3, tmp_path, spec=PINNED, settings=settings(capacity_wait_s=0))
     with pytest.raises(RuntimeError, match="US-TX-3"):
-        await provider(fake, s3, tmp_path, spec=PINNED).provision(request())
+        await p.provision(request())
     assert fake.pods == {}
 
 
@@ -811,38 +815,34 @@ async def test_a_pod_running_outside_the_specs_data_centers_fails(fake, s3, tmp_
     fake.pods[host.host_id]["dataCenterId"] = "US-TX-3"
     with pytest.raises(RuntimeError, match="US-TX-3"):
         await p.start_engine(host, vllm_launch(), warm=False)
+    assert host.host_id not in fake.pods  # terminated at once, before the run's teardown
 
 
-async def test_a_null_data_center_at_running_waits_until_the_ready_timeout(
+async def test_a_null_data_center_at_running_is_read_in_the_pod_not_waited_for(
     fake, s3, tmp_path
 ) -> None:
-    async def nap(s: float) -> None:
-        await asyncio.sleep(0.05)
-
-    p = provider(
-        fake, s3, tmp_path, spec=PINNED, sleep=nap, settings=settings(pod_ready_timeout_s=1)
-    )
+    # Until 2026-12-10 a pinned pod with a null dataCenterId at RUNNING waited out the
+    # 900 s ready timeout, then failed. Now its own RUNPOD_DC_ID decides at once, before
+    # any weight download; unset, the placement is unknown and the pod is terminated.
+    ssh = FakePodExec()
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
     host = await p.provision(request())
     fake.pods[host.host_id]["dataCenterId"] = None
-    with pytest.raises(TimeoutError):
+    with pytest.raises(RuntimeError, match="no RUNPOD_DC_ID"):
         await p.start_engine(host, vllm_launch(), warm=False)
+    assert [name for _, name, _ in ssh.launched] == ["read_placement"]
+    assert host.host_id not in fake.pods
 
 
-async def test_a_null_data_center_at_running_waits_for_one(fake, s3, tmp_path) -> None:
-    p = provider(fake, s3, tmp_path, spec=PINNED)
+async def test_a_null_data_center_at_running_is_placed_by_the_pod(fake, s3, tmp_path) -> None:
+    ssh = FakePodExec({"read_placement": lambda t, s: ok(placement_stdout("EU-NL-1"))})
+    p = provider(fake, s3, tmp_path, ssh=ssh, spec=PINNED)
     host = await p.provision(request())
     fake.pods[host.host_id]["dataCenterId"] = None
-    naps: list[float] = []
-
-    async def nap(s: float) -> None:
-        naps.append(s)
-        if len(naps) == 2:
-            fake.pods[host.host_id]["dataCenterId"] = "EUR-IS-2"
-        await asyncio.sleep(0)
-
-    p.sleep = nap
     ep = await p.start_engine(host, vllm_launch(), warm=False)
-    assert len(naps) >= 2 and ep.system["data_center"] == "EUR-IS-2"
+    assert [name for _, name, _ in ssh.launched] == ["read_placement", "start_engine"]
+    assert ep.system["data_center"] == "EU-NL-1"
+    assert ep.system["data_center_checked_in_pod"] == "EU-NL-1"
 
 
 async def test_a_stock_steered_pod_placed_elsewhere_is_only_logged(
