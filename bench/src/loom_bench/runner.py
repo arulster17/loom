@@ -66,7 +66,7 @@ from loom_bench.experiment import (
 )
 from loom_bench.jobs import DivergenceMode, EvalJob, LoadJob, LoadJobResult
 from loom_bench.metrics.aggregate import AggregateSummary, aggregate_runs
-from loom_bench.metrics.gpu import parse_nvidia_smi, summarize_gpu
+from loom_bench.metrics.gpu import parse_gpu_record, summarize_gpu_record
 from loom_bench.metrics.prometheus import summarize_scrapes
 from loom_bench.metrics.summary import RunSummary, summarize_run
 from loom_bench.mock.config import MockConfig
@@ -1028,7 +1028,7 @@ class _Executor:
             else None
         )
         gpu = (
-            summarize_gpu(parse_nvidia_smi(result.nvidia_smi_csv))
+            summarize_gpu_record(parse_gpu_record(result.nvidia_smi_csv))
             if result.nvidia_smi_csv
             else None
         )
