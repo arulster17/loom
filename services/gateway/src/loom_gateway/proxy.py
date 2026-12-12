@@ -51,6 +51,7 @@ from loom_gateway.sse import (
     DONE_EVENT,
     ChunkRewriter,
     Processed,
+    SSEPayloads,
     UsageTracker,
     client_usage,
     sse_payloads,
@@ -727,16 +728,16 @@ def error_response(error: ApiError, headers: dict[str, str]) -> Response:
 class StreamResponse(Response):
     """SSE pass-through billed for what the engine sent (contracts §9 "Stream reading").
 
-    Two tasks: `_read` takes the engine's events as fast as they come, records each
-    one's usage (`received`, what is billed) and queues it; `_write` hands the queue to
-    the client. A client that stops reading therefore never slows the reader: once the
-    queue would hold more than LOOM_STREAM_BACKLOG_BYTES while the engine is still
-    sending, the stream is cut (`client_too_slow`), which closes the upstream and so
-    stops the engine. uvicorn's `send` waits for the transport to drain before it
-    writes, so a send cancelled while waiting wrote nothing: the writer drops an event
-    from the queue only once its send has returned, and the trailing writes resend it.
-    It notices a client disconnect while waiting (uvicorn's `send` silently drops data
-    after one) and always settles.
+    Two tasks: `_read` takes the engine's events as fast as they come (every event of
+    one network read in one pass), records each one's usage (`received`, what is
+    billed) and queues it; `_write` hands the queue to the client. A client that stops
+    reading therefore never slows the reader: once the queue would hold more than
+    LOOM_STREAM_BACKLOG_BYTES while the engine is still sending, the stream is cut
+    (`client_too_slow`), which closes the upstream and so stops the engine. uvicorn's
+    `send` waits for the transport to drain before it writes, so a send cancelled while
+    waiting wrote nothing: the writer drops an event from the queue only once its send
+    has returned, and the trailing writes resend it. It notices a client disconnect
+    while waiting (uvicorn's `send` silently drops data after one) and always settles.
 
     `raw_body` is the upstream's byte iterator that `payloads` parses. Once the reader
     has read [DONE], the rest of `raw_body` (the end of the HTTP/1.1 body) is read in the
@@ -888,32 +889,64 @@ class StreamResponse(Response):
         """Read the engine's events until [DONE], the end of the upstream or the cut."""
         limit = self.proxy.settings.stream_backlog_bytes
         timing = self.ctx.timing
-        payload, read_at = self.first, self.first_at
+        payloads = self.payloads
+        # The gateway's own parser: every event of one network read is taken in one pass.
+        parser = payloads if isinstance(payloads, SSEPayloads) else None
+        source = None if parser is None else parser.source()
+        batch = [self.first]
+        if parser is not None:
+            batch += parser.take_ready()
+        read_at = self.first_at
         try:
             while True:
-                p = self.rewriter.process(payload)
-                if p.content and timing is not None and timing.first_token_at is None:
-                    timing.first_token_at = read_at
-                self.received.add(p)
-                if p.error:
-                    self.engine_error = True
-                self._queue(p)
-                if p.done:
-                    self.done_received = True
-                    self._start_drain()
-                    return
-                if self.backlog_bytes > limit:
-                    # Events read in one burst (one network read holds several) are not
-                    # a slow client: let the writer take what the transport accepts
-                    # (one loop turn; its send only waits once the transport is full).
-                    await asyncio.sleep(0)
-                if self.backlog_bytes > limit:
-                    # Never wait for room: that would let the client slow the engine's
-                    # reader, and the engine would run ahead of what is billed.
-                    self._end("client_too_slow")
-                    self._log_cut()
-                    return
-                payload = await anext(self.payloads)
+                stamp = False  # the batch's first event was stamped when it was read
+                for payload in batch:
+                    if stamp:
+                        read_at = time.perf_counter()
+                    stamp = True
+                    p = self.rewriter.process(payload)
+                    if p.content and timing is not None and timing.first_token_at is None:
+                        timing.first_token_at = read_at
+                    self.received.add(p)
+                    if p.error:
+                        self.engine_error = True
+                    self._queue(p)
+                    if p.done:
+                        self.done_received = True
+                        self._start_drain()
+                        return
+                    if self.backlog_bytes > limit:
+                        # Events read in one burst (one network read holds several) are
+                        # not a slow client: let the writer take what the transport
+                        # accepts (one loop turn; its send only waits once the transport
+                        # is full).
+                        await asyncio.sleep(0)
+                    if self.backlog_bytes > limit:
+                        # Never wait for room: that would let the client slow the engine's
+                        # reader, and the engine would run ahead of what is billed.
+                        self._end("client_too_slow")
+                        self._log_cut()
+                        return
+                # The events of the next network read (at least one); StopAsyncIteration
+                # at the end of the upstream body.
+                if parser is None or source is None:
+                    batch = [await anext(payloads)]
+                else:
+                    batch = []
+                    while not batch:
+                        if parser.ended:
+                            raise StopAsyncIteration
+                        try:
+                            chunk = await anext(source)
+                        except StopAsyncIteration:
+                            batch = parser.end()
+                            if not batch:
+                                raise
+                        except BaseException:
+                            parser.fail()
+                            raise
+                        else:
+                            batch = parser.feed(chunk)
                 read_at = time.perf_counter()
         except (StopAsyncIteration, httpx.HTTPError):
             self._end("upstream_lost")
