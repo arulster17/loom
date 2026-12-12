@@ -2459,8 +2459,8 @@ answer recorded in 19 (2026-12-10: the probe pod).
     reviewed. 2. Speed check: not now. 3. Reading 1, used once. No correction of rule (a)
     is named. 4(iv). The OPEN result: Not held. 6. More draws: not now. Engine or config
     work: not now. The two free reads: after M4. 8. The pod proxy's 502: fix it in the
-    next release. Item 5 is moot after the probe, so 'do not build the next release until
-    I have answered item 5' no longer blocks the next release.". Recorded: C10 rule (a),
+    next release. Item 5 is moot after the probe, so "do not build the next release until
+    I have answered item 5" no longer blocks the next release.". Recorded: C10 rule (a),
     its code and the Lab row are unchanged. The C10 records hold each request's connection
     min_rtt (ms) at its response headers (direct path: the round trip to the pod; gateway
     path: the Docker-bridge round trip to the gateway, not to the pod), information only.
