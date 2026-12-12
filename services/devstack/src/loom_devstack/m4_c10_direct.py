@@ -29,8 +29,12 @@ the response headers and the first body byte, and the request id (the gateway's,
 `X-Loom-Request-Id` answer header; on the direct path the one this client sets). Each
 request's times sit next to its bench record (bench `CURRENT_RECORD`), and the output
 holds a row per request (`requests`: send, wire, headers, first byte, first token, last
-token, tokens, status, request id): the driver joins the gateway path's rows to the
-gateway's request log by that id (C10's rule c2) and stores them all.
+token, tokens, status, request id, and the min_rtt (ms) of its connection when the
+response headers arrived): the driver joins the gateway path's rows to the gateway's
+request log by that id (C10's rule c2) and stores them all. The row's min_rtt is
+information only, never an input of any rule ((a)'s RTT term comes from the
+`rtt_per_request_ms` / `rtt_per_connection_ms` lists); on the gateway path it is the
+round trip to the gateway on the Docker bridge, not to the pod.
 
 `M4_DATA` (stdin, never argv) for `c10-direct`: url, server_name, token, model, requests
 (`PreparedRequest` fields), arrivals, duration_s, warmup_s, drain_timeout_s,
@@ -79,11 +83,14 @@ RUN_ID = re.compile(r"^[a-z0-9-]{8,64}$")
 PATHS = ("direct", "gateway")
 REQUEST_ID_HEADER = "X-Loom-Request-Id"
 # A row per request in the output's `requests` (times in ms from the run's t0, rounded to
-# the µs; None when not reached).
+# the µs; None when not reached). `min_rtt_ms`: the connection's TCP_INFO min_rtt (ms, to
+# the µs) read when the response headers arrived; None when it was not read. Information
+# only, never a rule input.
 REQUEST_FIELDS = (
     "request_id", "x_request_id", "status", "http_status", "warmup", "scheduled_ms",
     "sent_ms", "wire_ms", "headers_ms", "first_byte_ms", "first_token_ms", "last_token_ms",
     "done_ms", "prompt_tokens", "completion_tokens", "cached_tokens", "new_conn", "conn",
+    "min_rtt_ms",
 )  # fmt: skip
 # httpcore trace events (httpcore/_async/connection.py, http11.py).
 TCP_CONNECTED = "connection.connect_tcp.complete"
@@ -433,7 +440,10 @@ def request_rows(records: list[Any], transport: Any) -> dict[str, Any]:
     send is stamped just before the transport starts, so that bound is within the gap
     between the two (µs), and the transport's times are converted with it. `joined`: rows
     whose record the transport saw (each record goes through the transport once, unless
-    it never reached it: a cancelled send, a refused connection pool)."""
+    it never reached it: a cancelled send, a refused connection pool). `min_rtt_ms`: the
+    min_rtt (ms) of the connection when the headers arrived, None when it was not read or
+    the transport never saw the record; information only (on the gateway path, the round
+    trip to the gateway on the Docker bridge)."""
     by_rec = {id(s.record): s for s in transport.samples if s.record is not None}
     offsets = [s.sent - s.record.sent_at_s for s in transport.samples if s.record is not None]
     t0 = min(offsets) if offsets else None
@@ -467,6 +477,7 @@ def request_rows(records: list[Any], transport: Any) -> dict[str, Any]:
                 r.cached_prompt_tokens,
                 None if s is None else s.new_conn,
                 None if s is None else s.conn,
+                None if s is None else _ms_at(s.min_rtt_s),
             ]
         )
     return {

@@ -516,6 +516,67 @@ def _check_rows(rows: list[dict[str, Any]]) -> None:
         # The client's TTFT holds the pod round trip from the wire: what c2 subtracts.
         ttft = r["first_token_ms"] - r["sent_ms"]
         assert ttft >= r["first_byte_ms"] - r["wire_ms"] >= 0
+        # The connection's min_rtt at the headers: read on Linux only (TCP_INFO).
+        if sys.platform == "linux":
+            assert isinstance(r["min_rtt_ms"], float) and r["min_rtt_ms"] > 0, r
+        else:
+            assert r["min_rtt_ms"] is None, r
+
+
+# ---------------------------------------------------------------------------- min_rtt per row
+
+
+def _record(rid: str, sent_s: float) -> Any:
+    """The fields of a bench record `request_rows` reads."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        request_id=rid, status=SimpleNamespace(value="ok"), http_status=200, warmup=False,
+        scheduled_at_s=sent_s, sent_at_s=sent_s, first_token_at_s=sent_s + 0.3,
+        itl_s=[0.03, 0.03], finished_at_s=sent_s + 0.36, prompt_tokens=5,
+        completion_tokens=3, cached_prompt_tokens=0,
+    )  # fmt: skip
+
+
+def _row_of(table: dict[str, Any], rid: str) -> dict[str, Any]:
+    rows = [dict(zip(table["fields"], r, strict=True)) for r in table["rows"]]
+    (row,) = [r for r in rows if r["request_id"] == rid]
+    return row
+
+
+def test_a_rows_min_rtt_is_its_samples_min_rtt_in_ms() -> None:
+    """Each row carries the min_rtt its connection had when the headers arrived (the
+    sample's `min_rtt_s`), in ms rounded to the µs: information only, never a rule
+    input (the 2026-12-11 records change; the decision note on rule (a))."""
+    from types import SimpleNamespace
+
+    recs = [_record("a", 1.0), _record("b", 2.0), _record("c", 3.0)]
+    samples = [
+        direct.Sample(sent=101.0, headers=101.2, min_rtt_s=0.0304867, conn=0, record=recs[0]),
+        direct.Sample(sent=102.0, headers=102.2, min_rtt_s=0.048221, conn=1, record=recs[1]),
+        direct.Sample(sent=103.0, headers=103.2, min_rtt_s=None, conn=1, record=recs[2]),
+    ]
+    table = direct.request_rows(recs, SimpleNamespace(samples=samples))
+    assert table["fields"][-1] == "min_rtt_ms"
+    assert _row_of(table, "a")["min_rtt_ms"] == round(0.0304867 * 1000, 3) == 30.487
+    assert _row_of(table, "b")["min_rtt_ms"] == round(0.048221 * 1000, 3) == 48.221
+    # Not read (off Linux, no socket, no sample yet): None, never 0.
+    assert _row_of(table, "c")["min_rtt_ms"] is None
+
+
+def test_a_row_without_its_sample_has_no_min_rtt() -> None:
+    """A record the transport never saw (a cancelled send, a refused pool) has no sample:
+    its min_rtt is None like its other transport fields."""
+    from types import SimpleNamespace
+
+    recs = [_record("seen", 1.0), _record("unseen", 2.0)]
+    samples = [direct.Sample(sent=101.0, headers=101.2, min_rtt_s=0.031, conn=0, record=recs[0])]
+    table = direct.request_rows(recs, SimpleNamespace(samples=samples))
+    assert table["joined"] == 1
+    assert _row_of(table, "seen")["min_rtt_ms"] == 31.0
+    unseen = _row_of(table, "unseen")
+    assert unseen["min_rtt_ms"] is None and unseen["headers_ms"] is None
+    assert unseen["conn"] is None
 
 
 def test_a_gateway_repetition_is_the_same_client_through_the_gateway(tmp_path: Path) -> None:
