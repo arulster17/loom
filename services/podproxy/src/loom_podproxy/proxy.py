@@ -9,6 +9,9 @@ phase1-runpod-plan.md §4 and docs/phase1-contracts.md §9. One process per pod:
 - forwards only `POST /v1/chat/completions`, `POST /v1/completions`, `POST /tokenize`,
   `GET /v1/models`, `GET /health`, `GET /metrics` (404 otherwise) to the engine on
   loopback, with only the `Content-Type` and `Accept` request headers;
+- when sending to the engine fails with a TCP reset or broken pipe before the engine's
+  response head is complete, sends the request once more on a new connection, once only;
+  any other failure before the response head answers 502 (503 on `GET /health`);
 - streams the engine's response body through byte for byte, each chunk written and
   flushed as it arrives;
 - when the client goes away mid-response, closes the engine connection at once, so the
@@ -67,6 +70,10 @@ ROUTES: frozenset[tuple[bytes, bytes]] = frozenset(
 REQUEST_HEADERS = frozenset({b"content-type", b"accept"})
 RESPONSE_HEADERS = frozenset({b"content-type", b"content-encoding"})
 READ_SIZE = 65536
+# How far `_reset_cause` follows the chain from httpx's error: httpx.ReadError ->
+# httpcore.ReadError -> anyio.BrokenResourceError -> the OSError is 3 steps; the bound only
+# stops a cycle.
+CAUSE_DEPTH = 8
 
 
 @dataclass(frozen=True)
@@ -174,18 +181,40 @@ class PodProxy:
     ) -> None:
         self.config = config
         self.ssl_context = ssl_context
+        timeout = httpx.Timeout(
+            connect=config.upstream_connect_timeout_s,
+            read=config.upstream_read_timeout_s,
+            write=30.0,
+            pool=config.upstream_connect_timeout_s,
+        )
         self._http = httpx.AsyncClient(
             base_url=config.upstream,
             transport=transport,
-            timeout=httpx.Timeout(
-                connect=config.upstream_connect_timeout_s,
-                read=config.upstream_read_timeout_s,
-                write=30.0,
-                pool=config.upstream_connect_timeout_s,
-            ),
+            timeout=timeout,
             limits=httpx.Limits(
                 max_connections=config.max_upstream_connections,
                 max_keepalive_connections=min(256, config.max_upstream_connections),
+            ),
+            trust_env=False,
+        )
+        # Used only to send a request once more after the engine reset its connection
+        # (`_route`). With httpx's default transport (no `transport` passed; no caller in
+        # the repo passes one) it has its own pool, which keeps no idle connection
+        # (httpcore closes every idle one at each hand-out and when a response closes), so
+        # each such send opens a new connection, closed after use; it holds no socket until
+        # then. Not the main pool: after a burst, its other idle connections may have gone
+        # stale at the same moment. It may hold up to `max_upstream_connections` of its own
+        # while retries run, so the engine can then see up to twice that many connections
+        # from the proxy. A passed `transport` is shared by both clients: httpx then ignores
+        # `limits`, so a retry may reuse an idle connection of the shared pool, and close()
+        # closes that transport twice.
+        self._fresh = httpx.AsyncClient(
+            base_url=config.upstream,
+            transport=transport,
+            timeout=timeout,
+            limits=httpx.Limits(
+                max_connections=config.max_upstream_connections,
+                max_keepalive_connections=0,
             ),
             trust_env=False,
         )
@@ -225,6 +254,7 @@ class PodProxy:
             task.cancel()
         await asyncio.gather(*self._accepting, *self._tasks, return_exceptions=True)
         await self._http.aclose()
+        await self._fresh.aclose()
 
     async def _accept_loop(self, sock: socket.socket) -> None:
         loop = asyncio.get_running_loop()
@@ -394,16 +424,41 @@ class PodProxy:
         try:
             response = await self._http.send(upstream, stream=True)
         except httpx.HTTPError as e:
-            log.warning("engine unreachable: %s", _short(e))
-            status = 503 if path == b"/health" else 502
-            await self._send_simple(
-                conn, writer, status, "Engine unreachable.", "upstream_unavailable"
+            # send() raised, so the response head was not complete and nothing has been
+            # written to the client yet: the request goes once more, but only after a reset
+            # or broken pipe, which usually means the engine did not read it; never after a
+            # clean close or a timeout. A reset can also come after the engine read it (an
+            # abortive close, or a reset partway through the response head); then the
+            # engine runs the request twice.
+            reset = _reset_cause(e)
+            if reset is None:
+                return await self._unreachable(conn, writer, path, e)
+            log.warning(
+                "engine reset a connection before the response head was complete (%s); "
+                "sending %s %s once more on a new connection",
+                _short(reset),
+                method.decode(),
+                path.decode(errors="replace"),
             )
-            return status, 0, None
+            again = self._fresh.build_request(
+                method.decode(), path.decode(), content=body or None, headers=upstream_headers
+            )
+            try:
+                response = await self._fresh.send(again, stream=True)
+            except httpx.HTTPError as e2:
+                return await self._unreachable(conn, writer, path, e2)
         try:
             return await self._relay(conn, reader, writer, response)
         finally:
             await response.aclose()
+
+    async def _unreachable(
+        self, conn: h11.Connection, writer: asyncio.StreamWriter, path: bytes, e: httpx.HTTPError
+    ) -> tuple[int, int, bytearray | None]:
+        log.warning("engine unreachable: %s", _short(e))
+        status = 503 if path == b"/health" else 502
+        await self._send_simple(conn, writer, status, "Engine unreachable.", "upstream_unavailable")
+        return status, 0, None
 
     async def _relay(
         self,
@@ -495,6 +550,33 @@ class PodProxy:
 
 def _short(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}"[:300]
+
+
+def _reset_cause(e: httpx.HTTPError) -> BaseException | None:
+    """The ConnectionResetError or BrokenPipeError behind an httpx `ReadError`, else None.
+
+    The chain down to the socket's error: httpx raises `ReadError from` httpcore's
+    `ReadError`; httpcore's anyio backend raised that from anyio's `BrokenResourceError`,
+    and anyio raises that from the transport's OSError. httpcore's connection pool re-raises
+    its error with `raise exc from None` (httpcore 1.0.9, `_async/connection_pool.py`), which
+    drops that one link's `__cause__` but keeps `__context__`; so each step follows
+    `__cause__`, or `__context__` when there is no cause. A reset or broken pipe usually
+    means the engine's socket closed with our request unread, or before it arrived (a
+    keep-alive close racing our reuse). Not always: an engine that aborts a connection
+    (SO_LINGER 0) after reading the request, or resets it partway through the response
+    head, gives the same error, and then the retry runs the request a second time. Nothing
+    else counts: a clean close (`RemoteProtocolError`) may come after the engine read the
+    request, and a timeout is not a `ReadError`."""
+    if not isinstance(e, httpx.ReadError):
+        return None
+    link: BaseException | None = e
+    for _ in range(CAUSE_DEPTH):
+        if link is None:
+            return None
+        link = link.__cause__ or link.__context__
+        if isinstance(link, ConnectionResetError | BrokenPipeError):
+            return link
+    return None
 
 
 # ---------------------------------------------------------------- CLI
