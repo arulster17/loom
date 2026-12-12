@@ -17,13 +17,18 @@ request no.), both counted from 1 in accept and arrival order, to what it does w
 request: `serve` (the default) reads it and answers 200 `{"ok":true}`, keeping the
 connection; `reset_unread` waits, with MSG_PEEK only, until the whole request is in its
 buffer, then closes with SO_LINGER 0 without reading it (a reset); `close_after_read`
-reads the whole request, then closes normally with no answer (a clean close). Every proxy
-here allows one engine connection (`max_upstream_connections=1`), so a second request
-must wait for the first one's connection and reuse it: the reuse is forced, not timed.
+reads the whole request, then closes normally with no answer (a clean close);
+`serve_stream` answers 200 with a chunked event stream; `head_then_reset` answers a
+response head and part of the body, waits for the test's `go`, then resets;
+`read_then_hang` reads the request and never answers. Every proxy here allows one engine
+connection (`max_upstream_connections=1`), so a second request must wait for the first
+one's connection and reuse it: the reuse is forced, not timed.
 """
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import logging
 import socket
 import struct
@@ -38,11 +43,15 @@ import pytest
 from podproxy_testlib import gateway_client, pod_ext, token
 
 from loom_platform import testing_ports
+from loom_podproxy.proxy import CAUSE_DEPTH, _reset_cause
 
 CHAT = "/v1/chat/completions"
 SERVE = "serve"
 RESET_UNREAD = "reset_unread"
 CLOSE_AFTER_READ = "close_after_read"
+SERVE_STREAM = "serve_stream"
+HEAD_THEN_RESET = "head_then_reset"
+READ_THEN_HANG = "read_then_hang"
 RETRY_LINE = "engine reset a connection before any response"
 UNREACHABLE = "engine unreachable"
 OK_BODY = b'{"ok":true}'
@@ -51,6 +60,20 @@ OK_RESPONSE = (
     b"content-type: application/json\r\n"
     b"content-length: %d\r\n"
     b"\r\n%s" % (len(OK_BODY), OK_BODY)
+)
+EVENTS = [b'data: {"n":%d}\n\n' % n for n in range(3)] + [b"data: [DONE]\n\n"]
+STREAM_RESPONSE = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"content-type: text/event-stream\r\n"
+    b"transfer-encoding: chunked\r\n"
+    b"\r\n" + b"".join(b"%x\r\n%s\r\n" % (len(e), e) for e in EVENTS) + b"0\r\n\r\n"
+)
+PARTIAL_BODY = b"0123456789"
+PARTIAL_RESPONSE = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"content-type: application/json\r\n"
+    b"content-length: 100\r\n"
+    b"\r\n" + PARTIAL_BODY
 )
 # struct linger: two ints on Linux and macOS, two unsigned shorts on Windows.
 LINGER_ZERO = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
@@ -94,6 +117,10 @@ class RawEngine:
         self.requests: list[dict[str, Any]] = []
         self.resets: list[dict[str, Any]] = []
         self.errors: list[str] = []
+        # Connections the proxy closed (the stand-in read end of stream on them).
+        self.peer_closed: list[int] = []
+        # `head_then_reset` resets only once this is set (by the test).
+        self.go = threading.Event()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._conns: list[socket.socket] = []
@@ -110,7 +137,8 @@ class RawEngine:
         with self._lock:
             return (
                 f"connections={self.connections} requests={self.requests!r} "
-                f"resets={self.resets!r} errors={self.errors!r}"
+                f"resets={self.resets!r} peer_closed={self.peer_closed!r} "
+                f"errors={self.errors!r}"
             )
 
     def stop(self) -> None:
@@ -177,6 +205,9 @@ class RawEngine:
                         return
                     data = self._recv(conn)
                     if not data:  # the proxy closed the connection, or the test stops
+                        if data == b"":
+                            with self._lock:
+                                self.peer_closed.append(conn_no)
                         return
                     buf += data
                 total, request = parsed
@@ -186,7 +217,14 @@ class RawEngine:
                 if action == CLOSE_AFTER_READ:
                     conn.close()  # a clean close: FIN, nothing unread, no answer
                     return
-                conn.sendall(OK_RESPONSE)
+                if action == HEAD_THEN_RESET:
+                    self._head_then_reset(conn)
+                    return
+                if action == READ_THEN_HANG:
+                    while (data := self._recv(conn)) is not None and data:
+                        pass  # never answer; return once the proxy closes or the test stops
+                    return
+                conn.sendall(STREAM_RESPONSE if action == SERVE_STREAM else OK_RESPONSE)
         except OSError as e:
             if not self._stop.is_set():
                 self._error(f"connection {conn_no} request {req_no}: {e!r}")
@@ -219,6 +257,19 @@ class RawEngine:
                 }
             )
         # Unread data alone makes close() send a reset; linger 0 makes it certain.
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_ZERO)
+        conn.close()
+
+    def _head_then_reset(self, conn: socket.socket) -> None:
+        """A response head and part of its body, then, once the test sets `go`, a reset."""
+        conn.sendall(PARTIAL_RESPONSE)
+        deadline = time.monotonic() + WAIT_S
+        while not self.go.wait(POLL_S):
+            if self._stop.is_set():
+                return
+            if time.monotonic() > deadline:
+                self._error(f"go not set after {WAIT_S}s")
+                return
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_ZERO)
         conn.close()
 
@@ -401,3 +452,179 @@ async def test_normal_requests_keep_one_engine_connection(certs, raw_engine, sta
     assert not [line for line in lines if line.startswith(RETRY_LINE)], why
     assert not [line for line in lines if UNREACHABLE in line], why
     assert engine.errors == [], why
+
+
+async def wait_for(check: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + WAIT_S
+    while not check():
+        assert time.monotonic() < deadline, what
+        await asyncio.sleep(0.01)
+
+
+async def test_reset_on_a_new_connection_is_sent_again(certs, raw_engine, start_proxy, caplog):
+    """No check of whether the connection was reused (that would cost every request): a
+    reset on a never-used connection is the same evidence and gets the same one retry. The
+    retry's connection is closed after use."""
+    caplog.set_level(logging.WARNING, logger="loom_podproxy")
+    engine = raw_engine({(1, 1): RESET_UNREAD})
+    _, port = await start_proxy(engine.port, max_upstream_connections=1)
+    async with gateway_client(certs, port) as http:
+        r = await send(http, certs, "POST", CHAT, chat_body(1))
+    why = state(r, caplog, engine)
+
+    assert r.status_code == 200 and r.content == OK_BODY, why
+    assert [(x["conn"], x["req"]) for x in engine.resets] == [(1, 1)], why
+    assert engine.connections == 2, why
+    assert engine.requests == [read(2, 1, "POST", CHAT, chat_body(1))], why
+    lines = proxy_lines(caplog)
+    assert len([line for line in lines if line.startswith(RETRY_LINE)]) == 1, why
+    assert not [line for line in lines if UNREACHABLE in line], why
+    await wait_for(lambda: 2 in engine.peer_closed, f"retry connection kept open{why}")
+    assert engine.errors == [], why
+
+
+async def test_streamed_request_reset_is_sent_again(certs, raw_engine, start_proxy, caplog):
+    caplog.set_level(logging.WARNING, logger="loom_podproxy")
+    engine = raw_engine({(1, 2): RESET_UNREAD, (2, 1): SERVE_STREAM})
+    _, port = await start_proxy(engine.port, max_upstream_connections=1)
+    body = b'{"messages":[{"role":"user","content":"hi"}],"stream":true}'
+    headers = {"X-Loom-Pod-Token": token(certs), "Content-Type": "application/json"}
+    async with gateway_client(certs, port) as http:
+        first = await send(http, certs, "POST", CHAT, chat_body(1))
+        async with http.stream(
+            "POST", CHAT, content=body, headers=headers, extensions=pod_ext()
+        ) as second:
+            streamed = b"".join([chunk async for chunk in second.aiter_raw()])
+    why = (
+        f"\nstatus={second.status_code} streamed={streamed!r}"
+        f"\nproxy warnings={proxy_lines(caplog)!r}\nengine: {engine.record()}"
+    )
+
+    assert first.status_code == 200 and first.content == OK_BODY, why
+    assert second.status_code == 200, why
+    assert second.headers.get("content-type") == "text/event-stream", why
+    assert streamed == b"".join(EVENTS), why
+    assert [(x["conn"], x["req"]) for x in engine.resets] == [(1, 2)], why
+    assert engine.connections == 2, why
+    assert engine.requests == [
+        read(1, 1, "POST", CHAT, chat_body(1)),
+        read(2, 1, "POST", CHAT, body),
+    ], why
+    lines = proxy_lines(caplog)
+    assert len([line for line in lines if line.startswith(RETRY_LINE)]) == 1, why
+    assert not [line for line in lines if UNREACHABLE in line], why
+    await wait_for(lambda: 2 in engine.peer_closed, f"retry connection kept open{why}")
+    assert engine.errors == [], why
+
+
+async def test_reset_after_the_response_head_is_not_sent_again(
+    certs, raw_engine, start_proxy, caplog
+):
+    """Once the engine's response head has arrived, the head has gone to the client and the
+    engine has read the request: a reset then drops the client, never a second send."""
+    caplog.set_level(logging.WARNING, logger="loom_podproxy")
+    engine = raw_engine({(1, 1): HEAD_THEN_RESET})
+    _, port = await start_proxy(engine.port, max_upstream_connections=1)
+    headers = {"X-Loom-Pod-Token": token(certs), "Content-Type": "application/json"}
+    async with (
+        gateway_client(certs, port) as http,
+        http.stream("POST", CHAT, content=chat_body(1), headers=headers, extensions=pod_ext()) as r,
+    ):
+        status = r.status_code
+        engine.go.set()  # the head reached the client: now the engine resets
+        with pytest.raises(httpx.TransportError):
+            await r.aread()
+    why = f"\nstatus={status}\nproxy warnings={proxy_lines(caplog)!r}\nengine: {engine.record()}"
+
+    assert status == 200, why
+    assert engine.connections == 1, why
+    assert engine.requests == [read(1, 1, "POST", CHAT, chat_body(1))], why
+    lines = proxy_lines(caplog)
+    assert [line for line in lines if line.startswith("engine lost mid-response")] == [
+        "engine lost mid-response: ReadError: "
+    ], why
+    assert not [line for line in lines if line.startswith(RETRY_LINE)], why
+    assert not [line for line in lines if UNREACHABLE in line], why
+    assert engine.errors == [], why
+
+
+async def test_read_timeout_is_not_sent_again(certs, raw_engine, start_proxy, caplog):
+    caplog.set_level(logging.WARNING, logger="loom_podproxy")
+    engine = raw_engine({(1, 1): READ_THEN_HANG})
+    _, port = await start_proxy(
+        engine.port, max_upstream_connections=1, upstream_read_timeout_s=0.5
+    )
+    async with gateway_client(certs, port) as http:
+        r = await send(http, certs, "POST", CHAT, chat_body(1))
+    why = state(r, caplog, engine)
+
+    assert r.status_code == 502, why
+    assert r.json()["error"]["code"] == "upstream_unavailable", why
+    assert engine.connections == 1, why
+    assert engine.requests == [read(1, 1, "POST", CHAT, chat_body(1))], why
+    lines = proxy_lines(caplog)
+    assert [line for line in lines if UNREACHABLE in line] == [
+        "engine unreachable: ReadTimeout: "
+    ], why
+    assert not [line for line in lines if line.startswith(RETRY_LINE)], why
+    assert engine.errors == [], why
+
+
+def chain(*links: BaseException) -> BaseException:
+    """links[0] raised from links[1], raised from links[2], ..."""
+    for top, below in itertools.pairwise(links):
+        top.__cause__ = below
+    return links[0]
+
+
+def pool_chain(reset: BaseException) -> httpx.HTTPError:
+    """The chain httpx and httpcore build for a reset on a read, with the link httpcore's
+    pool cuts (`raise exc from None`: no `__cause__`, the `__context__` kept)."""
+    import anyio
+    import httpcore
+
+    core = httpcore.ReadError("")
+    broken = chain(anyio.BrokenResourceError(), reset)
+    core.__context__ = broken
+    core.__suppress_context__ = True
+    top = httpx.ReadError("")
+    top.__cause__ = core
+    return top
+
+
+@pytest.mark.parametrize("cls", [ConnectionResetError, BrokenPipeError])
+def test_reset_cause_finds_a_reset_or_broken_pipe(cls):
+    reset = cls(104, "Connection reset by peer")
+    assert _reset_cause(pool_chain(reset)) is reset
+    assert _reset_cause(chain(httpx.ReadError(""), reset)) is reset
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        pytest.param(lambda: httpx.ReadError(""), id="read-error-no-cause"),
+        pytest.param(lambda: pool_chain(OSError(5, "I/O error")), id="read-error-other-oserror"),
+        pytest.param(lambda: pool_chain(ConnectionAbortedError(103, "aborted")), id="aborted"),
+        pytest.param(
+            lambda: chain(httpx.RemoteProtocolError("x"), ConnectionResetError()),
+            id="remote-protocol-error",
+        ),
+        pytest.param(
+            lambda: chain(httpx.ReadTimeout("x"), ConnectionResetError()), id="read-timeout"
+        ),
+        pytest.param(
+            lambda: chain(httpx.ConnectError("x"), ConnectionResetError()), id="connect-error"
+        ),
+        pytest.param(lambda: chain(httpx.WriteError("x"), BrokenPipeError()), id="write-error"),
+    ],
+)
+def test_reset_cause_ignores_everything_else(err):
+    assert _reset_cause(err()) is None
+
+
+def test_reset_cause_stops_after_its_depth():
+    links: list[BaseException] = [httpx.ReadError("")]
+    links += [OSError(5, "I/O error") for _ in range(CAUSE_DEPTH)]
+    links.append(ConnectionResetError())
+    assert _reset_cause(chain(*links)) is None
+    assert _reset_cause(chain(*links[:1], *links[2:])) is links[-1]

@@ -788,9 +788,19 @@ rule needed on the same data (the tests check it on 1,536 combinations of raw fa
 the loop over every sequence of up to three attempts, against a frozen copy of the old
 rule). A late start of the direct generator is recorded, not invalid: its window is taken
 from its own start. The
-pod proxy's upstream pool keeps idle connections httpx's default 5 s, as vLLM's uvicorn
-does, so an occasional 502 can hit either path (a known race, unchanged: §9 Q10 does not
-change the pinned pod proxy bundle).
+pod proxy's upstream pool keeps idle connections httpx's default 5 s (vLLM's own
+keep-alive is also 5 s by its documentation, not read on a pod), so the engine can close a
+connection just as the pod proxy reuses it. Since the fix for the owner's answer to
+question 8 of the direct-path decision, which changes the pinned pod proxy bundle
+(`config/serving-artifacts.lock`), when a request to the engine fails before any response
+with a TCP reset or a broken pipe (httpx's `ReadError`), the pod proxy sends it once more
+on a new connection, once only; `test_podproxy_engine_reset.py` reproduces that case with
+a stand-in engine that resets a reused connection with the request unread. Every other
+failure before the response (a clean close without a response, a refused connection, a
+timeout, or the second attempt failing) still answers 502 (503 on `/health`). What caused
+the three 502s of the probe of 2026-12-11 (pod ta27y2xbmrnjqn, release 2bf3a65) is not
+measured: the fix covers the reproduced case only, so an occasional 502 from another cause
+can still hit either path.
 
 The gateway path's generator runs in the `acceptance` container against
 `http://gateway:8080/v1`, so the Caddy hop (m3-d measures it) stays out of the gated
