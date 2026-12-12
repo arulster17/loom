@@ -29,7 +29,7 @@ import json
 import logging
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -118,9 +118,17 @@ from loom_bench.quality.suite import Suite, SuiteTask
 from loom_bench.quality.tasks import build_task
 from loom_bench.quality.tasks.base import ItemResult
 from loom_bench.records import LoadMode, Market
+from loom_bench.refused_pods import (
+    ACK_EVENT,
+    HELD_EVENTS,
+    refused_before_engine,
+    refused_pod_refusals,
+    write_record,
+)
 from loom_bench.registry import REPO_ROOT, ModelSpec, Registry, read_yaml
 from loom_bench.report.analyze import costs_at, default_price_resolver
 from loom_bench.report.compare import Comparison, compare
+from loom_bench.run_record import write_run_record
 from loom_bench.slo import bisect_next_load, find_goodput, slo_met
 from loom_bench.store import repo
 from loom_bench.store.db import session_scope
@@ -164,6 +172,9 @@ class RunnerContext:
     budget: BudgetConfig
     repo_dir: Path = REPO_ROOT
     provider: Provider | None = None  # default: make_provider(experiment.provider)
+    # Pods refused before their engine started in the last RunPod run, named by the
+    # operator after the owner was told (`--after-refused-pod`; `refused_pod_refusals`).
+    after_refused_pods: frozenset[str] = frozenset()
 
 
 class PlanRefused(Exception):
@@ -242,8 +253,10 @@ def plan_experiment(
     cells = expand(exp, ctx.registry)
     with session_scope(ctx.db_url) as s:
         prior = billable_spend(s, exclude=exclude)
+        refused = refused_pod_refusals(s, exp, ctx.after_refused_pods, exclude=exclude)
     caps = caps_for(exp.budget.max_spend, ctx.budget, prior)
     plan = build_plan(exp, cells, prices=ctx.prices, caps=caps)
+    plan.refusals.extend(refused)
     quality = exp.quality
     if quality is not None and quality.baseline is not None:
         suite = quality.load()
@@ -433,6 +446,23 @@ class _Executor:
         with (self.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
             f.write(canonical_json(entry) + "\n")
 
+    def _provider_events(self) -> None:
+        """Write the events a provider recorded about its hosts (`take_events`, optional:
+        the runpod provider's create and terminate answers and refused placements). A
+        pod refused before its engine started (`pod_refused`), and a create whose pod is
+        not known (`pod_create_unknown`, $0), also go into the bench's spend
+        (`BudgetGuard.add_refused`), where max_spend, the overall cap and the next `bench
+        plan` read them."""
+        take = getattr(self.provider, "take_events", None)
+        if take is None:
+            return
+        for entry in take():
+            data = dict(entry)
+            kind = str(data.pop("kind"))
+            self.event(kind, **data)
+            if kind in HELD_EVENTS:
+                self.guard.add_refused(data, at=_now())
+
     # --- hosts -----------------------------------------------------------------
 
     async def _provision(self, cell: Cell) -> Host:
@@ -442,7 +472,10 @@ class _Executor:
             what=f"provisioning {cell.host_key}",
         )
         # Not cancellable: a half-created host must come back so it can be torn down.
-        host = await self.provider.provision(_host_request(self.exp, cell, self.experiment_id))
+        try:
+            host = await self.provider.provision(_host_request(self.exp, cell, self.experiment_id))
+        finally:
+            self._provider_events()
         self.live[host.host_id] = host
         self.guard.add_host(host)
         if host.provider in RESOURCE_TYPES:  # local endpoints are not ours to reap
@@ -473,6 +506,7 @@ class _Executor:
         finally:
             self.guard.remove_host(host, at=_now())
             self.live.pop(host.host_id, None)
+            self._provider_events()
         if host.host_id in self.recorded:
             with session_scope(self.ctx.db_url) as s:
                 repo.mark_terminated(
@@ -1215,6 +1249,7 @@ def _finish(
 
 async def run_experiment(exp: Experiment, ctx: RunnerContext) -> Outcome:
     """Run `exp` end to end. Raises PlanRefused before anything is provisioned."""
+    started_at = _now()
     git = git_info(ctx.repo_dir)
     with session_scope(ctx.db_url) as s:
         row = repo.create_experiment(
@@ -1227,11 +1262,22 @@ async def run_experiment(exp: Experiment, ctx: RunnerContext) -> Outcome:
         experiment_id = row.id
     cells, plan = plan_experiment(exp, ctx, exclude=experiment_id)
     if not plan.ok:
-        _finish(
-            ctx,
-            experiment_id,
-            ExperimentStatus.ABORTED,
-            "refused by planner: " + "; ".join(plan.refusals),
+        reason = "refused by planner: " + "; ".join(plan.refusals)
+        spent = _finish(ctx, experiment_id, ExperimentStatus.ABORTED, reason)
+        # The run's own record even so (no pod, no spend): M4's driver matches the start
+        # its check allowed to it (loom_bench.run_record).
+        run_dir = ctx.out_dir / str(experiment_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _write_run_records(
+            run_dir,
+            exp,
+            experiment_id=experiment_id,
+            git=git,
+            status=ExperimentStatus.ABORTED,
+            reason=reason,
+            spent=spent,
+            events=[],
+            started_at=started_at,
         )
         raise PlanRefused(plan, experiment_id)
     workloads = [(w, w.resolve()) for w in exp.workloads]
@@ -1250,6 +1296,53 @@ async def run_experiment(exp: Experiment, ctx: RunnerContext) -> Outcome:
         workloads=workloads,
         repetitions=range(exp.repetitions),
         stored_baseline=stored,
+        started_at=started_at,
+    )
+
+
+def _write_run_records(
+    run_dir: Path,
+    exp: Experiment,
+    *,
+    experiment_id: uuid.UUID,
+    git: GitInfo,
+    status: ExperimentStatus,
+    reason: str | None,
+    spent: int,
+    events: Sequence[Mapping[str, Any]],
+    started_at: datetime,
+) -> None:
+    """The run's records for M4's driver: `refused-before-engine.json` when its pods were
+    all refused before any engine started (not one of the FP8 smoke's two runs), and
+    every run's own `run-record.json` (its commit, times and pass rule facts,
+    `--fp8-smoke-record`; loom_bench.run_record)."""
+    ended_at = _now()
+    refused = refused_before_engine(events)
+    if refused is not None:
+        write_record(
+            run_dir,
+            experiment_id=experiment_id,
+            experiment=exp.name,
+            git_sha=git.sha,
+            status=status.value,
+            reason=reason,
+            spent_micros=spent,
+            refused=refused,
+            started_at=started_at,
+            ended_at=ended_at,
+        )
+    write_run_record(
+        run_dir,
+        experiment_id=experiment_id,
+        experiment=exp.name,
+        git_sha=git.sha,
+        git_dirty=git.dirty,
+        status=status.value,
+        reason=reason,
+        spent_micros=spent,
+        events=events,
+        started_at=started_at,
+        ended_at=ended_at,
     )
 
 
@@ -1264,14 +1357,28 @@ async def _execute(
     workloads: Sequence[tuple[WorkloadEntry, WorkloadProfile]],
     repetitions: Sequence[int],
     stored_baseline: _Baseline | None = None,
+    started_at: datetime | None = None,
 ) -> Outcome:
+    started_at = started_at or _now()
     run_dir = ctx.out_dir / str(experiment_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "spec.json").write_text(json.dumps(exp.model_dump(mode="json"), indent=2))
     try:
         provider = ctx.provider or make_provider(exp.provider, prices=ctx.prices, work_dir=run_dir)
     except Exception as e:
-        _finish(ctx, experiment_id, ExperimentStatus.FAILED, f"provider setup: {e}")
+        setup_reason = f"provider setup: {e}"
+        spent = _finish(ctx, experiment_id, ExperimentStatus.FAILED, setup_reason)
+        _write_run_records(
+            run_dir,
+            exp,
+            experiment_id=experiment_id,
+            git=git,
+            status=ExperimentStatus.FAILED,
+            reason=setup_reason,
+            spent=spent,
+            events=[],
+            started_at=started_at,
+        )
         raise
     with session_scope(ctx.db_url) as s:
         repo.update_experiment_status(s, experiment_id, ExperimentStatus.RUNNING)
@@ -1298,6 +1405,8 @@ async def _execute(
     )
     status, reason, code = ExperimentStatus.COMPLETED, None, EXIT_OK
     interrupted: BaseException | None = None
+    if ctx.after_refused_pods:  # the operator's word that the owner was told (refused_pods)
+        ex.event(ACK_EVENT, pods=sorted(ctx.after_refused_pods))
     guard.start()
     try:
         await ex.run(cells)
@@ -1323,6 +1432,17 @@ async def _execute(
     if status is ExperimentStatus.COMPLETED:
         status, reason, code = judge_runs(ex.run_statuses, ex.eval_statuses, ex.divergence_failures)
     spent = _finish(ctx, experiment_id, status, reason)
+    _write_run_records(
+        run_dir,
+        exp,
+        experiment_id=experiment_id,
+        git=git,
+        status=status,
+        reason=reason,
+        spent=spent,
+        events=ex.events,
+        started_at=started_at,
+    )
     if interrupted is not None:
         raise interrupted
     (run_dir / "goodput.json").write_text(
@@ -1744,8 +1864,10 @@ async def reproduce(
     exp_one = exp.model_copy(update={"workloads": [entry_one], "repetitions": 1, "quality": None})
     with session_scope(ctx.db_url) as s:
         prior = billable_spend(s)
+        refused = refused_pod_refusals(s, exp, ctx.after_refused_pods)
     caps = caps_for(exp.budget.max_spend, ctx.budget, prior)
     plan = build_plan(exp_one, [cell], prices=ctx.prices, caps=caps)
+    plan.refusals.extend(refused)
     if not plan.ok:
         raise PlanRefused(plan)
     with session_scope(ctx.db_url) as s:

@@ -22,7 +22,15 @@ from pathlib import Path, PurePath
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from loom_bench import __version__
 from loom_bench.records import LoadMode, Market
@@ -211,6 +219,13 @@ class PriceBasis(_Section):
     provider's API reported for the host when it was created (RunPod `cost`; `costPerHr`
     in REST v1). Never
     includes the budget guard's spot safety multiplier.
+
+    `create_answer` (RunPod REST v2 only): the keys of the create answer the price was
+    read from that closing the v2 migration needs (docs/runpod-v2-migration-spec.md §9
+    step 7: `id`, `status`, `cost`, `gpu`, `cloud`, `dataCenterId`, `mounts`), each value
+    exactly as RunPod sent it; a key the answer left out is absent. Left out of the record
+    when None, so records without it (every record written before it, and every other
+    provider's) keep their exact shape and digest.
     """
 
     market: Market
@@ -221,6 +236,14 @@ class PriceBasis(_Section):
     # machine's location (a country), not its datacenter.
     availability_zone: str | None = None
     storage_gb: int = Field(default=0, ge=0)  # block storage included in the price
+    create_answer: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_absent_answer(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out: dict[str, Any] = handler(self)
+        if out.get("create_answer") is None:
+            out.pop("create_answer", None)
+        return out
 
 
 class HostInfo(_Section):

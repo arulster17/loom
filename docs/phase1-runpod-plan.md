@@ -43,8 +43,9 @@ RunPod only).
   disk, as the bench does today. A network volume is the later option for faster warm
   starts and is measured before it is used.
 - **Five milestones**, the first three free: local platform on the mock backend, the pool
-  manager against a fake RunPod, the AWS control plane, a paid serving smoke (cap $35
-  since 2026-12-01, was $20), and go-live in the chosen mode (cap $35 for the acceptance
+  manager against a fake RunPod, the AWS control plane, a paid serving smoke (cap $52.50
+  since 2026-12-11, the user's answer of that day; $35 from 2026-12-01, $20 before), and
+  go-live in the chosen mode (cap $35 for the acceptance
   window).
 
 ## 2. What changes from the brief
@@ -216,7 +217,8 @@ a broken pod is replaced, not repaired.
   pod starts with a lease 60 minutes ahead (`LOOM_LEASE_EPOCH` in its env); the manager
   renews it over SSH every 5 minutes. A pod whose lease has passed terminates itself
   with the pod-scoped key RunPod injects (the bench's watchdog code). So a dead control
-  plane costs at most one hour of GPU time per pod: $1.10 for the 8B, $8.02 for the 70B.
+  plane costs at most one hour of GPU time per pod: $1.10 for the 8B, $8.02 for the 70B
+  (the 2026-10 accrual; $8.80 at the 2026-12-11 price, §11).
 - **Reaper.** The scheduled RunPod reaper Lambda gets a serving rule: terminate a pod
   named `loom-serve-<model>-<created epoch>-<6 hex>` with `LOOM_MANAGED=true` when the
   manager has not written its lease record (`s3://<bucket>/serving/leases/<pod id>`) for
@@ -362,6 +364,13 @@ real runs (1x L40S in 7a8237d0, 80 GB disk; 2x H100 SXM in 9f0853d7, 260 GB disk
 The 70B pod only needs about 120 GB of disk for the FP8 checkpoint (to $5,837 a month):
 the disk is not where the money is.
 
+The table above is the accrual measured in 2026-10 (9f0853d7, at the 2x H100 SXM's then
+list price of $7.98/h). RunPod's API gave $8.78/h for that pod on 2026-12-11
+(`bench/prices.yaml`). At that price the 70B costs $8.82/h with 260 GB of disk
+(8.78 + 0.0356; $6,435.40 a month) or $8.80/h with 120 GB (8.78 + 0.0164; $6,421.40 a
+month). The other 70B figures in this section (break-even, modes, warm-ups) are at the
+2026-10 rate and are not recomputed here; the milestone rows below give both.
+
 **When it pays for itself.** Prices are cost-plus 20% on the cost at SLO assuming the
 replica is busy every second. At those prices:
 
@@ -397,8 +406,8 @@ its GPU to someone else in the meantime.
 
 | Step | Estimate | Proposed cap |
 |---|---|---|
-| M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 | $35 (was $20; the user raised it on 2026-12-01, $5 of it for the CA rollover check C19 on both models and the rest retry headroom; worst case $23.22 with the FP8 smoke; [phase1-m4-spec.md](phase1-m4-spec.md) §6) |
-| M5 acceptance window: both models up ~3 h | $27.35 | $35 |
+| M4 serving smoke: 8B pod ~1.5 h, then 70B FP8 pod ~1.5 h | $1.65 + $12.02 = $13.67 (2026-10 rate); $1.65 + $13.20 = $14.85 at the 2026-12-11 price (70B 1.5 h at $8.80/h) | $52.50 since 2026-12-11 (the user's answer of that day: one number for the driver's cap and M4's total; [phase1-m4-spec.md](phase1-m4-spec.md) §6, §9 answer 23); before it $35 (was $20; the user raised it on 2026-12-01, $5 of it for the CA rollover check C19 on both models and the rest retry headroom; worst case $23.22 with the FP8 smoke) |
+| M5 acceptance window: both models up ~3 h | $27.35 (2026-10 rate); about $29.69 at the 2026-12-11 price (3 h x ($1.1010 + $8.7964)/h; 8B $1.09 + 80 GB disk, 70B $8.78 + 120 GB disk), still under $35 | $35 |
 | After M5 | the chosen mode, plus ~$69 a month for AWS (M3 spec §14) | the serving cap in `config/serving.yaml` |
 
 ## 12. Reused from the bench RunPod provider
@@ -440,14 +449,14 @@ M4 → M5, with M4 run on the AWS box; the home variant is not built.
 | M1 | Platform locally on the mock: gateway, billing worker, web app, Postgres, Redis, mock backend behind a local mTLS pod proxy, all in `docker compose up` | No | Sign up, free $5, create key, chat in the playground, call with the OpenAI Python SDK, see usage and balance drop [deliverable 1]; mock backend [deliverable 2]; unit tests for pricing, ledger, rate limiter, key hashing, reserve/settle; integration test request to usage to ledger including an aborted stream; cross-tenant tests; load test reporting TTFT and tokens/s [deliverable 4]; SDK unchanged, revoked key fails within 5 s, documented worst-case overshoot under concurrent load, gateway p50 overhead < 10 ms [acceptance] |
 | M2 | Pool manager offline: lifecycle, health checks, lease watchdog, reaper serving rule, spend guard, routing, retry and 503 rules | No | Against `FakeRunpod` and `FakePodExec`: create, bootstrap, ready, drain, replace; lease expiry terminates; reaper ignores bench pods and the other project's; pod killed mid-stream bills exactly the streamed tokens; retry happens only before the first byte; no replica gives 503 with `Retry-After` |
 | M3 | AWS control plane: Terraform (`infra/aws/platform`: VPC, EC2, RDS, Secrets Manager, IAM, alarms), Compose deploy, domain and TLS, Stripe test webhooks; backend still the mock | ~$69/month from apply (spec §14) | M1's flow on the public URL; Stripe test checkout posts a ledger credit idempotently; revoked key within 5 s and p50 overhead < 10 ms re-measured on the deployed box [acceptance] |
-| M4 | Serving smoke on RunPod: one 8B pod, then one 70B FP8 pod, through the real gateway | Cap $35 (2026-12-01: $20 + $5 for C19 + retry headroom; plan about $25) | mTLS path works and refuses a request without our client certificate and from another IP; usage equals the engine's tokens exactly, including a client abort and a pod terminated mid-stream [acceptance]; cold start, gateway-to-pod RTT and GPU metrics recorded; load test through the gateway at the Lab's goodput reports TTFT and tokens/s within the Lab's intervals plus the RTT [deliverable 4]; engine log holds no prompt text; teardown verified |
+| M4 | Serving smoke on RunPod: one 8B pod, then one 70B FP8 pod, through the real gateway | Cap $52.50 since 2026-12-11 (the user's answer of that day; M4 spec §9 answer 23); before it $35 (2026-12-01: $20 + $5 for C19 + retry headroom; plan about $25) | mTLS path works and refuses a request without our client certificate and from another IP; usage equals the engine's tokens exactly, including a client abort and a pod terminated mid-stream [acceptance]; cold start, gateway-to-pod RTT and GPU metrics recorded; load test through the gateway at the Lab's goodput reports TTFT and tokens/s within the Lab's intervals plus the RTT [deliverable 4]; engine log holds no prompt text; teardown verified |
 | M5 | Go-live in the chosen mode (invite-only preview unless decided otherwise); zero-downtime pod CA rollover (M4-1 option B, `loom-poolmgr reload-pki`; user, 2026-12-06; [issue #80](https://github.com/arulster17/loom/issues/80)) | Cap $35 for the window, then the mode's cost | Both models live, Stripe test mode [deliverable 3]; dashboards show cost per 1M served next to the Lab prediction; the M4 checks pass again on both models, and the pod CA rollover (C19) with no failed request; a written acceptance note like `phase0-acceptance.md` |
 
 **M4 spec (draft, 2026-12-01; the user's answers to its §9 applied the same day):**
 [phase1-m4-spec.md](phase1-m4-spec.md): prerequisites, serving modes (the box rests in the
 mock mode after M4), run sequence and stop rules, acceptance items C0-C19, the load test
-against the Lab's rows, cost under the $35 cap (worst case $23.22, the FP8 smoke
-included), the driver `loom-m4-acceptance` (not built), and the user's answers to its
+against the Lab's rows, cost under the cap ($35 then, worst case $23.22, the FP8 smoke
+included; $52.50 since 2026-12-11, its §6), the driver `loom-m4-acceptance` (not built), and the user's answers to its
 questions.
 
 **M2 status (2026-11-16; merged into `main` the same day, PR #8):** built on branch `phase1-m2-pool` to

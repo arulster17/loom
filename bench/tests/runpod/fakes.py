@@ -56,7 +56,14 @@ class FakeRunpod(runpod_fake.FakeRunpod):
 # hang), so `run_detached` times out, reads its stdout and stderr so far, and kills it.
 PodResult = tuple[int | None, str, str]
 Handler = Callable[[SshTarget, str], PodResult | Awaitable[PodResult]]
-TEMPLATES = ("pod_start", "start_engine", "stop_engine", "run_job", "collect_profile")
+TEMPLATES = (
+    "pod_start",
+    "start_engine",
+    "stop_engine",
+    "run_job",
+    "collect_profile",
+    "read_placement",
+)
 _REQUIRES = {
     " ".join(sorted(required_vars(name, template_dir="runpod_scripts"))): name for name in TEMPLATES
 }
@@ -116,6 +123,12 @@ def engine_stdout(*, gpus: int = 1, isolation: bool = True) -> str:
     return "\n".join(lines) + "\n"
 
 
+def placement_stdout(data_center: str | None) -> str:
+    """What read_placement prints in a pod whose RUNPOD_DC_ID is `data_center` (None: unset)."""
+    line = f"loom-sys data_center {data_center}\n" if data_center else ""
+    return line + "loom-placement-done\n"
+
+
 def ok(stdout: str = "") -> PodResult:
     return 0, stdout, ""
 
@@ -128,6 +141,8 @@ def _default(target: SshTarget, script: str) -> PodResult:
         return ok("loom-stopped\n")
     if name == "run_job":
         return ok("loom-sys job_isolation ok\nloom-job-done\n")
+    if name == "read_placement":
+        return ok(placement_stdout(None))
     raise AssertionError(f"unexpected script {name}")
 
 

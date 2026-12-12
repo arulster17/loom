@@ -78,6 +78,13 @@ slo:
   ttft_ms: {p95: 1000}
   tpot_ms: {p95: 50}
   max_error_rate: 0.01
+# REFUSED by `bench plan` since 2026-12-11. At the listed $8.78/h (it was $7.98/h) the
+# worst case to the 110 min TTL is $16.16, over the $14.70 cap. A shorter TTL cannot fix
+# it: at 100 min the worst case is $14.69, but the planned pod time, 95.6 min, is then
+# over 0.9 of the TTL. The user's answer of 2026-12-11, "Shorter time limits
+# (Recommended)", keeps this spec and its cap as they are: it must be re-planned before
+# any run (bench/tests/runner/test_h100_70b.py). That the re-plan needs the owner's yes
+# is the operator's reading, not the words of the option the user chose.
 budget:
   max_spend: "$14.70"
   ttl_minutes: 110
