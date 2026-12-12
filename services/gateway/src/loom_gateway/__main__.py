@@ -3,6 +3,7 @@ LOOM_GATEWAY_METRICS_PORT (9100), uvloop + httptools."""
 
 from __future__ import annotations
 
+import gc
 import logging
 import socket
 
@@ -21,6 +22,29 @@ from loom_platform.settings import enforce_environment, redis_policy_problems
 FINAL_CLOSE_S = 2
 
 log = logging.getLogger("loom_gateway")
+
+
+def freeze_startup_heap() -> int:
+    """Collect once, then move every object the collector tracks into the permanent
+    generation (`gc.freeze`); returns how many were frozen.
+
+    Why: the gateway's heap after its imports and `create_app` (modules, FastAPI, pydantic
+    and the registry) lives for the whole process, yet every generation-2 collection
+    walked all of it. In the CI profile of C10's load (scripts/gw_profile, Neoverse N2)
+    those collections held the event loop for 46-83 ms each, every stream waiting. Frozen,
+    a full collection walks only what was made after the freeze.
+
+    Nothing frozen is garbage: the collection first frees every unreachable cycle. What
+    the freeze holds is the heap alive at that moment (the process's imports, settings,
+    app and metrics, which live as long as the process), so an object that is alive here,
+    sits in a reference cycle and is dropped later is never freed (one that is freed by
+    its reference count still is). Everything made after the freeze (connections, pools,
+    TLS contexts, requests) is collected as before. The thresholds stay Python's (700,
+    10, 10): a higher first threshold makes each young collection walk more objects, a
+    longer pause per collection."""
+    gc.collect()
+    gc.freeze()
+    return gc.get_freeze_count()
 
 
 class _GateFailedBeforeBind(Exception):
@@ -44,6 +68,18 @@ class GatewayServer(uvicorn.Server):
         super().__init__(config)
         self.gateway = gateway
         self.grace_s = grace_s
+
+    async def serve(self, sockets: list[socket.socket] | None = None) -> None:
+        # Before the app's startup: what the startup makes (Redis and Postgres pools, the
+        # upstream client and its TLS context, which a reload replaces) stays collectable.
+        # Never undone: `gc.unfreeze()` would also unfreeze what others froze in the same
+        # process (CPython's own frozen objects; in tests, loom_platform.testing_gcfreeze).
+        frozen = freeze_startup_heap()
+        log.info(
+            "froze the start-up heap for the garbage collector",
+            extra={"fields": {"frozen_objects": frozen}},
+        )
+        await super().serve(sockets)
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         # uvicorn's startup runs the app's lifespan startup, then binds (exit 3 when the
