@@ -706,20 +706,44 @@ still shows nothing was lost):
   switches during the collection (null where the kernel does not give them). A voluntary
   switch is the thread blocking or waiting (for the GIL, for example); an involuntary one
   is the kernel taking the CPU away from it.
-- Reading them together. `gc_thread_cpu_ms` close to `gc_wall_ms`: the time was the
-  collection's own work. Far below it, the thread was off the CPU for the difference
-  (`gc_wall_ms` - `gc_thread_cpu_ms`), for one of two causes:
-  - Another gateway thread held the GIL: the gap is covered by `gc_process_cpu_ms` -
-    `gc_thread_cpu_ms` (the process kept a CPU busy), with voluntary switches. The
-    gateway has other Python threads: the `/metrics` server's threads, the
-    `asyncio.to_thread` workers of the settle spool and the loop's default executor
-    (DNS lookups). On CPython 3.12 a waiting thread asks for the GIL after 5 ms; the
-    collection's own C code does not hand it over, but the finalizers and weakref
-    callbacks it runs and the hook's own Python code can.
-  - The host did not run the process: the gap is not covered by the process's CPU time,
-    with involuntary switches.
-  Anything between (part covered, both kinds of switch) is recorded as it reads, not
-  forced into one cause.
+- Reading them together. The box is a virtual machine, and two kinds of lost time can
+  hide in these fields without any context switch: steal (the hypervisor runs something
+  else on the box's vCPU) and interrupt work (hard and soft interrupts, such as network
+  receive under C10's load, run on whatever thread the CPU was running). Whether the
+  kernel counts either as the thread's CPU time depends on how it was built:
+  `CONFIG_PARAVIRT_TIME_ACCOUNTING` with a steal clock from the hypervisor takes steal
+  out of a thread's CPU time, and `CONFIG_IRQ_TIME_ACCOUNTING` takes interrupt time out;
+  without them, both count as the collecting thread's CPU. Neither has been checked on the
+  box (Amazon Linux 2023, arm64). So:
+  - `gc_thread_cpu_ms` close to `gc_wall_ms` reads as the collection's own work only if
+    there was no steal and no interrupt time on that CPU during it. Without the checks
+    below, record it as "collection work, or steal or interrupt time counted as the
+    thread's CPU; not known which".
+  - Far below it, the thread was off the CPU for the difference (`gc_wall_ms` -
+    `gc_thread_cpu_ms`):
+    - Covered by `gc_process_cpu_ms` - `gc_thread_cpu_ms` (the process kept a CPU busy),
+      with voluntary switches: another gateway thread held the GIL. The gateway has other
+      Python threads: the `/metrics` server's threads, the `asyncio.to_thread` workers of
+      the settle spool and the loop's default executor (DNS lookups). On CPython 3.12 a
+      waiting thread asks for the GIL after 5 ms; the collection's own C code does not
+      hand it over, but the finalizers and weakref callbacks it runs and the hook's own
+      Python code can.
+    - Not covered by the process's CPU time, with involuntary switches: the kernel ran
+      something else on that CPU (the host did not run the process).
+    - Not covered, with 0 voluntary and 0 involuntary switches: the pattern of steal or
+      interrupt time that the kernel took out of the thread's CPU time. The line alone
+      cannot tell the two apart, or prove either.
+  - Anything between (part covered, both kinds of switch) is recorded as it reads, not
+    forced into one cause.
+  - The line alone cannot rule steal or interrupt time out. The box's CloudWatch agent
+    collects no CPU metrics (`deploy/cloudwatch-agent.json`), so they cannot be read after
+    the fact. To know them, read with a Run Command, before and after the rehearsal: the
+    `cpu` line of `/proc/stat` (its `irq`, `softirq` and `steal` columns, totals over the
+    whole rehearsal and all CPUs, not per collection); and once, whether the kernel
+    accounts them apart (`grep -E 'CONFIG_(PARAVIRT_TIME|IRQ_TIME)_ACCOUNTING'
+    /boot/config-$(uname -r)`, and `dmesg | grep -i 'stolen time'` for a steal clock).
+    With no steal clock, `/proc/stat`'s steal reads 0 whatever happened, so a 0 there
+    proves nothing. If these were not read, record steal and interrupt time as not known.
 - `gc_main_thread`: whether the collection ran on the event loop's thread.
 - `gc_count_start`: the collector's three counters at the start (`gc.get_count()`);
   `gc_collected`, `gc_uncollectable`: what the collector says it freed and could not.

@@ -39,13 +39,16 @@ and involuntary context switches over it; Linux `RUSAGE_THREAD`, null elsewhere)
 the rest are counted in the window line's `gc_gen2_dropped`. On CPython 3.12 (the
 gateway image, `python:3.12-slim`) generation 2 is the oldest generation: a generation-2
 collection is a full collection of every object not frozen. Cost, measured on this
-change's machine (an x86 PC, Windows, CPython 3.12.15; 100,000 callback pairs called
-directly, median of 7, no real collection): 1.30 µs more per generation-2 collection
-(1.674 µs against 0.370 µs for the hook without the recorder); 0.018 µs more per
-generation-0 or -1 collection (and 200,000 `gc.collect(0)`: 0.769 µs against 0.727 µs a
-call); building and formatting one `gc gen2` line, outside the collection, 6.9 µs.
-Windows has no `RUSAGE_THREAD`, so the two `getrusage` calls are not in that figure; not
-measured on Linux or on the box. Against pauses of 41 to 56 ms it is about 0.003%.
+change's machine (an x86 PC, Windows, CPython 3.12.15) on the hook and recorder of commit
+1cea627, against the hook of 6277006 (two runs; each figure the median of 7; callback
+pairs called directly, 100,000 a run, no real collection): 1.29 and 1.32 µs more per
+generation-2 collection (1.642 and 1.688 µs against 0.352 and 0.365 µs); 0.030 and 0.012 µs
+more per generation-0 or -1 collection; 200,000 `gc.collect(0)` a run, 0.020 and 0.106 µs
+more a call (0.772 against 0.752 µs, 0.915 against 0.809 µs: the two runs differ more than
+the hook adds); building and formatting one `gc gen2` line, outside the collection, 7.1 and
+7.7 µs. Windows has no `RUSAGE_THREAD`, so the two `getrusage` calls are not in that
+figure; not measured on Linux or on the box. Against pauses of 41 to 56 ms it is about
+0.003%.
 """
 
 from __future__ import annotations
@@ -320,8 +323,10 @@ class LoopLag:
 
     def _take_window(self) -> tuple[list[Gen2Record], int, dict[str, Any]]:
         """The window's generation-2 records and drops and its collection counts, taken
-        together with automatic collection held off (a few µs, this task only), so a
-        collection at the boundary is counted and recorded in the same window."""
+        together with automatic collection held off, so a collection at the boundary is
+        counted and recorded in the same window. `gc.disable()` is process-wide: for that
+        span it also defers a collection another thread would start. The span (two swaps
+        and a small dict) was not measured."""
         enabled = gc.isenabled()
         gc.disable()
         try:

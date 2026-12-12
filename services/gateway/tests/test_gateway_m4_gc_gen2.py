@@ -265,10 +265,14 @@ async def test_stop_emits_what_is_still_buffered(caplog: pytest.LogCaptureFixtur
     assert any(d["msg"] == "gc gen2" for d in _lines(caplog))
 
 
-def _bounded_monitor(window_s: float, **kw: Any) -> LoopLag:
-    """A monitor whose generation-2 buffer holds one record. Its hook is fed by hand only:
-    taken off `gc.callbacks` after `start()`, so a real collection cannot add to it."""
+def _start_bounded_monitor(window_s: float, **kw: Any) -> LoopLag:
+    """A started monitor (call it in a running loop) whose generation-2 buffer holds one
+    record and is fed by hand only. `start()` registers the monitor's own hook, which is
+    taken off `gc.callbacks` and replaced before the task first runs; the hand-fed timer
+    is never on `gc.callbacks`, so no real collection can reach it."""
     monitor = LoopLag(tick_s=0.01, window_s=window_s, **kw)
+    monitor.start()
+    gc.callbacks.remove(monitor.gc)
     monitor.gc = GcTimer(gen2=Clocks().log(max_records=1))
     return monitor
 
@@ -288,10 +292,8 @@ async def test_drops_reach_the_window_line(caplog: pytest.LogCaptureFixture) -> 
         windows.append(fields)
         seen.set()
 
-    monitor = _bounded_monitor(0.3, on_window=on_window)
-    monitor.start()
+    monitor = _start_bounded_monitor(0.3, on_window=on_window)
     try:
-        gc.callbacks.remove(monitor.gc)
         _feed_gen2(monitor.gc, 3)
         await asyncio.wait_for(seen.wait(), WAIT_S)
     finally:
@@ -308,10 +310,8 @@ async def test_drops_reach_the_window_line(caplog: pytest.LogCaptureFixture) -> 
 
 async def test_drops_at_stop_get_their_own_line(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO, logger="loom_gateway.loop_lag")
-    monitor = _bounded_monitor(600.0)
-    monitor.start()
+    monitor = _start_bounded_monitor(600.0)
     try:
-        gc.callbacks.remove(monitor.gc)
         _feed_gen2(monitor.gc, 4)
     finally:
         await monitor.stop()
