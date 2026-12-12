@@ -2462,6 +2462,48 @@ answer recorded in 19 (2026-12-10: the probe pod).
     Items 5 and 6 of the same message are operator actions, not rules for M4 (recorded in
     `docs/PLAN.md`, Decisions, "Money and rules after the price change (2026-12-11)").
     Nothing in this answer changes a limit, a price or the driver's code.
+27. **Recorded 2026-12-12: rule (a) after the Lab-terms draws and the probe.** A record;
+    it changes no pass rule and no limit. Four bare pods on the Lab's terms on 2026-12-11
+    gave TTFT p95 geometric means 362.181 / 351.249 / 367.015 / 342.373 ms against the
+    Lab's 338.9468 (high 360.854), read by their before-the-run note as bands C / B / C /
+    A (`m4ops/m4-a0f7154/evidence/w3-lab-terms/`). The probe of 2026-12-11 on 2bf3a65
+    (attempt 1, pod ta27y2xbmrnjqn, US-MO-1; `m4ops/m4-2bf3a65/evidence/probe-1/`): the
+    freeze fix OPEN as the kit printed it (the compile guard's watch through the end of
+    step (c) not shown; 3 of 15505 sweep requests answered 502); the sampler's TTFT and
+    TPOT bands (A). The user's answer (a pasted block in the operator session, at
+    2026-12-12T01:34:30Z), exact: "My answers to the direct-path decision: 1. Rule (a):
+    unchanged, plus the RTT field in the records. Merge #151 when it is green and
+    reviewed. 2. Speed check: not now. 3. Reading 1, used once. No correction of rule (a)
+    is named. 4(iv). The OPEN result: Not held. 6. More draws: not now. Engine or config
+    work: not now. The two free reads: after M4. 8. The pod proxy's 502: fix it in the
+    next release. Item 5 is moot after the probe, so "do not build the next release until
+    I have answered item 5" no longer blocks the next release.". Recorded: C10 rule (a),
+    its code and the Lab row are unchanged. The C10 records hold each request's connection
+    min_rtt (ms) at its response headers (direct path: the round trip to the pod; gateway
+    path: the Docker-bridge round trip to the gateway, not to the pod), information only.
+    How "Re-runs after a FAIL" (M4 spec §9 item 25, `main` f2234985) applies to rule (a)'s
+    miss of 2026-12-10: reading 1, "3. Reading 1, used once. No correction of rule (a) is
+    named.": the next counting 8B may run on a release that changes the product for the
+    FAIL's measured cause (the engine freezes, #141); rule (a) is measured again there.
+    Used once: after a second rule (a) miss with no measured cause, no counting 8B runs
+    until a release changes the product for a measured cause of it, or rule (a) is
+    corrected to measure the right thing at least as strictly. Whether a correction
+    measures the right thing is the user's own decision, recorded by name, never the
+    operator's reading. Corrections of rule (a) the user judges, by name, to measure the
+    right thing at least as strictly: none, "No correction of rule (a) is named.". The
+    probe of 2026-12-11 on 2bf3a65 (attempt 1) read the freeze fix OPEN, as the kit
+    printed it, and the sampler's TTFT and TPOT bands (A) (BEFORE-PROBE §3). OPEN, and any
+    print that is not one of BEFORE-PROBE §2's readings, is never "shown" and holds a
+    counting 8B until the user decides that case (the operator's reading, not the user's
+    words). For this OPEN: not held: the next counting 8B does not wait for a second
+    probe; this OPEN stays OPEN in the record and is never read as shown, "4(iv). The OPEN
+    result: Not held.". A fix for the pod proxy's 502 in the case a free CI test
+    reproduces (the probe's three 502s, 3 of 15505 sweep requests; their cause not
+    measured, and the fix may not remove them) goes into the next release, "8. The pod
+    proxy's 502: fix it in the next release.". The cases the probe did not give (freeze
+    fix "shown", "not shown" or "not measured", or no probe result; a sampler band (B),
+    (C) or "not measured") have no answer here (the operator's reading, not the user's
+    words). The FAILs of 2026-12-09 and 2026-12-10 stand.
 
 The questions as first asked:
 
