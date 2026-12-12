@@ -670,7 +670,10 @@ kept). None of this is read by a pass rule, and none of it changes C9's, C10's o
   end) are not copied by the manager; C15's pod's logs are not copied at all.
 - **The gateway's event-loop lag** (`loom_gateway.loop_lag`): one `event loop lag` log
   line every 10 s with the p50, p95 and max of how late a 100 ms sleep woke, when the
-  worst tick ended, the process's CPU over the window and its garbage collections.
+  worst tick ended, the process's CPU over the window and its garbage collections; and
+  one `gc gen2` line per generation-2 collection (its start on the wall clock, length,
+  the collecting thread's CPU time and context switches, counts; fields in
+  `docs/runbook-platform.md` §10, "The gateway's garbage-collection lines").
 
 What these read is the 8B's evidence for a cause; C10's verdict stays its pass rules'
 (§4). The sampler's 1 s `/metrics` scrape and its `nvidia-smi` loop run on the pod during
