@@ -52,7 +52,7 @@ CLOSE_AFTER_READ = "close_after_read"
 SERVE_STREAM = "serve_stream"
 HEAD_THEN_RESET = "head_then_reset"
 READ_THEN_HANG = "read_then_hang"
-RETRY_LINE = "engine reset a connection before any response"
+RETRY_LINE = "engine reset a connection before the response head was complete"
 UNREACHABLE = "engine unreachable"
 OK_BODY = b'{"ok":true}'
 OK_RESPONSE = (
@@ -363,6 +363,7 @@ async def test_engine_reset_on_reused_connection_is_sent_again(
     retries = [line for line in lines if line.startswith(RETRY_LINE)]
     assert len(retries) == 1, why
     assert "ConnectionResetError" in retries[0] or "BrokenPipeError" in retries[0], why
+    assert retries[0].endswith(f"; sending {method} {path} once more on a new connection"), why
     assert not [line for line in lines if UNREACHABLE in line], why
     assert engine.errors == [], why
 

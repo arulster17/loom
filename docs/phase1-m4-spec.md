@@ -792,12 +792,15 @@ pod proxy's upstream pool keeps idle connections httpx's default 5 s (vLLM's own
 keep-alive is also 5 s by its documentation, not read on a pod), so the engine can close a
 connection just as the pod proxy reuses it. Since the fix for the owner's answer to
 question 8 of the direct-path decision, which changes the pinned pod proxy bundle
-(`config/serving-artifacts.lock`), when a request to the engine fails before any response
-with a TCP reset or a broken pipe (httpx's `ReadError`), the pod proxy sends it once more
-on a new connection, once only; `test_podproxy_engine_reset.py` reproduces that case with
-a stand-in engine that resets a reused connection with the request unread. Every other
-failure before the response (a clean close without a response, a refused connection, a
-timeout, or the second attempt failing) still answers 502 (503 on `/health`). What caused
+(`config/serving-artifacts.lock`), when a request to the engine fails with a TCP reset or
+a broken pipe (httpx's `ReadError`) before the engine's response head is complete, the
+pod proxy sends it once more on a new connection, once only;
+`test_podproxy_engine_reset.py` reproduces that case with a stand-in engine that resets a
+reused connection with the request unread. A reset usually means the engine had not read
+the request; if it had (an abortive close, or a reset partway through the response head),
+the engine runs it twice. Every other failure before the response head (a clean close
+without a response, a refused connection, a timeout, or the second attempt failing) still
+answers 502 (503 on `/health`). What caused
 the three 502s of the probe of 2026-12-11 (pod ta27y2xbmrnjqn, release 2bf3a65) is not
 measured: the fix covers the reproduced case only, so an occasional 502 from another cause
 can still hit either path.
