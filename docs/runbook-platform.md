@@ -669,6 +669,36 @@ against those hashes. The gateway logs one `event loop lag` line every 10 s (`do
 of the gateway, with the request lines). A copy that failed is a note in the item, never
 its failure; it means that pod's evidence was not kept.
 
+**The gateway's garbage-collection lines** (`loom_gateway.loop_lag`; measurement only, no
+gate reads them). Each `event loop lag` line counts the window's collections per
+generation (`gc_collections`), their total and longest pause (`gc_ms`, `gc_max_ms`) and
+`gc_gen2_dropped`. Every generation-2 collection (on the gateway's CPython 3.12, a full
+collection) also gets one `gc gen2` line of its own, written just before the `event loop
+lag` line of the window it fell in (so its `ts` is up to 10 s after the collection; use
+`gc_start`):
+- `gc_seq`: 1, 2, 3, ... per gateway process. A gap is a collection whose line was
+  dropped (more than 1,000 in one window), and the window line's `gc_gen2_dropped`
+  counts it. A gateway that stops writes its last lines on the way out (with a
+  `gc gen2 dropped` line if any were dropped); one that is killed loses that window's.
+- `gc_start`: when the collection started, UTC to the microsecond, on the same clock as
+  every line's `ts` (the kernel's wall clock). To lay it against a request: the `request`
+  line's `ts` minus its `latency_ms` is roughly when the gateway received it (a few ms
+  late: `ts` is written after the settle and both are cut to whole ms), and
+  `pre_dispatch_ms` after that it sent the request on.
+- `gc_wall_ms`: how long the collection took (monotonic clock).
+- `gc_thread_cpu_ms`: CPU time the collecting thread used during it. Close to
+  `gc_wall_ms`: the time was the collection's own work. Far below it: the thread was off
+  the CPU for the difference (the host did not run it). `gc_process_cpu_ms`: the whole
+  process's CPU time over the same span.
+- `gc_thread_vcsw`, `gc_thread_ivcsw`: that thread's voluntary and involuntary context
+  switches during the collection (null where the kernel does not give them).
+- `gc_main_thread`: whether the collection ran on the event loop's thread.
+- `gc_count_start`: the collector's three counters at the start (`gc.get_count()`);
+  `gc_collected`, `gc_uncollectable`: what the collector says it freed and could not.
+
+Example (values made up):
+`{"ts":"2026-12-13T05:59:02.004+00:00","level":"info","logger":"loom_gateway.loop_lag","msg":"gc gen2","gc_seq":3,"gc_start":"2026-12-13T05:58:54.081412+00:00","gc_wall_ms":47.999,"gc_thread_cpu_ms":47.512,"gc_process_cpu_ms":47.88,"gc_thread_vcsw":0,"gc_thread_ivcsw":2,"gc_main_thread":true,"gc_count_start":[512,9,10],"gc_collected":1834,"gc_uncollectable":0}`.
+
 ## 11. Backups, restore drill, teardown (B21, B22)
 
 RDS: automated backups (7 days) and point-in-time recovery. Data volume: daily EBS

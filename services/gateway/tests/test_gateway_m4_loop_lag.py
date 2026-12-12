@@ -93,11 +93,22 @@ async def test_a_held_loop_shows_as_lag_and_a_collection_is_counted(
     hit = next(w for w in windows if w.get("lag_max_ms", 0) >= hold_s * 900)
     assert hit["ticks"] >= 1 and hit["lag_p50_ms"] <= hit["lag_p95_ms"] <= hit["lag_max_ms"]
     assert hit["gc_collections"][2] >= 1 and hit["gc_max_ms"] >= 0.0
-    lines = [JsonFormatter().format(r) for r in caplog.records if r.name == "loom_gateway.loop_lag"]
+    lines = [
+        json.loads(JsonFormatter().format(r))
+        for r in caplog.records
+        if r.name == "loom_gateway.loop_lag" and r.getMessage() == "event loop lag"
+    ]  # the logger also writes `gc gen2` lines (test_gateway_m4_gc_gen2.py)
     assert lines, "no event loop lag line logged"
-    doc = json.loads(lines[0])
-    assert doc["msg"] == "event loop lag"
-    for key in ("window_s", "ticks", "cpu_pct", "gc_collections", "gc_ms", "gc_max_ms"):
+    doc = lines[0]
+    for key in (
+        "window_s",
+        "ticks",
+        "cpu_pct",
+        "gc_collections",
+        "gc_ms",
+        "gc_max_ms",
+        "gc_gen2_dropped",
+    ):
         assert key in doc, key
 
 
