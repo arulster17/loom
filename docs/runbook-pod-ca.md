@@ -256,8 +256,85 @@ The scan:
   finds nothing and the probe below leaves no line, so the scan is invalid, never 0.
 - **Manager half.** Each of the four markers as the filter pattern on the manager's
   stream over the window: 0 events. Then each of them once more over the whole log group
-  (no stream prefix): every event must be one already counted above (the probe's line,
-  or a counted failure).
+  (no stream prefix), printing each event with its stream
+  (`--query 'events[].[logStreamName,timestamp,message]'`): every event must be one
+  already counted above (the probe's line, or a counted failure), or the M4 driver's own
+  C19 result line when it passes every check below. Any other event is a trust failure.
+
+  **The M4 driver's C19 result line.** Inside an M4 session the whole-group search also
+  finds a line the driver printed itself. After each item the driver prints one line to
+  its stdout, `   <STATUS> (<seconds> s) <the item's numbers as JSON, cut at 2000
+  characters>` (`m4_acceptance.run_item`). Its container is `<project>-m4-acceptance`
+  (`deploy.m4_container`; `loom-m4-acceptance` on the box), and compose ships its stdout
+  to this log group under a stream of that name (`deploy/compose.prod.yml`, `tag:
+  "{{.Name}}"`). C19's numbers hold the driver's own counts of the four markers
+  (`m4_items_load.trust_counts`: per step, per rescan, and for the gateway), keyed by the
+  marker's name, for example `"poolmgr_trust": {"CERTIFICATE_VERIFY_FAILED": 0, ...}`. So
+  that line holds the four marker names even when every count is 0: it reports counts,
+  it is not a TLS line. Such an event is listed in full in the record and not counted
+  only if all six checks hold, each made on the event and on the session's own report
+  (the driver's `--json` file, copied off the box, e.g. `m4-8b.json`):
+  1. Its stream is exactly `loom-m4-acceptance`: the whole name, not a prefix.
+  2. The report holds exactly one `c19` item `it` (zero or two: a trust failure), and
+     the event's message is, byte for byte, the line rebuilt from it: in Python,
+     `f"   {it['status']} ({it['seconds']} s) " + json.dumps(it['numbers'],
+     default=str)[:2000]`.
+  3. In `json.dumps(it['numbers'], default=str)`, the whole numbers and not only the
+     2000 characters the line shows, every occurrence of each marker is a key with count
+     0: `"<marker>": 0` followed directly by `,` or `}` (the marker's count equals that
+     pattern's count). A count above 0, or a marker anywhere else (in a `cert` or `error`
+     value, in any string), fails this check.
+  4. The same on the event's message: every full marker in it is `"<marker>": 0`
+     followed directly by `,` or `}`. A marker cut at the line's end, such as
+     `"CERTIFICATE_VERIFY_`, does not match the search's filter pattern.
+  5. It is the only such event in each marker's search: C19 runs once per session.
+  6. The `c19` item's status is `PASS`, and its numbers, read as JSON, hold no key named
+     `error` at any depth, whatever its value: not in `baseline_cert`, not in any step's
+     `cert` or `poolmgr`, not in any `poolmgr_trust`, not in any rescan's `counts`, and
+     nowhere else. And `baseline_cert` and the `cert` of each of steps 1, 2 and 3 each
+     hold exactly the five keys the pod-certificate script prints (`issuer`, `serial`,
+     `not_before`, `signer`, `trusted`): a `cert` that is missing, `null`, empty, or
+     holds any other key fails this check. A C19 line whose status is not `PASS`, or
+     whose numbers fail this check, is a trust failure, whatever its markers.
+
+  Every other case is a trust failure, never "listed and not counted": a count above 0
+  (the driver then fails C19 itself too); a second event equal to it; an event in that
+  stream that fails check 2 (another item's result line, a `note:` line, a traceback, a
+  line cut, split or changed on the way); a line that cannot be read in full (cut by the
+  tool that printed the search); a search printed without stream names; no report to
+  rebuild the line from, or a report with no `c19` item or more than one; a C19 line
+  that fails check 6; and the same text in any other stream. Record each such event in
+  full: its stream, its timestamp, the whole message, for each marker its count and the
+  count of `"<marker>": 0` in the report's C19 numbers, the `c19` item's status, and the
+  path of every `error` key in its numbers (none, if none), so a reader can redo checks
+  2 to 6.
+
+  Why check 6. The driver can store a real trust error in C19's numbers with its marker
+  cut off. When the pod-certificate script fails (`m4_items_load.pod_cert`, run in the
+  manager's container), `m4_session.PoolmgrExec._run` keeps only the last 500 characters
+  of its stderr (`redact(err)[-500:]`), and `m4_items_load.c19` then keeps only the
+  first 200 characters of that message (`[:200]`) as `{"error": ...}` in
+  `baseline_cert` or in the step's `cert`. A Python traceback ends with the exception's
+  line, which holds the marker, so these two cuts can lose it: the stored string then
+  holds no marker, every count stays 0, and checks 3 and 4 pass. A step-1 `cert` error
+  also does not fail C19 by itself, because C19's verdict reads the baseline's `cert` and
+  those of steps 2 and 3, not step 1's. So check 6, not checks 3 and 4, is what keeps
+  such an event a trust failure. Its `PASS` half keeps a C19 line a trust failure when
+  the driver itself found a problem that holds no marker, for example a pod proxy
+  handshake count above 0 (`proxy_log`), a request that failed with a TLS error type
+  outside a restart window (`failures`), or a step that did not run.
+
+  This is at least as strict as the sentence before it on every TLS or trust line. Under
+  that sentence every whole-group event that was not the probe's line or a counted
+  failure broke the rule, the driver's C19 line included. Now one more kind of event is
+  listed and not counted, and only that one: the driver's C19 line from this session's
+  single `c19` item, whose status is `PASS`, whose every marker, in the line and in the
+  whole report, is a count of 0, whose numbers hold no `error` key, and whose baseline
+  and step certificates were each read in full. A gateway, manager or proxy line, a
+  traceback or a `note:` line fails check 1 or 2; a trust error in C19's numbers fails
+  check 3 if its marker is still there and check 6 if it was cut off. Not measured: no
+  session has applied these checks yet, and no tool makes them. Scans made before this
+  wording (the 2026-12-10 session's included) stay recorded as they were.
 - **Positive control, delivery**: the same window holds the step's gateway line
   `reloaded the client certificate and pod CA bundle` and lines from the recreated
   manager after its `poolmgr started at` time. Without both the scan is invalid (logs
