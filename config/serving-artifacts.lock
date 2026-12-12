@@ -4,7 +4,7 @@
 
 [podproxy-bundle]
 file = "loom-podproxy-bundle-0.1.0.tar"
-sha256 = "8cfa7a9bf202806f973e996e7555a3407c23d5ddc58213836379060b0727df72"
+sha256 = "1574d15a84fc2bd4645c97520c82baf3970c6af1cc99fe49d8a04afd863d068d"
 python = "3.12"
 wheels = [
     "anyio-4.15.1-py3-none-any.whl",
