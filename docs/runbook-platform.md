@@ -673,25 +673,53 @@ its failure; it means that pod's evidence was not kept.
 gate reads them). Each `event loop lag` line counts the window's collections per
 generation (`gc_collections`), their total and longest pause (`gc_ms`, `gc_max_ms`) and
 `gc_gen2_dropped`. Every generation-2 collection (on the gateway's CPython 3.12, a full
-collection) also gets one `gc gen2` line of its own, written just before the `event loop
-lag` line of the window it fell in (so its `ts` is up to 10 s after the collection; use
-`gc_start`):
+collection) also gets one `gc gen2` line of its own, written just after the window's
+counts are taken and before the `event loop lag` line of the window it fell in (so its
+`ts` is up to 10 s after the collection; use `gc_start`). The counts and the records are
+taken together with automatic collection held off, so a window's `gc_collections[2]`
+equals its `gc gen2` lines plus its `gc_gen2_dropped`. Two rare exceptions: the recorder
+failed (CPython then prints the exception to the gateway's stderr, and the counts still
+hold the collection), or a collection on another thread ended at the very moment the
+window was taken (its line and its count then fall in neighbouring windows; `gc_seq`
+still shows nothing was lost):
 - `gc_seq`: 1, 2, 3, ... per gateway process. A gap is a collection whose line was
   dropped (more than 1,000 in one window), and the window line's `gc_gen2_dropped`
   counts it. A gateway that stops writes its last lines on the way out (with a
   `gc gen2 dropped` line if any were dropped); one that is killed loses that window's.
 - `gc_start`: when the collection started, UTC to the microsecond, on the same clock as
-  every line's `ts` (the kernel's wall clock). To lay it against a request: the `request`
-  line's `ts` minus its `latency_ms` is roughly when the gateway received it (a few ms
-  late: `ts` is written after the settle and both are cut to whole ms), and
-  `pre_dispatch_ms` after that it sent the request on.
+  every line's `ts` (the kernel's wall clock). To lay it against a request, use the
+  request's receipt stamp: `created_at` of its usage event (`usage_events.created_at` in
+  Postgres, where `id` is the request line's `request_id`; contracts §7), the wall clock
+  to the microsecond, taken when the gateway's handler started. `pre_dispatch_ms` after
+  it the gateway sent the request on. The `request` line itself has no receipt stamp.
+  Its `ts` minus `latency_ms` is not one: `latency_ms` ends before the settle, but `ts`
+  is taken after it (the settle's Redis round trip, its retry sleeps of 50 and 100 ms
+  after a Redis error, the metrics and the upstream fields, and any pause in that span,
+  a collection included), and both are cut to whole ms. So it is late by the whole
+  settle, not measured, and a collection during the settle makes it late by that
+  collection: a request would then seem to span a collection its client never waited
+  for. Use it only when `created_at` cannot be read, and say so.
 - `gc_wall_ms`: how long the collection took (monotonic clock).
-- `gc_thread_cpu_ms`: CPU time the collecting thread used during it. Close to
-  `gc_wall_ms`: the time was the collection's own work. Far below it: the thread was off
-  the CPU for the difference (the host did not run it). `gc_process_cpu_ms`: the whole
-  process's CPU time over the same span.
+- `gc_thread_cpu_ms`: CPU time the collecting thread used during it. `gc_process_cpu_ms`:
+  the whole process's CPU time over the same span.
 - `gc_thread_vcsw`, `gc_thread_ivcsw`: that thread's voluntary and involuntary context
-  switches during the collection (null where the kernel does not give them).
+  switches during the collection (null where the kernel does not give them). A voluntary
+  switch is the thread blocking or waiting (for the GIL, for example); an involuntary one
+  is the kernel taking the CPU away from it.
+- Reading them together. `gc_thread_cpu_ms` close to `gc_wall_ms`: the time was the
+  collection's own work. Far below it, the thread was off the CPU for the difference
+  (`gc_wall_ms` - `gc_thread_cpu_ms`), for one of two causes:
+  - Another gateway thread held the GIL: the gap is covered by `gc_process_cpu_ms` -
+    `gc_thread_cpu_ms` (the process kept a CPU busy), with voluntary switches. The
+    gateway has other Python threads: the `/metrics` server's threads, the
+    `asyncio.to_thread` workers of the settle spool and the loop's default executor
+    (DNS lookups). On CPython 3.12 a waiting thread asks for the GIL after 5 ms; the
+    collection's own C code does not hand it over, but the finalizers and weakref
+    callbacks it runs and the hook's own Python code can.
+  - The host did not run the process: the gap is not covered by the process's CPU time,
+    with involuntary switches.
+  Anything between (part covered, both kinds of switch) is recorded as it reads, not
+  forced into one cause.
 - `gc_main_thread`: whether the collection ran on the event loop's thread.
 - `gc_count_start`: the collector's three counters at the start (`gc.get_count()`);
   `gc_collected`, `gc_uncollectable`: what the collector says it freed and could not.

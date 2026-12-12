@@ -12,6 +12,9 @@ pauses in the free box rehearsal before any fix is named). Measurement only.
 - Without `RUSAGE_THREAD` (Windows) the context-switch fields are null and the rest stay.
 - On a real loop: a collection gives one `gc gen2` line before its window's `event loop
   lag` line, which counts the window's drops; `stop()` emits what is still buffered.
+- A nonzero drop count reaches the lines: the window line's `gc_gen2_dropped`, or the
+  `gc gen2 dropped` line that `stop()` writes.
+- A recorder that raises leaves the window's collection counts and pauses whole.
 """
 
 from __future__ import annotations
@@ -232,12 +235,17 @@ async def test_a_real_collection_gives_one_line_before_its_window_line(
     finally:
         await monitor.stop()
     lines = _lines(caplog)
-    gen2 = [i for i, d in enumerate(lines) if d["msg"] == "gc gen2"]
-    assert gen2, "no gc gen2 line logged"
+    # The first line at or after t0: a spontaneous collection before it is not the stimulus.
+    gen2 = [
+        i
+        for i, d in enumerate(lines)
+        if d["msg"] == "gc gen2"
+        and dt.datetime.fromisoformat(d["gc_start"]).timestamp() >= t0 - 1e-6
+    ]
+    assert gen2, "no gc gen2 line logged for the stimulus"
     first = lines[gen2[0]]
     for key in GEN2_KEYS:
         assert key in first, key
-    assert dt.datetime.fromisoformat(first["gc_start"]).timestamp() >= t0 - 1e-6
     assert first["gc_wall_ms"] >= 0 and first["gc_thread_cpu_ms"] >= 0
     assert isinstance(first["gc_collected"], int) and len(first["gc_count_start"]) == 3
     window = next(d for d in lines[gen2[0] :] if d["msg"] == "event loop lag")
@@ -248,8 +256,100 @@ async def test_stop_emits_what_is_still_buffered(caplog: pytest.LogCaptureFixtur
     caplog.set_level(logging.INFO, logger="loom_gateway.loop_lag")
     monitor = LoopLag(tick_s=0.01, window_s=600.0)
     monitor.start()
-    await asyncio.sleep(0)
-    gc.collect()
-    await monitor.stop()
+    try:
+        await asyncio.sleep(0)
+        gc.collect()
+    finally:
+        await monitor.stop()
     assert monitor.gc not in gc.callbacks
     assert any(d["msg"] == "gc gen2" for d in _lines(caplog))
+
+
+def _bounded_monitor(window_s: float, **kw: Any) -> LoopLag:
+    """A monitor whose generation-2 buffer holds one record. Its hook is fed by hand only:
+    taken off `gc.callbacks` after `start()`, so a real collection cannot add to it."""
+    monitor = LoopLag(tick_s=0.01, window_s=window_s, **kw)
+    monitor.gc = GcTimer(gen2=Clocks().log(max_records=1))
+    return monitor
+
+
+def _feed_gen2(timer: GcTimer, n: int) -> None:
+    for _ in range(n):
+        timer("start", {"generation": 2})
+        timer("stop", {"generation": 2, "collected": 0, "uncollectable": 0})
+
+
+async def test_drops_reach_the_window_line(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="loom_gateway.loop_lag")
+    windows: list[dict[str, Any]] = []
+    seen = asyncio.Event()
+
+    def on_window(fields: dict[str, Any]) -> None:
+        windows.append(fields)
+        seen.set()
+
+    monitor = _bounded_monitor(0.3, on_window=on_window)
+    monitor.start()
+    try:
+        gc.callbacks.remove(monitor.gc)
+        _feed_gen2(monitor.gc, 3)
+        await asyncio.wait_for(seen.wait(), WAIT_S)
+    finally:
+        await monitor.stop()
+    lines = _lines(caplog)
+    first_window = next(i for i, d in enumerate(lines) if d["msg"] == "event loop lag")
+    gen2 = [d for d in lines[:first_window] if d["msg"] == "gc gen2"]
+    assert [d["gc_seq"] for d in gen2] == [1]
+    assert lines[first_window]["gc_gen2_dropped"] == 2
+    assert lines[first_window]["gc_collections"][2] == 3
+    assert windows[0]["gc_gen2_dropped"] == 2
+    assert not any(d["msg"] == "gc gen2 dropped" for d in lines)  # counted once
+
+
+async def test_drops_at_stop_get_their_own_line(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="loom_gateway.loop_lag")
+    monitor = _bounded_monitor(600.0)
+    monitor.start()
+    try:
+        gc.callbacks.remove(monitor.gc)
+        _feed_gen2(monitor.gc, 4)
+    finally:
+        await monitor.stop()
+    lines = _lines(caplog)
+    assert [d["gc_seq"] for d in lines if d["msg"] == "gc gen2"] == [1]
+    (dropped,) = [d for d in lines if d["msg"] == "gc gen2 dropped"]
+    assert dropped["gc_gen2_dropped"] == 3
+
+
+class _Broken(Gen2Log):
+    def __init__(self, fail: str) -> None:
+        super().__init__()
+        self.fail = fail
+
+    def start(self) -> None:
+        if self.fail == "start":
+            raise RuntimeError("recorder start")
+        super().start()
+
+    def stop(self, info: dict[str, Any]) -> None:
+        if self.fail == "stop":
+            raise RuntimeError("recorder stop")
+        super().stop(info)
+
+
+@pytest.mark.parametrize("fail", ["start", "stop"])
+def test_a_failing_recorder_leaves_the_window_counts_whole(fail: str) -> None:
+    """The 10 s fields (`gc_collections`, `gc_ms`, `gc_max_ms`) are the 12-12 evidence:
+    whatever the new recorder raises, they still count the collection."""
+    now = [10.0]
+    t = GcTimer(clock=lambda: now[0], gen2=_Broken(fail))
+    with pytest.raises(RuntimeError, match=f"recorder {fail}"):
+        t("start", {"generation": 2})
+        now[0] += 0.05
+        t("stop", {"generation": 2, "collected": 0, "uncollectable": 0})
+    if fail == "start":  # the raise left the stop undone: CPython goes on to it
+        now[0] += 0.05
+        t("stop", {"generation": 2, "collected": 0, "uncollectable": 0})
+    out = t.take()
+    assert out["gc_collections"] == [0, 0, 1]
+    assert out["gc_max_ms"] > 0 and out["gc_ms"] == out["gc_max_ms"]

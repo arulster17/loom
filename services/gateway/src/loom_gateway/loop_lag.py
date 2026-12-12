@@ -200,11 +200,16 @@ class Gen2Log:
             )
         )
 
-    def take(self) -> tuple[list[dict[str, Any]], int]:
+    def take_records(self) -> tuple[list[Gen2Record], int]:
+        """The records since the last take, unformatted, and the drops since then."""
         # The swap holds the old list: a collection during it appends to that list, kept.
         records, self.records = self.records, []
         dropped = self.dropped - self._dropped_taken
         self._dropped_taken += dropped
+        return records, dropped
+
+    def take(self) -> tuple[list[dict[str, Any]], int]:
+        records, dropped = self.take_records()
         return [gen2_fields(r) for r in records], dropped
 
 
@@ -224,31 +229,36 @@ class GcTimer:
         self.max_s = 0.0
 
     def __call__(self, phase: str, info: dict[str, Any]) -> None:
+        # The recorder's reads stay outside this timer's span, and `finally` keeps the
+        # counts and pauses below whatever the recorder raises (CPython reports it).
         if phase == "start":
-            if info.get("generation") == 2:
-                self.gen2.start()
-            self._start = self.clock()
+            try:
+                if info.get("generation") == 2:
+                    self.gen2.start()
+            finally:
+                self._start = self.clock()
         elif phase == "stop" and self._start is not None:
             took = self.clock() - self._start
             self._start = None
             gen = int(info.get("generation", 0))
-            if gen == 2:
-                self.gen2.stop(info)
-            if 0 <= gen < 3:
-                self.counts[gen] += 1
-            self.total_s += took
-            self.max_s = max(self.max_s, took)
+            try:
+                if gen == 2:
+                    self.gen2.stop(info)
+            finally:
+                if 0 <= gen < 3:
+                    self.counts[gen] += 1
+                self.total_s += took
+                self.max_s = max(self.max_s, took)
 
     def take(self) -> dict[str, Any]:
-        out = {
-            "gc_collections": list(self.counts),
-            "gc_ms": round(self.total_s * 1000, 3),
-            "gc_max_ms": round(self.max_s * 1000, 3),
+        counts, self.counts = self.counts, [0, 0, 0]
+        total_s, self.total_s = self.total_s, 0.0
+        max_s, self.max_s = self.max_s, 0.0
+        return {
+            "gc_collections": counts,
+            "gc_ms": round(total_s * 1000, 3),
+            "gc_max_ms": round(max_s * 1000, 3),
         }
-        self.counts = [0, 0, 0]
-        self.total_s = 0.0
-        self.max_s = 0.0
-        return out
 
 
 def window_fields(
@@ -303,18 +313,32 @@ class LoopLag:
                 await self._task
             self._task = None
         # The last window's generation-2 records and drops, not lost at shutdown.
-        dropped = self._emit_gen2()
+        records, dropped = self.gc.gen2.take_records()
+        self._emit_gen2(records)
         if dropped:
             log.info("gc gen2 dropped", extra={"fields": {"gc_gen2_dropped": dropped}})
 
-    def _emit_gen2(self) -> int:
-        """Log one `gc gen2` line per buffered record; return the drops since the last
-        call. Emitted here, every window, not in the gc callback: logging there would
-        format and write inside the collection and lengthen the pause it measures."""
-        records, dropped = self.gc.gen2.take()
-        for fields in records:
-            log.info("gc gen2", extra={"fields": fields})
-        return dropped
+    def _take_window(self) -> tuple[list[Gen2Record], int, dict[str, Any]]:
+        """The window's generation-2 records and drops and its collection counts, taken
+        together with automatic collection held off (a few µs, this task only), so a
+        collection at the boundary is counted and recorded in the same window."""
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            records, dropped = self.gc.gen2.take_records()
+            counts = self.gc.take()
+        finally:
+            if enabled:
+                gc.enable()
+        return records, dropped, counts
+
+    @staticmethod
+    def _emit_gen2(records: list[Gen2Record]) -> None:
+        """Log one `gc gen2` line per record. Emitted here, every window, not in the gc
+        callback: logging there would format and write inside the collection and lengthen
+        the pause it measures."""
+        for r in records:
+            log.info("gc gen2", extra={"fields": gen2_fields(r)})
 
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -331,10 +355,11 @@ class LoopLag:
                 worst, worst_at = lag, time.time()
             if now - start >= self.window_s:
                 cpu = time.process_time()
+                records, dropped, counts = self._take_window()
                 fields = window_fields(lags, worst_at, now - start, cpu - cpu0)
-                dropped = self._emit_gen2()
-                fields.update(self.gc.take())
+                fields.update(counts)
                 fields["gc_gen2_dropped"] = dropped
+                self._emit_gen2(records)
                 log.info("event loop lag", extra={"fields": fields})
                 if self.on_window is not None:
                     self.on_window(fields)
